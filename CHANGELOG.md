@@ -33,6 +33,7 @@ are this file's matching section.
 ### Performance
 
 - Module load with getter validators is about 20% faster on the bench app (6.81 to 5.38 ms) because the relation registry is built on first use. Load plus the first call that uses relations is unchanged (12.3 ms). Eager validators are unchanged.
+- The app-load bundle budget is 261 KB (rc.2: 260 KB); the measured bundle is 260.1 KB.
 
 ## [2.0.0-rc.3]
 

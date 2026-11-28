@@ -815,39 +815,35 @@ export function defineRelations<
 		branch: BranchBuilder<Tables>,
 	) => D & ExactDeclarations<Tables, D>,
 ): RelationRegistry<Tables, D> {
-	// Null once the build has run: a finished registry keeps neither the callback nor its table list.
-	let pending: { readonly sources: object[]; readonly hook: () => void } | null = {
-		sources: [],
-		// A table read from inside `declare` is not a use of the registry being declared.
-		hook: () => void (building || initialize()),
-	}
 	let building = false
-	let result: { value: RelationRegistry<Tables, D> } | { error: unknown } | undefined
-	function initialize(): RelationRegistry<Tables, D> {
-		if (!result) {
-			const run = pending
-			try {
-				if (building) throw new Error('A relation registry cannot be read while it is declared')
-				building = true
-				const value = buildRelations(tables, declare, registry)
-				// A failure recorded by a nested read stands, even when `declare` caught it.
-				result ??= { value }
-			} catch (error) {
-				result = { error }
-			}
+	let listed = true
+	const build = once(() => {
+		if (building) throw new Error('A relation registry cannot be read while it is declared')
+		building = true
+		try {
+			return buildRelations(tables, declare, registry)
+		} finally {
 			building = false
-			if (run && pending === run) {
-				pending = null
-				// A failed registry stays on its tables so a schema read reports it; a built one leaves.
-				if (!('error' in result))
-					for (const source of run.sources) {
-						const hooks = pendingRelations.get(source)
-						if (hooks) hooks.splice(hooks.indexOf(run.hook), 1)
-					}
-			}
 		}
-		if ('error' in result) throw result.error
-		return result.value
+	})
+	// A table read from inside `declare` is not a use of the registry being declared.
+	const hook = () => void (building || initialize())
+	/** Adds this registry to each of its tables, or removes it. */
+	function list(add: boolean): void {
+		listed = add
+		for (const table of Object.values(tables)) {
+			const source = groupSources.get(table) ?? table
+			const hooks = pendingRelations.get(source) ?? []
+			pendingRelations.set(source, hooks)
+			if (add) hooks.push(hook)
+			else hooks.splice(hooks.indexOf(hook), 1)
+		}
+	}
+	function initialize(): RelationRegistry<Tables, D> {
+		const built = build()
+		// A failed registry stays on its tables so a schema read reports it; a built one leaves.
+		if (listed) list(false)
+		return built
 	}
 	const registry: RelationRegistry<Tables, D> = Object.freeze({
 		get identity() {
@@ -860,13 +856,7 @@ export function defineRelations<
 			return initialize().tables
 		},
 	})
-	for (const table of Object.values(tables)) {
-		const source = groupSources.get(table) ?? table
-		pending.sources.push(source)
-		const hooks = pendingRelations.get(source)
-		if (hooks) hooks.push(pending.hook)
-		else pendingRelations.set(source, [pending.hook])
-	}
+	list(true)
 	return registry
 }
 
@@ -1862,7 +1852,9 @@ function once<T>(compute: () => T): () => T {
 	return () => {
 		if (!result)
 			try {
-				result = { value: compute() }
+				const value = compute()
+				// A failure recorded by a nested call stands, even when the caller caught it.
+				result ??= { value }
 			} catch (error) {
 				result = { error }
 			}

@@ -24,6 +24,7 @@ import {
 	type KString,
 	type KType,
 } from './k'
+import { initializeTableRelations } from './table-relations'
 import { copyFill } from './k/fills'
 import { tupleMembers } from './k/compile'
 import { containsTransform } from './k/parse'
@@ -591,6 +592,7 @@ class TableRecord {
 	}
 
 	get table(): TableDefinition {
+		initializeTableRelations(this)
 		return (this.#table ??= defineTable(this.storage.validator))
 	}
 
@@ -706,6 +708,7 @@ class LegacyVariantRecord {
 	}
 
 	get table(): TableDefinition {
+		initializeTableRelations(this)
 		// SAFETY: defineTable validates at runtime that the stored validator is an object or union.
 		return (this.#table ??= defineTable(this.storage.validator as DocumentValidator))
 	}
@@ -852,6 +855,7 @@ class VariantBoundaryRecord {
 	}
 
 	get table(): TableDefinition {
+		initializeTableRelations(this)
 		// SAFETY: the storage union compiles to a union of object validators, which defineTable accepts.
 		return (this.#table ??= defineTable(this.storage.validator as DocumentValidator))
 	}

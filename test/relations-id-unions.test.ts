@@ -55,7 +55,7 @@ test('singleton, duplicates, nullish and repeated selection are owned frozen ref
 		single: k.id('tasks').optional(),
 		duplicate: k.union([k.id('tasks'), k.id('tasks'), k.null()]).optional(),
 	})
-	defineRelations({ tasks }, (r) => {
+	verified({ tasks }, (r) => {
 		for (const original of [r.tasks.single, r.tasks.duplicate]) {
 			const selected = original.forTable('tasks')
 			expect(selected).not.toBe(original)
@@ -108,7 +108,7 @@ test('invalid/native-mixed/null-only/unregistered/repeated selectors reject with
 			tasks: { wrong: r.one.tasks({ from: r.tasks.scalar, to: r.tasks.text }) },
 		})),
 	).toThrow(/Incompatible/)
-	defineRelations({ tasks }, (r) => ({
+	verified({ tasks }, (r) => ({
 		tasks: { valid: r.one.tasks({ from: r.tasks.rel.forTable('tasks'), to: r.tasks._id }) },
 	}))
 })

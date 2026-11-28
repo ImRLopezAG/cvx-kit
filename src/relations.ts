@@ -31,6 +31,7 @@ import {
 import { canonicalNative, sameNative } from './querying/shared/native-json'
 import { pageResult } from './querying/shared/page'
 import type { EnginePaginationResult } from './table'
+import { pendingRelations, captureRelations } from './table-relations'
 
 /**
  * The filters a browser or untyped caller may build for `Schema`: the native filter type with ID
@@ -774,6 +775,7 @@ export interface RelationMetadata {
 	readonly declarations: Readonly<Record<string, Readonly<Record<string, AnyEdge>>>>
 }
 
+const groupSources = new WeakMap<RelationTable, RelationTable>()
 const registries = new WeakMap<RelationRegistryIdentity, RelationMetadata>()
 // Private executor state retains validators and projection, never a database reader.
 const executorRegistries = new WeakMap<
@@ -795,21 +797,13 @@ const memberRefs = new WeakMap<AnyField, RelationMember>()
 const throughRefs = new WeakSet<AnyThrough>()
 const throughChecks = new WeakMap<AnyThrough, () => void>()
 const edgeRefs = new WeakSet<AnyEdge>()
-const reservedEdgeNames = [
-	'and',
-	'or',
-	'not',
-	'fields',
-	'then',
-	'__proto__',
-	'constructor',
-	'prototype',
-]
+const unsafeNames = ['__proto__', 'constructor', 'prototype']
+const reservedEdgeNames = ['and', 'or', 'not', 'fields', 'then', ...unsafeNames]
 
 /** No ID-field inference and no readers: this registry owns declarations/schema helpers only.
- * Registration checks table names, native table identity and edge structure. Every other
- * per-table check (preflight, schema capture, indexes, field groups, edge field types and
- * indexes) runs once, on the table's first use. `verifyRelations` runs all of them eagerly.
+ * Initialization, including `declare` and its side effects, runs once on first use, never here.
+ * Native table reads also initialize pending registries before schema construction.
+ * Per-table checks remain lazy; `verifyRelations` forces every deferred check.
  */
 export function defineRelations<
 	const Tables extends RelationTables,
@@ -821,474 +815,30 @@ export function defineRelations<
 		branch: BranchBuilder<Tables>,
 	) => D & ExactDeclarations<Tables, D>,
 ): RelationRegistry<Tables, D> {
-	// Declaration reads only each table's name. Its native table, schema and skeleton are read on
-	// the table's first use (R22); the native preflight runs before any export or conversion.
-	const sources: Record<string, TableSource> = Object.create(null)
-	for (const [name, table] of Object.entries(tables)) {
-		if (
-			table.tableName !== name ||
-			['one', 'many', '__proto__', 'constructor', 'prototype'].includes(name)
-		)
-			throw new Error(`Invalid relation table "${name}"`)
-		sources[name] = tableSource(table)
-	}
-	const names = Object.keys(sources)
-	const nativeTables: Record<string, TableDefinition> = {}
-	for (const name of names)
-		Object.defineProperty(nativeTables, name, {
-			enumerable: true,
-			get: () => sources[name].native(),
-		})
-
-	const metadata: Record<string, TableMetadata> = {}
-	// Each table materializes at most once, in two tiers: `storedTier` (stored side,
-	// enough to validate edges that target it) and `ready` (everything). A
-	// failure is cached and rethrown on every later use.
-	const states: Record<
-		string,
-		{ stored?: StoredCapture; data?: TableMetadata; failure?: { error: unknown }; busy?: boolean }
-	> = Object.create(null)
-	const pending: Record<string, (() => void)[]> = Object.create(null)
-	function storedTier(name: string): StoredTier {
-		const state = (states[name] ??= {})
-		if (state.failure) throw state.failure.error
-		const known = state.data ?? state.stored
-		if (known) return known
-		if (state.busy) throw new Error(`Cyclic relation table materialization "${name}"`)
-		state.busy = true
-		try {
-			return (state.stored = captureStoredTier(name, sources[name].table, sources[name].native()))
-		} catch (error) {
-			state.failure = { error }
-			throw error
-		} finally {
-			state.busy = false
-		}
-	}
-	function ready(name: string): TableMetadata {
-		const state = (states[name] ??= {})
-		if (state.failure) throw state.failure.error
-		// Field checks below may read their own table again.
-		if (state.data) return state.data
-		if (state.busy) throw new Error(`Cyclic relation table materialization "${name}"`)
-		state.busy = true
-		try {
-			const { table, native } = sources[name]
-			state.data = state.stored
-				? finishTable(name, table, state.stored)
-				: materializeTable(name, table, native())
-			const checks = pending[name] ?? []
-			delete pending[name]
-			for (const check of checks) check()
-			return state.data
-		} catch (error) {
-			state.data = undefined
-			state.failure = { error }
-			throw error
-		} finally {
-			state.busy = false
-		}
-	}
-	// Checks owned by a table run when it materializes, or now if it already has.
-	function defer(name: string, check: () => void): void {
-		if (states[name]?.data && !states[name].busy) check()
-		else (pending[name] ??= []).push(check)
-	}
-	for (const name of names)
-		Object.defineProperty(metadata, name, { enumerable: true, get: () => ready(name) })
-
-	const ownRefs = new Set<AnyField>()
-	const throughPending: (() => void)[] = []
-	const tableRefs: Record<string, Readonly<Record<string, AnyField>>> = Object.create(null)
-	const branchRefs = new Map<string, Record<string, AnyField>>()
-	const branchTables = new Set<string>()
-	function fieldValidator(name: string, field: string, guard?: RelationGuard): GenericValidator {
-		const data = storedTier(name)
-		const fields = guard ? data.branches?.options[guard.tag]?.fields : data.fields
-		if (!fields || !Object.hasOwn(fields, field))
-			throw new Error(`Native stored document disagrees with boundary "${name}"`)
-		return fields[field]
-	}
-	const makeReferences = (name: string, fields: readonly string[], guard?: RelationGuard) => {
-		const result: Record<string, AnyField> = Object.create(null)
-		function makeReference(
-			field: string,
-			resolve: () => GenericValidator,
-			member?: RelationMember,
-		): AnyField {
-			const ref: AnyField = {
-				[fieldBrand]: undefined,
-				table: name,
-				field,
-				guard,
-				forTable(table: string) {
-					if (guard) throw new Error('forTable on branch-scoped fields is unsupported')
-					if (!Object.hasOwn(metadata, table))
-						throw new Error('Native ID member table is not registered')
-					const selected = once(() => {
-						const validator = resolve()
-						const members = nativeIdMembers(validator)
-						if (!members?.includes(table)) throw new Error('Invalid native ID member selection')
-						const id = hasNull(validator) ? v.union(v.id(table), v.null()) : v.id(table)
-						return validator.isOptional === 'optional' ? v.optional(id) : id
-					})
-					defer(name, selected)
-					return makeReference(field, selected, Object.freeze({ table }))
-				},
-				through<J extends AnyField>(junction: J): ThroughReference<string, string, any, J, any> {
-					if (member || memberRefs.has(junction))
-						throw new Error('forTable with through is unsupported')
-					if (!ownRefs.has(junction)) throw new Error('Invalid junction field or registry')
-					const result = Object.freeze({ base: ref, junction })
-					const check = once(() => {
-						if (!compatible(resolve(), refs.get(junction)!()))
-							throw new Error('Invalid junction field or registry')
-					})
-					throughRefs.add(result)
-					throughChecks.set(result, check)
-					// Needs the junction's stored tier: runs when an edge uses it, or on verification.
-					throughPending.push(check)
-					return result
-				},
-			}
-			refs.set(ref, resolve)
-			if (member) memberRefs.set(ref, member)
-			ownRefs.add(ref)
-			return Object.freeze(ref)
-		}
-		// A table exposes every field name, but builds a field's reference on its first read.
-		for (const field of fields) {
-			const reference = once(() =>
-				makeReference(
-					field,
-					once(() => fieldValidator(name, field, guard)),
-				),
-			)
-			Object.defineProperty(result, field, { enumerable: true, get: reference })
-		}
-		return Object.freeze(result)
-	}
-	// Field names come from the native skeleton; without one, the table materializes.
-	function referencesFor(name: string) {
-		return (tableRefs[name] ??= makeReferences(
-			name,
-			sources[name].skeleton()?.common ?? Object.keys(ready(name).fields),
-		))
-	}
-	type EdgeFactory = (spec: { from: Leg; to: Leg }) => AnyEdge
-	const one: Record<string, EdgeFactory> = {}
-	const many: Record<string, EdgeFactory> = {}
-	const references: Record<
-		string,
-		Readonly<Record<string, AnyField>> | Readonly<Record<string, EdgeFactory>>
-	> = {}
-	for (const name of names) {
-		Object.defineProperty(references, name, { enumerable: true, get: () => referencesFor(name) })
-		one[name] = (spec) => makeEdge(name, 'one', spec, ownRefs)
-		many[name] = (spec) => makeEdge(name, 'many', spec, ownRefs)
-	}
-	references.one = Object.freeze(one)
-	references.many = Object.freeze(many)
-	// SAFETY: every native field has a branded reference; mapped builders retain the literal names.
-	const builder = Object.freeze(references) as RelationBuilder<Tables>
-	// SAFETY: branch references are created only for validated table/tag pairs and retain literal native field types.
-	const branch = ((table: string, tag: string) => {
-		const key = JSON.stringify([table, tag])
-		if (!branchRefs.has(key) && names.includes(table) && !branchTables.has(table)) {
-			branchTables.add(table)
-			const skeleton = sources[table].skeleton()
-			// Object tables have no branches; an unknown skeleton materializes the table.
-			const branches = skeleton
-				? (skeleton.branches ?? [])
-				: Object.entries(ready(table).branches?.options ?? {}).map(
-						([tag, branch]) => [tag, Object.keys(branch.fields)] as const,
-					)
-			const discriminator = skeleton ? skeleton.discriminator : ready(table).branches?.discriminator
-			for (const [tag, fields] of branches)
-				branchRefs.set(
-					JSON.stringify([table, tag]),
-					makeReferences(table, fields, Object.freeze({ discriminator: discriminator!, tag })),
-				)
-		}
-		const result = branchRefs.get(key)
-		if (!result) throw new Error(`Unknown variant scope "${table}.${tag}"`)
-		return result
-	}) as BranchBuilder<Tables>
-	const supplied = declare(builder, branch)
-	const edges: Record<string, Readonly<Record<string, AnyEdge>>> = Object.fromEntries(
-		Object.entries(supplied).map(([name, edges]) => [name, Object.freeze({ ...edges })]),
-	)
-	for (const [source, declared] of Object.entries(edges)) {
-		if (!Object.hasOwn(metadata, source)) throw new Error(`Unknown source table "${source}"`)
-		const skeleton = sources[source].skeleton()
-		for (const [name, edge] of Object.entries(declared)) {
-			// Field-name collisions are rechecked against normalized fields on first use.
-			if (
-				reservedEdgeNames.includes(name) ||
-				(skeleton &&
-					(skeleton.fields.includes(name) ||
-						(skeleton.variant && ['variant', 'variants'].includes(name))))
-			)
-				throw new Error(`Relation name collision "${name}"`)
-			if (
-				!edgeRefs.has(edge) ||
-				!ownRefs.has(base(edge.from)) ||
-				!ownRefs.has(base(edge.to)) ||
-				edge.source !== source
-			)
-				throw new Error('Relation source bucket mismatch')
-			assertPathLegs(edge)
-		}
-	}
-	// Each edge validates on its first read: name collisions against the source's
-	// normalized fields, then field types and indexes, which need only the stored
-	// tier of the tables the edge reaches. Reading every edge validates them all.
-	const declarations: RelationDeclarations = {}
-	for (const [source, declared] of Object.entries(edges)) {
-		const view: Record<string, AnyEdge> = {}
-		for (const [name, edge] of Object.entries(declared)) {
-			const check = once(() => {
-				const data = ready(source)
-				if (
-					data.allFields.has(name) ||
-					(data.branches && ['variant', 'variants'].includes(name)) ||
-					reservedEdgeNames.includes(name)
-				)
-					throw new Error(`Relation name collision "${name}"`)
-				validatePath(edge, storedTier)
-				// A selected through relation reads the junction's rows: it is a first use.
-				if ('base' in edge.from) ready(edge.from.junction.table)
-			})
-			Object.defineProperty(view, name, {
-				enumerable: true,
-				get: () => {
-					check()
-					return edge
-				},
-			})
-		}
-		declarations[source] = Object.freeze(view)
-	}
-	Object.freeze(declarations)
-	const used = new Set<string>()
-	// First use of a table runs its own checks. Its edges validate as they are read.
-	function use(name: string): void {
-		if (used.has(name) || !names.includes(name)) return
-		ready(name)
-		used.add(name)
-	}
-	const internal: RegistryMetadata = { metadata, declarations }
-	const helpers: Record<
-		string,
-		{
-			filters<F extends Record<string, GenericValidator>>(contract: FilterContract<F>): KType
-			paginationOpts(selection: SelectionMask, options?: PaginationValidatorOptions): KType
-			pageDto(selection: SelectionMask, groups?: GroupSelection): KType
-		}
-	> = {}
-	for (const table of names) {
-		// k records are immutable and their native validators memoised, so a repeated request reuses
-		// the boundary it built the first time.
-		const pages = new Map<string, KType>()
-		const options = new Map<string, KType>()
-		helpers[table] = {
-			filters<F extends Record<string, GenericValidator>>(contract: FilterContract<F>) {
-				use(table)
-				if (metadata[table].branches)
-					throw new Error('Shared scalar contracts do not support variant tables')
-				for (const [field, expected] of Object.entries(contract.native)) {
-					const actual = metadata[table].fields[field]
-					if (
-						!actual ||
-						JSON.stringify(nativeJson(actual)) !== JSON.stringify(expected.json) ||
-						(actual.isOptional === 'optional') !== expected.optional
-					)
-						throw new Error(`Shared filter field mismatch "${field}"`)
-				}
-				return nativePagination().extend({
-					filters: contract.schema.optional(),
-					order: k.enum(['asc', 'desc']).optional(),
-				})
-			},
-			paginationOpts(selection: SelectionMask, settings?: PaginationValidatorOptions): KType {
-				use(table)
-				assertSelection(selection)
-				const key = JSON.stringify([selection, settings?.validator ?? null])
-				let result = options.get(key)
-				if (!result) {
-					result = nativePagination().extend({
-						filters: relationFilterSchema(
-							filterGrammar(internal, table, selection),
-							undefined,
-							settings,
-						).optional(),
-						order: k.enum(['asc', 'desc']).optional(),
-					})
-					options.set(key, result)
-				}
-				return result
-			},
-			pageDto(selection: SelectionMask, groups: GroupSelection = {}): KType {
-				use(table)
-				assertSelection(selection)
-				assertGroups(internal, table, groups)
-				const key = JSON.stringify([selection, groups])
-				let result = pages.get(key)
-				if (!result) {
-					result = pageResult(rowSchema(internal, table, selection, 0, groups))
-					pages.set(key, result)
-				}
-				return result
-			},
-		}
-	}
-
-	let identity: string | undefined
-	const tableEntries = new Map<string, unknown[]>()
-	// Stable, collision-free canonical metadata encoding. It is an identity, not a secret/hash.
-	// Computed on first read; it requires and validates every table and edge.
-	function registryIdentity(): string {
-		for (const name of names) use(name)
-		for (const check of throughPending) check()
-		return JSON.stringify([
-			2,
-			Object.keys(metadata)
-				.sort((a, b) => a.localeCompare(b))
-				.map(tableEntry),
-			Object.keys(declarations)
-				.sort((a, b) => a.localeCompare(b))
-				.map((source) => sourceEntry(source)),
-		])
-	}
-	// The same encoding restricted to the given tables and edges, plus every table
-	// those edges touch. Engine cursors bind it for exactly what one query uses,
-	// so a change elsewhere cannot affect them. Validates and materializes only that.
-	function scopedIdentity(
-		tables: readonly string[],
-		edges: readonly (readonly [source: string, name: string])[],
-	): string {
-		const reached = new Set<string>()
-		const chosen = new Map<string, Set<string>>()
-		for (const name of tables) {
-			if (!names.includes(name)) throw new Error('Unknown query table')
-			reached.add(name)
-		}
-		for (const [source, name] of edges) {
-			if (!Object.hasOwn(declarations, source) || !Object.hasOwn(declarations[source], name))
-				throw new Error('Unknown relation')
-			const edge = declarations[source][name]
-			for (const table of [source, edge.target, ...legTables(edge.from), ...legTables(edge.to)])
-				reached.add(table)
-			const selected = chosen.get(source) ?? new Set<string>()
-			chosen.set(source, selected.add(name))
-		}
-		for (const name of reached) use(name)
-		return JSON.stringify([
-			3,
-			[...reached].sort((a, b) => a.localeCompare(b)).map(tableEntry),
-			[...chosen.keys()]
-				.sort((a, b) => a.localeCompare(b))
-				.map((source) => sourceEntry(source, chosen.get(source))),
-		])
-	}
-	function sourceEntry(source: string, only?: ReadonlySet<string>): unknown[] {
-		return [
-			source,
-			Object.keys(declarations[source])
-				.filter((name) => !only || only.has(name))
-				.sort((a, b) => a.localeCompare(b))
-				.map((name) => {
-					const edge = declarations[source][name]
-					return [
-						name,
-						edge.cardinality,
-						edge.target,
-						serializeLeg(edge.from),
-						serializeLeg(edge.to),
-					]
-				}),
-		]
-	}
-	function tableEntry(name: string): unknown[] {
-		let entry = tableEntries.get(name)
-		if (!entry) {
-			const data = metadata[name]
-			entry = [
-				name,
-				Object.entries(data.fields)
-					.sort(([a], [b]) => a.localeCompare(b))
-					.map(([field, validator]) => [field, validator.isOptional, nativeJson(validator)]),
-				data.branches
-					? [
-							data.branches.discriminator,
-							Object.entries(data.branches.options)
-								.sort(([a], [b]) => a.localeCompare(b))
-								.map(([tag, branch]) => [
-									tag,
-									Object.entries(branch.fields)
-										.sort(([a], [b]) => a.localeCompare(b))
-										.map(([field, validator]) => [
-											field,
-											validator.isOptional,
-											nativeJson(validator),
-										]),
-								]),
-						]
-					: null,
-				data.indexes,
-				canonicalNative(nativeJson(data.dto.validator)),
-				...(Object.keys(data.fieldGroups).length ? [data.fieldGroups] : []),
-				...(data.searchIndexes.length ? [{ searchIndexes: data.searchIndexes }] : []),
-			]
-			tableEntries.set(name, entry)
-		}
-		return entry
-	}
-	// SAFETY: helpers are assembled for every validated literal table and mask; schemas derive matching native fields/public DTOs.
-	const registry = Object.freeze({
+	const initialize = once(() => captureRelations(() => buildRelations(tables, declare, registry)))
+	const registry: RelationRegistry<Tables, D> = Object.freeze({
 		get identity() {
-			return (identity ??= registryIdentity())
+			return initialize().identity
 		},
-		version: 1,
-		tables: Object.freeze(helpers),
-	}) as RelationRegistry<Tables, D>
-	const snapshots: Record<string, RelationTableMetadata> = {}
-	for (const name of names) {
-		let snapshot: RelationTableMetadata | undefined
-		Object.defineProperty(snapshots, name, {
-			enumerable: true,
-			get: () => {
-				use(name)
-				return (snapshot ??= snapshotTable(metadata[name]))
-			},
-		})
-	}
-	registries.set(registry, Object.freeze({ tables: Object.freeze(snapshots), declarations }))
-	// convex-helpers reads schema.tables[table].indexes live. Supply a genuine
-	// private Convex schema whose only purpose is stable stream index metadata.
-	const streamTables: Record<string, TableDefinition> = {}
-	for (const name of names) {
-		let table: TableDefinition | undefined
-		Object.defineProperty(streamTables, name, {
-			enumerable: true,
-			get: () => {
-				use(name)
-				return (table ??= streamTable(metadata[name]))
-			},
-		})
-	}
-	executorRegistries.set(registry, {
-		internal,
-		nativeTables: Object.freeze(nativeTables),
-		streamSchema: defineSchema(Object.freeze(streamTables)),
-		use,
-		scopedIdentity,
+		get version() {
+			return initialize().version
+		},
+		get tables() {
+			return initialize().tables
+		},
 	})
+	for (const table of Object.values(tables)) {
+		const source = groupSources.get(table) ?? table
+		const pending = pendingRelations.get(source)
+		if (pending) pending.push(initialize)
+		else pendingRelations.set(source, [initialize])
+	}
 	return registry
 }
 
 /** Runs every deferred registration check now, for example in a test that should fail CI. */
 export function verifyRelations(registry: RelationRegistryIdentity): void {
+	void registry.version
 	if (!executorRegistries.has(registry)) throw new Error('Unknown relation registry')
 	void registry.identity
 }
@@ -1316,12 +866,14 @@ export function withFieldGroups<
 				? { value: groups, enumerable: true, configurable: true, writable: false }
 				: Object.getOwnPropertyDescriptor(target, key),
 	})
+	groupSources.set(view, groupSources.get(table) ?? table)
 	// SAFETY: the proxy answers fieldGroups itself and forwards every other member to `table`.
 	return view as T & { readonly fieldGroups: G }
 }
 
 /** Internal owned executor bridge. Source ownership is checked once by each engine. */
 export function getRelationExecutor(registry: RelationRegistryIdentity) {
+	void registry.version
 	const owned = executorRegistries.get(registry)
 	if (!owned) throw new Error('Unknown relation registry')
 	const assertSchema = (tables: Readonly<Record<string, TableDefinition>>) => {
@@ -1424,19 +976,16 @@ export function getRelationExecutor(registry: RelationRegistryIdentity) {
 				const relations: FilterGrammar['relations'] = {}
 				for (const edge of Object.keys(internal.declarations[name] ?? {})) {
 					let relation: FilterGrammar['relations'][string] | undefined
-					Object.defineProperty(relations, edge, {
-						enumerable: true,
-						get: () => {
-							if (!relation) {
-								const declaration = internal.declarations[name][edge]
-								owned!.use(declaration.target)
-								relation = Object.freeze({
-									cardinality: declaration.cardinality,
-									target: grammar(declaration.target, depth + 1),
-								})
-							}
-							return relation
-						},
+					lazyMember(relations, edge, () => {
+						if (!relation) {
+							const declaration = internal.declarations[name][edge]
+							owned!.use(declaration.target)
+							relation = Object.freeze({
+								cardinality: declaration.cardinality,
+								target: grammar(declaration.target, depth + 1),
+							})
+						}
+						return relation
 					})
 				}
 				return Object.freeze(relations)
@@ -1521,9 +1070,458 @@ export function getRelationExecutor(registry: RelationRegistryIdentity) {
 }
 /** Internal compiler/engine adapter. Registry identity alone cannot forge a registry. */
 export function getRelationMetadata(registry: RelationRegistryIdentity): RelationMetadata {
+	void registry.version
 	const metadata = registries.get(registry)
 	if (!metadata) throw new Error('Unknown relation registry')
 	return metadata
+}
+
+function buildRelations<const Tables extends RelationTables, const D extends RelationDeclarations>(
+	tables: Tables,
+	declare: (
+		r: RelationBuilder<Tables>,
+		branch: BranchBuilder<Tables>,
+	) => D & ExactDeclarations<Tables, D>,
+	registry: RelationRegistry<Tables, D>,
+): RelationRegistry<Tables, D> {
+	// Initialization checks names; native tables and schemas remain deferred to table use.
+	// Native preflight runs before any export or conversion.
+	const sources: Record<string, TableSource> = Object.create(null)
+	for (const [name, table] of Object.entries(tables)) {
+		if (table.tableName !== name || ['one', 'many', ...unsafeNames].includes(name))
+			throw new Error(`Invalid relation table "${name}"`)
+		sources[name] = tableSource(table)
+	}
+	const names = Object.keys(sources)
+	const nativeTables: Record<string, TableDefinition> = {}
+	for (const name of names) lazyMember(nativeTables, name, () => sources[name].native())
+
+	const metadata: Record<string, TableMetadata> = {}
+	// Each table materializes at most once, in two tiers: `storedTier` (stored side,
+	// enough to validate edges that target it) and `ready` (everything). A
+	// failure is cached and rethrown on every later use.
+	const states: Record<
+		string,
+		{ stored?: StoredCapture; data?: TableMetadata; failure?: { error: unknown }; busy?: boolean }
+	> = Object.create(null)
+	const pending: Record<string, (() => void)[]> = Object.create(null)
+	function storedTier(name: string): StoredTier {
+		const state = (states[name] ??= {})
+		if (state.failure) throw state.failure.error
+		const known = state.data ?? state.stored
+		if (known) return known
+		if (state.busy) throw new Error(`Cyclic relation table materialization "${name}"`)
+		state.busy = true
+		try {
+			return (state.stored = captureStoredTier(name, sources[name].table, sources[name].native()))
+		} catch (error) {
+			state.failure = { error }
+			throw error
+		} finally {
+			state.busy = false
+		}
+	}
+	function ready(name: string): TableMetadata {
+		const state = (states[name] ??= {})
+		if (state.failure) throw state.failure.error
+		// Field checks below may read their own table again.
+		if (state.data) return state.data
+		if (state.busy) throw new Error(`Cyclic relation table materialization "${name}"`)
+		state.busy = true
+		try {
+			const { table, native } = sources[name]
+			state.data = state.stored
+				? finishTable(name, table, state.stored)
+				: materializeTable(name, table, native())
+			const checks = pending[name] ?? []
+			delete pending[name]
+			for (const check of checks) check()
+			return state.data
+		} catch (error) {
+			state.data = undefined
+			state.failure = { error }
+			throw error
+		} finally {
+			state.busy = false
+		}
+	}
+	// Checks owned by a table run when it materializes, or now if it already has.
+	function defer(name: string, check: () => void): void {
+		if (states[name]?.data && !states[name].busy) check()
+		else (pending[name] ??= []).push(check)
+	}
+	for (const name of names) lazyMember(metadata, name, () => ready(name))
+
+	const ownRefs = new Set<AnyField>()
+	const throughPending: (() => void)[] = []
+	const tableRefs: Record<string, Readonly<Record<string, AnyField>>> = Object.create(null)
+	const branchRefs = new Map<string, Record<string, AnyField>>()
+	const branchTables = new Set<string>()
+	function fieldValidator(name: string, field: string, guard?: RelationGuard): GenericValidator {
+		const data = storedTier(name)
+		const fields = guard ? data.branches?.options[guard.tag]?.fields : data.fields
+		if (!fields || !Object.hasOwn(fields, field))
+			throw new Error(`Native stored document disagrees with boundary "${name}"`)
+		return fields[field]
+	}
+	const makeReferences = (name: string, fields: readonly string[], guard?: RelationGuard) => {
+		const result: Record<string, AnyField> = Object.create(null)
+		function makeReference(
+			field: string,
+			resolve: () => GenericValidator,
+			member?: RelationMember,
+		): AnyField {
+			const ref: AnyField = {
+				[fieldBrand]: undefined,
+				table: name,
+				field,
+				guard,
+				forTable(table: string) {
+					if (guard) throw new Error('forTable on branch-scoped fields is unsupported')
+					if (!Object.hasOwn(metadata, table))
+						throw new Error('Native ID member table is not registered')
+					const selected = once(() => {
+						const validator = resolve()
+						const members = nativeIdMembers(validator)
+						if (!members?.includes(table)) throw new Error('Invalid native ID member selection')
+						const id = hasNull(validator) ? v.union(v.id(table), v.null()) : v.id(table)
+						return validator.isOptional === 'optional' ? v.optional(id) : id
+					})
+					defer(name, selected)
+					return makeReference(field, selected, Object.freeze({ table }))
+				},
+				through<J extends AnyField>(junction: J): ThroughReference<string, string, any, J, any> {
+					if (member || memberRefs.has(junction))
+						throw new Error('forTable with through is unsupported')
+					if (!ownRefs.has(junction)) throw new Error('Invalid junction field or registry')
+					const result = Object.freeze({ base: ref, junction })
+					const check = once(() => {
+						if (!compatible(resolve(), refs.get(junction)!()))
+							throw new Error('Invalid junction field or registry')
+					})
+					throughRefs.add(result)
+					throughChecks.set(result, check)
+					// Needs the junction's stored tier: runs when an edge uses it, or on verification.
+					throughPending.push(check)
+					return result
+				},
+			}
+			refs.set(ref, resolve)
+			if (member) memberRefs.set(ref, member)
+			ownRefs.add(ref)
+			return Object.freeze(ref)
+		}
+		// A table exposes every field name, but builds a field's reference on its first read.
+		for (const field of fields) {
+			const reference = once(() =>
+				makeReference(
+					field,
+					once(() => fieldValidator(name, field, guard)),
+				),
+			)
+			lazyMember(result, field, reference)
+		}
+		return Object.freeze(result)
+	}
+	// Field names come from the native skeleton; without one, the table materializes.
+	function referencesFor(name: string) {
+		return (tableRefs[name] ??= makeReferences(
+			name,
+			sources[name].skeleton()?.common ?? Object.keys(ready(name).fields),
+		))
+	}
+	type EdgeFactory = (spec: { from: Leg; to: Leg }) => AnyEdge
+	const one: Record<string, EdgeFactory> = {}
+	const many: Record<string, EdgeFactory> = {}
+	const references: Record<
+		string,
+		Readonly<Record<string, AnyField>> | Readonly<Record<string, EdgeFactory>>
+	> = {}
+	for (const name of names) {
+		lazyMember(references, name, () => referencesFor(name))
+		one[name] = (spec) => makeEdge(name, 'one', spec, ownRefs)
+		many[name] = (spec) => makeEdge(name, 'many', spec, ownRefs)
+	}
+	references.one = Object.freeze(one)
+	references.many = Object.freeze(many)
+	// SAFETY: every native field has a branded reference; mapped builders retain the literal names.
+	const builder = Object.freeze(references) as RelationBuilder<Tables>
+	// SAFETY: branch references are created only for validated table/tag pairs and retain literal native field types.
+	const branch = ((table: string, tag: string) => {
+		const key = JSON.stringify([table, tag])
+		if (!branchRefs.has(key) && names.includes(table) && !branchTables.has(table)) {
+			branchTables.add(table)
+			const skeleton = sources[table].skeleton()
+			// Object tables have no branches; an unknown skeleton materializes the table.
+			const branches = skeleton
+				? (skeleton.branches ?? [])
+				: Object.entries(ready(table).branches?.options ?? {}).map(
+						([tag, branch]) => [tag, Object.keys(branch.fields)] as const,
+					)
+			const discriminator = skeleton ? skeleton.discriminator : ready(table).branches?.discriminator
+			for (const [tag, fields] of branches)
+				branchRefs.set(
+					JSON.stringify([table, tag]),
+					makeReferences(table, fields, Object.freeze({ discriminator: discriminator!, tag })),
+				)
+		}
+		const result = branchRefs.get(key)
+		if (!result) throw new Error(`Unknown variant scope "${table}.${tag}"`)
+		return result
+	}) as BranchBuilder<Tables>
+	const supplied = declare(builder, branch)
+	const edges: Record<string, Readonly<Record<string, AnyEdge>>> = Object.fromEntries(
+		Object.entries(supplied).map(([name, edges]) => [name, Object.freeze({ ...edges })]),
+	)
+	for (const [source, declared] of Object.entries(edges)) {
+		if (!Object.hasOwn(metadata, source)) throw new Error(`Unknown source table "${source}"`)
+		const skeleton = sources[source].skeleton()
+		for (const [name, edge] of Object.entries(declared)) {
+			// Field-name collisions are rechecked against normalized fields on first use.
+			if (
+				reservedEdgeNames.includes(name) ||
+				(skeleton &&
+					(skeleton.fields.includes(name) ||
+						(skeleton.variant && ['variant', 'variants'].includes(name))))
+			)
+				throw new Error(`Relation name collision "${name}"`)
+			if (
+				!edgeRefs.has(edge) ||
+				!ownRefs.has(base(edge.from)) ||
+				!ownRefs.has(base(edge.to)) ||
+				edge.source !== source
+			)
+				throw new Error('Relation source bucket mismatch')
+			assertPathLegs(edge)
+		}
+	}
+	// Each edge validates on its first read: name collisions against the source's
+	// normalized fields, then field types and indexes, which need only the stored
+	// tier of the tables the edge reaches. Reading every edge validates them all.
+	const declarations: RelationDeclarations = {}
+	for (const [source, declared] of Object.entries(edges)) {
+		const view: Record<string, AnyEdge> = {}
+		for (const [name, edge] of Object.entries(declared)) {
+			const check = once(() => {
+				const data = ready(source)
+				if (
+					data.allFields.has(name) ||
+					(data.branches && ['variant', 'variants'].includes(name)) ||
+					reservedEdgeNames.includes(name)
+				)
+					throw new Error(`Relation name collision "${name}"`)
+				validatePath(edge, storedTier)
+				// A selected through relation reads the junction's rows: it is a first use.
+				if ('base' in edge.from) ready(edge.from.junction.table)
+			})
+			lazyMember(view, name, () => {
+				check()
+				return edge
+			})
+		}
+		declarations[source] = Object.freeze(view)
+	}
+	Object.freeze(declarations)
+	const used = new Set<string>()
+	// First use of a table runs its own checks. Its edges validate as they are read.
+	function use(name: string): void {
+		if (used.has(name) || !names.includes(name)) return
+		ready(name)
+		used.add(name)
+	}
+	const internal: RegistryMetadata = { metadata, declarations }
+	const helpers: Record<
+		string,
+		{
+			filters<F extends Record<string, GenericValidator>>(contract: FilterContract<F>): KType
+			paginationOpts(selection: SelectionMask, options?: PaginationValidatorOptions): KType
+			pageDto(selection: SelectionMask, groups?: GroupSelection): KType
+		}
+	> = {}
+	for (const table of names) {
+		// k records are immutable and their native validators memoised, so a repeated request reuses
+		// the boundary it built the first time.
+		const pages = new Map<string, KType>()
+		const options = new Map<string, KType>()
+		helpers[table] = {
+			filters<F extends Record<string, GenericValidator>>(contract: FilterContract<F>) {
+				use(table)
+				if (metadata[table].branches)
+					throw new Error('Shared scalar contracts do not support variant tables')
+				for (const [field, expected] of Object.entries(contract.native)) {
+					const actual = metadata[table].fields[field]
+					if (
+						!actual ||
+						JSON.stringify(nativeJson(actual)) !== JSON.stringify(expected.json) ||
+						(actual.isOptional === 'optional') !== expected.optional
+					)
+						throw new Error(`Shared filter field mismatch "${field}"`)
+				}
+				return nativePagination().extend({
+					filters: contract.schema.optional(),
+					order: k.enum(['asc', 'desc']).optional(),
+				})
+			},
+			paginationOpts(selection: SelectionMask, settings?: PaginationValidatorOptions): KType {
+				use(table)
+				assertSelection(selection)
+				const key = JSON.stringify([selection, settings?.validator ?? null])
+				let result = options.get(key)
+				if (!result) {
+					result = nativePagination().extend({
+						filters: relationFilterSchema(
+							filterGrammar(internal, table, selection),
+							undefined,
+							settings,
+						).optional(),
+						order: k.enum(['asc', 'desc']).optional(),
+					})
+					options.set(key, result)
+				}
+				return result
+			},
+			pageDto(selection: SelectionMask, groups: GroupSelection = {}): KType {
+				use(table)
+				assertSelection(selection)
+				assertGroups(internal, table, groups)
+				const key = JSON.stringify([selection, groups])
+				let result = pages.get(key)
+				if (!result) {
+					result = pageResult(rowSchema(internal, table, selection, 0, groups))
+					pages.set(key, result)
+				}
+				return result
+			},
+		}
+	}
+
+	let identity: string | undefined
+	const tableEntries = new Map<string, unknown[]>()
+	// Stable, collision-free canonical metadata encoding. It is an identity, not a secret/hash.
+	// Computed on first read; it requires and validates every table and edge.
+	function registryIdentity(): string {
+		for (const name of names) use(name)
+		for (const check of throughPending) check()
+		return JSON.stringify([
+			2,
+			Object.keys(metadata).sort(compareNames).map(tableEntry),
+			Object.keys(declarations)
+				.sort(compareNames)
+				.map((source) => sourceEntry(source)),
+		])
+	}
+	// The same encoding restricted to the given tables and edges, plus every table
+	// those edges touch. Engine cursors bind it for exactly what one query uses,
+	// so a change elsewhere cannot affect them. Validates and materializes only that.
+	function scopedIdentity(
+		tables: readonly string[],
+		edges: readonly (readonly [source: string, name: string])[],
+	): string {
+		const reached = new Set<string>()
+		const chosen = new Map<string, Set<string>>()
+		for (const name of tables) {
+			if (!names.includes(name)) throw new Error('Unknown query table')
+			reached.add(name)
+		}
+		for (const [source, name] of edges) {
+			if (!Object.hasOwn(declarations, source) || !Object.hasOwn(declarations[source], name))
+				throw new Error('Unknown relation')
+			const edge = declarations[source][name]
+			for (const table of [source, edge.target, ...legTables(edge.from), ...legTables(edge.to)])
+				reached.add(table)
+			const selected = chosen.get(source) ?? new Set<string>()
+			chosen.set(source, selected.add(name))
+		}
+		for (const name of reached) use(name)
+		return JSON.stringify([
+			3,
+			[...reached].sort(compareNames).map(tableEntry),
+			[...chosen.keys()]
+				.sort(compareNames)
+				.map((source) => sourceEntry(source, chosen.get(source))),
+		])
+	}
+	function sourceEntry(source: string, only?: ReadonlySet<string>): unknown[] {
+		return [
+			source,
+			Object.keys(declarations[source])
+				.filter((name) => !only || only.has(name))
+				.sort(compareNames)
+				.map((name) => {
+					const edge = declarations[source][name]
+					return [
+						name,
+						edge.cardinality,
+						edge.target,
+						serializeLeg(edge.from),
+						serializeLeg(edge.to),
+					]
+				}),
+		]
+	}
+	function tableEntry(name: string): unknown[] {
+		let entry = tableEntries.get(name)
+		if (!entry) {
+			const data = metadata[name]
+			entry = [
+				name,
+				identityFields(data.fields),
+				data.branches
+					? [
+							data.branches.discriminator,
+							Object.entries(data.branches.options)
+								.sort(([a], [b]) => a.localeCompare(b))
+								.map(([tag, branch]) => [tag, identityFields(branch.fields)]),
+						]
+					: null,
+				data.indexes,
+				canonicalNative(nativeJson(data.dto.validator)),
+				...(Object.keys(data.fieldGroups).length ? [data.fieldGroups] : []),
+				...(data.searchIndexes.length ? [{ searchIndexes: data.searchIndexes }] : []),
+			]
+			tableEntries.set(name, entry)
+		}
+		return entry
+	}
+	// SAFETY: helpers are assembled for every validated literal table and mask; schemas derive matching native fields/public DTOs.
+	const view = {
+		get identity() {
+			return (identity ??= registryIdentity())
+		},
+		version: 1,
+		tables: Object.freeze(helpers),
+	} as RelationRegistry<Tables, D>
+	const snapshots: Record<string, RelationTableMetadata> = {}
+	// convex-helpers reads schema.tables[table].indexes live. Supply a genuine
+	// private Convex schema whose only purpose is stable stream index metadata.
+	const streamTables: Record<string, TableDefinition> = {}
+	for (const name of names) {
+		lazyMember(
+			snapshots,
+			name,
+			once(() => {
+				use(name)
+				return snapshotTable(metadata[name])
+			}),
+		)
+		lazyMember(
+			streamTables,
+			name,
+			once(() => {
+				use(name)
+				return streamTable(metadata[name])
+			}),
+		)
+	}
+	registries.set(registry, Object.freeze({ tables: Object.freeze(snapshots), declarations }))
+	executorRegistries.set(registry, {
+		internal,
+		nativeTables: Object.freeze(nativeTables),
+		streamSchema: defineSchema(Object.freeze(streamTables)),
+		use,
+		scopedIdentity,
+	})
+	return view
 }
 
 /** Stored-side registration data: what edge validation needs from a target table. */
@@ -1545,13 +1543,28 @@ interface TableSource {
 	skeleton(): NativeSkeleton | undefined
 }
 
+/** Every registry view exposes enumerable, immutable getters. */
+function lazyMember<T>(target: Record<string, T>, name: string, get: () => T): void {
+	Object.defineProperty(target, name, { enumerable: true, get })
+}
+
+function compareNames(left: string, right: string): number {
+	return left.localeCompare(right)
+}
+
+function identityFields(fields: Record<string, GenericValidator>): unknown[] {
+	return Object.entries(fields)
+		.sort(([a], [b]) => a.localeCompare(b))
+		.map(([field, validator]) => [field, validator.isOptional, nativeJson(validator)])
+}
+
 function tableSource(table: RelationTable): TableSource {
 	return {
 		table,
 		native: once(() => {
 			// Field-group declarations are checked first, by descriptor, before any member is read.
 			declaredGroups(table)
-			const native = table.table
+			const native = captureRelations(() => table.table)
 			// Rejects accessors before native export or conversion. Stored parsers never run.
 			preflightNative(native)
 			return native
@@ -1660,8 +1673,7 @@ function completeTable(
 	const used = new Set<string>()
 	const publicBranches: readonly KType[] = dto instanceof KObject ? [dto] : dto.options
 	for (const [group, members] of Object.entries(definitions)) {
-		if (!group || ['__proto__', 'constructor', 'prototype'].includes(group))
-			throw new Error('Invalid field groups')
+		if (!group || unsafeNames.includes(group)) throw new Error('Invalid field groups')
 		for (const field of members) {
 			if (
 				!normalized.allFields.has(field) ||
@@ -1983,7 +1995,7 @@ function domain(validator: GenericValidator): string[] {
 		throw new Error('Unsupported relation field kind')
 	return [JSON.stringify(nativeJson(validator))]
 }
-/** Structural leg checks; registration runs these eagerly. */
+/** Structural leg checks run when the registry initializes. */
 function assertPathLegs(edge: AnyEdge): void {
 	const from = edge.from
 	const to = edge.to

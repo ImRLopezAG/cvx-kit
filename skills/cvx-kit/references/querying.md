@@ -13,15 +13,28 @@ parents before they fill a page. Native `paginated(dto)` remains independent.
 
 ## Registry capture and private DTOs
 
-`defineRelations` checks table names, native table ownership and relation
-declaration structure; variant tables also run native table preflight then, to
-expose common-field references. Each table's preflight, capture and
-normalization run once, on its first use: schema helpers, an engine read, or a
-selected relation that reaches it, including a through relation's junction. Each edge's field types and indexes are checked on its first
-read; a relation target needs only its stored side for that check. Registry
-identity and metadata snapshots are computed on demand, with the same values as
-an eager registry. `verifyRelations(relations)` runs every deferred check now;
-call it from a test so CI rejects an invalid registry. A table's private DTO
+`defineRelations` returns a frozen registry without running its declaration callback,
+checking table names or building helpers. On the registry's first use, it runs
+that callback once and checks table ownership and relation structure. Callback
+side effects therefore happen later than declaration. Initialization errors are
+cached and rethrown on every later use. Reading a registered `kTable.table` or
+`kVariantTable.table` also initializes the registries that were declared before
+that read. A table shared by registries initializes each of them. This catches a
+mistake at push only when the module that calls `defineRelations` is already
+loaded when the schema is built, and only for tables read through the kit's own
+table objects. A registry that is used only inside handler bodies, in an app
+whose schema module does not import it, fails on the first call instead. Call
+`verifyRelations(relations)` in the schema module or in a test to rule that out.
+
+Each table's preflight, capture and normalization still run once, on its first
+use: schema helpers, an engine read, or a selected relation that reaches it,
+including a through relation's junction. Each edge's field types and indexes
+are checked on its first read. Eager function validators initialize their
+registry when built; getter validators do so when Convex exports args or returns.
+`verifyRelations(relations)` forces initialization and every deferred check;
+call it immediately after `defineRelations` for declaration-time errors in a
+test or startup check. Registry identity and metadata remain unchanged.
+A table's private DTO
 schemas are built when projection first needs that table, then reused within
 the registry. Helper schemas (`paginationOpts`, `pageDto`, `filters`) are
 memoised `k` schemas; parsing, authorization and read budgets still run on every
@@ -252,8 +265,8 @@ references and junctions are supported. Tables can be `kTable`, `createTable`,
 are validated against table ownership, field compatibility, and supporting
 indexes. Convex does not infer relationships; this registry supplies them.
 
-`defineRelations` captures table names, native table ownership and relation
-declarations. Stored field semantics, public DTO validation, variants and active
+`defineRelations` defers capturing table names, native table ownership and relation
+declarations until first use. Stored field semantics, public DTO validation, variants and active
 indexes are captured on each table's first use. Complete schema and index
 configuration before calling it. Later changes to source declarations do not
 affect a table after its first use. Create a new registry to adopt changes. `k`

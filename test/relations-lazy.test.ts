@@ -102,12 +102,12 @@ test('R22: defining relations for 87 tables does no per-table work until a table
 				table0: { following: r.one.table1({ from: r.table0.next, to: r.table1._id }) },
 			})) as never,
 		)
-		// Declaration read only the two tables its declarations name, and built no native validator.
-		expect(new Set(reads)).toEqual(new Set(['table0', 'table1']))
+		// Declaration runs no callback and reads no table boundary.
+		expect(reads).toEqual([])
 		expect(objects).not.toHaveBeenCalled()
 		reads.length = 0
 		registry.tables.table5.pageDto({})
-		expect(new Set(reads)).toEqual(new Set(['table5']))
+		expect(new Set(reads)).toEqual(new Set(['table0', 'table1', 'table5']))
 		expect(objects).toHaveBeenCalled()
 		void defineSchema(Object.fromEntries(Object.entries(tables).map(([n, t]) => [n, t.table])))
 		reads.length = 0

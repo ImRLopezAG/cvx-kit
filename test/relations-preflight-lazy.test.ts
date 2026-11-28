@@ -36,8 +36,8 @@ const unchecked = defineRelations as unknown as (
 
 /**
  * Counts DTO captures and native-table reads per table without changing either. v1 counted reads of
- * the stored Zod schema; v2 reads each referenced table's immutable `k` schema for field names at
- * declaration (no native validator is built), and materialises a table by reading its native table.
+ * the stored Zod schema; v2 reads referenced immutable `k` schemas for field names when the
+ * registry initializes, and materialises a table by reading its native table.
  */
 // oxlint-disable-next-line anti-slop/no-unknown-returns -- Schema recipes and runtime fixture adapters intentionally erase constructor-specific results; their callers validate or assert the result.
 function observed(tables: Record<string, { dto: (includeId: true) => unknown; table: unknown }>) {
@@ -346,7 +346,7 @@ describe('deferred checks still throw no later than first use', () => {
 		expect(() => verifyRelations(through)).toThrow('Invalid junction field or registry')
 	})
 
-	test('structural errors still throw at registration', () => {
+	test('structural errors defer to first use and remain failed', () => {
 		const { good } = invalid()
 		const other = kTable('other', { code: k.string() }, { publicFields: ['code'] })
 		const cases: [RelationTables, Parameters<typeof unchecked>[1], RegExp | string][] = [
@@ -381,12 +381,25 @@ describe('deferred checks still throw no later than first use', () => {
 				'Native ID member table is not registered',
 			],
 		]
-		for (const [tables, declare, error] of cases)
-			expect(() => unchecked(tables, declare)).toThrow(error)
+		for (const [tables, declare, error] of cases) {
+			let registry!: RuntimeRegistry
+			expect(() => {
+				registry = unchecked(tables, declare)
+			}).not.toThrow()
+			for (const use of [
+				() => registry.tables,
+				() => registry.version,
+				() => getRelationExecutor(registry),
+				() => getRelationMetadata(registry),
+				() => verifyRelations(registry),
+			])
+				expect(use).toThrow(error)
+			expect(() => verifyRelations(unchecked(tables, declare))).toThrow(error)
+		}
 		// v1 rejected a native-table accessor at registration. A v2 kTable's `table` is itself a
 		// memoised accessor, so registration accepts it and reads it only on the table's first use.
 		let reads = 0
-		const accessor = new Proxy(good, {
+		const accessor = new Proxy(kTable('good', { code: k.string() }, { publicFields: ['code'] }), {
 			get(target, key) {
 				if (key === 'table') reads++
 				// oxlint-disable-next-line anti-slop/no-reflect-get -- The observer forwards every member with the table as receiver.
@@ -428,6 +441,8 @@ describe('deferred checks still throw no later than first use', () => {
 			}
 		})
 		expect(seen.dto()).toEqual([])
+		expect(common).toEqual([])
+		void registry.tables
 		// Incompatible same-named fields are not common, exactly as after normalization.
 		expect(common).toEqual(expect.arrayContaining(['_creationTime', '_id', 'ownerId', 'type']))
 		expect(common).not.toContain('extra')

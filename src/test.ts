@@ -30,8 +30,12 @@ export function registerApprovals(t: RegistersComponents, name = 'approvals') {
 	t.registerComponent(name, approvalsSchema, approvalsModules)
 }
 
-/** Brands a test fixture string. It does not validate a real Convex id. */
-export function asId<T extends string>(_table: T, value: string): GenericId<T> {
+/**
+ * Brands a test fixture string. It does not validate a real Convex id.
+ * Throws for `undefined`, so an optional result field can be passed without a check at the call site.
+ */
+export function asId<T extends string>(table: T, value: string | undefined): GenericId<T> {
+	if (value === undefined) throw new TypeError(`asId: no id given for table "${table}"`)
 	// SAFETY: fixture branding is deliberate; storage references require actual inserted ids.
 	return value as GenericId<T>
 }

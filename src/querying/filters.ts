@@ -180,12 +180,21 @@ export function nativePagination(): NativePaginationSchema {
 	}))
 }
 
-/** Convex's own `paginationOptsValidator` as a `k` object, for `paginated(dto).args`. Unknown keys strip, as v1's did. */
-export function convexPaginationOptions(): KObject<Omit<NativePaginationFields, 'onEmptyBudget'>> {
-	if (convexOptions) return convexOptions
+/**
+ * Convex's pagination options as a `k` object, for `paginated(dto).args`. Unknown keys strip, as v1's did.
+ * `numItems` is an integer of at least 1; `maxItems` also caps it, since the page size is client input.
+ */
+export function convexPaginationOptions(options?: {
+	readonly maxItems?: number
+}): KObject<Omit<NativePaginationFields, 'onEmptyBudget'>> {
+	const maxItems = options?.maxItems
+	if (maxItems === undefined && convexOptions) return convexOptions
+	if (maxItems !== undefined && !(Number.isSafeInteger(maxItems) && maxItems >= 1))
+		throw new TypeError('convexPaginationOptions: maxItems must be a positive integer')
 	const native = paginationOptsValidator.fields
+	const numItems = finiteNumber().int().refine(positive, POSITIVE)
 	const fields = {
-		numItems: finiteNumber(),
+		numItems: maxItems === undefined ? numItems : numItems.max(maxItems),
 		cursor: k.string().nullable(),
 		endCursor: k.string().nullable().optional(),
 		id: finiteNumber().optional(),
@@ -194,7 +203,9 @@ export function convexPaginationOptions(): KObject<Omit<NativePaginationFields, 
 	}
 	for (const key of Object.keys(native))
 		if (!Object.hasOwn(fields, key)) throw new Error(`Unsupported Convex pagination field "${key}"`)
-	return (convexOptions = k.object(fields).strip())
+	const schema = k.object(fields).strip()
+	if (maxItems === undefined) convexOptions = schema
+	return schema
 }
 
 /** Preserve the object boundary so pagination options can be registered directly as query args. */

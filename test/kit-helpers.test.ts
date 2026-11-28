@@ -28,6 +28,29 @@ describe('kit helpers', () => {
 		expect(id).toBe('fixture-delivery-1')
 		expectTypeOf(id).toEqualTypeOf<GenericId<'deliveries'>>()
 	})
+	it('takes an optional id and throws when it is missing', () => {
+		const found = [asId('deliveries', 'fixture-delivery-2')].find(() => true)
+		expectTypeOf(found).toEqualTypeOf<GenericId<'deliveries'> | undefined>()
+		expect(asId('deliveries', found)).toBe('fixture-delivery-2')
+		expect(() => asId('deliveries', undefined)).toThrow('asId: no id given for table "deliveries"')
+	})
+	it('requires a positive integer page size and caps it on request', () => {
+		const base = { cursor: null }
+		const open = convexPaginationOptions()
+		for (const numItems of [0, -1, 1.5])
+			expect(open.safeParse({ ...base, numItems }).success).toBe(false)
+		expect(open.safeParse({ ...base, numItems: 1_000_000 }).success).toBe(true)
+		const capped = convexPaginationOptions({ maxItems: 100 })
+		expect(capped).not.toBe(open)
+		expect(capped.safeParse({ ...base, numItems: 100 }).success).toBe(true)
+		expect(capped.safeParse({ ...base, numItems: 101 }).success).toBe(false)
+		expect(nativeJson(capped.validator)).toEqual(nativeJson(paginationOptsValidator))
+		expect(convexPaginationOptions()).toBe(open)
+		for (const maxItems of [0, 1.5, Number.NaN])
+			expect(() => convexPaginationOptions({ maxItems })).toThrow(
+				'maxItems must be a positive integer',
+			)
+	})
 	it('decodes component results strictly without eagerly compiling', () => {
 		const schema = k.object({ delivery: k.object({ id: k.id('deliveries') }) })
 		const decode = componentResult(schema)

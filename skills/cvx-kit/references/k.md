@@ -534,7 +534,7 @@ Convex receives an array whose element validator is the union of positional and 
 
 ## Boundary helpers
 
-`convexPaginationOptions()` is exported from `cvx-kit/table` and root. It returns the cached six-field Convex pagination options schema used by `paginated(dto)`, including nullable `cursor` and optional `endCursor`, `id`, `maximumRowsRead` and `maximumBytesRead`. It strips unknown fields. It is distinct from `nativePagination`, which adds limits and `onEmptyBudget`.
+`convexPaginationOptions()` is exported from `cvx-kit/table` and root. It returns the cached six-field Convex pagination options schema used by `paginated(dto)`, including nullable `cursor` and optional `endCursor`, `id`, `maximumRowsRead` and `maximumBytesRead`. It strips unknown fields. `numItems` must be an integer of at least 1. `convexPaginationOptions({ maxItems: 100 })` also caps it and returns a new schema; the page size is client input, so set a cap on public functions. It is distinct from `nativePagination`, which adds limits and `onEmptyBudget`.
 
 ```ts
 import { convexPaginationOptions } from 'cvx-kit/table'
@@ -554,7 +554,7 @@ const result = decodeDelivery(await ctx.runQuery(components.mail.getDelivery, ar
 
 The decoder checks complete structure and rejects unknown fields unless the schema explicitly strips or keeps them. Nested `k.any()` and custom schemas keep their existing limits. An id brand describes the component's contract; it does not prove table membership or authorize access to a host table. Host `db.normalizeId` cannot validate another component's database ids.
 
-`asId(table, value)` is available only from `cvx-kit/test`, whose component registration helpers require a vitest-compatible `import.meta.glob` environment. It returns the same string branded with the literal table name. It does not validate an id. Use actual inserted ids for convex-test database references; fixture strings are not real storage references.
+`asId(table, value)` is available only from `cvx-kit/test`, whose component registration helpers require a vitest-compatible `import.meta.glob` environment. It returns the same string branded with the literal table name. It does not validate an id. It accepts `string | undefined` and throws for `undefined`, so an optional result field can be passed directly. Use actual inserted ids for convex-test database references; fixture strings are not real storage references.
 
 ## Optional JSON Schema installation
 

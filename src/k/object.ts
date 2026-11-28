@@ -182,7 +182,7 @@ export type KObjectInput<F extends KFields> = keyof F extends never
 export type KRequiredField<S extends KType> = S extends KOptional<infer I> ? KRequiredField<I> : S
 
 export function object<F extends KFields>(fields: F): KObject<F> {
-	for (const key of Object.keys(fields)) assertSchema(fields[key], `field '${key}'`)
+	for (const key of Object.keys(fields)) assertSchema(fields[key], 'field', key)
 	return new KObject<F>(null, 'object', fields, undefined)
 }
 

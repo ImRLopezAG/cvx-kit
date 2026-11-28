@@ -59,9 +59,6 @@ export abstract class KSchema<
 		this.op = op
 		this.arg = arg
 		this.message = message
-		this.native = undefined
-		this.outputNative = undefined
-		this.plan = undefined
 	}
 
 	get validator(): N {
@@ -214,11 +211,11 @@ export abstract class KSchema<
 }
 
 /** Check only the immediate declaration, without compiling or visiting children. */
-export function assertSchema(value: KNode, location: string): void {
+export function assertSchema(value: KNode, location: string, field?: string): void {
 	// A schema from a second installed copy of the package is another class with the same record shape.
 	if (value instanceof KSchema || (value?.op !== undefined && 'prev' in value && 'native' in value))
 		return
-	throw new TypeError(`k: ${location} must be a k schema`)
+	throw new TypeError(`k: ${location}${field === undefined ? '' : ` '${field}'`} must be a k schema`)
 }
 
 /**

@@ -10,6 +10,30 @@ export-name API audit) — until then, the six 0.1.0 helper surfaces may still
 be renamed in a minor. Every release tag gets a GitHub Release whose notes
 are this file's matching section.
 
+## [2.0.0-rc.4]
+
+### Changed
+
+- `defineRelations(tables, declare)` returns at once. The `declare` callback, the table name checks and the relation structure checks run once, on the registry's first use. A mistake that threw at declaration now throws on first use, with the same message, and again on every later use. Side effects in the callback run later.
+- First use is any read of the registry: registering a function with eager validators, Convex exporting the args or returns of a function with getter validators, a registry helper, or `verifyRelations`. Reading a kit table's `.table` (as `defineSchema` does) also initializes the registries already declared for that table.
+- A registry used only inside handler bodies, in an app whose schema module does not import it, fails on the first call instead of at push. Call `verifyRelations(relations)` in the schema module or in a test.
+- Reading a registry from inside its own `declare` callback throws.
+- `convexPaginationOptions()` requires `numItems` to be an integer of at least 1. It accepted any number.
+
+### Added
+
+- `convexPaginationOptions({ maxItems })` caps `numItems`.
+- `asId(table, value)` accepts `string | undefined` and throws for `undefined`.
+
+### Fixed
+
+- Codemod: with `--write`, a report points at the line in the written file. It pointed at the line before the write.
+- Codemod: a mask called on a schema from a package the run cannot prove is `k` is reported as `zod-foreign-schema`, once. It was reported as `unproven-mask`.
+
+### Performance
+
+- Module load with getter validators is about 20% faster on the bench app (6.81 to 5.38 ms) because the relation registry is built on first use. Load plus the first call that uses relations is unchanged (12.3 ms). Eager validators are unchanged.
+
 ## [2.0.0-rc.3]
 
 Codemod only; the kit is unchanged from rc.2.

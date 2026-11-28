@@ -3,11 +3,11 @@
 	"skipped": [
 		{
 			"line": 12,
-			"code": "unproven-mask"
+			"code": "zod-foreign-schema"
 		},
 		{
 			"line": 12,
-			"code": "unproven-mask"
+			"code": "zod-foreign-schema"
 		}
 	],
 	"declarations": {

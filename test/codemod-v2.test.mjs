@@ -812,7 +812,8 @@ describe('codemod-v2 cross-file knowledge', () => {
 				expect(output).toContain('contract.commands.bad.input.omit(mask)')
 				expect(first.report.totals['type-helper-unknown']).toBe(1)
 				expect(first.report.totals['zod-to-convex-unknown']).toBe(1)
-				expect(first.report.totals['unproven-mask']).toBe(1)
+				expect(first.report.totals['unproven-mask']).toBeUndefined()
+				expect(first.report.totals['zod-foreign-schema']).toBe(3)
 				expect(run(['.', '--write'], root).report.summary.rewritten).toBe(0)
 			},
 		)

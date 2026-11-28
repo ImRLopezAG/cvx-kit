@@ -142,6 +142,7 @@ export function transformSource(path, source, options = {}) {
 			nativeNumberBounds: options.nativeNumberBounds === true,
 			run: options.run ?? null,
 			deferForeign: options.deferForeign === true,
+			writtenPositions: options.writtenPositions === true,
 		})
 	} catch (error) {
 		return failure(path, source, error.message)
@@ -357,6 +358,7 @@ function rewrite(path, source, program, options) {
 		facts,
 		mixed ? 'mixed' : 'rewritten',
 		applied.length,
+		edits,
 	)
 }
 
@@ -449,6 +451,7 @@ function summarize(
 	facts,
 	status = 'untouched',
 	rewritten = 0,
+	edits = [],
 ) {
 	const skipped = [...(ctx.importSkips ?? [])]
 	const info = []
@@ -461,6 +464,28 @@ function summarize(
 		if (isLeft(unit)) declarations.left++
 		else if (unit.edits.length > 0 || unit.kitEdits.length > 0 || unit.getterEdits.length > 0)
 			declarations.rewritten++
+	}
+	if (ctx.options.writtenPositions && edits.length > 0) {
+		const starts = [0]
+		for (let index = 0; index < source.length; index++)
+			if (source[index] === '\n') starts.push(index + 1)
+		const position = lineIndex(output)
+		const ordered = [...edits].sort(
+			(left, right) => left.start - right.start || left.end - right.end,
+		)
+		for (const site of [...skipped, ...info]) {
+			const offset = starts[site.line - 1] + site.column - 1
+			let mapped = offset
+			for (const edit of ordered) {
+				if (edit.start > offset) break
+				if (edit.end > offset) {
+					mapped -= offset - edit.start
+					break
+				}
+				mapped += edit.text.length - (edit.end - edit.start)
+			}
+			Object.assign(site, position(mapped))
+		}
 	}
 	skipped.sort((left, right) => left.line - right.line || left.column - right.column)
 	info.sort((left, right) => left.line - right.line || left.column - right.column)
@@ -714,6 +739,13 @@ function unprovenSchemaCall(ctx, unit, call) {
 	const { root } = chainOf(callee.object)
 	if (root.type === 'Identifier') {
 		if (ctx.zodNamespaces.has(root.name)) return
+	}
+	if (isForeignSchema(ctx, callee.object)) {
+		if (ctx.options.deferForeign) return
+		for (const property of unit.foreignProperties ?? [])
+			if (property.value.start <= call.start && property.value.end >= call.end) return
+		addManual(ctx, unit, callee.object, 'zod-foreign-schema')
+		return
 	}
 	addManual(ctx, unit, { start: callee.property.start, end: call.end }, 'unproven-mask')
 }
@@ -973,36 +1005,39 @@ function keptByMarker(path, source, program, options) {
 	})
 }
 
+/** An imported schema whose origin the run cannot prove is k, including local aliases. */
+function isForeignSchema(ctx, expression, seen = new Set()) {
+	const node = unwrap(expression)
+	if (!node || seen.has(node)) return false
+	if (
+		isSchemaExpression(ctx, node) ||
+		(node.type === 'MemberExpression' &&
+			!node.computed &&
+			node.property.name === 'shape' &&
+			isSchemaExpression(ctx, node.object))
+	)
+		return false
+	seen = new Set(seen).add(node)
+	if (node.type === 'ObjectExpression')
+		return node.properties.some(
+			(property) => property.type === 'Property' && isForeignSchema(ctx, property.value, seen),
+		)
+	const { root } = chainOf(node)
+	if (root.type !== 'Identifier') return false
+	const binding = resolveBinding(root, ctx.parents)
+	if (binding?.kind === 'const' && binding.path?.length === 0 && !isSchemaExpression(ctx, node))
+		return isForeignSchema(ctx, binding.init, seen)
+	return (
+		binding?.kind === 'import' &&
+		!/^(?:zod|cvx-kit|convex)(?:[-/]|$)/.test(binding.source) &&
+		!isSchemaExpression(ctx, node)
+	)
+}
+
 /** Imported values in schema positions must be proved by the run before becoming k fields. */
 function scanForeignSchemas(ctx, unit) {
 	if (ctx.options.deferForeign) return
-	const foreign = (expression, seen = new Set()) => {
-		const node = unwrap(expression)
-		if (!node || seen.has(node)) return false
-		if (
-			isSchemaExpression(ctx, node) ||
-			(node.type === 'MemberExpression' &&
-				!node.computed &&
-				node.property.name === 'shape' &&
-				isSchemaExpression(ctx, node.object))
-		)
-			return false
-		seen = new Set(seen).add(node)
-		if (node.type === 'ObjectExpression')
-			return node.properties.some(
-				(property) => property.type === 'Property' && foreign(property.value, seen),
-			)
-		const { root } = chainOf(node)
-		if (root.type !== 'Identifier') return false
-		const binding = resolveBinding(root, ctx.parents)
-		if (binding?.kind === 'const' && binding.path?.length === 0 && !isSchemaExpression(ctx, node))
-			return foreign(binding.init, seen)
-		return (
-			binding?.kind === 'import' &&
-			!/^(?:zod|cvx-kit|convex)(?:[-/]|$)/.test(binding.source) &&
-			!isSchemaExpression(ctx, node)
-		)
-	}
+	const foreign = (expression) => isForeignSchema(ctx, expression)
 	unit.foreignProperties = new Set()
 	const report = (property) => {
 		if (unit.foreignProperties.has(property)) return

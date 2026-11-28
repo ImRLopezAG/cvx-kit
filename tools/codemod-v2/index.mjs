@@ -240,6 +240,7 @@ export function run(argv, cwd = process.cwd()) {
 	const transformOptions = {
 		getters: options.getters,
 		nativeNumberBounds: options.nativeNumberBounds,
+		writtenPositions: options.write,
 	}
 	let first = files.map(
 		({ path, source }) =>

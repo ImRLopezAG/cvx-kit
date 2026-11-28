@@ -5,7 +5,7 @@ interface TableOwner {
 	readonly tableName: string
 }
 
-/** Internal capture does not initialize other registries sharing the native table. */
+/** One internal native read: it does not initialize other registries sharing that table. */
 export function captureRelations<T>(read: () => T): T {
 	capturing++
 	try {
@@ -16,5 +16,6 @@ export function captureRelations<T>(read: () => T): T {
 }
 
 export function initializeTableRelations(table: TableOwner): void {
-	if (!capturing) for (const initialize of pendingRelations.get(table) ?? []) initialize()
+	// Copied: a registry that finishes removes its own entry.
+	if (!capturing) for (const initialize of [...(pendingRelations.get(table) ?? [])]) initialize()
 }

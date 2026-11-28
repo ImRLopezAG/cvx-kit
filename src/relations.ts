@@ -815,7 +815,40 @@ export function defineRelations<
 		branch: BranchBuilder<Tables>,
 	) => D & ExactDeclarations<Tables, D>,
 ): RelationRegistry<Tables, D> {
-	const initialize = once(() => captureRelations(() => buildRelations(tables, declare, registry)))
+	// Null once the build has run: a finished registry keeps neither the callback nor its table list.
+	let pending: { readonly sources: object[]; readonly hook: () => void } | null = {
+		sources: [],
+		// A table read from inside `declare` is not a use of the registry being declared.
+		hook: () => void (building || initialize()),
+	}
+	let building = false
+	let result: { value: RelationRegistry<Tables, D> } | { error: unknown } | undefined
+	function initialize(): RelationRegistry<Tables, D> {
+		if (!result) {
+			const run = pending
+			try {
+				if (building) throw new Error('A relation registry cannot be read while it is declared')
+				building = true
+				const value = buildRelations(tables, declare, registry)
+				// A failure recorded by a nested read stands, even when `declare` caught it.
+				result ??= { value }
+			} catch (error) {
+				result = { error }
+			}
+			building = false
+			if (run && pending === run) {
+				pending = null
+				// A failed registry stays on its tables so a schema read reports it; a built one leaves.
+				if (!('error' in result))
+					for (const source of run.sources) {
+						const hooks = pendingRelations.get(source)
+						if (hooks) hooks.splice(hooks.indexOf(run.hook), 1)
+					}
+			}
+		}
+		if ('error' in result) throw result.error
+		return result.value
+	}
 	const registry: RelationRegistry<Tables, D> = Object.freeze({
 		get identity() {
 			return initialize().identity
@@ -829,9 +862,10 @@ export function defineRelations<
 	})
 	for (const table of Object.values(tables)) {
 		const source = groupSources.get(table) ?? table
-		const pending = pendingRelations.get(source)
-		if (pending) pending.push(initialize)
-		else pendingRelations.set(source, [initialize])
+		pending.sources.push(source)
+		const hooks = pendingRelations.get(source)
+		if (hooks) hooks.push(pending.hook)
+		else pendingRelations.set(source, [pending.hook])
 	}
 	return registry
 }

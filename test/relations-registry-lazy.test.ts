@@ -5,6 +5,7 @@ import { k } from '../src/k'
 import { kCustomQuery, type KArgs } from '../src/registration'
 import { defineRelations, verifyRelations, withFieldGroups } from '../src/relations'
 import { kTable, kVariantTable } from '../src/table'
+import { pendingRelations } from '../src/table-relations'
 
 const query = kCustomQuery(queryGeneric, NoOp)
 function fixture() {
@@ -140,4 +141,62 @@ test('a declaration may read its own native table without running twice', () => 
 	})
 	verifyRelations(registry)
 	expect(calls).toBe(1)
+})
+
+test('a registry read from inside its own callback fails for good, even when the callback catches it', () => {
+	const items = kTable('items', { name: k.string() })
+	let calls = 0
+	const registry = defineRelations({ items }, () => {
+		calls++
+		try {
+			void registry.version
+		} catch {
+			// The callback hides the failure; the registry must still report it.
+		}
+		return {}
+	})
+	const message = 'A relation registry cannot be read while it is declared'
+	expect(() => registry.version).toThrow(message)
+	expect(() => verifyRelations(registry)).toThrow(message)
+	expect(() => items.table).toThrow(message)
+	expect(calls).toBe(1)
+})
+
+test('a callback that reads another table initializes that table’s registries', () => {
+	const items = kTable('items', { name: k.string() })
+	const other = kTable('other', { name: k.string() })
+	const failure = new Error('other registry failed')
+	let otherCalls = 0
+	defineRelations({ other }, () => {
+		otherCalls++
+		throw failure
+	})
+	const registry = defineRelations({ items }, () => {
+		void other.table
+		return {}
+	})
+	expect(() => registry.version).toThrow(failure)
+	expect(otherCalls).toBe(1)
+})
+
+test('a built registry leaves its tables and a failed one stays', () => {
+	const items = kTable('items', { name: k.string() })
+	let built = 0
+	for (let index = 0; index < 3; index++)
+		verifyRelations(
+			defineRelations({ items }, () => {
+				built++
+				return {}
+			}),
+		)
+	let failed = 0
+	defineRelations({ items }, () => {
+		failed++
+		throw new Error('still pending')
+	})
+	expect(() => items.table).toThrow('still pending')
+	expect(() => items.table).toThrow('still pending')
+	expect(built).toBe(3)
+	expect(failed).toBe(1)
+	expect(pendingRelations.get(items)).toHaveLength(1)
 })

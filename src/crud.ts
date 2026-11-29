@@ -1,3 +1,4 @@
+import { tableWriteValues } from './modules/table-write'
 import type { Value } from 'convex/values'
 import type { GenericDataModel, GenericMutationCtx } from 'convex/server'
 import type {
@@ -153,10 +154,7 @@ export function createCrudCommands<
 			const enrichment = config.enrich ? await config.enrich(context, command) : {}
 			const row: CommandRow = command
 			const stamped: CommandRow = enrichment
-			const values: Record<string, Value> = {}
-			for (const [field, value] of Object.entries({ ...row, ...stamped })) {
-				if (value !== undefined) values[field] = value
-			}
+			const values = tableWriteValues(row, stamped)
 			const inserted = await context.db.insert(name, values)
 			return { id: inserted }
 		},

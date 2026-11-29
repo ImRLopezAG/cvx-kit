@@ -736,6 +736,9 @@ export function createQueryEngine<
 export { browseQuery, browseQueryMetadata } from './querying/browse'
 export type { BrowseDefinition, BrowseMetadata } from './querying/browse'
 
+export { tableMutation, tableMutationMetadata, syncReceipts } from './querying/write'
+export type { TableMutationDefinition, TableMutationMetadata } from './querying/write'
+
 function hasGroups(groups: ResolvedGroups): boolean {
 	return (
 		Object.keys(groups.fieldGroups).length > 0 || Object.values(groups.relations).some(hasGroups)

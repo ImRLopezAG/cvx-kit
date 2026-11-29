@@ -1,3 +1,4 @@
+import { outboxCharge, type OutboxSelection } from './outbox-records'
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- Server and transport errors remain opaque at the queue boundary. */
 import { type DefaultFunctionArgs } from 'convex/server'
 import { jsonToConvex, type Value } from 'convex/values'
@@ -64,6 +65,8 @@ export function writeQueue(config: QueueConfiguration) {
 		if (!Number.isSafeInteger(value) || value < 1)
 			throw new Error('Write queue bounds must be positive safe integers')
 	let heldNow = false
+	const cachedEntries = new Map<string, SyncQueuedWrite>(),
+		cachedFailed = new Map<string, SyncFailedWrite>()
 	let state = emptyOutbox(),
 		closed = false,
 		failure: unknown
@@ -76,7 +79,10 @@ export function writeQueue(config: QueueConfiguration) {
 	function notify() {
 		for (const listener of listeners) listener()
 	}
-	function transact<T>(change: (state: SyncOutboxState) => T): Promise<T> {
+	function transact<T>(
+		change: (state: SyncOutboxState) => T,
+		select?: OutboxSelection,
+	): Promise<T> {
 		let callbackError: unknown
 		const next = config
 			.ledger(() =>
@@ -84,19 +90,43 @@ export function writeQueue(config: QueueConfiguration) {
 					if (!config.storage.outbox)
 						throw new Error('This persistence driver does not support the offline outbox')
 					try {
-						const result = await config.storage.outbox(config.scope, (next) => {
-							try {
-								return { result: change(next), state: next }
-							} catch (error) {
-								callbackError = error
-								throw error
-							}
-						})
-						state = result.state
-						for (const entry of state.entries) {
+						const result = await config.storage.outbox(
+							config.scope,
+							(next) => {
+								try {
+									const beforeIds = [...next.entries, ...next.failed].map((entry) => entry.id)
+									return { result: change(next), state: next, beforeIds }
+								} catch (error) {
+									callbackError = error
+									throw error
+								}
+							},
+							select,
+						)
+						if (!select) {
+							cachedEntries.clear()
+							cachedFailed.clear()
+						}
+						const pendingIds=new Set(result.state.entries.map(entry=>entry.id)),failedIds=new Set(result.state.failed.map(entry=>entry.id))
+                        for (const id of result.beforeIds) {
+                            if(!pendingIds.has(id))cachedEntries.delete(id)
+                            if(!failedIds.has(id))cachedFailed.delete(id)
+                        }
+						for (const entry of result.state.entries) {
+							cachedEntries.set(entry.id, entry)
 							const item = work.get(entry.id)
 							if (item) Object.assign(item.entry, entry)
 						}
+						for (const entry of result.state.failed) cachedFailed.set(entry.id, entry)
+						state.held = result.state.held
+						Object.defineProperty(state, 'entries', {
+							configurable: true,
+							get: () => [...cachedEntries.values()],
+						})
+						Object.defineProperty(state, 'failed', {
+							configurable: true,
+							get: () => [...cachedFailed.values()],
+						})
 						failure = undefined
 						notify()
 						return { ok: true as const, value: result.result }
@@ -177,22 +207,25 @@ export function writeQueue(config: QueueConfiguration) {
 	void ready.catch(() => {})
 	async function reject(entry: SyncQueuedWrite, error: unknown) {
 		const message = (error instanceof Error ? error.message : String(error)).slice(0, 512)
-		const removed = await transact((next) => {
-			const doomed = next.entries.filter(
-				(item) => item.id === entry.id || item.dependsOn === entry.id,
-			)
-			if (!doomed.some((item) => item.id === entry.id)) doomed.unshift(entry)
-			next.entries = next.entries.filter((item) => !doomed.includes(item))
-			const failed = doomed.map((item) => ({
-				id: item.id,
-				name: item.name,
-				args: item.originalArgs ?? item.args,
-				createdAt: item.createdAt,
-				message: item.id === entry.id ? message : 'Dependent insert was rejected: ' + message,
-			}))
-			next.failed.push(...failed)
-			return failed
-		})
+		const removed = await transact(
+			(next) => {
+				const doomed = next.entries.filter(
+					(item) => item.id === entry.id || item.dependsOn === entry.id,
+				)
+				if (!doomed.some((item) => item.id === entry.id)) doomed.unshift(entry)
+				next.entries = next.entries.filter((item) => !doomed.includes(item))
+				const failed = doomed.map((item) => ({
+					id: item.id,
+					name: item.name,
+					args: item.originalArgs ?? item.args,
+					createdAt: item.createdAt,
+					message: item.id === entry.id ? message : 'Dependent insert was rejected: ' + message,
+				}))
+				next.failed.push(...failed)
+				return failed
+			},
+			{ ids: [entry.id], dependsOn: entry.id },
+		)
 		for (const failed of removed) {
 			const item = work.get(failed.id)
 			const cause = new Error(failed.message)
@@ -209,8 +242,8 @@ export function writeQueue(config: QueueConfiguration) {
 	}
 	async function reconcileCompleted() {
 		for (const item of [...work.values()]) {
-			if (!item.saved || state.entries.some((entry) => entry.id === item.entry.id)) continue
-			const failed = state.failed.find((entry) => entry.id === item.entry.id)
+			if (!item.saved || cachedEntries.has(item.entry.id)) continue
+			const failed = cachedFailed.get(item.entry.id)
 			if (failed) {
 				const error = new Error(failed.message)
 				item.reply.reject(error)
@@ -259,19 +292,23 @@ export function writeQueue(config: QueueConfiguration) {
 	async function run() {
 		await ready
 		while (!closed && config.online() && !state.held && !heldNow) {
-			const head = await transact((next) => {
-				const head = next.entries[0]
-				if (next.held) return
-				if (!head) return
-				if (head.owner && head.owner !== owner && (head.leaseUntil ?? 0) > Date.now()) return
-				head.owner = owner
-				head.leaseUntil = Date.now() + 30_000
-				return head
-			})
+			const head = await transact(
+				(next) => {
+					const head = next.entries[0]
+					if (next.held) return
+					if (!head) return
+					if (head.owner && head.owner !== owner && (head.leaseUntil ?? 0) > Date.now()) return
+					head.owner = owner
+					head.leaseUntil = Date.now() + 30_000
+					return head
+				},
+				{ head: true },
+			)
 			if (closed || heldNow || state.held) return
 			if (!head) {
+				if (cachedEntries.size) await transact((next) => next.entries)
 				await reconcileCompleted()
-				if (state.entries.length) schedule(1000)
+				if (cachedEntries.size) schedule(1000)
 				return
 			}
 			const definition = config.manifest[head.name]
@@ -302,33 +339,39 @@ export function writeQueue(config: QueueConfiguration) {
 						},
 					})
 					if (closed) return
-					await transact((next) => {
-						const current = next.entries.find((entry) => entry.id === head.id)
-						if (current) current.result = encodeWriteValue(result)
-						if (head.clientKey && typeof result === 'string')
-							for (const dependent of next.entries)
-								if (dependent.dependsOn === head.id) {
-									const target = config.manifest[dependent.name]
-									if (target?.eligibility !== 'write') continue
-									dependent.originalArgs ??= dependent.args
-									dependent.args = encodeWriteValue({
-										...decodeWriteArgs(dependent.args),
-										[target.idArg]: result,
-									})
-									delete dependent.dependsOn
-								}
-					})
+					await transact(
+						(next) => {
+							const current = next.entries.find((entry) => entry.id === head.id)
+							if (current) current.result = encodeWriteValue(result)
+							if (head.clientKey && typeof result === 'string')
+								for (const dependent of next.entries)
+									if (dependent.dependsOn === head.id) {
+										const target = config.manifest[dependent.name]
+										if (target?.eligibility !== 'write') continue
+										dependent.originalArgs ??= dependent.args
+										dependent.args = encodeWriteValue({
+											...decodeWriteArgs(dependent.args),
+											[target.idArg]: result,
+										})
+										delete dependent.dependsOn
+									}
+						},
+						{ ids: [head.id], dependsOn: head.id },
+					)
 				}
 				if (closed) return
 				config.confirmed(head, result)
 				item.reply.resolve(result)
 				await item.proposal
 				if (closed) return
-				await transact((next) => {
-					const current = next.entries[0]
-					if (current?.id !== head.id) return
-					next.entries.shift()
-				})
+				await transact(
+					(next) => {
+						const current = next.entries[0]
+						if (current?.id !== head.id) return
+						next.entries.shift()
+					},
+					{ ids: [head.id] },
+				)
 				work.delete(head.id)
 				item.finished.resolve(result)
 				attempt = 0
@@ -349,7 +392,7 @@ export function writeQueue(config: QueueConfiguration) {
 		if (closed) return Promise.resolve()
 		running = run().finally(() => {
 			running = undefined
-			if (state.entries.length && config.online() && !state.held && !heldNow) schedule()
+			if (cachedEntries.size && config.online() && !state.held && !heldNow) schedule()
 		})
 		void running.catch((error) => {
 			failure = error
@@ -381,46 +424,58 @@ export function writeQueue(config: QueueConfiguration) {
 			void ready
 				.then(async () => {
 					if (!item.started()) await item.proposal
-					return transact((next) => {
-						if (
-							entry.clientKey &&
-							(!/^sync:local:[A-Za-z0-9-]{1,128}$/.test(entry.clientKey) ||
-								next.entries.some((item) => item.clientKey === entry.clientKey))
-						)
-							throw new Error('Insert client key must be a unique sync:local: key')
-						for (const [field, value] of Object.entries(args))
+					return transact(
+						(next) => {
 							if (
-								containsLocalKey(value) &&
-								(field !== definition.idArg ||
-									typeof value !== 'string' ||
-									definition.operation === 'insert')
+								entry.clientKey &&
+								(!/^sync:local:[A-Za-z0-9-]{1,128}$/.test(entry.clientKey) ||
+									next.entries.some((item) => item.clientKey === entry.clientKey))
 							)
-								throw new Error(
-									'Unsupported queued dependency: only the declared id argument may reference a pending insert',
+								throw new Error('Insert client key must be a unique sync:local: key')
+							for (const [field, value] of Object.entries(args))
+								if (
+									containsLocalKey(value) &&
+									(field !== definition.idArg ||
+										typeof value !== 'string' ||
+										definition.operation === 'insert')
 								)
-						if (next.held)
-							throw new Error('Write queue is held after grant loss; resume or purge it explicitly')
-						if (
-							next.entries.length + next.failed.length >= maxEntries ||
-							queueBytes([...next.entries, entry], next.failed) > maxBytes
-						)
-							throw new Error('Write queue bounds exceeded')
-						const target = args[definition.idArg]
-						if (typeof target === 'string' && target.startsWith('sync:local:')) {
-							const parent = next.entries.find((parent) => parent.clientKey === target)
-							if (!parent || definition.operation === 'insert')
+									throw new Error(
+										'Unsupported queued dependency: only the declared id argument may reference a pending insert',
+									)
+							if (next.held)
 								throw new Error(
-									'Unsupported queued dependency: expected a pending insert client key',
+									'Write queue is held after grant loss; resume or purge it explicitly',
 								)
-							if (parent.result !== undefined) {
-								const realId = decodeWriteValue(parent.result)
-								if (typeof realId !== 'string') throw new Error('Invalid insert result')
-								entry.originalArgs = entry.args
-								entry.args = encodeWriteValue({ ...args, [definition.idArg]: realId })
-							} else entry.dependsOn = parent.id
-						}
-						next.entries.push(entry)
-					})
+							if (
+								(next.count ?? next.entries.length + next.failed.length) >= maxEntries ||
+								(next.bytes ?? 0) + outboxCharge(entry) > maxBytes
+							)
+								throw new Error('Write queue bounds exceeded')
+							const target = args[definition.idArg]
+							if (typeof target === 'string' && target.startsWith('sync:local:')) {
+								const parent = next.entries.find((parent) => parent.clientKey === target)
+								if (!parent || definition.operation === 'insert')
+									throw new Error(
+										'Unsupported queued dependency: expected a pending insert client key',
+									)
+								if (parent.result !== undefined) {
+									const realId = decodeWriteValue(parent.result)
+									if (typeof realId !== 'string') throw new Error('Invalid insert result')
+									entry.originalArgs = entry.args
+									entry.args = encodeWriteValue({ ...args, [definition.idArg]: realId })
+								} else entry.dependsOn = parent.id
+							}
+							next.entries.push(entry)
+						},
+						{
+							clientKeys: [
+								entry.clientKey ?? '',
+								typeof args[definition.idArg] === 'string'
+									? (args[definition.idArg] as string)
+									: '',
+							],
+						},
+					)
 				})
 				.then(
 					() => {
@@ -465,13 +520,13 @@ export function writeQueue(config: QueueConfiguration) {
 			state.held = true
 			void transact((next) => {
 				next.held = true
-			}).catch(() => {})
+			}, {}).catch(() => {})
 		},
 		async resume() {
 			if (closed) throw new Error('Sync session is closed')
 			await transact((next) => {
 				next.held = false
-			})
+			}, {})
 			heldNow = false
 			void drain().catch(() => {})
 		},
@@ -483,9 +538,12 @@ export function writeQueue(config: QueueConfiguration) {
 			})
 		},
 		dismiss(id: string) {
-			return transact((next) => {
-				next.failed = next.failed.filter((entry) => entry.id !== id)
-			})
+			return transact(
+				(next) => {
+					next.failed = next.failed.filter((entry) => entry.id !== id)
+				},
+				{ ids: [id] },
+			)
 		},
 		state(): SyncWriteState {
 			const pending = [
@@ -499,9 +557,7 @@ export function writeQueue(config: QueueConfiguration) {
 								: ('queued' as const),
 				})),
 				...[...work.values()]
-					.filter(
-						(item) => !item.saved && !state.entries.some((entry) => entry.id === item.entry.id),
-					)
+					.filter((item) => !item.saved && !cachedEntries.has(item.entry.id))
 					.map((item) => ({ ...item.entry, status: 'saving' as const })),
 			]
 			return structuredClone({
@@ -568,13 +624,4 @@ function containsLocalKey(value: unknown): boolean {
 	if (typeof value === 'string') return value.startsWith('sync:local:')
 	if (!value || typeof value !== 'object' || value instanceof ArrayBuffer) return false
 	return Object.values(value).some(containsLocalKey)
-}
-
-/** Reserve room for rewritten original args, a native id result, ownership and a bounded rejection message. */
-function queueBytes(entries: SyncQueuedWrite[], failed: SyncFailedWrite[]): number {
-	const bytes = (text: string) => new TextEncoder().encode(text).byteLength
-	return (
-		bytes(JSON.stringify({ entries, failed, held: false })) +
-		entries.reduce((sum, entry) => sum + bytes(entry.args) + 2048, 0)
-	)
 }

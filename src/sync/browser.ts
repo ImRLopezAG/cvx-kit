@@ -1,3 +1,11 @@
+import {
+	emptyOutboxMeta,
+	planOutbox,
+	type OutboxSelection,
+	type OutboxRecord,
+	type OutboxMeta,
+} from './outbox-records'
+import type { SyncOutboxState } from './outbox-state'
 /* oxlint-disable anti-slop/no-runtime-typeof -- Validate untrusted BroadcastChannel fields at the transport boundary. */
 import { transactionalPersistence, emptySnapshotState, type SnapshotState } from './transactional'
 import { validInvalidation, type SyncInvalidationChannel } from './channel'
@@ -26,7 +34,7 @@ export async function createBrowserPersistence(
 	let terminal: PersistenceUnavailableError | undefined
 	const database = await new Promise<IDBDatabase>((resolve, reject) => {
 		let settled = false
-		const request = factory.open(name, 1)
+		const request = factory.open(name, 2)
 		const timer = setTimeout(
 			() => fail(new PersistenceUnavailableError('blocked', 'IndexedDB open did not complete')),
 			options.openTimeoutMs ?? 5000,
@@ -43,7 +51,14 @@ export async function createBrowserPersistence(
 				request.transaction?.abort()
 				return
 			}
-			request.result.createObjectStore('scopes')
+			if (!request.result.objectStoreNames.contains('scopes'))
+				request.result.createObjectStore('scopes')
+			const rows = request.result.createObjectStore('outbox')
+			rows.createIndex('scope', 'scope')
+			rows.createIndex('head', ['scope', 'kind'])
+			rows.createIndex('id', ['scope', 'id'], { unique: true })
+			rows.createIndex('client', ['scope', 'clientKey'])
+			rows.createIndex('dependency', ['scope', 'dependsOn'])
 		}
 		request.onblocked = () =>
 			fail(
@@ -159,6 +174,127 @@ export async function createBrowserPersistence(
 			})
 		},
 	})
+	async function outbox<T>(
+		scope: string,
+		change: (state: SyncOutboxState) => T,
+		select?: OutboxSelection,
+	): Promise<T> {
+		if (terminal) throw terminal
+		return new Promise<T>((resolve, reject) => {
+			let tx: IDBTransaction
+			try {
+				tx = database.transaction(['scopes', 'outbox'], 'readwrite', { durability: 'strict' })
+			} catch (error) {
+				reject(error)
+				return
+			}
+			let settled = false,
+				result: T,
+				failure: unknown
+			const timer = setTimeout(() => {
+				if (settled) return
+				settled = true
+				const error = new PersistenceUnavailableError(
+					'timeout',
+					'IndexedDB outbox transaction deadline exceeded',
+				)
+				try {
+					tx.abort()
+				} catch {
+					terminal = error
+					database.close()
+				}
+				reject(error)
+			}, operationTimeoutMs)
+			timer.unref?.()
+			tx.oncomplete = () => {
+				clearTimeout(timer)
+				if (!settled) {
+					settled = true
+					resolve(result)
+				}
+			}
+			tx.onabort = () => {
+				clearTimeout(timer)
+				if (!settled) {
+					settled = true
+					reject(
+						failure ??
+							new PersistenceUnavailableError(
+								tx.error?.name === 'QuotaExceededError' ? 'quota' : 'unavailable',
+								'IndexedDB outbox transaction failed',
+								{ cause: tx.error },
+							),
+					)
+				}
+			}
+			tx.onerror = () => {}
+
+			const store = tx.objectStore('scopes'),
+				rows = tx.objectStore('outbox')
+			const request = <V>(r: IDBRequest<V>) =>
+				new Promise<V>((yes, no) => {
+					r.onsuccess = () => yes(r.result)
+					r.onerror = () => no(r.error)
+				})
+			void (async () => {
+				const meta: OutboxMeta =
+					(await request(store.get([scope, 'outbox-meta']))) ?? emptyOutboxMeta()
+				const records = new Map<string, OutboxRecord>()
+				const add = (row: OutboxRecord | undefined) => {
+					if (row) records.set(row.value.id, row)
+				}
+				if (!select) {
+					for (const row of await request(rows.index('scope').getAll(scope))) add(row)
+				} else {
+					if (select.head) {
+						const cursor = await request(rows.index('head').openCursor([scope, 'pending']))
+						if (cursor) add(cursor.value)
+					}
+					for (const id of select.ids ?? []) add(await request(rows.index('id').get([scope, id])))
+					for (const clientKey of select.clientKeys ?? [])
+						add(await request(rows.index('client').get([scope, clientKey])))
+					if (select.dependsOn !== undefined)
+						for (const row of await request(
+							rows.index('dependency').getAll([scope, select.dependsOn]),
+						))
+							add(row)
+				}
+				const before = [...records.values()],
+					plan = planOutbox(meta, before, change)
+				const old = new Map(before.map((r) => [r.value.id, r]))
+				for (const id of plan.removed) {
+					const r = old.get(id)
+					if (r) rows.delete([scope, r.sequence])
+				}
+				for (const r of plan.writes)
+					rows.put(
+						{
+							...r,
+							scope,
+							id: r.value.id,
+							clientKey: 'clientKey' in r.value ? r.value.clientKey : undefined,
+							dependsOn: 'dependsOn' in r.value ? r.value.dependsOn : undefined,
+						},
+						[scope, r.sequence],
+					)
+				store.put(plan.meta, [scope, 'outbox-meta'])
+				result = plan.result
+			})().catch((error) => {
+				failure = error
+				try {
+					tx.abort()
+				} catch {
+					if (!settled) {
+						settled = true
+						clearTimeout(timer)
+						reject(error)
+					}
+				}
+			})
+		})
+	}
+
 	let localChannel: ReturnType<typeof createBrowserInvalidationChannel> | undefined
 	let channel: SyncInvalidationChannel
 	try {
@@ -169,6 +305,7 @@ export async function createBrowserPersistence(
 	}
 	return {
 		...driver,
+		outbox,
 		channel,
 		async close() {
 			terminal = new PersistenceUnavailableError('closed', 'IndexedDB driver is closed')

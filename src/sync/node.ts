@@ -1,4 +1,14 @@
-import { emptyOutbox, type SyncOutboxState } from './outbox-state'
+import {
+	outboxDDL,
+	outboxWhere,
+	planOutbox,
+	emptyOutboxMeta,
+	putOutboxRecord,
+	outboxRecordParams,
+	putOutboxMeta,
+	type OutboxRecord,
+	type OutboxMeta,
+} from './outbox-records'
 import { refusalForStorage } from './refusal'
 import { DatabaseSync } from 'node:sqlite'
 import {
@@ -47,9 +57,7 @@ export function createNodeSQLitePersistence(
 		return current
 	}
 
-	database.exec(
-		'CREATE TABLE IF NOT EXISTS cvx_sync_outbox (scope TEXT PRIMARY KEY NOT NULL, state TEXT NOT NULL)',
-	)
+	for (const sql of outboxDDL) database.exec(sql)
 	const read = database.prepare('SELECT snapshot, usedAt FROM cvx_sync WHERE scope = ? AND key = ?')
 	const list = database.prepare(
 		'SELECT key, length(CAST(snapshot AS BLOB)) AS bytes, usedAt FROM cvx_sync WHERE scope = ?',
@@ -68,20 +76,28 @@ export function createNodeSQLitePersistence(
 	}
 	return {
 		durability: path === ':memory:' ? 'memory' : 'persistent',
-		async outbox(scope, change) {
+		async outbox(scope, change, select) {
 			database.exec('BEGIN IMMEDIATE')
 			try {
-				const row = database.prepare('SELECT state FROM cvx_sync_outbox WHERE scope=?').get(scope)
-				// SAFETY: the private outbox table stores only the owned queue state envelope.
-				const state = row ? (JSON.parse(String(row.state)) as SyncOutboxState) : emptyOutbox()
-				const result = structuredClone(change(state))
-				database
+				const row = database
+					.prepare('SELECT state FROM cvx_sync_queue_meta WHERE scope=?')
+					.get(scope)
+				const meta: OutboxMeta = row ? JSON.parse(String(row.state)) : emptyOutboxMeta()
+				const where = outboxWhere(select)
+				const rows = database
 					.prepare(
-						'INSERT INTO cvx_sync_outbox(scope,state) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET state=excluded.state',
+						'SELECT record FROM cvx_sync_writes WHERE scope=?' + where.sql + ' ORDER BY sequence',
 					)
-					.run(scope, JSON.stringify(state))
+					.all(scope, ...(select?.head ? [scope] : []), ...where.params)
+				const records = rows.map((row) => JSON.parse(String(row.record)) as OutboxRecord)
+				const plan = planOutbox(meta, records, change)
+				for (const id of plan.removed)
+					database.prepare('DELETE FROM cvx_sync_writes WHERE scope=? AND id=?').run(scope, id)
+				for (const record of plan.writes)
+					database.prepare(putOutboxRecord).run(...outboxRecordParams(scope, record))
+				database.prepare(putOutboxMeta).run(scope, JSON.stringify(plan.meta))
 				database.exec('COMMIT')
-				return result
+				return plan.result
 			} catch (error) {
 				database.exec('ROLLBACK')
 				throw error

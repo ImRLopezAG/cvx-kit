@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { expect, test } from 'vite-plus/test'
-import { createMemoryPersistence } from '../src/sync'
+import { createMemoryPersistence, checkPersistence } from '../src/sync'
 
 test('outbox transactions are atomic, scoped, isolated from cache eviction and rollback on errors', async () => {
 	const store = createMemoryPersistence()
@@ -81,3 +81,13 @@ test.each(['memory', 'node', 'indexeddb', 'expo'] as const)(
 		}
 	},
 )
+
+test('conformance rejects an outbox driver that ignores record selection', async () => {
+	const base = createMemoryPersistence()
+	const driver = {
+		...base,
+		outbox: async <T>(scope: string, change: (state: import('../src/sync').SyncOutboxState) => T) =>
+			base.outbox!(scope, change),
+	}
+	await expect(checkPersistence(driver)).rejects.toThrow('selection')
+})

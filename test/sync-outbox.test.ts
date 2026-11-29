@@ -347,10 +347,10 @@ test.each(['load', 'append', 'claim', 'result', 'remove', 'failure', 'purge'] as
 			calls = 0
 		const persistence = {
 			...base,
-			outbox: (async (scope, change) => {
+			outbox: (async (scope, change, select) => {
 				calls++
 				if (armed) throw new Error('outbox locked')
-				return base.outbox!(scope, change)
+				return base.outbox!(scope, change, select)
 			}) satisfies NonNullable<typeof base.outbox>,
 		}
 		const sync = createSync({
@@ -370,14 +370,14 @@ test.each(['load', 'append', 'claim', 'result', 'remove', 'failure', 'purge'] as
 			await sync.flushWrites()
 			const before = calls
 			// Fail the requested storage boundary, leaving all earlier operations intact.
-			persistence.outbox = async (scope, change) => {
+			persistence.outbox = async (scope, change, select) => {
 				calls++
 				const offset = stage === 'append' ? 1 : stage === 'claim' ? 2 : stage === 'remove' ? 4 : 3
 				if (armed || calls === before + offset) {
 					armed = true
 					throw new Error('outbox locked')
 				}
-				return base.outbox!(scope, change)
+				return base.outbox!(scope, change, select)
 			}
 			const pending = sync
 				.mutation(ref, { id: f.id, name: stage === 'failure' ? 'reject' : 'queued' })

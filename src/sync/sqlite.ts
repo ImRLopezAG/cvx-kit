@@ -1,3 +1,16 @@
+import {
+	outboxDDL,
+	outboxWhere,
+	planOutbox,
+	emptyOutboxMeta,
+	putOutboxRecord,
+	outboxRecordParams,
+	putOutboxMeta,
+	type OutboxRecord,
+	type OutboxMeta,
+	type OutboxSelection,
+} from './outbox-records'
+import type { SyncOutboxState } from './outbox-state'
 import { emptySnapshotState, transactionalPersistence, type SnapshotState } from './transactional'
 import type { SyncPersistence } from './persistence'
 
@@ -20,7 +33,8 @@ export async function createSQLitePersistence(database: SQLiteHandle): Promise<S
 	await database.execAsync(
 		'CREATE TABLE IF NOT EXISTS cvx_sync_scopes (scope TEXT PRIMARY KEY NOT NULL, state TEXT NOT NULL)',
 	)
-	return transactionalPersistence({
+	for (const sql of outboxDDL) await database.execAsync(sql)
+	const snapshots = transactionalPersistence({
 		async run<T>(scope: string, change: (state: SnapshotState) => T) {
 			let result!: T
 			await database.withExclusiveTransactionAsync(async (tx) => {
@@ -45,4 +59,39 @@ export async function createSQLitePersistence(database: SQLiteHandle): Promise<S
 			return result
 		},
 	})
+	return {
+		...snapshots,
+		async outbox<T>(
+			scope: string,
+			change: (state: SyncOutboxState) => T,
+			select?: OutboxSelection,
+		): Promise<T> {
+			let result!: T
+			await database.withExclusiveTransactionAsync(async (tx) => {
+				const row = await tx.getFirstAsync<{ state: string }>(
+					'SELECT state FROM cvx_sync_queue_meta WHERE scope=?',
+					scope,
+				)
+				const meta: OutboxMeta = row ? JSON.parse(row.state) : emptyOutboxMeta()
+				const where = outboxWhere(select)
+				const rows = await tx.getFirstAsync<{ records: string }>(
+					'SELECT json_group_array(json(record)) AS records FROM (SELECT record FROM cvx_sync_writes WHERE scope=?' +
+						where.sql +
+						' ORDER BY sequence)',
+					scope,
+					...(select?.head ? [scope] : []),
+					...where.params,
+				)
+				const records = JSON.parse(rows?.records ?? '[]') as OutboxRecord[]
+				const plan = planOutbox(meta, records, change)
+				for (const id of plan.removed)
+					await tx.runAsync('DELETE FROM cvx_sync_writes WHERE scope=? AND id=?', scope, id)
+				for (const record of plan.writes)
+					await tx.runAsync(putOutboxRecord, ...outboxRecordParams(scope, record))
+				await tx.runAsync(putOutboxMeta, scope, JSON.stringify(plan.meta))
+				result = plan.result
+			})
+			return result
+		},
+	}
 }

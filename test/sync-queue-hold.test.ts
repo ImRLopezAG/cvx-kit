@@ -1,6 +1,5 @@
 import { test, expect } from 'vite-plus/test'
 import { writeQueue } from '../src/sync/write-queue'
-import { createMemoryPersistence } from '../src/sync/persistence'
 import { unsafeTrustGeneratedSyncManifest } from '../src/filters'
 import { storageKinds, testStorage } from './fixture-sync/stores'
 const desc = {
@@ -20,11 +19,7 @@ const manifest = unsafeTrustGeneratedSyncManifest({
 	patch: desc,
 	insert: { ...desc, operation: 'insert' },
 })
-function deferred() {
-	let resolve!: () => void
-	const promise = new Promise<void>((r) => (resolve = r))
-	return { promise, resolve }
-}
+
 test.each(storageKinds)(
 	'durable hold seen by claim stops replay in peer without channel: %s',
 	async (kind) => {
@@ -41,7 +36,7 @@ test.each(storageKinds)(
 			online: () => online,
 			ledger: (f) => f(),
 			confirmed: () => {},
-			execute: async (name, args) => {
+			execute: async (_name, args) => {
 				sent.push(args)
 				return null
 			},

@@ -1,4 +1,5 @@
-import { emptyOutbox, type SyncOutboxState } from './outbox-state'
+import { MemoryOutbox, type OutboxSelection } from './outbox-records'
+import { type SyncOutboxState } from './outbox-state'
 import type { SyncInvalidationChannel } from './channel'
 import { refusalForStorage, refusalIdentity } from './refusal'
 /** Atomic scope storage. Writes, eviction and metadata changes commit together.
@@ -27,7 +28,11 @@ export interface SyncPersistence {
 	/** Optional queue capability. Atomic across connections to this scope; rollback on throw.
 	 * It is independent of snapshot budgets/purge. Return detached values. Callbacks are synchronous.
 	 * Queue calls must settle under the same driver deadline contract as snapshots. */
-	outbox?<T>(scope: string, change: (state: SyncOutboxState) => T): Promise<T>
+	outbox?<T>(
+		scope: string,
+		change: (state: SyncOutboxState) => T,
+		select?: OutboxSelection,
+	): Promise<T>
 
 	readonly channel?: SyncInvalidationChannel
 	read(scope: string, key: string, policy?: RestorePolicy): Promise<string | undefined>
@@ -81,7 +86,7 @@ export function admission(
 
 /** Memory-only storage. Reuse the instance to restore across sessions. */
 export function createMemoryPersistence(): SyncPersistence {
-	const queues = new Map<string, SyncOutboxState>()
+	const queues = new Map<string, MemoryOutbox>()
 	const scopes = new Map<string, Map<string, SnapshotEntry & { snapshot: string }>>()
 	const markers = new Map<string, Map<string | null, string>>()
 	const clocks = new Map<string, number>()
@@ -92,11 +97,10 @@ export function createMemoryPersistence(): SyncPersistence {
 	}
 	return {
 		durability: 'memory',
-		async outbox(scope, change) {
-			const next = structuredClone(queues.get(scope) ?? emptyOutbox())
-			const result = structuredClone(change(next))
-			queues.set(scope, structuredClone(next))
-			return result
+		async outbox(scope, change, select) {
+			let queue = queues.get(scope)
+			if (!queue) queues.set(scope, (queue = new MemoryOutbox()))
+			return queue.run(select, change)
 		},
 		async read(scope, key, policy) {
 			if (markers.get(scope)?.has(refusalForStorage(key)!)) return
@@ -225,6 +229,42 @@ export async function persistenceCheck(
 			await driver.purge(scope)
 			if (!rejected || (await driver.outbox(scope, (state) => state.entries)).length !== 1)
 				throw new Error('Persistence outbox atomicity/isolation contract failed')
+			await driver.outbox(scope, (state) => {
+				state.entries.push({ ...item, id: 'second', clientKey: 'sync:local:second' })
+			})
+			const metadata = await driver.outbox(
+				scope,
+				(state) => ({ n: state.entries.length, count: state.count, bytes: state.bytes }),
+				{},
+			)
+			if (metadata.n !== 0 || metadata.count !== 2 || !(metadata.bytes! > 0))
+				throw new Error('Persistence outbox record selection/accounting contract failed')
+			const selected = await driver.outbox(
+				scope,
+				(state) => {
+					if (state.entries.length !== 1 || state.entries[0].id !== 'queued')
+						throw new Error('Persistence outbox head selection failed')
+					state.entries[0].owner = 'claim'
+					return state.entries[0]
+				},
+				{ head: true },
+			)
+			selected.owner = 'escaped'
+			const exact = await driver.outbox(scope, (state) => state.entries, {
+				clientKeys: ['sync:local:second'],
+			})
+			if (exact.length !== 1 || exact[0].id !== 'second')
+				throw new Error('Persistence outbox client selection failed')
+			await driver.outbox(
+				scope,
+				(state) => {
+					state.entries = []
+				},
+				{ ids: ['queued'] },
+			)
+			const remaining = await driver.outbox(scope, (state) => state.entries)
+			if (remaining.length !== 1 || remaining[0].id !== 'second')
+				throw new Error('Persistence outbox selected removal erased a peer record')
 		}
 		equal(await driver.read(scope, 'page'), undefined)
 		await driver.write(scope, 'page', envelope)

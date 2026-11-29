@@ -19,11 +19,7 @@ const manifest = unsafeTrustGeneratedSyncManifest({
 	patch: desc,
 	insert: { ...desc, operation: 'insert' },
 })
-function deferred() {
-	let resolve!: () => void
-	const promise = new Promise<void>((r) => (resolve = r))
-	return { promise, resolve }
-}
+
 test('peer completion after token expiry settles originating caller as failure', async () => {
 	const store = createMemoryPersistence()
 	let online = false

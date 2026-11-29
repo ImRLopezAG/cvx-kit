@@ -24,6 +24,9 @@ export type SyncOutboxState = {
 	entries: SyncQueuedWrite[]
 	failed: SyncFailedWrite[]
 	held: boolean
+	/** Incremental accounting across all scope records, including unselected records. */
+	count?: number
+	bytes?: number
 }
 export function emptyOutbox(): SyncOutboxState {
 	return { entries: [], failed: [], held: false }

@@ -29,8 +29,15 @@ export function retainedStore(
 		}
 		await driver.mark(scope, ...keys)
 		for (const key of keys) {
-			if (key === null) await driver.purge(scope)
-			else await driver.remove(scope, key)
+			if (key === null) {
+				await driver.purge(scope)
+				// Keep the scope marker until every covered invalidation is acknowledged.
+				for (const covered of new Set([...pending, ...(await driver.pending(scope))])) {
+					if (covered === null) continue
+					await driver.unmark(scope, covered)
+					pending.delete(covered)
+				}
+			} else await driver.remove(scope, key)
 			await driver.unmark(scope, key)
 			pending.delete(key)
 		}
@@ -39,6 +46,7 @@ export function retainedStore(
 	async function recover() {
 		for (const key of await driver.pending(scope)) pending.add(key)
 		// Purge supersedes individual invalidations, but each marker needs acknowledgement.
+		if (pending.has(null)) await erase(null)
 		for (const key of pending) await erase(key)
 	}
 	let ready = recover()

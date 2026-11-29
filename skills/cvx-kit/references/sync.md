@@ -104,6 +104,8 @@ Before deletion, drivers atomically record durable markers for every affected id
 scope marker for purge. Both grid head identities are marked before either delete starts.
 Markers prevent admission and restore until deletion succeeds and they are acknowledged.
 Session-open recovery retries recorded deletions before allowing any disk restore or write.
+A pending scope purge takes priority over identity deletions. A successful scope purge
+acknowledges all covered identity markers before releasing the scope marker.
 A failure to recover leaves disk use blocked; live queries can still answer, but storage work
 and close report the error. Retry explicitly once the store is available.
 

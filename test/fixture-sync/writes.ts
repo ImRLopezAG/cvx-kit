@@ -76,6 +76,9 @@ const owned = {
 }
 export const renameOwned = tableMutation({
 	...owned,
+	before: (args) => {
+		if (args.name === 'reject') throw new Error('Rejected by domain')
+	},
 	operation: 'patch',
 	fields: { name: k.string() },
 })

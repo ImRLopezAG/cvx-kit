@@ -35,6 +35,7 @@ type Work = {
 	finished: Reply
 	proposal: Promise<Value>
 	saved: boolean
+	started(): boolean
 }
 type QueueConfiguration = {
 	scope: string
@@ -47,7 +48,7 @@ type QueueConfiguration = {
 	confirmed(entry: SyncQueuedWrite, result: Value): void
 	activate(
 		entry: SyncQueuedWrite,
-		answer: Promise<Value>,
+		answer: () => Promise<Value>,
 		options?: SyncMutationOptions,
 	): Promise<Value>
 	ledger<T>(action: () => Promise<T>): Promise<T>
@@ -113,9 +114,17 @@ export function writeQueue(config: QueueConfiguration) {
 		if (existing) return existing
 		const reply = deferred<Value>(),
 			finished = deferred<Value>()
-		const proposal = config.activate(entry, reply.promise, options)
+		let started = false
+		const proposal = config.activate(
+			entry,
+			() => {
+				started = true
+				return reply.promise
+			},
+			options,
+		)
 		void proposal.catch(() => {})
-		const item = { entry, reply, finished, proposal, saved: true }
+		const item = { entry, reply, finished, proposal, saved: true, started: () => started }
 		work.set(entry.id, item)
 		return item
 	}
@@ -280,8 +289,9 @@ export function writeQueue(config: QueueConfiguration) {
 			const item = activate(entry, options)
 			item.saved = false
 			void ready
-				.then(() =>
-					transact((next) => {
+				.then(async () => {
+					if (!item.started()) await item.proposal
+					return transact((next) => {
 						if (next.held)
 							throw new Error('Write queue is held after grant loss; resume or purge it explicitly')
 						if (
@@ -300,8 +310,8 @@ export function writeQueue(config: QueueConfiguration) {
 							entry.dependsOn = parent.id
 						}
 						next.entries.push(entry)
-					}),
-				)
+					})
+				})
 				.then(
 					() => {
 						item.saved = true
@@ -379,7 +389,9 @@ export function writeQueue(config: QueueConfiguration) {
 								: ('queued' as const),
 				})),
 				...[...work.values()]
-					.filter((item) => !item.saved)
+					.filter(
+						(item) => !item.saved && !state.entries.some((entry) => entry.id === item.entry.id),
+					)
 					.map((item) => ({ ...item.entry, status: 'saving' as const })),
 			]
 			return structuredClone({

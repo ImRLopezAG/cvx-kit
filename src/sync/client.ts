@@ -166,7 +166,7 @@ export function createSync({
 			const definition = manifest[entry.name]
 			if (!isTrustedSyncManifest(manifest) || definition?.eligibility !== 'write')
 				return Promise.reject(new Error('Queued mutation definition is unavailable'))
-			return optimistic.run(() => answer, options, {
+			return optimistic.run(answer, options, {
 				definition,
 				get args() {
 					return decodeWriteArgs(entry.args)

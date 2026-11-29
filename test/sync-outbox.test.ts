@@ -3,7 +3,7 @@ import { expect, test } from 'vite-plus/test'
 import { convexTest } from 'convex-test'
 import { makeFunctionReference } from 'convex/server'
 import type { ConvexClient } from 'convex/browser'
-import { createSync, createMemoryPersistence } from '../src/sync'
+import { createSync, createMemoryPersistence, SyncRetryableWriteError } from '../src/sync'
 import { unsafeTrustGeneratedSyncManifest } from '../src/filters'
 import { tableMutationMetadata } from '../src/querying'
 import { api, schema } from './fixture-sync/functions'
@@ -25,7 +25,8 @@ async function setup() {
 	const reader = t.withIdentity({ subject: 'Alice' }),
 		net = transport(reader)
 	let online = false,
-		sends = 0
+		sends = 0,
+		lose = false
 	const listeners = new Set<() => void>()
 	// SAFETY: production query overloads accept these actual validated references.
 	const query = reader.query as ConvexClient['query']
@@ -37,7 +38,12 @@ async function setup() {
 		mutation: (async (ref, args) => {
 			sends++
 			if (!online) throw new Error('offline send')
-			return execute(ref, args)
+			const result = await execute(ref, args)
+			if (lose) {
+				lose = false
+				throw new SyncRetryableWriteError('ack lost')
+			}
+			return result
 		}) satisfies ConvexClient['mutation'],
 		connectionState: () => ({ isWebSocketConnected: online }),
 		subscribeToConnectionState: (listener: () => void) => {
@@ -59,6 +65,9 @@ async function setup() {
 			listeners.forEach((fn) => fn())
 		},
 		sends: () => sends,
+		loseAck: () => {
+			lose = true
+		},
 	}
 }
 
@@ -110,5 +119,75 @@ test('queue loading recovers through retry and no failed load is permanently cac
 	failing = false
 	await sync.retryInvalidations()
 	await expect(sync.flushWrites()).resolves.toBeUndefined()
+	await sync.close()
+})
+
+test('ordered rejection is observable with original arguments and does not block the next write', async () => {
+	const f = await setup(),
+		failed: { originalArgs: import('convex/server').DefaultFunctionArgs }[] = []
+	const sync = createSync({
+		client: f.client,
+		scope: 'A',
+		manifest: f.manifest,
+		writes: {
+			onFailed: (write) => {
+				failed.push(write)
+			},
+		},
+	})
+	const a = sync.mutation(ref, { id: f.id, name: 'reject' }).catch((error) => error)
+	const b = sync.mutation(ref, { id: f.id, name: 'accepted' })
+	await sync.flushWrites()
+	f.online()
+	await sync.flushWrites()
+	expect(await a).toBeInstanceOf(Error)
+	expect(await b).toBe(null)
+	expect(f.sends()).toBe(2)
+	expect(failed).toMatchObject([{ originalArgs: { id: f.id, name: 'reject' } }])
+	expect(sync.getWriteState().failed).toHaveLength(1)
+	expect(await f.t.run((ctx) => ctx.db.get(f.id))).toMatchObject({ name: 'accepted' })
+	await sync.close()
+})
+
+test('a lost acknowledgement retries the same receipt without a second effect', async () => {
+	const f = await setup(),
+		persistence = createMemoryPersistence()
+	const sync = createSync({
+		client: f.client,
+		scope: 'A',
+		manifest: f.manifest,
+		persistence,
+		writes: { retryMs: 10000 },
+	})
+	f.loseAck()
+	const pending = sync.mutation(ref, { id: f.id, name: 'once' })
+	await sync.flushWrites()
+	f.online()
+	await sync.flushWrites()
+	expect(sync.getWriteState().pendingCount).toBe(1)
+	await sync.flushWrites()
+	expect(await pending).toBe(null)
+	expect(f.sends()).toBe(2)
+	expect(await f.t.run((ctx) => ctx.db.query('syncReceipts').collect())).toHaveLength(1)
+	await sync.close()
+})
+
+test('an invalid explicit editor aborts a declared write before it is saved or sent', async () => {
+	const f = await setup(),
+		sync = createSync({ client: f.client, scope: 'A', manifest: f.manifest })
+	f.online()
+	const pending = sync.mutation(
+		ref,
+		{ id: f.id, name: 'must not send' },
+		{
+			optimistic: () => {
+				throw new Error('bad editor')
+			},
+		},
+	)
+	await expect(pending).rejects.toThrow('bad editor')
+	await sync.flushWrites()
+	expect(f.sends()).toBe(0)
+	expect(sync.getWriteState().pendingCount).toBe(0)
 	await sync.close()
 })

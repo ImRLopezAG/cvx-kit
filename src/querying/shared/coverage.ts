@@ -22,6 +22,7 @@ export type CoverageDefinition = Readonly<{
 }>
 type ExactDefinition = Readonly<{ fingerprint: string; eligibility?: 'exact' }>
 declare const generatedManifest: unique symbol
+const trustedManifests = new WeakSet<object>()
 export type GeneratedSyncManifest = Readonly<
 	Record<string, CoverageDefinition | ExactDefinition>
 > & { readonly [generatedManifest]: true }
@@ -35,8 +36,15 @@ export type SyncPreview<R extends object = Record<string, Value>> = Readonly<{
 export function unsafeTrustGeneratedSyncManifest<
 	const M extends Readonly<Record<string, CoverageDefinition | ExactDefinition>>,
 >(manifest: M): M & GeneratedSyncManifest {
+	const trusted = freeze(structuredClone(manifest))
+	trustedManifests.add(trusted)
 	// SAFETY: this explicitly named boundary is the only way to certify serialized constructor metadata.
-	return freeze(structuredClone(manifest)) as M & GeneratedSyncManifest
+	return trusted as M & GeneratedSyncManifest
+}
+
+/** Internal runtime counterpart to the nominal generated-manifest type. */
+export function isTrustedSyncManifest(manifest: SyncManifest): boolean {
+	return trustedManifests.has(manifest)
 }
 /** Conservative containment; absence means unknown and must not publish any rows. */
 export function deriveCoverage(

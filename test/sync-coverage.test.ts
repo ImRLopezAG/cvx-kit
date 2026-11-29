@@ -281,3 +281,21 @@ for (const kind of ['page', 'grid'] as const)
 			await a.close()
 			await b.close()
 		})
+
+test('an unregistered handwritten runtime manifest is exact-only even with coverage eligibility', async () => {
+	const base = await setup()
+	const sync = createSync({
+		client: base.t.client,
+		scope: 'viewer',
+		persistence: base.persistence,
+		// SAFETY: deliberately bypass static eligibility to exercise JavaScript configuration at runtime.
+		manifest: { ...base.manifest } as any,
+	})
+	const page = sync.paginated(api.projects.browse, { tenant: 't', filters: { status: 'active' } })
+	void page.preload().catch(() => {})
+	await new Promise((resolve) => setTimeout(resolve, 5))
+	expect(page.utils.getPreview()).toBeUndefined()
+	expect(page.toArray).toEqual([])
+	expect(page.utils.getState().status).toBe('loading')
+	await sync.close()
+})

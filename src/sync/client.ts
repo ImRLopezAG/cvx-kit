@@ -20,7 +20,12 @@ import { gridFamily } from './grid'
 import { retainedStore, type SyncRetention } from './retention'
 import type { SyncInvalidationChannel } from './channel'
 import { idleLease } from './lease'
-import { deriveCoverage, type SyncManifest, type SyncPreview } from '../querying/shared/coverage'
+import {
+	deriveCoverage,
+	isTrustedSyncManifest,
+	type SyncManifest,
+	type SyncPreview,
+} from '../querying/shared/coverage'
 
 export type SyncState = Readonly<{
 	status: 'loading' | 'historical' | 'live' | 'error' | 'closed'
@@ -201,6 +206,7 @@ export function createSync({
 	}
 
 	async function findPreview(key: string, kind: string, args: DefaultFunctionArgs) {
+		if (!isTrustedSyncManifest(manifest)) return
 		if (kind !== 'list' && kind !== 'page') return
 		const identityParts = JSON.parse(key)
 		const definition = manifest[identityParts[3]]

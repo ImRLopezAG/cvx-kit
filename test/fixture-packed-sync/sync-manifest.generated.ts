@@ -4,7 +4,7 @@ export const syncManifest = unsafeTrustGeneratedSyncManifest({
   "tasks:browse": {
     "format": 1,
     "eligibility": "coverage",
-    "fingerprint": "4d5a8b9d37f1346492b442b584d755f3e2475e322cb29775f262a6ab414dd3be",
+    "fingerprint": "b9aa5eedec225b6a387fd17f759cd8d993442717ee6223e8f3b18df92b5c5aac",
     "fields": {
       "title": {
         "json": {

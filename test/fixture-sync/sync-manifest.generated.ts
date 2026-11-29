@@ -8,7 +8,7 @@ export const syncManifest = unsafeTrustGeneratedSyncManifest({
   "projects:browse": {
     "format": 1,
     "eligibility": "coverage",
-    "fingerprint": "bc5e3c00cad24ee8b7a7d01d5241ed615faeec1f05c3bcfedd8b6b777681e54c",
+    "fingerprint": "e4097db58a35363ecb903194b0971a5de26b6f6e439e78b93e9195b14ebd6048",
     "fields": {
       "name": {
         "json": {

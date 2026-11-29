@@ -152,3 +152,29 @@ test('browseQuery rejects custom execution, search, relations and nested public 
 		}),
 	).toThrow('scalar public projection')
 })
+
+test.each([
+	['top-level optionality', v.string(), v.optional(v.string())],
+	[
+		'nested optionality',
+		v.object({ value: v.string() }),
+		v.object({ value: v.optional(v.string()) }),
+	],
+	['number versus int64', v.number(), v.int64()],
+	['literal values', v.literal('a'), v.literal('b')],
+	['int64 versus numeric literal', v.literal(1n), v.literal(1)],
+	['id table', v.id('items'), v.id('other')],
+	['bytes domain', v.bytes(), v.string()],
+	['union members', v.union(v.string(), v.number()), v.union(v.string(), v.boolean())],
+])('residual fingerprint includes %s', async (_name, left, right) => {
+	const { browseQueryMetadata } = await import('../src/querying')
+	const fingerprint = async (validator: typeof left | typeof right) =>
+		(await browseQueryMetadata(
+			browseQuery({
+				...definition,
+				args: { value: validator },
+				context: (ctx) => definition.context(ctx, { tenant: 'fixed' }),
+			}),
+		))!.fingerprint
+	expect(await fingerprint(left)).not.toBe(await fingerprint(right))
+})

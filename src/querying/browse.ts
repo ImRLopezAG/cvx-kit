@@ -162,7 +162,13 @@ export function browseQuery<
 			projection: page.value,
 			constraints: encodedConstraints,
 			args: Object.fromEntries(
-				Object.entries(args).map(([name, validator]) => [name, nativeJson(validator)]),
+				Object.entries(args).map(([name, validator]) => [
+					name,
+					{
+						json: nativeJson(validator),
+						optional: validator.isOptional === 'optional',
+					},
+				]),
 			),
 			version: definition.version ?? '1',
 			policyVersion: definition.policyVersion ?? '1',

@@ -67,3 +67,113 @@ test('a browser without cross-tab messaging rejects instead of silently dropping
 		Object.defineProperty(globalThis, 'BroadcastChannel', descriptor)
 	}
 })
+
+test.each([
+	'read',
+	'write',
+	'remove',
+	'purge',
+	'entries',
+	'mark',
+	'pending',
+	'markerVersions',
+	'unmark',
+] as const)('IndexedDB %s rejects its deadline and cannot commit later', async (operation) => {
+	const indexedDB = new IDBFactory(),
+		name = crypto.randomUUID()
+	const driver = await createBrowserPersistence({ indexedDB, name, operationTimeoutMs: 20 })
+	const request = indexedDB.open(name)
+	const other = await new Promise<IDBDatabase>((resolve) => {
+		request.onsuccess = () => resolve(request.result)
+	})
+	const blocker = other.transaction('scopes', 'readwrite')
+	let hold = true
+	const keep = () => {
+		const read = blocker.objectStore('scopes').get('s')
+		read.onsuccess = () => {
+			if (hold) keep()
+		}
+	}
+	keep()
+	try {
+		const call = () =>
+			operation === 'write'
+				? driver.write('s', 'k', 'late')
+				: operation === 'purge' ||
+					  operation === 'entries' ||
+					  operation === 'pending' ||
+					  operation === 'markerVersions'
+					? driver[operation]('s')
+					: driver[operation]('s', 'k')
+		const result = await Promise.race([
+			call().then(
+				() => 'resolved',
+				(error) => error,
+			),
+			new Promise((resolve) => setTimeout(() => resolve('hung'), 100)),
+		])
+		expect(result).toMatchObject({ reason: 'timeout' })
+	} finally {
+		hold = false
+		await new Promise<void>((resolve) => {
+			blocker.oncomplete = () => resolve()
+		})
+		expect(await driver.entries('s')).toEqual([])
+		expect(await driver.pending('s')).toEqual([])
+		other.close()
+		await driver.close()
+	}
+})
+
+test('a timed-out refusal marker remains failed in the session ledger until recovery', async () => {
+	const { createSync } = await import('../src/sync')
+	const { makeFunctionReference } = await import('convex/server')
+	const indexedDB = new IDBFactory(),
+		name = crypto.randomUUID()
+	const driver = await createBrowserPersistence({ indexedDB, name, operationTimeoutMs: 20 })
+	let answer!: (value: { _id: string }[]) => void, fail!: (error: Error) => void
+	const sync = createSync({
+		scope: 's',
+		persistence: driver,
+		client: {
+			onUpdate(_r, _a, receive, error) {
+				answer = receive
+				fail = error!
+				const release = () => {}
+				return Object.assign(release, { unsubscribe: release, getCurrentValue: () => undefined })
+			},
+		},
+	})
+	const rows = sync.list(makeFunctionReference<'query', {}, { _id: string }[]>('tasks:list'), {})
+	void rows.preload().catch(() => {})
+	answer([{ _id: 'saved' }])
+	await rows.utils.awaitSync()
+	const request = indexedDB.open(name)
+	const other = await new Promise<IDBDatabase>((resolve) => {
+		request.onsuccess = () => resolve(request.result)
+	})
+	const blocker = other.transaction('scopes', 'readwrite')
+	let hold = true
+	const keep = () => {
+		const read = blocker.objectStore('scopes').get('s')
+		read.onsuccess = () => {
+			if (hold) keep()
+		}
+	}
+	keep()
+	try {
+		fail(new Error('Access refused'))
+		await expect(sync.close()).rejects.toMatchObject({ reason: 'timeout' })
+		expect(rows.toArray).toEqual([])
+		expect(rows.utils.getState().persistenceError).toMatchObject({ reason: 'timeout' })
+	} finally {
+		hold = false
+		await new Promise<void>((resolve) => {
+			blocker.oncomplete = () => resolve()
+		})
+		other.close()
+		await sync.retryInvalidations()
+		await sync.close()
+		await driver.close()
+	}
+})

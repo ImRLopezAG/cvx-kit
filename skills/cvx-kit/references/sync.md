@@ -177,7 +177,10 @@ auth scope changes, driver deadlines and quarantine after unrecorded invalidatio
 
 `checkPersistence` is sequential conformance on a disposable driver. Its failure controls check
 rejection propagation and atomic effects; it cannot impose a deadline on a never-settling driver
-or prove power-loss durability. It checks generation ownership and monotonic-clock behavior; target-platform tests must also exercise concurrent instances.
+or prove power-loss durability. It checks generation ownership and monotonic-clock behavior; target-platform tests must also exercise concurrent instances. Drivers claiming internal deadlines
+must additionally pass held/never-settling operation tests: rejection must occur within their
+configured bound and releasing the operation later must not commit its effects. The browser
+conformance tests exercise all nine operations and the session ledger after a marker timeout.
 
 If a marker cannot be recorded, the next session cannot know about that failed invalidation. Stop
 rendering the scope and do not reopen its persisted rows until deletion or purge succeeds. Use a fresh
@@ -421,9 +424,14 @@ BroadcastChannel requires a modern browser. If messaging is absent, opening reje
 cross-tab degradation is used. Firefox and Safari support is a compatibility target, not proof
 from the Chromium run or the Node shim.
 
-`createBrowserPersistence({ name?, indexedDB?, channel?, openTimeoutMs? })` opens IndexedDB schema 1.
+`createBrowserPersistence({ name?, indexedDB?, channel?, openTimeoutMs?, operationTimeoutMs? })` opens IndexedDB schema 1.
 The factory override is for host injection/testing. The open deadline defaults to 5 seconds; a
-blocked open rejects and closes/aborts a late completion. Version changes and browser deletion
+blocked open rejects and closes/aborts a late completion. Every transaction also has a configurable
+`operationTimeoutMs` deadline, default 5 seconds: snapshot work normally takes milliseconds, while
+5 seconds permits ordinary tab contention. The deadline includes waiting for another connection. It
+rejects with reason `timeout` and aborts the transaction before any queued callback can mutate it.
+If abort is no longer possible, the connection is quarantined: close and reopen it. A suspended JS
+engine delays timers too; this is an event-loop deadline, not a wall-clock watchdog. Version changes and browser deletion
 close that connection and make subsequent calls reject; close the sync session and reopen explicitly.
 Quota failures abort the transaction, retaining its preceding payload, metadata and markers.
 Read-only inspection does not rewrite the store. Private contexts may support ephemeral IndexedDB
@@ -478,9 +486,12 @@ opaque bytes, rejection propagation and isolation. IDB and mobile store one tran
 per scope; reads may clone/parse the scope's admitted payloads. Logical budgets do not bound this
 serialization overhead. Node uses its existing row-oriented tables and migrates legacy marker rows.
 Every driver call must settle, using the host's deadline/error policy; the core cannot cancel SQL or
-browser operations. The browser has a bounded open, while transaction settlement relies on the
-browser engine. A suspended engine can delay callbacks. A host SQLite handle must reject its own
-hung calls and ensure no timed-out effect can overtake a later marker.
+browser operations. IndexedDB has bounded open and transaction operations, tested with a connection that never
+releases its transaction until after rejection. The generic SQLite and Expo adapters add no
+Promise-race timeout: their host must impose deadlines on every SQL and transaction call, abort
+or quarantine timed-out work, and prevent late effects from overtaking markers. Node SQLite uses
+synchronous calls with SQLite's default zero lock-wait timeout; it cannot cancel a stalled host
+filesystem or JS thread. The host owns that environment.
 
 For Expo, install the optional `expo-sqlite` peer and either let auto open the default database or
 pass an opened `SQLiteDatabase` to `createExpoSQLitePersistence(database)`. The driver uses

@@ -10,6 +10,8 @@ export type BrowserPersistenceOptions = {
 	indexedDB?: IDBFactory
 	channel?: SyncInvalidationChannel
 	openTimeoutMs?: number
+	/** Deadline for each transaction, including waiting for another connection. Default 5 s. */
+	operationTimeoutMs?: number
 }
 /** IndexedDB snapshots. No fallback occurs after this store is selected. */
 export async function createBrowserPersistence(
@@ -18,6 +20,9 @@ export async function createBrowserPersistence(
 	const factory = options.indexedDB ?? globalThis.indexedDB
 	if (!factory) throw new PersistenceUnavailableError('unsupported', 'IndexedDB is unavailable')
 	const name = options.name ?? 'cvx-kit-sync'
+	const operationTimeoutMs = options.operationTimeoutMs ?? 5000
+	if (!Number.isSafeInteger(operationTimeoutMs) || operationTimeoutMs < 1)
+		throw new Error('operationTimeoutMs must be a positive safe integer')
 	let terminal: PersistenceUnavailableError | undefined
 	const database = await new Promise<IDBDatabase>((resolve, reject) => {
 		let settled = false
@@ -96,8 +101,35 @@ export async function createBrowserPersistence(
 					)
 					return
 				}
-				tx.oncomplete = () => resolve(result)
-				tx.onabort = () =>
+				let settled = false
+				const timer = setTimeout(() => {
+					if (settled) return
+					settled = true
+					const error = new PersistenceUnavailableError(
+						'timeout',
+						'IndexedDB transaction deadline exceeded',
+					)
+					try {
+						tx.abort()
+					} catch {
+						// A transaction whose outcome cannot be cancelled must not be reused for recovery.
+						terminal = error
+						database.close()
+					}
+					reject(error)
+				}, operationTimeoutMs)
+				timer.unref?.()
+				tx.oncomplete = () => {
+					clearTimeout(timer)
+					if (!settled) {
+						settled = true
+						resolve(result)
+					}
+				}
+				tx.onabort = () => {
+					clearTimeout(timer)
+					if (settled) return
+					settled = true
 					reject(
 						failure ??
 							new PersistenceUnavailableError(
@@ -106,10 +138,12 @@ export async function createBrowserPersistence(
 								{ cause: tx.error },
 							),
 					)
+				}
 				tx.onerror = () => {}
 				const store = tx.objectStore('scopes')
 				const read = store.get(scope)
 				read.onsuccess = () => {
+					if (settled) return
 					try {
 						// SAFETY: this database's private store is written only with SnapshotState envelopes.
 						const state = (read.result as SnapshotState | undefined) ?? emptySnapshotState()

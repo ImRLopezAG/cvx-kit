@@ -1,7 +1,10 @@
 import { emptySnapshotState, transactionalPersistence, type SnapshotState } from './transactional'
 import type { SyncPersistence } from './persistence'
 
-/** Minimal async SQLite surface; a host adapter may wrap op-sqlite or an already keyed database. */
+/** Minimal async SQLite surface; a host adapter may wrap op-sqlite or an already keyed database.
+ * The host must bound every statement and transaction call, reject on timeout, and abort or
+ * quarantine timed-out work so it cannot commit after a later refusal marker. No core timer
+ * can safely cancel an arbitrary host Promise. Expo hosts have the same responsibility. */
 export interface SQLiteTransaction {
 	execAsync(sql: string): Promise<void>
 	runAsync(sql: string, ...params: (string | number | null)[]): Promise<void | { changes: number }>

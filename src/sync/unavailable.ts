@@ -1,4 +1,5 @@
 export type PersistenceUnavailableReason =
+	| 'timeout'
 	| 'unsupported'
 	| 'unavailable'
 	| 'blocked'

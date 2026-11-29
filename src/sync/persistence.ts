@@ -4,6 +4,8 @@ import { refusalForStorage, refusalIdentity } from './refusal'
  * Markers survive remove/purge until explicitly acknowledged with unmark.
  * mark must run independently of caller payload queues. Each write rechecks markers
  * atomically at admission/commit, including writes invoked before the marker.
+ * Conformance for drivers with internal deadlines must include a never-settling backend:
+ * every operation rejects by its deadline, and late release cannot commit effects.
  * Every call must settle; drivers reject on their own host-controlled timeout.
  * The core has no timeout/cancellation protocol: never-settling calls can block lifecycle
  * and recovery indefinitely. Effects must remain ordered (especially mark/unmark), even

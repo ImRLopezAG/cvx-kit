@@ -7,6 +7,8 @@ import {
 	type UtilsRecord,
 } from '@tanstack/db'
 import type { ConvexCollectionClient } from '@tanstack/convex-db-collection'
+import type { ConvexClient } from 'convex/browser'
+import { optimisticWrites, type SyncMutationOptions } from './optimistic'
 import {
 	getFunctionName,
 	type DefaultFunctionArgs,
@@ -65,7 +67,7 @@ export interface SyncUtils extends UtilsRecord {
 	retain(): () => void
 }
 export type SyncOptions = {
-	client: ConvexCollectionClient
+	client: ConvexCollectionClient & Partial<Pick<ConvexClient, 'mutation' | 'query'>>
 	/** Trusted deployment, viewer and effective grants. Open a new session when it changes. */
 	scope: string
 	persistence?: SyncPersistence
@@ -117,6 +119,7 @@ export function createSync({
 		channel?.publish({ scope, identity, origin, kind })
 	}
 	const durable = durabilityLedger()
+	const optimistic = optimisticWrites()
 	const store = retainedStore(persistence, scope, retention, now, broadcast)
 	let coverageEpoch = 0
 	let closed = false
@@ -271,6 +274,7 @@ export function createSync({
 	function release() {
 		if (releasing) return releasing
 		closed = true
+		optimistic.cancel(undefined, new Error('Sync session is closed'))
 		unsubscribeChannel?.()
 		const owned = [...sources.values()]
 		for (const source of owned) source.stop()
@@ -408,6 +412,10 @@ export function createSync({
 			let run = readiness()
 			const saved = snapshotLease()
 			let discardHistorical = () => {}
+			let refreshServer: () => Promise<void> = async () => {
+				throw new Error('Sync source is not subscribed')
+			}
+			let acceptedSync: Promise<void> = Promise.resolve()
 			function invalidate() {
 				if (!eligible) return
 				blocked.add(key)
@@ -493,6 +501,7 @@ export function createSync({
 							coverage,
 						}
 						const accepted = whenSyncAccepted(params.commit())
+						acceptedSync = accepted === true ? Promise.resolve() : accepted.then(() => {})
 						if (accepted === true) params.markReady()
 						else
 							void accepted.then(() => {
@@ -572,6 +581,18 @@ export function createSync({
 							}
 						}
 						const fail = (error: unknown) => failed(error, args, epochId)
+						refreshServer = async () => {
+							if (!client.query) throw new Error('Sync mutations require client.query')
+							try {
+								const result = await client.query(ref, args)
+								if (!valid() || epochId !== epoch) throw new Error('Sync source was stopped')
+								deliver(result)
+								if (state.error !== undefined) throw state.error
+							} catch (error) {
+								fail(error)
+								throw error
+							}
+						}
 						try {
 							const release = subscribe(client, ref, args, receive, fail)
 							if (!valid() || epochId !== epoch) release()
@@ -582,6 +603,10 @@ export function createSync({
 					}
 					stop = (error?: unknown) => {
 						if (!active) return
+						optimistic.cancel(
+							collection,
+							error instanceof Error ? error : new Error('Sync source was stopped'),
+						)
 						active = false
 						++epoch
 						unsubscribe()
@@ -697,6 +722,13 @@ export function createSync({
 					stop(error)
 				},
 				cleanup: () => collection.cleanup({ dependents: true }),
+			})
+			optimistic.register(collection, {
+				kind,
+				key: (row) => getKey(row),
+				retain: () => lifetime.retain(),
+				refresh: () => refreshServer(),
+				accepted: () => acceptedSync,
 			})
 			return collection
 		}
@@ -904,6 +936,16 @@ export function createSync({
 		}
 	}
 	return {
+		async mutation<A extends DefaultFunctionArgs, R>(
+			ref: FunctionReference<'mutation', 'public', A, R>,
+			...input: ReadInput<NoInfer<A>, SyncMutationOptions>
+		): Promise<R> {
+			if (closed) throw new Error('Sync session is closed')
+			if (!client.mutation || !client.query)
+				throw new Error('Sync mutations require client.mutation and client.query')
+			const [args, options] = input
+			return optimistic.run(() => client.mutation!(ref, queryArgs<A>(args)), options)
+		},
 		one<A extends DefaultFunctionArgs, R extends object>(
 			ref: Query<A, R | null> &
 				(R extends readonly unknown[] | PaginationResult<unknown> ? never : object),

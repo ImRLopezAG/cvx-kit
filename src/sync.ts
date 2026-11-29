@@ -1,4 +1,4 @@
-/** Experimental local-first reads. Import this entry only in clients. */
+/** Experimental local-first reads and online optimistic writes. Import only in clients. */
 export { createMemoryPersistence, checkPersistence } from './sync/persistence'
 export type { SyncRetention } from './sync/retention'
 export type {
@@ -28,3 +28,4 @@ export { refusalForStorage as snapshotRefusalIdentity } from './sync/refusal'
 
 export { checkPersistenceReport } from './sync/self-check'
 export type { PersistenceCheckReport } from './sync/self-check'
+export type { SyncMutationOptions, SyncOptimisticEditor } from './sync/optimistic'

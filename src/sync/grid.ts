@@ -373,7 +373,7 @@ function mounted<R extends object>(
 	let ready = deferred()
 	let preferred: Key | undefined
 	const listeners = new Set<() => void>()
-	let search: { todo: Range[]; key?: Key; fallback?: Range; steps: number } | undefined
+	let search: { todo: Range[]; key?: Key; fallback?: Range; batchSplits: number } | undefined
 	function notify() {
 		for (const listener of listeners) listener()
 	}
@@ -387,12 +387,14 @@ function mounted<R extends object>(
 		ready.reject(cause)
 		notify()
 	}
-	function replace(range: Range) {
+	function replace(range: Range, yieldWork = false) {
 		const generation = ++epoch
 		stop()
-		queueMicrotask(() => {
+		const resume = () => {
 			if (active && epoch === generation) open(range, generation)
-		})
+		}
+		if (yieldWork) setTimeout(resume, 0)
+		else queueMicrotask(resume)
 	}
 	function open(range: Range, generation: number) {
 		const release = watch(
@@ -412,11 +414,11 @@ function mounted<R extends object>(
 							todo: [],
 							key:
 								!settings.head && !settings.reverse && anchor ? settings.keyOf(anchor) : undefined,
-							steps: 0,
+							batchSplits: 0,
 						}
 					}
-					if (++search.steps > 256 || !raw.splitCursor) {
-						fail(new Error('Grid split did not produce a complete child within 256 reads'))
+					if (!raw.splitCursor) {
+						fail(new Error('Grid split response is missing a boundary'))
 						return
 					}
 					const end = range.end ?? frame?.upper ?? { token: raw.continueCursor }
@@ -424,7 +426,10 @@ function mounted<R extends object>(
 					const left: Range = { start: range.start, end: cut }
 					const right: Range = { start: cut, end }
 					search.todo.push(settings.reverse ? left : right)
-					replace(settings.reverse ? right : left)
+					// Keep the search and its readiness pending across cooperative work batches.
+					const yieldWork = ++search.batchSplits === 64
+					if (yieldWork) search.batchSplits = 0
+					replace(settings.reverse ? right : left, yieldWork)
 					return
 				}
 				if (search) {

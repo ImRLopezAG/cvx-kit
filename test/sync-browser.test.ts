@@ -55,3 +55,15 @@ test('browser-deleted and blocked stores reject without a replacement cache', as
 	})
 	upgraded.close()
 })
+
+test('a browser without cross-tab messaging rejects instead of silently dropping invalidations', async () => {
+	const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'BroadcastChannel')!
+	Object.defineProperty(globalThis, 'BroadcastChannel', { configurable: true, value: undefined })
+	try {
+		await expect(
+			createBrowserPersistence({ indexedDB: new IDBFactory(), name: crypto.randomUUID() }),
+		).rejects.toMatchObject({ reason: 'unsupported' })
+	} finally {
+		Object.defineProperty(globalThis, 'BroadcastChannel', descriptor)
+	}
+})

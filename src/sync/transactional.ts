@@ -24,14 +24,17 @@ export function transactionalPersistence(backend: SnapshotTransactions): SyncPer
 		state.now = Math.max(now, state.now ?? now)
 		return state.now
 	}
-	const marked = (state: SnapshotState, key: string) =>
-		state.markers.some((m) => m.key === null || m.key === key || m.key === refusalForStorage(key))
+	const marked = (state: SnapshotState, key: string) => {
+		const refusal = refusalForStorage(key)
+		return state.markers.some((m) => m.key === null || m.key === key || m.key === refusal)
+	}
 	return {
 		read: (scope, key, policy) =>
 			backend.run(scope, (state) => {
 				const index = state.rows.findIndex((e) => e.key === key)
 				const entry = state.rows[index]
-				if (state.markers.some((m) => m.key === refusalForStorage(key))) return
+				const refusal = refusalForStorage(key)
+				if (state.markers.some((m) => m.key === refusal)) return
 				if (!entry) return
 				if (policy) {
 					const now = clock(state, policy.now)
@@ -69,7 +72,10 @@ export function transactionalPersistence(backend: SnapshotTransactions): SyncPer
 			backend.run(scope, (s) => s.rows.map(({ key, bytes, usedAt }) => ({ key, bytes, usedAt }))),
 		mark: (scope, ...keys) =>
 			backend.run(scope, (s) => {
-				const receipt = keys.map((key) => ({ key, generation: crypto.randomUUID() }))
+				const receipt = Array.from(new Set(keys), (key) => ({
+					key,
+					generation: crypto.randomUUID(),
+				}))
 				s.markers = s.markers.filter((m) => !keys.includes(m.key)).concat(receipt)
 				return receipt
 			}),

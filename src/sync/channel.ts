@@ -5,7 +5,7 @@ export type SyncInvalidation = Readonly<{
 	origin: string
 	kind: 'invalidate' | 'evict'
 }>
-/** Delivery preserves publication order. Null invalidates the scope. Invalidate identities
+/** Delivery preserves publication order per origin. Null invalidates the scope. Invalidate identities
  * are refusal keys (legacy snapshot keys are normalized to their refusal identity).
  * Eviction identities are concrete storage keys and never revoke authorization.
  */

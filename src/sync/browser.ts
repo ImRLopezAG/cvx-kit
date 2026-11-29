@@ -8,6 +8,7 @@ import { PersistenceUnavailableError } from './unavailable'
 export type BrowserPersistenceOptions = {
 	name?: string
 	indexedDB?: IDBFactory
+	channel?: SyncInvalidationChannel
 	openTimeoutMs?: number
 }
 /** IndexedDB snapshots. No fallback occurs after this store is selected. */
@@ -124,14 +125,21 @@ export async function createBrowserPersistence(
 			})
 		},
 	})
-	const channel = createBrowserInvalidationChannel(name)
+	let localChannel: ReturnType<typeof createBrowserInvalidationChannel> | undefined
+	let channel: SyncInvalidationChannel
+	try {
+		channel = options.channel ?? (localChannel = createBrowserInvalidationChannel(name))
+	} catch (error) {
+		database.close()
+		throw error
+	}
 	return {
 		...driver,
 		channel,
 		async close() {
 			terminal = new PersistenceUnavailableError('closed', 'IndexedDB driver is closed')
 			database.close()
-			channel.close()
+			localChannel?.close()
 		},
 	}
 }
@@ -140,25 +148,27 @@ export function createBrowserInvalidationChannel(
 	name = 'cvx-kit-sync',
 ): SyncInvalidationChannel & { close(): void } {
 	const listeners = new Set<Parameters<SyncInvalidationChannel['subscribe']>[0]>()
-	const channel = globalThis.BroadcastChannel
-		? new BroadcastChannel('cvx-kit-sync:' + name)
-		: undefined
-	if (channel)
-		channel.onmessage = (event) => {
-			// Validation includes each receiver's scope again in createSync.
-			const data = event.data
-			if (
-				!(data instanceof Object) ||
-				!('scope' in data) ||
-				typeof data.scope !== 'string' ||
-				!validInvalidation(data, data.scope)
-			)
-				return
-			for (const receive of listeners) receive(data)
-		}
+	if (!globalThis.BroadcastChannel)
+		throw new PersistenceUnavailableError(
+			'unsupported',
+			'BroadcastChannel is unavailable; supply a host invalidation channel',
+		)
+	const channel = new BroadcastChannel('cvx-kit-sync:' + name)
+	channel.onmessage = (event) => {
+		// Validation includes each receiver's scope again in createSync.
+		const data = event.data
+		if (
+			!(data instanceof Object) ||
+			!('scope' in data) ||
+			typeof data.scope !== 'string' ||
+			!validInvalidation(data, data.scope)
+		)
+			return
+		for (const receive of new Set(listeners)) receive(data)
+	}
 	return {
 		publish(message) {
-			channel?.postMessage(message)
+			channel.postMessage(message)
 			for (const receive of new Set(listeners)) receive(message)
 		},
 		subscribe(receive) {
@@ -169,7 +179,7 @@ export function createBrowserInvalidationChannel(
 		},
 		close() {
 			listeners.clear()
-			channel?.close()
+			channel.close()
 		},
 	}
 }

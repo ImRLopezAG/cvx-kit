@@ -148,7 +148,10 @@ export function createNodeSQLitePersistence(
 				const mark = database.prepare(
 					'INSERT INTO cvx_sync_pending (scope,identity,generation) VALUES (?,?,?) ON CONFLICT(scope,identity) DO UPDATE SET generation=excluded.generation',
 				)
-				const receipt = keys.map((key) => ({ key, generation: crypto.randomUUID() }))
+				const receipt = Array.from(new Set(keys), (key) => ({
+					key,
+					generation: crypto.randomUUID(),
+				}))
 				for (const { key, generation } of receipt) mark.run(scope, JSON.stringify(key), generation)
 				database.exec('COMMIT')
 				return receipt

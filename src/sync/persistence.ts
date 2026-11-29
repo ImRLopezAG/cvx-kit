@@ -9,6 +9,9 @@ import { refusalForStorage, refusalIdentity } from './refusal'
  * and recovery indefinitely. Effects must remain ordered (especially mark/unmark), even
  * on timeout; late effects must not overtake later markers. Grouped marks are atomic,
  * and resolved marker writes provide the durability promised by this driver.
+ * mark returns fresh generation receipts and markerVersions reads an atomic snapshot.
+ * Conditional unmark removes only the expected generation; stale acknowledgements are no-ops.
+ * Policy time clamps to a persisted scope high-water; rollback freezes TTL until catch-up.
  * Callers retain exact-key markers until preceding writes drain and deletion completes.
  * Keys returned by snapshotRefusalIdentity are durable refusal tombstones: read (even
  * without policy) and write must atomically reject every covered storage key. Removing
@@ -133,7 +136,7 @@ export function createMemoryPersistence(): SyncPersistence {
 				pending = new Map()
 				markers.set(scope, pending)
 			}
-			const result = keys.map((key) => ({ key, generation: crypto.randomUUID() }))
+			const result = Array.from(new Set(keys), (key) => ({ key, generation: crypto.randomUUID() }))
 			for (const { key, generation } of result) pending.set(key, generation)
 			return result
 		},
@@ -154,7 +157,8 @@ export function createMemoryPersistence(): SyncPersistence {
 
 /** Run against a disposable store. Throws when a driver violates the contract.
  * Sequential checks cannot impose settlement deadlines on a hung driver or prove
- * crash durability, concurrent effect ordering, or cross-session marker ownership.
+ * crash durability or arbitrary concurrent effect ordering. Checks include stale marker
+ * acknowledgement and clock-regression guards. Use checkPersistenceReport on device for a bounded report.
  */
 export async function checkPersistence(driver: SyncPersistence): Promise<void> {
 	const scope = 'cvx-kit/conformance/' + crypto.randomUUID()
@@ -239,9 +243,9 @@ export async function checkPersistence(driver: SyncPersistence): Promise<void> {
 		await driver.write(scope, 'blocked', 'blocked', policy)
 		equal(await driver.read(scope, 'blocked'), undefined)
 		await driver.unmark(scope, null)
-		await driver.mark(scope, 'one', 'two')
+		await driver.mark(scope, 'one', 'one', 'two')
 		const markers = await driver.pending(scope)
-		if (!markers.includes('one') || !markers.includes('two'))
+		if (markers.length !== 2 || !markers.includes('one') || !markers.includes('two'))
 			throw new Error('Persistence grouped marker contract failed')
 		await driver.unmark(scope, 'one')
 		await driver.unmark(scope, 'two')

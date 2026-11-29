@@ -156,7 +156,7 @@ not make unknown saved data eligible. Storage errors stay observable, and persis
 blocked until `retryInvalidations()` successfully reloads markers and completes pending cleanup.
 A fresh server grant is preserved across that reload; later refusal revokes it normally.
 
-The injected persistence interface is unchanged. Drivers use the exported
+The persistence contract includes marker-generation receipts and conditional acknowledgement. Drivers use the exported
 `snapshotRefusalIdentity(storageKey)` helper to find a snapshot's covering tombstone. They must hide
 covered bytes even on raw `read` and reject covered writes regardless of retention policy. Conformance
 checks all four resource kinds, alternate pagination/cache keys, tombstone retention after removal and
@@ -177,7 +177,7 @@ auth scope changes, driver deadlines and quarantine after unrecorded invalidatio
 
 `checkPersistence` is sequential conformance on a disposable driver. Its failure controls check
 rejection propagation and atomic effects; it cannot impose a deadline on a never-settling driver
-or prove crash durability, effect ordering across concurrent instances, or marker ownership.
+or prove power-loss durability. It checks generation ownership and monotonic-clock behavior; target-platform tests must also exercise concurrent instances.
 
 If a marker cannot be recorded, the next session cannot know about that failed invalidation. Stop
 rendering the scope and do not reopen its persisted rows until deletion or purge succeeds. Use a fresh
@@ -249,7 +249,7 @@ const b = createSync({ client: clientB, scope, persistence, channel })
 An injected `SyncInvalidationChannel` supplies `publish(message)` and
 `subscribe(receive): unsubscribe`. Messages contain `{ scope, identity, origin, kind }`. A null identity
 invalidates the whole scope; `origin` is the opaque session identifier used to ignore echoes.
-Delivery must preserve publication order. Refusal and purge publish before waiting for storage.
+Delivery must preserve publication order per origin. Refusal and purge publish before waiting for storage.
 Admission eviction publishes `kind: "evict"`; refusal/purge use `kind: "invalidate"`.
 Authorisation invalidations retire affected sources, clear rows and fence queued writes with deletion. A scope message closes the receiving session. Other
 scopes stay live. Reacquire an identity after its invalidation, or open a new trusted session after
@@ -259,10 +259,11 @@ server result arrives; identical emissions do not re-admit it or churn the disk 
 
 The in-process channel delivers synchronously. Hosts sharing a store must share a channel for
 prompt invalidation; durable markers alone cannot synchronously clear another session's RAM.
-Refusal messages contain the scoped refusal identity, including canonical caller args. Eviction messages contain a storage key. Supply a trusted
-channel. No BroadcastChannel wiring, external message validation or browser coordination is built.
-Invalidation generations/marker ownership across concurrent sessions and defined behavior when the
-clock moves backward are owed to the drivers phase; this phase does not provide those protocols.
+Refusal messages contain the scoped refusal identity, including canonical caller args. Eviction
+messages contain a storage key. The browser driver wires BroadcastChannel by default, with message
+validation at transport and session boundaries. Marker generations and conditional acknowledgement
+protect concurrent sessions; the storage-driver section defines this protocol and clock rollback.
+Delivery is ordered per publisher, not globally across independent tabs.
 
 ## Infinite grid
 
@@ -369,45 +370,147 @@ The guarantee covers adjacent navigation with stable row keys and sort keys. Arb
 jumps, rows moving between sort positions, numeric windows and derived grid previews are excluded.
 Live WebSocket delivery and real browser scroll positioning still need integration verification.
 
-## Storage drivers
+## Storage drivers and automatic selection
 
-Memory storage is the default. Reuse a memory driver instance to restore within one process.
+`createSync` still defaults to memory. Platform storage is opt-in, so server imports and clients
+that need only memory do not load platform drivers. Reuse a memory instance to restore in one process.
+For a durable store, use one platform-selected import:
+
+```ts
+import { createPersistence } from 'cvx-kit/sync/auto'
+const persistence = await createPersistence({ name: 'my-app-sync', fallback: 'error' })
+const sync = createSync({ client, scope, persistence })
+// Later: release subscriptions before closing the database/channel.
+await sync.close()
+await persistence.close?.()
+```
+
+Package export conditions select `react-native`, `browser`, `node`, then `default`. There is no
+runtime platform sniffing. Use a bundler that enables the matching condition. The browser branch
+contains no Node or Expo imports, the React Native branch contains no IndexedDB or Node imports,
+and the Node branch contains neither browser nor Expo code. The unknown-runtime branch rejects.
+`createPersistence(options?)` is asynchronous on all platforms. Options are `{ name?, path?,
+database?, fallback? }`. `path` applies to Node; `database` applies to a host-provided mobile handle.
+The result reports `backend` (`indexeddb`, `node-sqlite`, `expo-sqlite`, `sqlite` or `memory`).
+
+`fallback` defaults to `'error'`: storage availability must not silently discard durable refusal
+metadata. Explicit `'memory'` permits a fresh memory store only if platform selection/open fails;
+inspect `backend` and `unavailable.reason`. A supplied host database always rejects on failure,
+even with that fallback option, because the host may have keyed it. An opened store never switches
+backend after quota, locked-store, marker or transaction failure. Runtime failures feed the session
+ledger. If refusal marking fails, quarantine that scope until recovery/purge succeeds as above.
+`PersistenceUnavailableError` is exported by the auto and browser entries. Its inspectable `reason`
+is `unsupported`, `unavailable`, `blocked`, `versionchange`, `deleted`, `closed` or `quota`, with the
+original error in `cause` where available. Optional Expo loading and Node SQLite loading occur
+inside selection, so a missing optional runtime can be reported rather than opening another store.
+
+| Platform / entry       | Store and integration                                | Automated evidence                                                                                                                                   | Remaining host verification                                              |
+| ---------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `cvx-kit/sync`         | Memory, default                                      | Core conformance and fault probes                                                                                                                    | No cross-process durability                                              |
+| `cvx-kit/sync/node`    | `node:sqlite`, caller path, Node with SQLite support | File restart, conformance, SQL rollback, fault probes                                                                                                | Host filesystem/power-loss policy                                        |
+| `cvx-kit/sync/browser` | IndexedDB + default BroadcastChannel                 | Real headless Chromium: conformance, reload, two-tab refusal, quota abort, blocked open, deletion, unavailable API; Node IndexedDB shim fault probes | Firefox/WebKit, host private-mode policy and browser eviction behavior   |
+| `cvx-kit/sync/expo`    | Optional `expo-sqlite`, opened handle                | Conformance and fault probes over real Node SQLite through the exact Expo API surface; compiled against Expo SQLite 58.0.18 declarations             | Run the self-check on the actual phone; no emulator/device proof claimed |
+| `cvx-kit/sync/sqlite`  | Minimal async host SQLite handle                     | Same SQL/transaction proof as Expo shim                                                                                                              | Host adapter exclusivity, encryption, deadlines and actual device        |
+
+IndexedDB is the browser backend: it supplies transactions without WASM, a worker or cross-origin
+isolation. The measured minified auto browser bundle is about 10 kB with no WASM. For comparison,
+the SQLite WASM 3.54.1-build1 distribution alone has an 879,084-byte WASM file, plus JS and OPFS
+worker/proxy code. Package totals are not a runtime bundle comparison. IndexedDB is widely available;
+BroadcastChannel requires a modern browser. If messaging is absent, opening rejects `unsupported`;
+`createBrowserPersistence({ channel: hostChannel })` accepts a host channel instead. No silent
+cross-tab degradation is used. Firefox and Safari support is a compatibility target, not proof
+from the Chromium run or the Node shim.
+
+`createBrowserPersistence({ name?, indexedDB?, channel?, openTimeoutMs? })` opens IndexedDB schema 1.
+The factory override is for host injection/testing. The open deadline defaults to 5 seconds; a
+blocked open rejects and closes/aborts a late completion. Version changes and browser deletion
+close that connection and make subsequent calls reject; close the sync session and reopen explicitly.
+Quota failures abort the transaction, retaining its preceding payload, metadata and markers.
+Read-only inspection does not rewrite the store. Private contexts may support ephemeral IndexedDB
+or reject it; the driver reports the browser's outcome. A permission-denied API was injected in the
+real-engine test; this does not prove every vendor's private-mode policy. Closing the last private
+context can erase all data. Browser eviction can erase payloads and markers together. The host must
+establish the authenticated scope afresh; cache presence never establishes authorisation.
+
+The browser driver exposes `channel`; `createSync` uses it by default unless a host channel is
+injected. `createBrowserInvalidationChannel(name?)` is also exported for explicit ownership. It
+validates structured-clone input and `createSync` validates again before touching state: matching
+scope (also inside the storage/refusal identity), primitive kind/origin/identity fields, bounded
+strings and valid identity layout. Only `invalidate` and `evict` are accepted. Origin filtering
+prevents self-delivery and received messages are never rebroadcast. Refusal, purge and eviction
+have different semantics. Same-origin tab messages can conservatively deny data; they cannot grant
+it. Durable markers, not messages, control disk restoration. A suspended tab cannot react before the
+browser delivers its message, so hosts must also handle known auth changes directly.
+
+Every marker write assigns a fresh opaque generation atomically and returns its receipt.
+Each session remembers observed/created generations. `unmark(scope, identity, expectedGeneration)`
+removes only that generation; a stale acknowledgement is a no-op and leaves the newer marker intact.
+This prevents an older recovery or server grant from clearing another session's newer refusal.
+Startup observation and generation loading are recoverable ledger work. An unconditional unmark is
+for explicit driver maintenance only; session code always supplies an expectation. Refusal markers
+remain outside payload budgets. Marker generations are concurrency tokens, not authentication.
+
+Policy operations use a per-scope logical clock: `max(suppliedNow, persistedHighWater)`.
+A backwards wall-clock adjustment never backdates a new save or LRU touch and cannot resurrect an
+expired entry. TTL stops advancing until the wall clock catches up; it is not elapsed monotonic
+real time across restarts. Purge retains this high-water metadata. Use one clock domain/policy for
+a shared scope. LRU ties use the storage key for deterministic eviction. Raw maintenance writes
+without a policy are outside this logical-clock contract.
+
 The injected `SyncPersistence` interface has these asynchronous operations:
 
 ```ts
-read(scope, key, policy?: { now, ttlMs }) // atomic expiry check and LRU touch when policy is supplied
-write(scope, key, snapshot, policy?) // atomic admission; { admitted, evicted }
+read(scope, key, policy?) // atomic TTL/LRU; covered refusal bytes are always hidden
+write(scope, key, snapshot, policy?) // atomic payload/metadata/admission; { admitted, evicted }
 entries(scope) // { key, bytes, usedAt }[]
 remove(scope, key) // payload and metadata together
-purge(scope) // all payload and metadata in the scope; preserve markers
-mark(scope, ...identities) // atomically record string identities or null for a scope
-pending(scope) // durable markers
-unmark(scope, identity) // acknowledge successful deletion
+purge(scope) // payload and metadata; preserve markers and clock high-water
+mark(scope, ...identities) // atomic { key, generation }[] receipt
+pending(scope) // durable marker identities
+markerVersions(scope) // atomic marker-generation snapshot
+unmark(scope, identity, expectedGeneration?) // conditional acknowledgement; omit only for maintenance
 ```
 
-The write policy contains `now`, `maxEntries`, `maxBytes`, `maxEntryBytes` and `ttlMs`.
-Policy writes must return admission information and honour markers. Policy reads must not return
-marked data. Raw reads without a policy inspect opaque bytes for maintenance. Snapshots are encoded
-Convex results. Operations preserve order per instance; drivers sharing a durable store serialize
-admission transactions across instances. A completed durable write or marker survives reopening.
-Run `await checkPersistence(disposableDriver)` from `cvx-kit/sync` against each new driver.
-It checks round trips, shape-agnostic bytes, deletion, policy admission, metadata, LRU, TTL, markers
-and scope isolation. Also test restart durability and interrupted transactions on the target platform.
+Driver implementations must return marker receipts (the void return allowance supports fault
+wrappers), preserve generations and perform conditional acknowledgement atomically. Conformance
+checks stale acknowledgements, clock regression, payload/marker retention, admission budgets,
+opaque bytes, rejection propagation and isolation. IDB and mobile store one transactional envelope
+per scope; reads may clone/parse the scope's admitted payloads. Logical budgets do not bound this
+serialization overhead. Node uses its existing row-oriented tables and migrates legacy marker rows.
+Every driver call must settle, using the host's deadline/error policy; the core cannot cancel SQL or
+browser operations. The browser has a bounded open, while transaction settlement relies on the
+browser engine. A suspended engine can delay callbacks. A host SQLite handle must reject its own
+hung calls and ensure no timed-out effect can overtake a later marker.
+
+For Expo, install the optional `expo-sqlite` peer and either let auto open the default database or
+pass an opened `SQLiteDatabase` to `createExpoSQLitePersistence(database)`. The driver uses
+`execAsync`, `getFirstAsync`, `runAsync`, and `withExclusiveTransactionAsync`; statements run on the
+transaction callback's connection. Non-Expo apps use `createSQLitePersistence(handle)`: adapt those
+four methods over op-sqlite or another SQLite library, preserving exclusive transactions. This is
+smaller than maintaining a second package-specific driver. The host owns and closes injected handles.
+The host also supplies the standard JS APIs used by sync (`crypto.randomUUID`, `TextEncoder` and
+`performance`) if its React Native runtime needs polyfills.
+
+For encryption, open and key the database in the host before passing it in. The library never
+chooses a key, opens a plaintext replacement or closes an injected handle. A locked/unkeyed handle
+rejects. Encryption itself has not been tested on a phone. There is no AsyncStorage row driver:
+its row-size and encryption characteristics do not meet this contract.
+
+In a development build on a phone or browser, with an opened driver:
 
 ```ts
-import { createNodeSQLitePersistence } from 'cvx-kit/sync/node'
-const persistence = createNodeSQLitePersistence('/path/to/cache.sqlite')
-const sync = createSync({ client, scope, persistence })
-// Read collections, then release the session before closing its database.
-await sync.close()
-await persistence.close()
+import { checkPersistenceReport } from 'cvx-kit/sync'
+console.log(await checkPersistenceReport(persistence, { timeoutMs: 5000 }))
 ```
 
-The Node driver uses `node:sqlite`. Browser OPFS, Expo, encryption and locked-store behavior
-still need platform verification. Node tests inject failed deletes, purge and transaction failure.
-No storage fallback opens an unencrypted database. Write replay, React hooks and real browser messaging are not included.
-A fingerprint-only manifest remains exact-args only. Generated manifests can enable the bounded
-historical previews described below.
+The structured report contains `ok`, `status` (`passed`, `failed`, `timeout`), `elapsedMs` and an
+optional error name/message. It uses a random disposable scope and cleans its payload/markers.
+The deadline bounds the report, not a hung driver's effects; do not close/reuse a hung connection
+on the assumption that the check cancelled it. `checkPersistence(driver)` remains the throwing,
+unbounded conformance primitive. Neither self-check proves power-loss durability or encryption.
+
+Write replay and React hooks are not included. A fingerprint-only manifest remains exact-args only.
+Generated manifests can enable the bounded historical previews described below.
 
 ## Server-owned browse definitions
 

@@ -41,3 +41,18 @@ test('mobile payload, budget eviction, metadata and grouped markers roll back to
 		await db.closeAsync()
 	}
 })
+
+test('repeated keys in one marker group still have one acknowledged generation', async () => {
+	const db = sqliteShim()
+	try {
+		const d = await createExpoSQLitePersistence(db)
+		const receipt = await d.mark('s', 'same', 'same')
+		expect(await d.pending('s')).toEqual(['same'])
+		const last = receipt && receipt.at(-1)
+		if (!last) throw new Error('Missing marker receipt')
+		await d.unmark('s', 'same', last.generation)
+		expect(await d.pending('s')).toEqual([])
+	} finally {
+		await db.closeAsync()
+	}
+})

@@ -212,6 +212,7 @@ export function tableMutation<
 	const semantic = canonicalConvexBytes(
 		{
 			...description,
+			constraints,
 			version: definition.version ?? '1',
 			policyVersion: definition.policyVersion ?? '1',
 		},

@@ -1,0 +1,210 @@
+import {
+	queryGeneric,
+	type GenericSchema,
+	type SchemaDefinition,
+	type DataModelFromSchemaDefinition,
+	type GenericQueryCtx,
+	type RegisteredQuery,
+} from 'convex/server'
+import {
+	convexToJson,
+	type GenericValidator,
+	type PropertyValidators,
+	type ObjectType,
+	type ValidatorJSON,
+	type Value,
+} from 'convex/values'
+import { NoOp } from 'convex-helpers/server/customFunctions'
+import { kCustomQuery } from '../registration'
+import {
+	type RelationTables,
+	type RelationDeclarations,
+	type RelationRegistry,
+	type RelationQueryRow,
+	getRelationMetadata,
+} from '../relations'
+import { type FilterContract, type SharedFilters } from './shared/contract'
+import { createQueryEngine } from '../querying'
+import { type ManagedQueryContext, type ManagedBudgets } from './security'
+import { type CursorCodecConfig } from './cursors'
+import { digest } from './planner'
+import type { EnginePaginationResult } from '../table'
+import { nativePagination, type NativePagination } from './filters'
+
+export interface BrowseMetadata {
+	readonly format: 1
+	readonly eligibility: 'coverage'
+	readonly fingerprint: string
+	readonly fields: FilterContract<Record<string, GenericValidator>>['native']
+	readonly projection: readonly string[]
+	readonly order: 'asc' | 'desc'
+}
+const definitions = new WeakMap<object, () => Promise<BrowseMetadata>>()
+
+/** Build-time discovery only certifies queries whose execution this constructor owns. */
+export function browseQueryMetadata(query: { readonly isQuery: boolean }): Promise<BrowseMetadata> | undefined {
+	return definitions.get(query)?.()
+}
+
+export interface BrowseDefinition<
+	S extends SchemaDefinition<GenericSchema, boolean>,
+	T extends RelationTables,
+	D extends RelationDeclarations,
+	N extends keyof T & string,
+	F extends Record<string, GenericValidator>,
+	A extends PropertyValidators,
+> {
+	schema: S
+	relations: RelationRegistry<T, D>
+	table: N
+	contract: FilterContract<F>
+	/** Fixed root index; native search is not a browse mode. */
+	index: string
+	order?: 'asc' | 'desc'
+	constraints?: SharedFilters<F>
+	args?: A
+	context: (
+		host: GenericQueryCtx<DataModelFromSchemaDefinition<S>>,
+		residual: ObjectType<A>,
+	) =>
+		| ManagedQueryContext<DataModelFromSchemaDefinition<S>>
+		| Promise<ManagedQueryContext<DataModelFromSchemaDefinition<S>>>
+	version?: string
+	policyVersion?: string
+	cursor?: CursorCodecConfig
+	budgets?: ManagedBudgets
+}
+
+/** Registers a root scalar browse with a fixed public DTO, plan and trusted reader adapter. */
+export function browseQuery<
+	S extends SchemaDefinition<GenericSchema, boolean>,
+	const T extends RelationTables,
+	const D extends RelationDeclarations,
+	N extends keyof T & string,
+	const F extends Record<string, GenericValidator>,
+	const A extends PropertyValidators = {},
+>(
+	definition: BrowseDefinition<S, T, D, N, F, A>,
+): RegisteredQuery<
+	'public',
+	ObjectType<A> & { filters?: SharedFilters<F>; paginationOpts: NativePagination },
+	Promise<EnginePaginationResult<RelationQueryRow<T, D, N, {}>>>
+> {
+	const allowed = new Set([
+		'schema',
+		'relations',
+		'table',
+		'contract',
+		'index',
+		'order',
+		'constraints',
+		'args',
+		'context',
+		'version',
+		'policyVersion',
+		'cursor',
+		'budgets',
+	])
+	for (const key of Object.keys(definition))
+		if (!allowed.has(key))
+			throw new Error(`browseQuery does not support ${key}; only root scalar browse is supported`)
+	const { schema, relations, table, contract, index, context } = definition
+	const order = definition.order ?? 'asc'
+	if (order !== 'asc' && order !== 'desc') throw new Error('browseQuery requires asc or desc order')
+	const metadata = getRelationMetadata(relations).tables[table]
+	if (!metadata || metadata.variant)
+		throw new Error('browseQuery requires a registry-bound non-variant table')
+	if (!metadata.indexes.some((item) => item.name === index))
+		throw new Error('browseQuery requires a root scalar index; native search is unsupported')
+	const boundary = relations.tables[table]
+	boundary.filters(contract)
+	const result = boundary.pageDto({})
+	const row = nativeJson(result.validator)
+	// The registry generates the fixed public DTO; nested public fields are deliberately unsupported.
+	if (row.type !== 'object') throw new Error('Invalid browse result boundary')
+	const page = row.value.page.fieldType
+	if (page.type !== 'array' || page.value.type !== 'object')
+		throw new Error('browseQuery requires a scalar public projection')
+	const projection = Object.keys(page.value.value).sort()
+	function scalar(json: import('convex/values').ValidatorJSON): boolean {
+		return (
+			['string', 'number', 'bigint', 'boolean', 'null', 'id', 'literal'].includes(json.type) ||
+			(json.type === 'union' && json.value.every(scalar))
+		)
+	}
+	if (!Object.values(page.value.value).every((field) => scalar(field.fieldType)))
+		throw new Error('browseQuery requires a scalar public projection')
+	const args = { ...definition.args }
+	for (const name of ['filters', 'paginationOpts'])
+		if (Object.hasOwn(args, name)) throw new Error(`browseQuery reserves ${name}`)
+	const constraints = contract.schema.parse(structuredClone(definition.constraints ?? {}))
+	const engine = createQueryEngine(
+		{ schema, relations },
+		{
+			cursor: definition.cursor,
+			budgets: definition.budgets,
+			policyVersion: definition.policyVersion,
+		},
+	)
+	// SAFETY: the shared scalar contract parses constraints into Convex values.
+	const encodedConstraints = convexToJson(constraints as Value)
+	const semantic = JSON.stringify({
+		format: 1,
+		grammar: 'scalar-1-depth4',
+		table,
+		fields: contract.native,
+		index,
+		indexFields: metadata.indexes.find((item) => item.name === index)!.fields,
+		order,
+		projection: page.value,
+		constraints: encodedConstraints,
+		args: Object.fromEntries(
+			Object.entries(args).map(([name, validator]) => [name, nativeJson(validator)]),
+		),
+		version: definition.version ?? '1',
+		policyVersion: definition.policyVersion ?? '1',
+	})
+	const endpoint = kCustomQuery(
+		queryGeneric,
+		NoOp,
+	)({
+		args: { ...args, filters: contract.schema.optional(), paginationOpts: nativePagination() },
+		returns: result,
+		handler: async (host, input) => {
+			const { filters, paginationOpts, ...residual } = input
+			// SAFETY: native registration validates residual fields against A; reserved fields were excluded.
+			const ctx = await context(host, residual as ObjectType<A>)
+			// SAFETY: contract binding validates all fields against this table. Engine validates the same root grammar.
+			return engine(ctx)
+				[table].where(constraints as never)
+				.orderBy(index as never)
+				.paginate({ ...paginationOpts, filters: filters as never, order })
+		},
+	})
+	let description: Promise<BrowseMetadata> | undefined
+	definitions.set(
+		endpoint,
+		() =>
+			(description ??= digest(semantic).then((fingerprint) =>
+				Object.freeze({
+					format: 1,
+					eligibility: 'coverage',
+					fingerprint,
+					fields: contract.native,
+					projection,
+					order,
+				}),
+			)),
+	)
+	// SAFETY: registration uses the exact native residual/filter/page boundaries and registry DTO above.
+	return endpoint as RegisteredQuery<
+		'public',
+		ObjectType<A> & { filters?: SharedFilters<F>; paginationOpts: NativePagination },
+		Promise<EnginePaginationResult<RelationQueryRow<T, D, N, {}>>>
+	>
+}
+
+function nativeJson(validator: GenericValidator): ValidatorJSON {
+	// SAFETY: native Convex validators expose JSON at runtime; its public union omits this accessor.
+	return (validator as GenericValidator & { json: ValidatorJSON }).json
+}

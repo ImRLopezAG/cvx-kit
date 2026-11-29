@@ -1,0 +1,140 @@
+// @vitest-environment node
+import { expect, test } from 'vite-plus/test'
+import { convexTest } from 'convex-test'
+import {
+	defineSchema,
+	makeFunctionReference,
+	type GenericQueryCtx,
+	type DataModelFromSchemaDefinition,
+} from 'convex/server'
+import { v } from 'convex/values'
+import { k } from '../src/k'
+import { kTable } from '../src/table'
+import { defineRelations } from '../src/relations'
+import { defineFilterContract } from '../src/filters'
+import { browseQuery } from '../src/querying'
+import { registerQueryReader } from '../src/querying/security'
+
+const items = kTable(
+	'items',
+	{ name: k.string(), score: k.number(), owner: k.string() },
+	{ publicFields: ['name', 'score'] },
+)
+const schema = defineSchema({ items: items.table.index('by_score', ['score']) })
+const relations = defineRelations({ items }, () => ({}))
+const contract = defineFilterContract({ name: v.string(), score: v.number(), owner: v.string() })
+const seen: object[] = []
+const definition = {
+	schema,
+	relations,
+	table: 'items' as const,
+	contract,
+	index: 'by_score',
+	order: 'asc' as const,
+	args: { tenant: v.string() },
+	constraints: { score: { gte: 0 } },
+	cursor: { version: '1', currentKeyId: 't', keys: { t: new Uint8Array(64).fill(9) } },
+	context: (
+		ctx: GenericQueryCtx<DataModelFromSchemaDefinition<typeof schema>>,
+		args: { tenant: string },
+	) => {
+		seen.push(args)
+		return {
+			db: registerQueryReader(ctx.db, ctx.db, {
+				scope: {
+					mode: 'trusted',
+					principal: args.tenant,
+					organization: null,
+					tenant: null,
+					role: null,
+				},
+				rules: {},
+				defaultPolicy: 'allow',
+			}),
+		}
+	},
+}
+
+test('browseQuery owns fixed scalar filtering, ordering, projection and bounded continuation', async () => {
+	const endpoint = browseQuery(definition)
+	const t = convexTest(schema, {
+		'./items.ts': async () => ({ endpoint }),
+		'./_generated/server.ts': async () => ({}),
+	})
+	await t.run(async (ctx) => {
+		for (const score of [-1, 1, 2, 3])
+			await ctx.db.insert('items', { name: `item${score}`, score, owner: 'secret' })
+	})
+	const ref = makeFunctionReference<'query'>('items:endpoint')
+	const first = await t.query(ref, {
+		tenant: 'A',
+		filters: { score: { gte: 1 } },
+		paginationOpts: { numItems: 1, cursor: null },
+	})
+	expect(first.page).toMatchObject([{ name: 'item1', score: 1 }])
+	expect(first.page[0]).not.toHaveProperty('owner')
+	const second = await t.query(ref, {
+		tenant: 'A',
+		filters: { score: { gte: 1 } },
+		paginationOpts: { numItems: 1, cursor: first.continueCursor },
+	})
+	expect(second.page).toMatchObject([{ score: 2 }])
+	const bounded = await t.query(ref, {
+		tenant: 'A',
+		filters: { score: { gte: 1 } },
+		paginationOpts: { numItems: 10, cursor: null, endCursor: first.continueCursor },
+	})
+	expect(bounded.page).toHaveLength(1)
+	expect(seen.every((args) => JSON.stringify(args) === '{"tenant":"A"}')).toBe(true)
+})
+
+test('browse metadata changes with fixed semantics but never callback identity', async () => {
+	const { browseQueryMetadata } = await import('../src/querying')
+	const a = await browseQueryMetadata(browseQuery(definition))
+	const b = await browseQueryMetadata(
+		browseQuery({ ...definition, context: (ctx, args) => definition.context(ctx, args) }),
+	)
+	expect(a?.fingerprint).toBe(b?.fingerprint)
+	for (const change of [
+		{ version: '2' },
+		{ policyVersion: '2' },
+		{ order: 'desc' as const },
+		{ constraints: { score: { gt: 0 } } },
+		{ args: { tenant: v.string(), extra: v.optional(v.boolean()) } },
+		{ contract: defineFilterContract({ score: v.number() }) },
+	]) {
+		expect(
+			(await browseQueryMetadata(browseQuery({ ...definition, ...change })))?.fingerprint,
+		).not.toBe(a?.fingerprint)
+	}
+	const { kCustomQuery } = await import('../src/registration')
+	const { queryGeneric } = await import('convex/server')
+	const { NoOp } = await import('convex-helpers/server/customFunctions')
+	const arbitrary = kCustomQuery(
+		queryGeneric,
+		NoOp,
+	)({ args: relations.tables.items.filters(contract), handler: (_ctx, args) => args.filters ?? {} })
+	expect(browseQueryMetadata(arbitrary)).toBeUndefined()
+})
+
+test('browseQuery rejects custom execution, search, relations and nested public projections at definition time', () => {
+	for (const key of ['handler', 'map', 'middleware', 'search', 'relationsSelection', 'topN']) {
+		expect(() => browseQuery({ ...definition, [key]: () => ({}) })).toThrow('does not support')
+	}
+	expect(() => browseQuery({ ...definition, index: 'search_name' })).toThrow('native search')
+	const nested = kTable('nested', { data: k.array(k.string()) }, { publicFields: ['data'] })
+	const nestedSchema = defineSchema({ nested: nested.table.index('by_data', ['data']) })
+	const nestedRelations = defineRelations({ nested }, () => ({}))
+	expect(() =>
+		browseQuery({
+			...definition,
+			schema: nestedSchema,
+			relations: nestedRelations,
+			table: 'nested',
+			index: 'by_data',
+			contract: defineFilterContract({}),
+			constraints: {},
+			context: (ctx) => ({ db: ctx.db }),
+		}),
+	).toThrow('scalar public projection')
+})

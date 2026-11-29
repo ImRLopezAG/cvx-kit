@@ -67,7 +67,7 @@ export function canonicalConvexBytes(value: unknown, bounds: CanonicalConvexBoun
 	}
 	function textBytes(text: string) {
 		if (text.length > bounds.maxBytes) invalid('Canonical input exceeds byte bound')
-		return encoder.encode(text).length
+		return utf8Bytes(text)
 	}
 	function visit(current: unknown, depth: number): void {
 		if (++nodes > bounds.maxNodes || depth > bounds.maxDepth)
@@ -117,7 +117,7 @@ export function canonicalConvexBytes(value: unknown, bounds: CanonicalConvexBoun
 				const descriptor = Object.getOwnPropertyDescriptor(current, key)!
 				if (!('value' in descriptor)) invalid('Canonical input cannot contain accessors')
 				if (descriptor.value === undefined) continue
-				spend(textBytes(key) + 1)
+				spend(key.length + 1)
 				visit(descriptor.value, depth + 1)
 			}
 		} finally {
@@ -142,8 +142,7 @@ export function canonicalConvexBytes(value: unknown, bounds: CanonicalConvexBoun
 	}
 	// SAFETY: the traversal validates the bounded supported Convex value subset before SDK conversion.
 	const encoded = JSON.stringify(project(value as Value))
-	if (encoder.encode(encoded).length > bounds.maxBytes)
-		invalid('Canonical encoding exceeds byte bound')
+	if (utf8Bytes(encoded) > bounds.maxBytes) invalid('Canonical encoding exceeds byte bound')
 	return encoded
 }
 
@@ -312,4 +311,9 @@ function validVersions(value: unknown): value is IdempotencyVersions {
 		const item = candidate[field]
 		return Object.hasOwn(candidate, field) && typeof item === 'string' && item.length > 0
 	})
+}
+
+function utf8Bytes(text: string): number {
+	// oxlint-disable-next-line no-control-regex -- Every ASCII code unit is one UTF-8 byte, including control characters.
+	return /^[\x00-\x7f]*$/.test(text) ? text.length : encoder.encode(text).length
 }

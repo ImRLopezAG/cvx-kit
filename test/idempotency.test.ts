@@ -105,6 +105,40 @@ it('canonicalizes bounded Convex values with stable keys and distinct numeric/bi
 		canonicalConvexBytes([{ a: 1 }, { a: 1 }], bounds),
 	)
 })
+it('preserves exact canonical UTF-8 byte bounds for ASCII, Unicode and escaped JSON', () => {
+	const encoder = new TextEncoder()
+	for (const value of [
+		'',
+		'ASCII',
+		'\x00\t"\\',
+		'\x7f',
+		'é',
+		'你好',
+		'😀',
+		'\ud800',
+		'\udc00',
+		'a\ud800b',
+	]) {
+		const expected = JSON.stringify(value)
+		const limit = Math.max(2 + encoder.encode(value).length, encoder.encode(expected).length)
+		expect(canonicalConvexBytes(value, { ...bounds, maxBytes: limit })).toBe(expected)
+		expect(() => canonicalConvexBytes(value, { ...bounds, maxBytes: limit - 1 })).toThrow(
+			/byte bound/,
+		)
+	}
+	for (const key of ['ascii', ' ', '"', '\\', '~']) {
+		const value = { [key]: 'é' }
+		const expected = JSON.stringify(value)
+		const limit = Math.max(
+			2 + key.length + 1 + 2 + encoder.encode('é').length,
+			encoder.encode(expected).length,
+		)
+		expect(canonicalConvexBytes(value, { ...bounds, maxBytes: limit })).toBe(expected)
+		expect(() => canonicalConvexBytes(value, { ...bounds, maxBytes: limit - 1 })).toThrow(
+			/byte bound/,
+		)
+	}
+})
 it('rejects unsupported, cyclic, malformed keys and policy bounds', () => {
 	interface CyclicInput {
 		self?: CyclicInput

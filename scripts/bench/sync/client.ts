@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { convexTest } from 'convex-test'
-import { convexToJson, v } from 'convex/values'
+import { v } from 'convex/values'
 import { createSync } from '../../../src/sync'
 import { createNodeSQLitePersistence } from '../../../src/sync/node'
 import { unsafeTrustGeneratedSyncManifest, defineFilterContract } from '../../../src/filters'
@@ -49,10 +49,13 @@ try {
 		const seed = createSync({ client: net.client, scope: warmScope, persistence, manifest })
 		const first = seed.list(api.projects.browseList, readargs, settings)
 		await first.utils.awaitSync()
-		const snapshot = JSON.stringify(convexToJson(first.toArray))
 		assert.equal(first.size, size)
 		const docs = first.toArray
 		await seed.close()
+		const [entry] = await persistence.entries(warmScope)
+		assert.ok(entry)
+		const snapshot = await persistence.read(warmScope, entry.key)
+		assert.ok(snapshot)
 		let counter = 0
 		const contract = defineFilterContract({
 			budget: v.optional(v.number()),

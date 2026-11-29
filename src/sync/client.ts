@@ -16,6 +16,7 @@ import {
 } from 'convex/server'
 import { convexToJson, jsonToConvex, type Value } from 'convex/values'
 import { createMemoryPersistence, type SyncPersistence } from './persistence'
+import { gridFamily } from './grid'
 
 export type SyncState = Readonly<{
 	status: 'loading' | 'historical' | 'live' | 'error' | 'closed'
@@ -60,6 +61,7 @@ export function createSync({
 	const blocked = new Set<string>()
 	const invalidationErrors = new Map<string, unknown>()
 	const sources = new Map<string, { collection: object; stop(): void; cleanup(): Promise<void> }>()
+	const grids = new Map<string, { family: object; close(): Promise<void> }>()
 	function enqueue(work: () => Promise<void>) {
 		const next = writes.then(work)
 		writes = next.catch(() => {})
@@ -323,6 +325,33 @@ export function createSync({
 				(result) => result.page.length === 0,
 			)
 			return {
+				grid(viewOptions: { getKey?: (row: R) => Key } = {}) {
+					return (args: Omit<A, 'paginationOpts'> & { paginationOpts?: never }) => {
+						if (closed) throw new Error('Sync session is closed')
+						const key = encode([getFunctionName(ref), options, args])
+						const cached = grids.get(key)
+						if (cached) {
+							// SAFETY: the query, options and canonical arguments determine this family's row type.
+							return (cached.family as ReturnType<typeof gridFamily<R>>).view()
+						}
+						const family = gridFamily<R>(
+							(range, receive, fail) => {
+								// SAFETY: the caller supplies filters and the grid supplies the required pagination arguments.
+								return subscribe(
+									client,
+									ref,
+									{ ...args, paginationOpts: { ...range, numItems: pageSize } } as A,
+									receive,
+									fail,
+								)
+							},
+							() => closed,
+						)
+						grids.set(key, { family, close: family.close })
+						void viewOptions
+						return family.view()
+					}
+				},
 				page(
 					args: Omit<A, 'paginationOpts'> & { paginationOpts?: never },
 					cursor: string | null = null,
@@ -338,6 +367,8 @@ export function createSync({
 			const owned = [...sources.values()]
 			for (const source of owned) source.stop()
 			closing = (async () => {
+				await Promise.all([...grids.values()].map((grid) => grid.close()))
+				grids.clear()
 				await Promise.all(owned.map((source) => source.cleanup()))
 				await writes
 				sources.clear()

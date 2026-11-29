@@ -276,7 +276,7 @@ try {
 			summary,
 			comparisons,
 		}
-		writeFileSync('/tmp/sync/phase7-client-timings.json', JSON.stringify(report, null, 2))
+		writeFileSync(process.argv[2] ?? '/tmp/sync/phase7-client-timings.json', JSON.stringify(report, null, 2))
 		console.log(JSON.stringify(report, null, 2))
 	}
 } finally {

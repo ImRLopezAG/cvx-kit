@@ -227,18 +227,23 @@ not add hidden external side effects in hooks/adapters, and must change `version
 when callback semantics change. The adapter enforces row policy and authorizes even receipt hits.
 
 The kit receipt boundary has a `by_scope_key` index on `[scope,key]`. The owned native transaction
-authorizes, checks that receipt, applies the declared table effect and records the wire id/null result
+first checks the client's expected definition fingerprint, then authorizes, checks that receipt, applies the declared table effect and records the wire id/null result
 atomically. Repeated matching keys return the original result; different args or fingerprints
 conflict. Keys bind their issued timestamp (`issuedAt:uuid`); expired keys reject even after receipt
 cleanup and cannot acquire a fresh lifetime. The server clock is authoritative; badly skewed client timestamps may reject as invalid or expired.
 Receipt cleanup is host-owned and must retain receipts
 through the replay lifetime. A queued write older than that lifetime fails visibly instead of
 executing again. Receipt keys and scope never grant authority; the host adapter derives scope.
+Every owned call, online or replayed, sends `_sync.fingerprint` from the trusted manifest.
+A missing or mismatched fingerprint rejects with `SYNC_WRITE_DEFINITION` before authorization
+hooks, receipt lookup or execution. Clients without a trusted manifest cannot call an owned
+constructor safely; supply its generated manifest. A stale deployment becomes a terminal failed
+write with original args, never an execution of a different declaration at the same path.
 The manifest records only constructor-owned endpoints as writes, including validators, predictable
 fields, table, operation and fingerprint. Arbitrary mutations are opaque.
 
 Automatic patch/remove finds `_id` across all mounted one/list/exact-page sources of this session,
-regardless of collection `getKey`. Browse filters are re-evaluated: non-matching rows leave, unknown
+regardless of collection `getKey`. Fixed browse constraints and caller filters are evaluated together: non-matching rows leave, unknown
 membership stays conservative. Patches keep their current position until the server answers, including
 index-field changes. Automatic inserts enter only matching browse ranges with a decidable loaded
 index position; opaque sources, derived pages, split-required ranges, missing order/filter fields
@@ -260,11 +265,19 @@ from the manifest, not arbitrary callback effects. Opaque writes have no automat
 queue; offline calls reject immediately. Online opaque calls retain the independent overlapping
 transaction behavior: proposals rebase in call order, one rollback removes only its own proposal,
 and each promise reflects its own execution/refresh outcome. Constructor-owned writes use the
-ordered queue, so later transport sends wait for the earlier write's confirmation or durable failure.
+ordered queue: sends wait for the earlier wire result or durable failure, then replay batches
+confirmation against one shared refresh per touched source. Proposals stay visible until that
+authoritative refresh accepts them; successful proposals retire together without a rollback flash.
 All transaction journals belong to their session, even with shared storage identities.
 
 The per-trusted-scope outbox is atomic across driver connections and independent of snapshot cache
-budgets/eviction. An entry is `saving` until its append commits, then `queued`, `sending` or `confirming`.
+budgets/eviction. Each entry is a separate indexed record with scope/sequence ordering and a small
+metadata record for hold, sequence and incremental count/bytes. Claim, result-save and removal touch
+one entry (plus direct dependents for id rewriting); they never rewrite the remaining queue.
+An explicit outbox selection exposes only matching records to the atomic callback; omitted selection
+enumerates the scope for startup/recovery/inspection/purge. This unpublished format replaces the
+phase 7 prototype envelope; it does not migrate that prototype's queued writes. Snapshot format is unchanged.
+An entry is `saving` until its append commits, then `queued`, `sending` or `confirming`.
 `getWriteState()`/`subscribeWrites()` expose connectivity, durability, held state, pending entries,
 failed entries with decoded `originalArgs`, and storage error. `writes.onFailed` receives original
 args too. Defaults: 1,000 pending+failed entries, 4 MB accounted byte budget (including conservative
@@ -274,12 +287,14 @@ purge and consume capacity. Snapshots never contain optimistic rows. Drivers wit
 capability reject owned writes. Injected drivers declare `durability:'persistent'` only when committed
 queue bytes survive reopening; absent declarations are conservatively memory-only.
 
-Only a pending insert's `sync:local:*` key may be used in a declared patch/remove id argument.
+Only a known insert's `sync:local:*` key may be used in a declared patch/remove id argument.
 Pass a unique `clientKey` insert option and reuse it (type `SyncLocalId`); constructor ref types admit
 it without pretending it is a Convex id. Nested references, references in other fields, missing
 parents, insert dependencies, reused or malformed client keys reject at enqueue. Insert confirmation
 atomically saves its wire result and rewrites dependent ids before refresh; the original args remain
-available on rejection. A rejected insert rejects and records all its direct dependents without
+available on rejection. Admission during a saved-result/confirmation interval rewrites immediately;
+after removal, the same session retains the local-to-real alias. After reopening, an absent parent
+with no durable result is an unknown dependency and rejects. A rejected insert rejects and records all its direct dependents without
 sending them. Later independent writes continue.
 
 Replay claims the scope's first entry with a 30-second connection lease, sends its immutable token,
@@ -289,7 +304,9 @@ retry the same receipt. Convex's real client owns network reconnection; custom t
 authorization, conflict, expiry) become durable observable failures. Changed manifest fingerprints
 never reconstruct old proposals and fail visibly on replay. Multiple connections serialize claims;
 receipts protect lease-expiry duplicate sends. An originating session that discovers a peer already
-finished its saved entry recovers the result with the same receipt before settling its own proposal;
+finished its saved entry recovers the result with the same receipt before settling its own proposal.
+Terminal reconciliation errors retire the originating proposal, reject its promise and record its
+original args even when the entry has already disappeared. Retryable errors retain the receipt key;
 keep receipt retention through the declared replay lifetime. Replay happens only while a session is open, with
 no service worker/native background sending, cross-device queue or CRDT conflict resolution.
 

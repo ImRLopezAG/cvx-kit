@@ -1,12 +1,13 @@
-import {mutationGeneric} from 'convex/server'
+import {mutationGeneric,queryGeneric} from 'convex/server'
 import {v} from 'convex/values'
 import {k} from '../lib/k'
 import {kCustomMutation} from '../lib/registration'
 import {NoOp} from 'convex-helpers/server/customFunctions'
-import {tableMutation} from '../lib/querying'
+import {tableMutation,tableMutationMetadata} from '../lib/querying'
 import {schema,relations} from './schema'
 const fields={title:k.string()}
 export const owned=tableMutation({schema,relations,table:'items',operation:'patch',fields,receipts:'syncReceipts',lifetimeMs:3600000,context:ctx=>({db:ctx.db,scope:'bench'})})
+export const definition=queryGeneric({args:{},handler:async()=>tableMutationMetadata(owned)})
 const mutation=kCustomMutation(mutationGeneric,NoOp)
 const envelope=v.object({key:v.string(),issuedAt:v.number(),clientKey:v.optional(v.string())})
 async function manual(ctx,args,kit){

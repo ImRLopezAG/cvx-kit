@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 const config = JSON.parse(readFileSync('run-config.json', 'utf8'))
-async function call(path, args) {
-	const r = await fetch(`http://127.0.0.1:${config.port}/api/mutation`, {
+async function call(path, args, type = 'mutation') {
+	const r = await fetch(`http://127.0.0.1:${config.port}/api/${type}`, {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
 		body: JSON.stringify({ path, args, format: 'json' }),
@@ -12,6 +12,7 @@ async function call(path, args) {
 	assert.equal(result.status, 'success', result.errorMessage)
 	return result.value
 }
+const { fingerprint } = await call('writes:definition', {}, 'query')
 const subjects = ['owned', 'hand', 'plain'],
 	ids = {}
 const hit = {}
@@ -23,6 +24,7 @@ for (const subject of subjects) {
 		title: 'hit',
 		_sync: { issuedAt, key: `${issuedAt}:${subject}-hit` },
 	}
+	if (subject === 'owned') hit[subject]._sync.fingerprint = fingerprint
 	await call(`writes:${subject}`, hit[subject])
 }
 const state = {
@@ -45,6 +47,7 @@ for (let iteration = 0; iteration < 1020; iteration++)
 						title: `v-${iteration}`,
 						_sync: { issuedAt, key: `${issuedAt}:${cell.subject}-${iteration}` },
 					}
+		if (cell.subject === 'owned') args._sync.fingerprint = fingerprint
 		const start = performance.now()
 		await call(`writes:${cell.subject}`, args)
 		if (iteration >= 20) samples[cell.key].push(performance.now() - start)

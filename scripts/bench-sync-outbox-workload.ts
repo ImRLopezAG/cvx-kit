@@ -16,7 +16,9 @@ const manifest = unsafeTrustGeneratedSyncManifest({ 'writes:renameOwned': metada
 const ref = makeFunctionReference('writes:renameOwned')
 const percentile = (a, p) => [...a].sort((a, b) => a - b)[Math.ceil(a.length * p) - 1]
 const results = {}
-for (const phase of ['append', 'startup', 'replay']) {
+for (const phase of process.argv.includes('--replay-only')
+	? ['replay']
+	: ['append', 'startup', 'replay']) {
 	const state = {
 		uptime: execFileSync('uptime', { encoding: 'utf8' }).trim(),
 		power: execFileSync('sh', ['-c', 'pmset -g | grep lowpowermode'], { encoding: 'utf8' }).trim(),
@@ -24,7 +26,11 @@ for (const phase of ['append', 'startup', 'replay']) {
 	console.log('Timing state', phase, state)
 	const subjects = []
 	for (const kind of storageKinds)
-		for (const count of phase === 'append' ? [1] : [1, 10, 100]) {
+		for (const count of phase === 'append'
+			? [1]
+			: phase === 'replay'
+				? [1, 10, 100, 1000]
+				: [1, 10, 100]) {
 			const storage = await testStorage(kind)
 			const samples = []
 			subjects.push({ kind, count, storage, samples })

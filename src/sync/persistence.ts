@@ -23,7 +23,7 @@ export interface SyncPersistence {
 	purge(scope: string): Promise<void>
 	entries(scope: string): Promise<SnapshotEntry[]>
 	mark(scope: string, ...keys: (string | null)[]): Promise<void | MarkerVersion[]>
-	markerVersions?(scope: string): Promise<MarkerVersion[]>
+	markerVersions(scope: string): Promise<MarkerVersion[]>
 	pending(scope: string): Promise<(string | null)[]>
 	unmark(scope: string, key: string | null, expected?: string | null): Promise<void>
 }
@@ -275,7 +275,7 @@ export async function checkPersistence(driver: SyncPersistence): Promise<void> {
 		await driver.write(scope, 'new-clock', 'row', { ...policy, maxEntries: 2, now: 80 })
 		if ((await driver.entries(scope)).find((e) => e.key === 'new-clock')?.usedAt !== 100)
 			throw new Error('Persistence monotonic admission contract failed')
-		if (driver.markerVersions) {
+		{
 			const older = await driver.mark(scope, 'owned')
 			await driver.mark(scope, 'owned')
 			if (!older?.[0]) throw new Error('Persistence marker receipt contract failed')

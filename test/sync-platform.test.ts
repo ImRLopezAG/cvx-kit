@@ -46,3 +46,21 @@ test('channel input validates scope, kind, origin and identities before delivery
 test('conformance checks the memory ownership and regression contract', async () => {
 	await checkPersistence(createMemoryPersistence())
 })
+
+test('marker generation loading recovers after a transient driver failure', async () => {
+	const base = createMemoryPersistence()
+	let failing = true
+	const owned = ownedMarkers(
+		{
+			...base,
+			async markerVersions(scope) {
+				if (failing) throw new Error('locked')
+				return base.markerVersions!(scope)
+			},
+		},
+		's',
+	)
+	await expect(owned.pending()).rejects.toThrow('locked')
+	failing = false
+	await expect(owned.pending()).resolves.toEqual([])
+})

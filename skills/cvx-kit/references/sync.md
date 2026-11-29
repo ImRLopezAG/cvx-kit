@@ -457,7 +457,8 @@ Exact refusal clears it and fences late discovery for that identity within the s
 peer identity invalidations retain the same denial fence, even if no source was mounted or the
 source is reacquired after deletion finishes. Deletion/retry success does not clear that fence;
 only an authoritative answer for that identity does. Grid refusals fence both head and exact-page
-identities. Scope/identity changes require a new session. Invalidation or eviction conservatively
+identities. A refused exact first page also prevents restoration through its saved grid-head
+alias. Scope/identity changes require a new session. Invalidation or eviction conservatively
 clears derived previews and fences discovery in progress. Eviction alone is not a refusal.
 
 Coverage requires the manifest object returned by `unsafeTrustGeneratedSyncManifest`, registered

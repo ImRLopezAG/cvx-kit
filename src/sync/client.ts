@@ -709,6 +709,8 @@ export function createSync({
 					{
 						async read() {
 							if (!eligible) return
+							const refused = () => denied.has(headKey) || denied.has(exactKey)
+							if (refused()) return
 							for (const key of [headKey, exactKey]) {
 								if (denied.has(key)) continue
 								if (blocked.has(key)) {
@@ -718,7 +720,7 @@ export function createSync({
 								try {
 									const restoreEpoch = saved.get(key)!.epoch
 									const bytes = await store.read(key)
-									if (closed || saved.get(key)!.epoch !== restoreEpoch) return
+									if (closed || refused() || saved.get(key)!.epoch !== restoreEpoch) return
 									if (bytes === undefined || blocked.has(key)) continue
 									const value: unknown = jsonToConvex(JSON.parse(bytes))
 									if (!validResult('page', value)) throw new Error('Invalid grid snapshot shape')

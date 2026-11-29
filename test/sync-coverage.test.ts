@@ -330,3 +330,33 @@ test('an unregistered handwritten runtime manifest is exact-only even with cover
 	expect(page.utils.getState().status).toBe('loading')
 	await sync.close()
 })
+
+for (const peer of [false, true])
+	test(`${peer ? 'peer' : 'local'} exact-page refusal also fences a surviving grid-head snapshot`, async () => {
+		const base = await setup()
+		const args = { tenant: 't', filters: { status: 'active' as const } }
+		const net = transport(base.db.withIdentity({ subject: 'viewer' }))
+		const config = { scope: 'viewer', persistence: base.persistence, manifest: base.manifest }
+		const seed = createSync({ ...config, client: net.client })
+		await seed.grid(api.projects.browse, args).awaitSync()
+		await seed.close()
+		net.pause()
+		const { createMemoryInvalidationChannel } = await import('../src/sync')
+		const channel = createMemoryInvalidationChannel()
+		const a = createSync({ ...config, client: net.client, channel })
+		const b = peer ? createSync({ ...config, client: base.t.client, channel }) : a
+		const page = a.paginated(api.projects.browse, args)
+		await page.preload()
+		await base.db.run((ctx) => ctx.db.insert('access', { allowed: false }))
+		await net.deliver()
+		await expect(page.utils.awaitSync()).rejects.toThrow('Access refused')
+		await b.retryInvalidations()
+		net.pause()
+		const view = b.grid(api.projects.browse, args)
+		void view.preload().catch(() => {})
+		await new Promise((resolve) => setTimeout(resolve, 5))
+		expect(view.getFrame()).toBeUndefined()
+		expect(view.getState().status).toBe('loading')
+		await a.close()
+		if (b !== a) await b.close()
+	})

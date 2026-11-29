@@ -206,6 +206,42 @@ export function writeQueue(config: QueueConfiguration) {
 			}
 		}
 	}
+	async function reconcileCompleted() {
+		for (const item of [...work.values()]) {
+			if (!item.saved || state.entries.some((entry) => entry.id === item.entry.id)) continue
+			const failed = state.failed.find((entry) => entry.id === item.entry.id)
+			if (failed) {
+				const error = new Error(failed.message)
+				item.reply.reject(error)
+				item.finished.reject(error)
+				work.delete(failed.id)
+				continue
+			}
+			// A peer removed an accepted entry after confirmation. Recover its result with the
+			// same server-owned receipt, never a fresh key or an inferred successful outcome.
+			const entry = item.entry
+			const result = await config.execute(entry.name, {
+				...decodeWriteArgs(entry.args),
+				_sync: { key: entry.id, issuedAt: entry.createdAt, clientKey: entry.clientKey },
+			})
+			if (closed) return
+			config.confirmed(entry, result)
+			if (entry.clientKey && typeof result === 'string')
+				for (const dependent of work.values())
+					if (dependent.entry.dependsOn === entry.id) {
+						const definition = config.manifest[dependent.entry.name]
+						if (definition?.eligibility === 'write')
+							dependent.entry.args = encodeWriteValue({
+								...decodeWriteArgs(dependent.entry.args),
+								[definition.idArg]: result,
+							})
+					}
+			item.reply.resolve(result)
+			await item.proposal
+			item.finished.resolve(result)
+			work.delete(entry.id)
+		}
+	}
 	async function run() {
 		await ready
 		while (!closed && config.online() && !state.held && !heldNow) {
@@ -218,10 +254,10 @@ export function writeQueue(config: QueueConfiguration) {
 				return head
 			})
 			if (!head) {
+				await reconcileCompleted()
 				if (state.entries.length) schedule(1000)
 				return
 			}
-			const item = activate(head)
 			const definition = config.manifest[head.name]
 			if (
 				!isTrustedSyncManifest(config.manifest) ||
@@ -234,6 +270,7 @@ export function writeQueue(config: QueueConfiguration) {
 				)
 				continue
 			}
+			const item = activate(head)
 			try {
 				let result: Value
 				if (head.result !== undefined) result = decodeWriteValue(head.result)

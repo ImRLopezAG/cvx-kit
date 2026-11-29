@@ -394,3 +394,37 @@ test.each(['load', 'append', 'claim', 'result', 'remove', 'failure', 'purge'] as
 		await sync.close()
 	},
 )
+
+test('a peer may finish a saved write without leaving the originating session proposal pending', async () => {
+	const f = await setup(),
+		persistence = createMemoryPersistence()
+	const first = createSync({ client: f.client, scope: 'A', persistence, manifest: f.manifest })
+	const pending = first.mutation(ref, { id: f.id, name: 'peer completed' })
+	await first.flushWrites()
+	// Reopen a peer over the same scope while the originating transport remains offline.
+	const peer = createSync({
+		client: {
+			...f.client,
+			connectionState: () => ({ isWebSocketConnected: true }),
+			subscribeToConnectionState: () => () => {},
+			// SAFETY: the peer transport accepts the same validated function-reference overload.
+			mutation: f.t.withIdentity({ subject: 'Alice' }).mutation as ConvexClient['mutation'],
+		},
+		scope: 'A',
+		persistence,
+		manifest: f.manifest,
+	})
+	await peer.flushWrites()
+	f.online()
+	await first.flushWrites()
+	let settled = false
+	void pending.then(() => {
+		settled = true
+	})
+	await Promise.resolve()
+	expect(settled).toBe(true)
+	expect(await pending).toBe(null)
+	expect(await f.t.run((ctx) => ctx.db.query('syncReceipts').collect())).toHaveLength(1)
+	await first.close()
+	await peer.close()
+})

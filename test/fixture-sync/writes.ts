@@ -80,3 +80,8 @@ export const renameOwned = tableMutation({
 	fields: { name: k.string() },
 })
 export const removeOwned = tableMutation({ ...owned, operation: 'remove', fields: {} })
+export const insertOwned = tableMutation({
+	...owned,
+	operation: 'insert',
+	fields: { name: k.string(), budget: k.number(), status: k.enum(['active', 'archived']) },
+})

@@ -166,7 +166,7 @@ for (const kind of kinds)
 				{ optimistic: (e) => e.patch(x.target, x.key, { b: 'B' }) },
 			)
 			void b.catch(() => {})
-			const seen: Row[][] = []
+			const seen: ReturnType<typeof x.rows>[] = []
 			const observe: (callback: () => void) => { unsubscribe(): void } =
 				x.source.subscribeChanges.bind(x.source)
 			const observer = observe(() => seen.push(x.rows()))

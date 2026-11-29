@@ -116,3 +116,70 @@ test('a source mounted while a declared write waits receives that proposal over 
 	hold()
 	await sync.close()
 })
+
+test('automatic insert uses matching complete browse ranges, leaves server fields absent and keeps its renderer key', async () => {
+	const { insertOwned } = await import('./fixture-sync/writes')
+	const { browse } = await import('./fixture-sync/functions')
+	const { browseQueryMetadata } = await import('../src/querying')
+	const t = convexTest(schema, {
+		'./projects.ts': () => import('./fixture-sync/functions'),
+		'./writes.ts': () => import('./fixture-sync/writes'),
+		'./_generated/server.ts': async () => ({}),
+	})
+	const reader = t.withIdentity({ subject: 'Alice' }),
+		net = transport(reader)
+	let release!: () => void
+	const gate = new Promise<void>((yes) => {
+		release = yes
+	})
+	// SAFETY: actual Convex query and mutation references use these production overloads.
+	const query = reader.query as ConvexClient['query']
+	// SAFETY: erase the additional convex-test direct-handler overload.
+	const execute = reader.mutation as ConvexClient['mutation']
+	const sync = createSync({
+		client: {
+			...net.client,
+			query,
+			mutation: async (ref, args) => {
+				await gate
+				return execute(ref, args)
+			},
+		},
+		scope: 'A',
+		manifest: unsafeTrustGeneratedSyncManifest({
+			'projects:browse': (await browseQueryMetadata(browse))!,
+			'writes:insertOwned': (await tableMutationMetadata(insertOwned))!,
+		}),
+	})
+	const matching = sync.paginated(api.projects.browse, {
+			tenant: 'A',
+			filters: { status: { eq: 'active' } },
+		}),
+		other = sync.paginated(api.projects.browse, {
+			tenant: 'A',
+			filters: { status: { eq: 'archived' } },
+		}),
+		opaque = sync.list(api.projects.list, { status: 'active' })
+	const releases = [matching.utils.retain(), other.utils.retain(), opaque.utils.retain()]
+	await Promise.all([matching.utils.awaitSync(), other.utils.awaitSync(), opaque.utils.awaitSync()])
+	const pending = sync.mutation(
+		makeFunctionReference<
+			'mutation',
+			{ name: string; budget: number; status: 'active' | 'archived' },
+			string
+		>('writes:insertOwned'),
+		{ name: 'new', budget: 3, status: 'active' },
+	)
+	const row = matching.toArray[0]?.page[0]
+	expect(row).toMatchObject({ name: 'new', budget: 3, status: 'active', _sync: { pending: true } })
+	expect(row).not.toHaveProperty('_creationTime')
+	expect(other.toArray[0]?.page).toEqual([])
+	expect(opaque.toArray).toEqual([])
+	const key = matching.utils.getRowKey(row!)
+	release()
+	const id = await pending
+	expect(matching.toArray[0]?.page[0]?._id).toBe(id)
+	expect(matching.utils.getRowKey(matching.toArray[0]!.page[0]!)).toBe(key)
+	releases.forEach((release) => release())
+	await sync.close()
+})

@@ -1,4 +1,4 @@
-import { createSync } from '../src/sync'
+import { createSync, type SyncPageFrame } from '../src/sync'
 import { writeApi } from './fixture-sync/writes'
 import { api } from './fixture-sync/functions'
 import type { FunctionArgs, FunctionReturnType } from 'convex/server'
@@ -20,7 +20,9 @@ export function consumer(
 	const uncheckedCursor: string = frame!.continueCursor
 	// @ts-expect-error A derived frame cannot assert dataset exhaustion.
 	const uncheckedDone: boolean = frame!.isDone
-	let result: FunctionReturnType<typeof api.projects.page> | undefined
+	let result:
+		| SyncPageFrame<FunctionReturnType<typeof api.projects.page>['page'][number]>
+		| undefined
 	if (frame?.derived) {
 		const cursor: null = frame.continueCursor
 		const coverage: 'complete' | 'partial' = frame.coverage

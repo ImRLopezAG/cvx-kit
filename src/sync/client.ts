@@ -1,4 +1,4 @@
-/* oxlint-disable anti-slop/no-unknown-returns, anti-slop/no-unknown-parameters -- Convex subscriptions deliver opaque errors; cursor recovery inspects their public transport code. */
+/* oxlint-disable anti-slop/no-unknown-returns, anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- Convex subscriptions deliver opaque errors; cursor recovery inspects their public transport code. */
 import {
 	createCollection,
 	whenSyncAccepted,
@@ -8,6 +8,7 @@ import {
 } from '@tanstack/db'
 import type { ConvexCollectionClient } from '@tanstack/convex-db-collection'
 import type { ConvexClient } from 'convex/browser'
+import { browseInsertion } from './automatic'
 import { writeQueue, decodeWriteArgs, type SyncWriteQueueOptions } from './write-queue'
 import { optimisticWrites, type SyncMutationOptions } from './optimistic'
 import {
@@ -48,13 +49,19 @@ export type SyncState = Readonly<{
 	restarted: boolean
 	coverage?: 'complete' | 'partial' | 'unknown'
 }>
+export type SyncPendingRow<R extends object> = Partial<Omit<R, '_id' | '_creationTime'>> & {
+	readonly _id: string
+	readonly _creationTime?: never
+	readonly _sync: { readonly pending: true; readonly clientKey: string }
+}
+export type SyncReadRow<R extends object> = R | SyncPendingRow<R>
 /** A derived first-page frame deliberately has no exact continuation or exhaustion claim. */
 export type SyncPageFrame<R extends object> =
-	| (PaginationResult<R> & { readonly derived: false })
+	| (PaginationResult<SyncReadRow<R>> & { readonly derived: false })
 	| Readonly<{
 			derived: true
 			coverage: 'complete' | 'partial'
-			page: readonly R[]
+			page: readonly SyncReadRow<R>[]
 			continueCursor: null
 			isDone?: never
 			pageStatus?: never
@@ -67,6 +74,8 @@ export interface SyncUtils extends UtilsRecord {
 	getSyncError(): unknown
 	/** Hold an imperative reader. The returned release is idempotent. */
 	retain(): () => void
+	/** Renderer identity stays stable across a queued insert confirmation. */
+	getRowKey(row: { readonly _id: string }): Key
 }
 export type SyncOptions = {
 	client: ConvexCollectionClient &
@@ -128,6 +137,8 @@ export function createSync({
 	}
 	const durable = durabilityLedger()
 	const optimistic = optimisticWrites()
+	const rowKeys = new Map<string, string>()
+	const stableId = (id: string) => rowKeys.get(id) ?? id
 	const store = retainedStore(persistence, scope, retention, now, broadcast)
 	let coverageEpoch = 0
 	let closed = false
@@ -148,13 +159,19 @@ export function createSync({
 		online,
 		execute: (name, args) =>
 			client.mutation!(makeFunctionReference<'mutation', DefaultFunctionArgs, Value>(name), args),
+		confirmed: (entry, result) => {
+			if (entry.clientKey && typeof result === 'string') rowKeys.set(result, entry.clientKey)
+		},
 		activate: (entry, answer, options) => {
 			const definition = manifest[entry.name]
 			if (!isTrustedSyncManifest(manifest) || definition?.eligibility !== 'write')
 				return Promise.reject(new Error('Queued mutation definition is unavailable'))
 			return optimistic.run(() => answer, options, {
 				definition,
-				args: decodeWriteArgs(entry.args),
+				get args() {
+					return decodeWriteArgs(entry.args)
+				},
+				clientKey: entry.clientKey,
 			})
 		},
 		ledger: (action) => durable.run('outbox', 'queue', undefined, action),
@@ -480,6 +497,7 @@ export function createSync({
 			const utils: SyncUtils = {
 				getState: () => ({ ...state, persistenceError: durable.error([key, permit.key]) }),
 				getSyncError: () => state.error,
+				getRowKey: (row) => stableId(row._id),
 				retain: () => lifetime.retain(),
 				async awaitSync() {
 					if (collection.status === 'idle') void collection.preload().catch(() => {})
@@ -765,6 +783,38 @@ export function createSync({
 			optimistic.register(collection, {
 				kind,
 				allows: () => !closed && !lifetime.retired && permit.allows(),
+				sameId: (a, b) =>
+					a === b ||
+					(typeof a === 'string' && typeof b === 'string' && stableId(a) === stableId(b)),
+				insertion: (candidate) => {
+					const definition = manifest[getFunctionName(ref)]
+					const frame = collection.toArray[0]
+					if (
+						!isTrustedSyncManifest(manifest) ||
+						definition?.eligibility !== 'coverage' ||
+						definition.table !== candidate.table ||
+						kind !== 'page' ||
+						!frame ||
+						!('page' in frame) ||
+						!Array.isArray(frame.page)
+					)
+						return
+					// SAFETY: page sources validate every persisted and server frame as an array of object rows.
+					return browseInsertion(
+						definition,
+						args,
+						{
+							page: frame.page as object[],
+							isDone: 'isDone' in frame && frame.isDone === true,
+							derived: 'derived' in frame && frame.derived === true,
+							pageStatus:
+								'pageStatus' in frame && frame.pageStatus === 'SplitRequired'
+									? 'SplitRequired'
+									: undefined,
+						},
+						candidate.row,
+					)
+				},
 				ready: () => state.status === 'live' || state.status === 'historical',
 				matches: (row) => {
 					const definition = manifest[getFunctionName(ref)]

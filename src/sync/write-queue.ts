@@ -44,6 +44,7 @@ type QueueConfiguration = {
 	options: SyncWriteQueueOptions
 	online(): boolean
 	execute(name: string, args: DefaultFunctionArgs): Promise<Value>
+	confirmed(entry: SyncQueuedWrite, result: Value): void
 	activate(
 		entry: SyncQueuedWrite,
 		answer: Promise<Value>,
@@ -209,6 +210,7 @@ export function writeQueue(config: QueueConfiguration) {
 					})
 				}
 				if (closed) return
+				config.confirmed(head, result)
 				item.reply.resolve(result)
 				await item.proposal
 				if (closed) return

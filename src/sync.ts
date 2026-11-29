@@ -11,7 +11,14 @@ export type {
 	PersistenceCleanup,
 } from './sync/persistence'
 export { createSync } from './sync/client'
-export type { SyncOptions, SyncState, SyncUtils, SyncPageFrame } from './sync/client'
+export type {
+	SyncOptions,
+	SyncState,
+	SyncUtils,
+	SyncPageFrame,
+	SyncPendingRow,
+	SyncReadRow,
+} from './sync/client'
 
 export type { GridFrame, GridView } from './sync/grid'
 

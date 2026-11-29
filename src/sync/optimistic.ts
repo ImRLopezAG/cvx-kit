@@ -1,4 +1,4 @@
-/* oxlint-disable anti-slop/no-object-parameters -- The typed public editor erases heterogeneous session collection rows only inside this ownership-checked dispatcher. */
+/* oxlint-disable anti-slop/no-object-parameters, anti-slop/no-unknown-parameters -- The typed public editor erases heterogeneous session collection rows only inside this ownership-checked dispatcher. */
 import {
 	TransactionScope,
 	type Transaction,
@@ -6,6 +6,7 @@ import {
 	type VirtualRowProps,
 } from '@tanstack/db'
 import type { TableMutationMetadata } from '../querying/write'
+import type { Value } from 'convex/values'
 import type { DefaultFunctionArgs } from 'convex/server'
 import type { SyncPageFrame } from './client'
 
@@ -31,6 +32,11 @@ type Handle = {
 	accepted(): Promise<void>
 	allows(): boolean
 	ready(): boolean
+	sameId(a: unknown, b: unknown): boolean
+	insertion(candidate: {
+		table: string
+		row: Record<string, Value>
+	}): { row: object; index: number } | undefined
 	matches?(row: object): boolean | undefined
 }
 type Operation = {
@@ -39,6 +45,7 @@ type Operation = {
 	key: Key
 	value?: object
 	fallback?: object
+	index?: number
 }
 type Work = {
 	targets: Set<object>
@@ -78,9 +85,11 @@ export function optimisticWrites() {
 			collection.update('page', (draft) => {
 				if (!('page' in draft)) return
 				if (op.kind === 'remove') draft.page = rows.filter((row) => handle.key(row) !== op.key)
-				else if (op.kind === 'insert')
-					draft.page = [...rows.filter((row) => handle.key(row) !== op.key), op.value!]
-				else if (exists)
+				else if (op.kind === 'insert') {
+					const next = rows.filter((row) => handle.key(row) !== op.key)
+					next.splice(op.index ?? next.length, 0, op.value!)
+					draft.page = next
+				} else if (exists)
 					draft.page = rows.map((row) =>
 						handle.key(row) === op.key ? { ...row, ...op.value } : row,
 					)
@@ -158,7 +167,11 @@ export function optimisticWrites() {
 		async run<Result>(
 			invoke: () => Promise<Result>,
 			options: SyncMutationOptions = {},
-			automatic?: { definition: TableMutationMetadata; args: DefaultFunctionArgs },
+			automatic?: {
+				definition: TableMutationMetadata
+				args: DefaultFunctionArgs
+				clientKey?: string
+			},
 		): Promise<Result> {
 			const releases: (() => void)[] = []
 			let failure: Error | undefined
@@ -182,7 +195,13 @@ export function optimisticWrites() {
 			pending.add(work)
 			let editing = false
 			let automaticEditing = false
-			function edit(source: object, kind: Operation['kind'], key: Key | undefined, value?: object) {
+			function edit(
+				source: object,
+				kind: Operation['kind'],
+				key: Key | undefined,
+				value?: object,
+				index?: number,
+			) {
 				if (!editing)
 					throw new Error('An optimistic editor is usable only during its synchronous effect')
 				const handle = handles.get(source)
@@ -209,6 +228,7 @@ export function optimisticWrites() {
 					kind,
 					key: rowKey,
 					value: value && structuredClone(value),
+					index,
 					fallback: before && { ...before },
 				}
 				apply(op, false)
@@ -233,6 +253,34 @@ export function optimisticWrites() {
 									.filter((name) => Object.hasOwn(args, name))
 									.map((name) => [name, args[name]]),
 							)
+							if (definition.operation === 'insert' && automatic.clientKey)
+								for (const [source, handle] of handles) {
+									if (!handle.allows() || !handle.ready()) continue
+									const local = collectionOf(source),
+										frame = local.toArray[0]
+									if (
+										frame &&
+										'page' in frame &&
+										Array.isArray(frame.page) &&
+										frame.page.some(
+											(row) =>
+												row instanceof Object &&
+												'_id' in row &&
+												handle.sameId(row._id, automatic.clientKey),
+										)
+									)
+										continue
+									// SAFETY: declared native args, fixed constraints and queue ids are Convex values.
+									// oxlint-disable-next-line anti-slop/no-known-value-widening -- The native replay payload is the runtime boundary for a heterogeneous table row.
+									const candidate = {
+										...fields,
+										...definition.constraints,
+										_id: automatic.clientKey,
+										_sync: { pending: true, clientKey: automatic.clientKey },
+									} as Record<string, Value>
+									const insertion = handle.insertion({ table: definition.table, row: candidate })
+									if (insertion) edit(source, 'insert', undefined, insertion.row, insertion.index)
+								}
 							if (definition.operation !== 'insert')
 								for (const [source, handle] of handles) {
 									const local = collectionOf(source)
@@ -243,7 +291,7 @@ export function optimisticWrites() {
 											? frame.page
 											: local.toArray
 									for (const row of rows)
-										if ('_id' in row && row._id === id) {
+										if ('_id' in row && handle.sameId(row._id, id)) {
 											if (
 												definition.operation === 'remove' ||
 												handle.matches?.({ ...row, ...fields }) === false

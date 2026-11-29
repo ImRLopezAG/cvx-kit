@@ -40,7 +40,7 @@ test('first-page preview is complete from an exhausted broader snapshot, carries
 		manifest: base.manifest,
 	})
 	const page = sync.paginated(api.projects.browse, { tenant: 't', filters: { status: 'active' } })
-	const seen: number[][] = []
+	const seen: (number | undefined)[][] = []
 	const observer = page.subscribeChanges((changes) => {
 		for (const change of changes)
 			if (change.type !== 'delete') seen.push(change.value.page.map((row) => row.budget))

@@ -105,7 +105,8 @@ come from the Convex function reference. `GridView<Row>` and `GridFrame<Row>` ar
 Canonical arguments share one adaptive head within a session. Each viewport owns its deep live
 range. Exact `.page()` and grid heads have separate live subscriptions when both are mounted.
 They share the persisted exact first page. A grid can restore that page if it has no adaptive head
-snapshot. Historical grid rows do not establish current authorisation.
+snapshot. Partial split snapshots and native-search snapshots are ineligible for grid restore.
+Historical grid rows do not establish current authorisation.
 
 The adaptive head follows query start and has a separate storage identity because splitting can
 shorten its range. A shortened head never overwrites the exact first-page identity. Deeper ranges,

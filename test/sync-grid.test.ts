@@ -502,3 +502,31 @@ test('shared grid head follows query start and saves shortened ranges separately
 	expect(net.active()).toBe(1)
 	await sync.close()
 })
+
+test.each(['search', 'partial'] as const)(
+	'grid never restores an incompatible %s exact snapshot as a complete frame',
+	async (kind) => {
+		const memory = createMemoryPersistence()
+		const { db, sync } = await setup(30, memory)
+		if (kind === 'search')
+			await sync.paginated(api.projects.searchPage).page({ text: '1' }).utils.awaitSync()
+		else {
+			const page = sync
+				.paginated(api.projects.page, { pageSize: 25 })
+				.page({ ...args, readLimit: 20 })
+			await page.utils.awaitSync()
+			expect(page.toArray[0]!.pageStatus).toBe('SplitRequired')
+		}
+		await sync.close()
+		const net = transport(db.withIdentity({ subject: 'Alice' }), true)
+		const resumed = createSync({ client: net.client, scope: 'grid', persistence: memory })
+		const view =
+			kind === 'search'
+				? resumed.paginated(api.projects.searchPage).grid({ text: '1' })
+				: resumed.paginated(api.projects.page, { pageSize: 25 }).grid({ ...args, readLimit: 20 })
+		void view.preload().catch(() => {})
+		await new Promise(setImmediate)
+		expect(view.getFrame()).toBeUndefined()
+		await resumed.close()
+	},
+)

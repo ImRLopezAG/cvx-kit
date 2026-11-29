@@ -422,6 +422,13 @@ export function createSync({
 										if (bytes === undefined || blocked.has(key)) continue
 										const value: unknown = jsonToConvex(JSON.parse(bytes))
 										if (!validResult('page', value)) throw new Error('Invalid grid snapshot shape')
+										if (
+											record(value) &&
+											(value.paginationMode === 'native-search' ||
+												value.pageStatus === 'SplitRequired' ||
+												value.pageStatus === 'SplitRecommended')
+										)
+											continue
 										// SAFETY: only envelope structure is checked. Projection fields remain a host versioning responsibility.
 										return value as PaginationResult<R>
 									} catch (error) {

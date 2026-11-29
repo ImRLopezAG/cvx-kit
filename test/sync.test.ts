@@ -337,10 +337,15 @@ test('purge waits for an already running close before deleting queued snapshots'
 	const gate = new Promise<void>((resolve) => {
 		release = resolve
 	})
+	let writing!: () => void
+	const writeStarted = new Promise<void>((resolve) => {
+		writing = resolve
+	})
 	let purged = false
 	const persistence: SyncPersistence = {
 		...base,
 		async write(scope, key, value, policy) {
+			writing()
 			await gate
 			return base.write(scope, key, value, policy)
 		},
@@ -352,6 +357,7 @@ test('purge waits for an already running close before deleting queued snapshots'
 	const sync = createSync({ client: transport(reader).client, scope: 'A', persistence })
 	const source = sync.list(api.projects.list, status)
 	await source.preload()
+	await writeStarted
 	const closing = sync.close()
 	const purging = sync.purge()
 	await new Promise((resolve) => setTimeout(resolve, 0))

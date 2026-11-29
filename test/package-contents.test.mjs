@@ -125,10 +125,11 @@ describe('packed Convex components', () => {
 				/^dist\/(zod-(table|registration|convex)|querying\/v1-zod-[^/]*)\./.test(file),
 			),
 		).toEqual([])
-		// A string export is its own target; a conditional one lists every target.
-		for (const target of Object.values(manifest.exports).flatMap((entry) =>
-			entry.types === undefined ? [entry] : Object.values(entry),
-		))
+		// Check every runtime and type target, including nested platform conditions.
+		const targets = (entry) =>
+			// oxlint-disable-next-line anti-slop/no-runtime-typeof -- Parse package.json export targets at their JSON boundary.
+			typeof entry === 'string' ? [entry] : Object.values(entry).flatMap(targets)
+		for (const target of Object.values(manifest.exports).flatMap(targets))
 			expect(packedFiles, target).toContain(target.replace(/^\.\//, ''))
 	})
 	it('keeps the optional Effect peer outside Convex component discovery', () => {

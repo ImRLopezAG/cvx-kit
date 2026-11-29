@@ -32,7 +32,10 @@ const base = {
 	context,
 	lifetimeMs: 60_000,
 }
-const token = (key = crypto.randomUUID()) => ({ key, issuedAt: Date.now() })
+const token = () => {
+	const issuedAt = Date.now()
+	return { key: `${issuedAt}:${crypto.randomUUID()}`, issuedAt }
+}
 
 test('tableMutation owns atomic insert and returns the same receipt without applying twice', async () => {
 	const insert = tableMutation({
@@ -143,4 +146,25 @@ test('constructor rejects hidden effects, transforms, undeclared fields and serv
 	]) {
 		expect(() => tableMutation({ ...good, ...extra })).toThrow()
 	}
+})
+
+test('an expired key cannot acquire a new lifetime after receipts are collected', async () => {
+	const insert = tableMutation({
+		...base,
+		operation: 'insert',
+		fields: { name: k.string(), score: k.number() },
+		server: { owner: () => 'server' },
+	})
+	const t = convexTest(schema, {
+		'./items.ts': async () => ({ insert }),
+		'./_generated/server.ts': async () => ({}),
+	}).withIdentity({ subject: 'alice' })
+	const key = `${Date.now() - 61_000}:${crypto.randomUUID()}`
+	await expect(
+		t.mutation(makeFunctionReference<'mutation'>('items:insert'), {
+			name: 'first',
+			score: 2,
+			_sync: { key, issuedAt: Date.now() },
+		}),
+	).rejects.toThrow('expired')
 })

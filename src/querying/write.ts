@@ -41,7 +41,7 @@ export function syncReceipts() {
 		key: v.string(),
 		operation: v.string(),
 		input: v.string(),
-		result: v.union(v.id('_storage'), v.string(), v.null()),
+		result: v.union(v.string(), v.null()),
 		expiresAt: v.number(),
 	}).index('by_scope_key', ['scope', 'key'])
 }
@@ -204,6 +204,7 @@ export function tableMutation<
 		(described ??= digest(semantic).then((fingerprint) =>
 			Object.freeze({ ...description, fingerprint }),
 		))
+	// oxlint-disable-next-line anti-slop/no-known-value-widening -- Operation-dependent native id argument is added below.
 	const args: Record<string, KType> = {
 		...fields,
 		_sync: k.object({ key: k.string(), issuedAt: k.number(), clientKey: k.string().optional() }),
@@ -237,6 +238,7 @@ export function tableMutation<
 			await definition.before?.(structuredClone(declared))
 			const now = Date.now()
 			if (
+				!_sync.key.startsWith(`${_sync.issuedAt}:`) ||
 				!_sync.key ||
 				_sync.key.length > 256 ||
 				!Number.isSafeInteger(_sync.issuedAt) ||

@@ -277,8 +277,9 @@ that does not import the relations module does not check them. Function
 validators trigger initialization when constructed, or when Convex exports
 args/returns if those validators are getters. Per-table and edge checks remain
 lazy. A registry used only inside handler bodies can therefore fail on the first
-call instead of at push. Call `verifyRelations(relations)` in the schema module
-or in a test to force all checks.
+call instead of at push, and a test that does not use relations passes with a
+broken registry. Call `verifyRelations(relations)` in the schema module, as part
+of declaring every registry. See [Registry capture](querying.md#registry-capture-and-private-dtos).
 
 A table boundary's `table`, `schema`, `publicDto` and the other derived members are built on first read. An object spread copies them, so `{ ...table, table: other }` is a working boundary with one member replaced; it builds every boundary of that table at the spread. 2.0.0-beta.0 dropped them in a spread, and the copy failed at first use in relations (`Expected matching discriminated union boundaries`). See [Replacing a member](table.md#replacing-a-member).
 

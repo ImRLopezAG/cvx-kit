@@ -23,8 +23,26 @@ that read. A table shared by registries initializes each of them. This catches a
 mistake at push only when the module that calls `defineRelations` is already
 loaded when the schema is built, and only for tables read through the kit's own
 table objects. A registry that is used only inside handler bodies, in an app
-whose schema module does not import it, fails on the first call instead. Call
-`verifyRelations(relations)` in the schema module or in a test to rule that out.
+whose schema module does not import it, fails on the first call instead.
+
+Call `verifyRelations(relations)` in the schema module. Treat this as part of
+declaring a registry, not as an option: without it, whether a mistake fails the
+push depends on the order in which modules happen to load, and tests that do not
+use relations pass with a broken registry.
+
+```ts
+// convex/schema.ts
+import { verifyRelations } from 'cvx-kit/relations'
+import { relations } from './relations'
+
+verifyRelations(relations)
+export default defineSchema({ ... })
+```
+
+When a push fails on a registry mistake without that call, Convex names the
+first module it analysed and the stack ends at the table read that triggered
+initialization. Neither is where the mistake is: look at the `defineRelations`
+call that declares the table named in the message.
 
 Each table's preflight, capture and normalization still run once, on its first
 use: schema helpers, an engine read, or a selected relation that reaches it,

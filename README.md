@@ -227,14 +227,16 @@ and index configuration before calling `defineRelations`. Later changes to
 source declarations do not affect a table after its first use. Create a new
 registry to adopt changes. Caller-owned declarations remain mutable.
 
-Call `verifyRelations(relations)` from a test to run every deferred check, so CI
-fails on an invalid registry:
+`defineRelations` itself runs nothing: its callback and checks run on the
+registry's first use. Call `verifyRelations(relations)` in the schema module so
+a push fails on an invalid registry whatever the module load order:
 
 ```ts
+// convex/schema.ts
 import { verifyRelations } from 'cvx-kit/relations'
-import { relations } from '../convex/relations'
+import { relations } from './relations'
 
-test('relation registry is valid', () => verifyRelations(relations))
+verifyRelations(relations)
 ```
 
 Relation DTOs only validate; they never transform stored values. Refinement

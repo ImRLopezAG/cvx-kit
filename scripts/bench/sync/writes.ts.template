@@ -1,0 +1,24 @@
+import {mutationGeneric} from 'convex/server'
+import {v} from 'convex/values'
+import {k} from '../lib/k'
+import {kCustomMutation} from '../lib/registration'
+import {NoOp} from 'convex-helpers/server/customFunctions'
+import {tableMutation} from '../lib/querying'
+import {schema,relations} from './schema'
+const fields={title:k.string()}
+export const owned=tableMutation({schema,relations,table:'items',operation:'patch',fields,receipts:'syncReceipts',lifetimeMs:3600000,context:ctx=>({db:ctx.db,scope:'bench'})})
+const mutation=kCustomMutation(mutationGeneric,NoOp)
+const envelope=v.object({key:v.string(),issuedAt:v.number(),clientKey:v.optional(v.string())})
+async function manual(ctx,args,kit){
+ const {id,title,_sync}=args
+ if(!_sync.key.startsWith(`${_sync.issuedAt}:`)||Date.now()-_sync.issuedAt>=3600000)throw Error('expired')
+ const input=JSON.stringify({id,title,issuedAt:_sync.issuedAt})
+ const receipt=await ctx.db.query('syncReceipts').withIndex('by_scope_key',q=>q.eq('scope','bench').eq('key',_sync.key)).unique()
+ if(receipt){if(receipt.input!==input)throw Error('conflict');return receipt.result}
+ await ctx.db.patch(id,{title})
+ await ctx.db.insert('syncReceipts',{scope:'bench',key:_sync.key,operation:kit?'manual-kit':'plain',input,result:null,expiresAt:_sync.issuedAt+3600000})
+ return null
+}
+export const hand=mutation({args:{id:k.id('items'),title:k.string(),_sync:envelope},handler:(ctx,args)=>manual(ctx,args,true)})
+export const plain=mutationGeneric({args:{id:v.id('items'),title:v.string(),_sync:envelope},handler:(ctx,args)=>manual(ctx,args,false)})
+export const target=mutationGeneric({args:{},handler:ctx=>ctx.db.insert('items',{rank:-1,title:'bench',active:true})})

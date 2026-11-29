@@ -13,6 +13,8 @@ import { api, schema } from '../test/fixture-sync/functions'
 import * as queries from '../test/fixture-sync/functions'
 import * as writes from '../test/fixture-sync/writes'
 import { sqliteShim } from '../test/fixture-sync/sqlite-shim'
+import { tableMutationMetadata } from '../src/querying'
+import { unsafeTrustGeneratedSyncManifest } from '../src/filters'
 import { createSync, createMemoryPersistence } from '../src/sync'
 import { createNodeSQLitePersistence } from '../src/sync/node'
 import { createBrowserPersistence } from '../src/sync/browser'
@@ -115,7 +117,7 @@ async function subject(kind, path) {
 	while (!watch.localQueryResult()) await new Promise((r) => setImmediate(r))
 	let disk, db, sync, rows, hold
 	if (kind.startsWith('sync-')) {
-		const platform = kind.slice(5)
+		const platform = kind.replace('sync-auto-', '').replace('sync-', '')
 		if (platform === 'memory') disk = createMemoryPersistence()
 		if (platform === 'node') disk = createNodeSQLitePersistence(join(path, 'cache.sqlite'))
 		if (platform === 'indexeddb-shim')
@@ -127,7 +129,16 @@ async function subject(kind, path) {
 			db = sqliteShim(join(path, 'expo.sqlite'))
 			disk = await createExpoSQLitePersistence(db)
 		}
-		sync = createSync({ client, scope: kind, persistence: disk })
+		sync = createSync({
+			client,
+			scope: kind,
+			persistence: disk,
+			manifest: kind.startsWith('sync-auto-')
+				? unsafeTrustGeneratedSyncManifest({
+						'writes:renameOwned': (await tableMutationMetadata(writes.renameOwned))!,
+					})
+				: undefined,
+		})
 		rows = sync.list(api.projects.list, { status: 'active' })
 		hold = rows.utils.retain()
 		await rows.utils.awaitSync()
@@ -147,7 +158,7 @@ async function subject(kind, path) {
 	return {
 		kind,
 		async sample(index) {
-			const name = ` value-${index} `
+			const name = kind.startsWith('sync-auto-') ? `value-${index}` : ` value-${index} `
 			let painted
 			const start = performance.now()
 			notify = () => {
@@ -155,13 +166,15 @@ async function subject(kind, path) {
 					painted = performance.now() - start
 			}
 			const args = { id, name }
-			const pending = sync
-				? sync.mutation(writes.writeApi.writes.rename, args, {
-						optimistic: (edit) => edit.patch(rows, id, { name }),
-					})
-				: kind === 'convex-optimistic'
-					? optimistic(args)
-					: mutation(args)
+			const pending = kind.startsWith('sync-auto-')
+				? sync.mutation(makeFunctionReference('writes:renameOwned'), args)
+				: sync
+					? sync.mutation(writes.writeApi.writes.rename, args, {
+							optimistic: (edit) => edit.patch(rows, id, { name }),
+						})
+					: kind === 'convex-optimistic'
+						? optimistic(args)
+						: mutation(args)
 			if (kind !== 'plain-awaited' && read() !== name)
 				throw Error('No synchronous optimistic publication')
 			await pending
@@ -189,6 +202,10 @@ try {
 	for (const kind of [
 		'plain-awaited',
 		'convex-optimistic',
+		'sync-auto-memory',
+		'sync-auto-node',
+		'sync-auto-indexeddb-shim',
+		'sync-auto-expo-shim',
 		'sync-memory',
 		'sync-node',
 		'sync-indexeddb-shim',
@@ -197,7 +214,7 @@ try {
 		subjects.push(await subject(kind, directory))
 	if (process.argv.includes('--smoke')) {
 		for (const s of subjects) await s.sample(-1)
-		console.log('All six subjects deliver optimistic and confirmed rows')
+		console.log('All subjects deliver optimistic and confirmed rows')
 	} else {
 		const state = {
 			uptime: execFileSync('uptime', { encoding: 'utf8' }).trim(),
@@ -232,14 +249,34 @@ try {
 				),
 			]),
 		)
+		const comparisons = Object.fromEntries(
+			['memory', 'node', 'indexeddb-shim', 'expo-shim'].flatMap((platform) =>
+				['sync-' + platform, 'convex-optimistic'].flatMap((baseline) =>
+					['paint', 'confirmed'].map((metric) => {
+						const a = summary['sync-auto-' + platform][metric],
+							b = summary[baseline][metric]
+						return [
+							`auto-${platform}-vs-${baseline}/${metric}`,
+							{
+								p50Ratio: a.p50 / b.p50,
+								p99Ratio: a.p99 / b.p99,
+								p50Difference: a.p50 - b.p50,
+								p99Difference: a.p99 - b.p99,
+							},
+						]
+					}),
+				),
+			),
+		)
 		const report = {
 			state,
 			unit: 'ms',
 			definition:
 				'call to local observer delivery (paint proxy), and mutation promise resolution; controlled in-process protocol, real Convex client and convex-test handlers; no network RTT or React rendering',
 			summary,
+			comparisons,
 		}
-		writeFileSync('/tmp/sync/phase6-write-timings.json', JSON.stringify(report, null, 2))
+		writeFileSync('/tmp/sync/phase7-client-timings.json', JSON.stringify(report, null, 2))
 		console.log(JSON.stringify(report, null, 2))
 	}
 } finally {

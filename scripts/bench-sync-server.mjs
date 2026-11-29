@@ -81,9 +81,17 @@ try {
 		join(fixture, 'convex.json'),
 		JSON.stringify({ functions: 'convex/', aiFiles: { enabled: false } }),
 	)
-	for (const name of ['schema', 'browse', 'kit', 'plain', 'seed'])
+	for (const name of ['schema', 'browse', 'kit', 'plain', 'seed', 'writes'])
 		cpSync(join(root, `scripts/bench/sync/${name}.ts.template`), join(fixture, `convex/${name}.ts`))
-	cpSync(join(root, 'scripts/bench/sync/measure.mjs'), join(fixture, 'measure.mjs'))
+	cpSync(
+		join(
+			root,
+			process.argv.includes('--writes')
+				? 'scripts/bench/sync/measure-writes.mjs'
+				: 'scripts/bench/sync/measure.mjs',
+		),
+		join(fixture, 'measure.mjs'),
+	)
 	const cloud = await port()
 	let site = await port()
 	while (site === cloud) site = await port()

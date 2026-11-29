@@ -17,8 +17,9 @@ const items = kTable(
 	{ name: k.string(), score: k.number(), owner: k.string() },
 	{ publicFields: ['name', 'score'] },
 )
-const schema = defineSchema({ items: items.table, syncReceipts: syncReceipts().table })
-const relations = defineRelations({ items }, () => ({}))
+const receipts = syncReceipts()
+const schema = defineSchema({ items: items.table, syncReceipts: receipts.table })
+const relations = defineRelations({ items, syncReceipts: receipts }, () => ({}))
 const context = async (host: GenericMutationCtx<DataModelFromSchemaDefinition<typeof schema>>) => {
 	const viewer = await host.auth.getUserIdentity()
 	if (!viewer) throw new Error('Access refused')
@@ -167,4 +168,28 @@ test('an expired key cannot acquire a new lifetime after receipts are collected'
 			_sync: { key, issuedAt: Date.now() },
 		}),
 	).rejects.toThrow('expired')
+})
+
+test('tableMutation requires native schema ownership and a non-reserved id argument', () => {
+	const other = kTable('items', { name: k.string(), score: k.number(), owner: k.string() })
+	expect(() =>
+		tableMutation({
+			...base,
+			schema: defineSchema({ items: other.table }),
+			operation: 'patch',
+			fields: { name: k.string() },
+		}),
+	).toThrow('ownership')
+	for (const idArg of ['_sync', '_id', '_creationTime', '__proto__', 'constructor', 'name'])
+		expect(() =>
+			tableMutation({ ...base, idArg, operation: 'patch', fields: { name: k.string() } }),
+		).toThrow()
+})
+
+test('write discovery includes native validators and their top-level optionality', async () => {
+	const { tableMutationMetadata } = await import('../src/querying')
+	const endpoint = tableMutation({ ...base, operation: 'patch', fields: { name: k.string() } })
+	expect(await tableMutationMetadata(endpoint)).toMatchObject({
+		validators: { name: { json: { type: 'string' }, optional: false } },
+	})
 })

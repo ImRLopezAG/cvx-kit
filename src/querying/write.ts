@@ -24,6 +24,7 @@ import { k, type KFields, type KType } from '../k'
 import { hasDeclaredBehaviour } from '../k/parse'
 import {
 	getRelationMetadata,
+	getRelationExecutor,
 	type RelationTables,
 	type RelationDeclarations,
 	type RelationRegistry,
@@ -55,6 +56,7 @@ export interface TableMutationMetadata {
 	readonly table: string
 	readonly operation: 'insert' | 'patch' | 'remove'
 	readonly fields: readonly string[]
+	readonly validators: Readonly<Record<string, { json: ValidatorJSON; optional: boolean }>>
 	readonly server: readonly string[]
 	readonly constraints: Readonly<Record<string, Value>>
 	readonly idArg: string
@@ -137,6 +139,7 @@ export function tableMutation<
 	for (const name of Object.keys(definition))
 		if (!allowed.has(name)) throw new Error(`tableMutation does not support ${name}`)
 	const { relations, table, operation, lifetimeMs } = definition
+	getRelationExecutor(relations).assertSchema(definition.schema.tables)
 	const metadata = getRelationMetadata(relations).tables[table]
 	if (!metadata || metadata.variant)
 		throw new Error('tableMutation requires a registry-bound non-variant table')
@@ -149,6 +152,12 @@ export function tableMutation<
 	const server = { ...definition.server }
 	const constraints = structuredClone(definition.constraints ?? {})
 	const idArg = definition.idArg ?? 'id'
+	if (
+		!/^[A-Za-z][A-Za-z0-9_]*$/.test(idArg) ||
+		['constructor', 'prototype'].includes(idArg) ||
+		Object.hasOwn(storage, idArg)
+	)
+		throw new Error('Reserved or ambiguous tableMutation id argument')
 	function safe(name: string) {
 		if (
 			['__proto__', 'constructor', 'prototype', '_sync', '_id', '_creationTime', idArg].includes(
@@ -183,6 +192,12 @@ export function tableMutation<
 		table,
 		operation,
 		fields: Object.keys(fields).sort(),
+		validators: Object.fromEntries(
+			Object.entries(fields).map(([name, field]) => [
+				name,
+				{ json: json(field.validator), optional: field.validator.isOptional === 'optional' },
+			]),
+		),
 		server: Object.keys(server).sort(),
 		constraints,
 		idArg,
@@ -191,12 +206,6 @@ export function tableMutation<
 	const semantic = canonicalConvexBytes(
 		{
 			...description,
-			validators: Object.fromEntries(
-				Object.entries(fields).map(([name, field]) => [
-					name,
-					{ json: json(field.validator), optional: field.validator.isOptional === 'optional' },
-				]),
-			),
 			version: definition.version ?? '1',
 			policyVersion: definition.policyVersion ?? '1',
 		},

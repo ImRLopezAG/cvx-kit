@@ -403,7 +403,12 @@ export function writeQueue(config: QueueConfiguration) {
 								throw new Error(
 									'Unsupported queued dependency: expected a pending insert client key',
 								)
-							entry.dependsOn = parent.id
+							if (parent.result !== undefined) {
+								const realId = decodeWriteValue(parent.result)
+								if (typeof realId !== 'string') throw new Error('Invalid insert result')
+								entry.originalArgs = entry.args
+								entry.args = encodeWriteValue({ ...args, [definition.idArg]: realId })
+							} else entry.dependsOn = parent.id
 						}
 						next.entries.push(entry)
 					})

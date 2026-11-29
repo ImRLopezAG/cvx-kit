@@ -22,6 +22,8 @@ import { refusalForStorage, refusalIdentity } from './refusal'
  * acknowledges them. Session recovery must not acknowledge them as completed deletions.
  */
 export interface SyncPersistence {
+	/** Persistent means committed queue bytes survive reopening this driver; hosts still own encryption/backup. Omitted is conservatively memory-only. */
+	readonly durability?: 'persistent' | 'memory'
 	/** Optional queue capability. Atomic across connections to this scope; rollback on throw.
 	 * It is independent of snapshot budgets/purge. Return detached values. Callbacks are synchronous.
 	 * Queue calls must settle under the same driver deadline contract as snapshots. */
@@ -89,6 +91,7 @@ export function createMemoryPersistence(): SyncPersistence {
 		return current
 	}
 	return {
+		durability: 'memory',
 		async outbox(scope, change) {
 			const next = structuredClone(queues.get(scope) ?? emptyOutbox())
 			const result = structuredClone(change(next))

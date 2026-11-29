@@ -2,6 +2,8 @@ export type SyncQueuedWrite = {
 	id: string
 	name: string
 	args: string
+	/** Original wire args, retained when a dependency is rewritten. */
+	originalArgs?: string
 	fingerprint: string
 	createdAt: number
 	clientKey?: string

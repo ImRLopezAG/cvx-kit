@@ -67,6 +67,7 @@ export function createNodeSQLitePersistence(
 		return list.all(scope) as SnapshotEntry[]
 	}
 	return {
+		durability: path === ':memory:' ? 'memory' : 'persistent',
 		async outbox(scope, change) {
 			database.exec('BEGIN IMMEDIATE')
 			try {

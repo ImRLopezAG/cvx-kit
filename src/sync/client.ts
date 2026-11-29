@@ -153,7 +153,7 @@ export function createSync({
 	const outbox = writeQueue({
 		scope,
 		storage: persist ? persistence : createMemoryPersistence(),
-		durable: persist && persistence.outbox !== undefined,
+		durable: persist && persistence.outbox !== undefined && persistence.durability === 'persistent',
 		manifest,
 		options: writeOptions,
 		online,

@@ -31,6 +31,7 @@ export function transactionalPersistence(backend: SnapshotTransactions): SyncPer
 		return state.markers.some((m) => m.key === null || m.key === key || m.key === refusal)
 	}
 	return {
+		durability: 'persistent',
 		outbox: (scope, change) =>
 			backend.run(scope, (state) => {
 				const next = structuredClone(state.outbox ?? emptyOutbox())

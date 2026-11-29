@@ -191,3 +191,69 @@ test('an invalid explicit editor aborts a declared write before it is saved or s
 	expect(sync.getWriteState().pendingCount).toBe(0)
 	await sync.close()
 })
+
+test('queued insert dependencies rewrite to the real id and keep original rejection arguments', async () => {
+	const f = await setup()
+	const { insertOwned } = await import('./fixture-sync/writes')
+	const manifest = unsafeTrustGeneratedSyncManifest({
+		...f.manifest,
+		'writes:insertOwned': (await tableMutationMetadata(insertOwned))!,
+	})
+	const sync = createSync({ client: f.client, scope: 'A', manifest })
+	const clientKey = 'sync:local:dependency'
+	const insert = sync.mutation(
+		makeFunctionReference<'mutation', { name: string; budget: number; status: 'active' }, string>(
+			'writes:insertOwned',
+		),
+		{ name: 'new', budget: 2, status: 'active' },
+		{ clientKey },
+	)
+	const patch = sync.mutation(ref, { id: clientKey, name: 'reject' }).catch((error) => error)
+	await sync.flushWrites()
+	f.online()
+	await sync.flushWrites()
+	const id = await insert
+	expect(await patch).toBeInstanceOf(Error)
+	// SAFETY: the insert reference returns the projects id issued by this native schema.
+	expect(await f.t.run((ctx) => ctx.db.get(id as typeof f.id))).toMatchObject({ name: 'new' })
+	expect(sync.getWriteState().failed[0]).toMatchObject({
+		originalArgs: { id: clientKey, name: 'reject' },
+	})
+	await sync.close()
+})
+
+test('unsupported nested local references are rejected before queue admission', async () => {
+	const f = await setup(),
+		sync = createSync({ client: f.client, scope: 'A', manifest: f.manifest })
+	await expect(sync.mutation(ref, { id: f.id, name: 'sync:local:unknown' })).rejects.toThrow(
+		'Unsupported queued dependency',
+	)
+	expect(sync.getWriteState().pendingCount).toBe(0)
+	await sync.close()
+})
+
+test('a rejected insert rejects its queued dependents without sending them', async () => {
+	const f = await setup(),
+		sync = createSync({ client: f.client, scope: 'A', manifest: f.manifest })
+	await expect(sync.mutation(ref, { id: 'sync:local:missing', name: 'no' })).rejects.toThrow(
+		'Unsupported queued dependency',
+	)
+	expect(sync.getWriteState().pendingCount).toBe(0)
+	await sync.close()
+})
+
+test('queue bounds reject admission without poisoning close and memory storage never claims reload durability', async () => {
+	const f = await setup(),
+		sync = createSync({
+			client: f.client,
+			scope: 'A',
+			manifest: f.manifest,
+			writes: { maxEntries: 1 },
+		})
+	const first = sync.mutation(ref, { id: f.id, name: 'saved' }).catch((error) => error)
+	await sync.flushWrites()
+	await expect(sync.mutation(ref, { id: f.id, name: 'overflow' })).rejects.toThrow('bounds')
+	expect(sync.getWriteState().durable).toBe(false)
+	await sync.close()
+	expect(await first).toBeInstanceOf(Error)
+})

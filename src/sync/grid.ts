@@ -49,6 +49,7 @@ export function gridFamily<R extends object>(
 	},
 	keyOf: (row: R) => Key = defaultKey,
 	isCursorError: (error: unknown) => boolean = () => false,
+	consumers: (count: number) => void = () => {},
 ) {
 	let root: Boundary = { token: null }
 	let navigationId = 0
@@ -367,9 +368,11 @@ export function gridFamily<R extends object>(
 				state = { ...state, status: 'closed', empty: undefined }
 				await collection.cleanup({ dependents: true })
 				views.delete(result)
+				consumers(views.size)
 			},
 		}
 		views.add(result)
+		consumers(views.size)
 		return result
 	}
 	return {

@@ -1,0 +1,72 @@
+import type { RetentionPolicy, SyncPersistence } from './persistence'
+
+export type SyncRetention = Omit<RetentionPolicy, 'now'>
+export const defaultRetention: SyncRetention = {
+	maxEntries: 128,
+	maxBytes: 16 * 1024 * 1024,
+	maxEntryBytes: 1024 * 1024,
+	ttlMs: 7 * 24 * 60 * 60 * 1000,
+}
+
+/** One scope's recovery gate. Drivers serialize atomic admission across sessions. */
+export function retainedStore(
+	driver: SyncPersistence,
+	scope: string,
+	retention: Partial<SyncRetention>,
+	now: () => number,
+	notify: (key: string | null) => void,
+) {
+	const policy = { ...defaultRetention, ...retention }
+	for (const [name, value] of Object.entries(policy)) {
+		if (!Number.isSafeInteger(value) || value < 0)
+			throw new Error(name + ' must be a nonnegative safe integer')
+	}
+	const pending = new Set<string | null>()
+	async function eraseMany(keys: (string | null)[], publish = true) {
+		for (const key of keys) {
+			pending.add(key)
+			if (publish) notify(key)
+		}
+		await driver.mark(scope, ...keys)
+		for (const key of keys) {
+			if (key === null) await driver.purge(scope)
+			else await driver.remove(scope, key)
+			await driver.unmark(scope, key)
+			pending.delete(key)
+		}
+	}
+	const erase = (key: string | null, publish = true) => eraseMany([key], publish)
+	async function recover() {
+		for (const key of await driver.pending(scope)) pending.add(key)
+		// Purge supersedes individual invalidations, but each marker needs acknowledgement.
+		for (const key of pending) await erase(key)
+	}
+	let ready = recover()
+	void ready.catch(() => {})
+	return {
+		async read(key: string) {
+			await ready
+			if (pending.has(null) || pending.has(key)) return
+			const snapshot = await driver.read(scope, key, { now: now(), ttlMs: policy.ttlMs })
+			return snapshot
+		},
+		async write(key: string, snapshot: string) {
+			await ready
+			if (pending.has(null) || pending.has(key)) return
+			const result = await driver.write(scope, key, snapshot, { ...policy, now: now() })
+			for (const victim of result?.evicted ?? []) notify(victim)
+			return result?.admitted === false
+				? new Error('Snapshot exceeds the retention budget')
+				: undefined
+		},
+		removeMany: eraseMany,
+		remove: (key: string, publish = true) => erase(key, publish),
+		purge: (publish = true) => erase(null, publish),
+		async retry() {
+			ready = recover()
+			void ready.catch(() => {})
+			await ready
+		},
+		flush: () => ready,
+	}
+}

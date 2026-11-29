@@ -17,6 +17,9 @@ import {
 import { convexToJson, jsonToConvex, type Value } from 'convex/values'
 import { createMemoryPersistence, type SyncPersistence } from './persistence'
 import { gridFamily } from './grid'
+import { retainedStore, type SyncRetention } from './retention'
+import type { SyncInvalidationChannel } from './channel'
+import { idleLease } from './lease'
 
 export type SyncState = Readonly<{
 	status: 'loading' | 'historical' | 'live' | 'error' | 'closed'
@@ -32,6 +35,8 @@ export interface SyncUtils extends UtilsRecord {
 	/** Wait for a server answer and all writes accepted before this call settles. */
 	awaitSync(): Promise<void>
 	getSyncError(): unknown
+	/** Hold an imperative reader. The returned release is idempotent. */
+	retain(): () => void
 }
 export type SyncOptions = {
 	client: ConvexCollectionClient
@@ -39,10 +44,16 @@ export type SyncOptions = {
 	scope: string
 	persistence?: SyncPersistence
 	manifest?: SyncManifest
+	/** Default disk eligibility. False keeps reads and writes in memory. */
+	persist?: boolean
+	retention?: Partial<SyncRetention>
+	now?: () => number
+	channel?: SyncInvalidationChannel
+	idleMs?: number
 }
 type Query<A extends DefaultFunctionArgs, R> = FunctionReference<'query', 'public', A, R>
 type Key = string | number
-type Settings<R> = { version?: string; order?: string; getKey?: (row: R) => Key }
+type Settings<R> = { version?: string; order?: string; persist?: boolean; getKey?: (row: R) => Key }
 type ListSettings<R> = Settings<R> &
 	([R] extends [{ _id: string }] ? object : { getKey: (row: R) => Key })
 type ReadInput<A, O> = {} extends A ? [args?: A, options?: O] : [args: A, options?: O]
@@ -51,7 +62,13 @@ type ListInput<A, R, Extra = object> =
 		? ReadInput<A, ListSettings<R> & Extra>
 		: [args: A, options: ListSettings<R> & Extra]
 type PageArgs<A> = Omit<A, 'paginationOpts'> & { paginationOpts?: never }
-type PageSettings = { pageSize?: number; cursor?: string | null; version?: string; order?: string }
+type PageSettings = {
+	pageSize?: number
+	cursor?: string | null
+	version?: string
+	order?: string
+	persist?: boolean
+}
 
 /** Open one authorized scope. Convex owns authorization and live delivery. */
 export function createSync({
@@ -59,24 +76,76 @@ export function createSync({
 	scope,
 	persistence = createMemoryPersistence(),
 	manifest = {},
+	persist = true,
+	retention = {},
+	now = Date.now,
+	channel,
+	idleMs = 15_000,
 }: SyncOptions) {
+	if (!Number.isSafeInteger(idleMs) || idleMs < 0)
+		throw new Error('idleMs must be a nonnegative safe integer')
+	const origin = crypto.randomUUID()
+	const broadcast = (identity: string | null) => channel?.publish({ scope, identity, origin })
+	const store = retainedStore(persistence, scope, retention, now, broadcast)
 	let closed = false
 	let closing: Promise<void> | undefined
 	let writes = Promise.resolve()
 	const blocked = new Set<string>()
 	const invalidationErrors = new Map<string, unknown>()
-	const sources = new Map<string, { collection: object; stop(): void; cleanup(): Promise<void> }>()
-	const grids = new Map<string, { family: object; close(): Promise<void> }>()
+	const sources = new Map<
+		string,
+		{ collection: object; touch(): void; stop(): void; cleanup(): Promise<void> }
+	>()
+	const grids = new Map<string, { family: object; keys: string[]; close(): Promise<void> }>()
 	function enqueue(work: () => Promise<void>) {
 		const next = writes.then(work)
 		writes = next.catch(() => {})
 		return next
 	}
+	const retiring = new Set<Promise<void>>()
+	const unsubscribeChannel = channel?.subscribe((message) => {
+		if (message.origin === origin || message.scope !== scope || closed) return
+		const affected = message.identity === null ? [...sources.keys()] : [message.identity]
+		for (const key of affected) {
+			const source = sources.get(key)
+			if (source) {
+				source.stop()
+				sources.delete(key)
+				retire(source.cleanup())
+			}
+		}
+		for (const [key, grid] of grids) {
+			if (message.identity === null || grid.keys.includes(message.identity)) {
+				grids.delete(key)
+				retire(grid.close())
+			}
+		}
+		if (message.identity === null) {
+			// Stop the session synchronously so no queued callback can recreate a purged scope.
+			closed = true
+			unsubscribeChannel?.()
+			void enqueue(() => store.purge(false)).catch((error) => invalidationErrors.set('*', error))
+		} else {
+			const key = message.identity
+			blocked.add(key)
+			void enqueue(async () => {
+				await store.remove(key, false)
+				blocked.delete(key)
+				invalidationErrors.delete(key)
+			}).catch((error) => invalidationErrors.set(key, error))
+		}
+	})
+	function retire(work: Promise<void>) {
+		retiring.add(work)
+		void work
+			.catch((error) => invalidationErrors.set('cleanup', error))
+			.finally(() => retiring.delete(work))
+	}
 	function identity(
 		kind: string,
 		ref: FunctionReference<'query'>,
 		args: DefaultFunctionArgs,
-		options: { version?: string; order?: string },
+		options: { version?: string; order?: string; persist?: boolean },
 	) {
 		const name = getFunctionName(ref)
 		return JSON.stringify([
@@ -88,6 +157,7 @@ export function createSync({
 			options.order ?? '',
 			manifest[name]?.fingerprint ?? '',
 			encode(args),
+			options.persist ?? persist,
 		])
 	}
 
@@ -103,15 +173,19 @@ export function createSync({
 		return (args: A) => {
 			if (closed) throw new Error('Sync session is closed')
 			const key = identity(kind, ref, args, options)
+			const eligible = options.persist ?? persist
 			const cached = sources.get(key)
+			let lifetime: ReturnType<typeof idleLease>
 			let state: SyncState = { status: 'loading', empty: undefined, restarted: false }
 			let run = readiness()
 			function invalidate() {
+				if (!eligible) return
 				const generation = run
 				blocked.add(key)
+				broadcast(key)
 				generation.pending = enqueue(async () => {
 					try {
-						await persistence.remove(scope, key)
+						await store.remove(key, false)
 						blocked.delete(key)
 						invalidationErrors.delete(key)
 					} catch (error) {
@@ -129,6 +203,7 @@ export function createSync({
 			const utils: SyncUtils = {
 				getState: () => state,
 				getSyncError: () => state.error,
+				retain: () => lifetime.retain(),
 				async awaitSync() {
 					if (collection.status === 'idle') void collection.preload().catch(() => {})
 					const generation = run
@@ -148,6 +223,7 @@ export function createSync({
 			const sync: SyncConfig<Row, Key> = {
 				rowUpdateMode: 'full',
 				sync(params) {
+					if (lifetime.retired || closed) throw new Error('Sync source has been released')
 					const generation = readiness()
 					run = generation
 					state = {
@@ -223,9 +299,12 @@ export function createSync({
 								publish(result, 'live')
 								const snapshot = encode(result)
 								// A recovered head is not a snapshot of the original cursor page.
-								if (!state.restarted) {
+								if (!state.restarted && eligible) {
 									generation.pending = enqueue(async () => {
-										if (!blocked.has(key)) await persistence.write(scope, key, snapshot)
+										if (!blocked.has(key)) {
+											const error = await store.write(key, snapshot)
+											if (error) state = { ...state, persistenceError: error }
+										}
 									})
 									void generation.pending.catch((error) => {
 										if (valid()) state = { ...state, persistenceError: error }
@@ -255,9 +334,11 @@ export function createSync({
 						generation.reject(new Error('Sync subscription was stopped'))
 					}
 					// Local I/O and the authoritative subscription race; the first server result wins forever.
-					if (blocked.has(key)) invalidate()
+					if (!eligible) {
+						/* Memory-only reads never consult storage. */
+					} else if (blocked.has(key)) invalidate()
 					else
-						void persistence.read(scope, key).then(
+						void store.read(key).then(
 							(snapshot) => {
 								if (!valid() || received || blocked.has(key) || snapshot === undefined) return
 								try {
@@ -276,7 +357,13 @@ export function createSync({
 					return stop
 				},
 			}
-			const config = { id: key, getKey: (row: Row) => getKey(row, options.getKey), sync, utils }
+			const config = {
+				gcTime: 0,
+				id: key,
+				getKey: (row: Row) => getKey(row, options.getKey),
+				sync,
+				utils,
+			}
 			// SAFETY: the runtime flag and the inferred single-result marker are identical.
 			const collection = (
 				single
@@ -285,12 +372,28 @@ export function createSync({
 			) as Collection<Row, Key, SyncUtils, never> &
 				(Single extends true ? { singleResult: true } : object)
 			if (cached) {
+				cached.touch()
 				// SAFETY: the identity includes resource kind and projection version, so matching sources share their shape.
 				return cached.collection as typeof collection
 			}
+			lifetime = idleLease(idleMs, () => {
+				if (sources.get(key)?.collection !== collection) return
+				sources.delete(key)
+				unlisten()
+				stop()
+				retire(collection.cleanup({ dependents: true }))
+			})
+			const unlisten = collection.on('subscribers:change', (event) =>
+				lifetime.consumers(event.subscriberCount),
+			)
 			sources.set(key, {
 				collection,
-				stop: () => stop(),
+				touch: lifetime.touch,
+				stop: () => {
+					lifetime.stop()
+					unlisten()
+					stop()
+				},
 				cleanup: () => collection.cleanup({ dependents: true }),
 			})
 			return collection
@@ -301,7 +404,7 @@ export function createSync({
 		R extends object,
 	>(
 		ref: Query<A, PaginationResult<R>>,
-		options: { pageSize?: number; version?: string; order?: string } = {},
+		options: { pageSize?: number; version?: string; order?: string; persist?: boolean } = {},
 	) {
 		const pageSize = options.pageSize ?? 25
 		if (!Number.isSafeInteger(pageSize) || pageSize < 1)
@@ -325,6 +428,7 @@ export function createSync({
 			) {
 				if (closed) throw new Error('Sync session is closed')
 				const queryArgs = { ...args, paginationOpts: { cursor: null, numItems: pageSize } }
+				const eligible = options.persist ?? persist
 				const key = identity('grid-head', ref, queryArgs, options)
 				const cached = grids.get(key)
 				if (cached) {
@@ -337,30 +441,40 @@ export function createSync({
 				let received = false
 				let pending = Promise.resolve()
 				function remove(keys: string[]) {
-					for (const key of keys) blocked.add(key)
+					if (!eligible) return
+					for (const key of keys) {
+						blocked.add(key)
+						broadcast(key)
+					}
 					pending = enqueue(async () => {
-						for (const key of keys) {
-							try {
-								await persistence.remove(scope, key)
+						try {
+							await store.removeMany(keys, false)
+							for (const key of keys) {
 								blocked.delete(key)
 								invalidationErrors.delete(key)
-							} catch (error) {
-								persistenceError = error
-								invalidationErrors.set(key, error)
-								throw error
 							}
+						} catch (error) {
+							persistenceError = error
+							for (const key of keys) invalidationErrors.set(key, error)
+							throw error
 						}
 					})
 					void pending.catch(() => {})
 				}
 				function save(key: string, result: PaginationResult<R>) {
+					if (!eligible) return
 					pending = enqueue(async () => {
-						if (!blocked.has(key)) await persistence.write(scope, key, encode(result))
+						if (!blocked.has(key)) persistenceError = await store.write(key, encode(result))
 					})
 					void pending.catch((error) => {
 						persistenceError = error
 					})
 				}
+				const lifetime = idleLease(idleMs, () => {
+					if (grids.get(key)?.family !== family) return
+					grids.delete(key)
+					retire(family.close())
+				})
 				const family = gridFamily<R>(
 					(range, receive, fail) => {
 						const paginationOpts: PaginationOptions = { cursor: range.cursor, numItems: pageSize }
@@ -393,13 +507,14 @@ export function createSync({
 					() => closed,
 					{
 						async read() {
+							if (!eligible) return
 							for (const key of [headKey, exactKey]) {
 								if (blocked.has(key)) {
 									remove([key])
 									continue
 								}
 								try {
-									const bytes = await persistence.read(scope, key)
+									const bytes = await store.read(key)
 									if (closed) return
 									if (bytes === undefined || blocked.has(key)) continue
 									const value: unknown = jsonToConvex(JSON.parse(bytes))
@@ -431,9 +546,17 @@ export function createSync({
 					},
 					viewOptions.getKey,
 					invalidCursor,
+					lifetime.consumers,
 				)
 
-				grids.set(key, { family, close: family.close })
+				grids.set(key, {
+					family,
+					keys: [headKey, exactKey],
+					close: () => {
+						lifetime.stop()
+						return family.close()
+					},
+				})
 				return family.view()
 			},
 			page(
@@ -481,9 +604,20 @@ export function createSync({
 			const [args, options = {}] = input
 			return paginatedResource(ref, options).grid(queryArgs<PageArgs<A>>(args), options)
 		},
+		getStats: () => ({ sources: sources.size, grids: grids.size }),
+		async retryInvalidations() {
+			await enqueue(async () => {
+				await store.retry()
+				for (const key of blocked) await store.remove(key)
+				blocked.clear()
+				invalidationErrors.clear()
+				if (closed) closing = undefined
+			})
+		},
 		close() {
 			if (closing) return closing
 			closed = true
+			unsubscribeChannel?.()
 			const owned = [...sources.values()]
 			for (const source of owned) source.stop()
 			closing = (async () => {
@@ -491,6 +625,8 @@ export function createSync({
 				grids.clear()
 				await Promise.all(owned.map((source) => source.cleanup()))
 				await writes
+				await Promise.all([...retiring])
+				await store.flush()
 				sources.clear()
 				if (invalidationErrors.size) throw invalidationErrors.values().next().value
 			})()
@@ -498,9 +634,10 @@ export function createSync({
 		},
 		/** Close this scope before deleting it. No late callback can recreate its snapshots. */
 		async purge() {
+			broadcast(null)
 			// Purging is the recovery path when exact invalidation failed during close.
 			await this.close().catch(() => {})
-			await persistence.purge(scope)
+			await store.purge(false)
 			blocked.clear()
 			invalidationErrors.clear()
 		},

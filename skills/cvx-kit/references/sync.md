@@ -100,15 +100,27 @@ and publishes a scope invalidation, then attempts durable deletion even if close
 snapshots. Do not reuse a closed session. A refused query clears every local read shape of the same caller query. Purge the
 whole scope when the host learns of a grant revocation.
 
-Failed removal sets `persistenceError` and makes `awaitSync()` and `close()` reject. Failed purge
-rejects its caller. `await sync.retryInvalidations()` retries pending identity and scope removals,
-including after close or purge failed. It retries failed refusal-marker recording and the matching
-snapshot scan/deletion as one operation, reloads marker state, and retries grant acknowledgements.
-It reports recovery only after those operations succeed. A failed purge also makes subsequent
-`close()` reject until recovery; cached close success cannot hide that failure.
-A successful retry lets a subsequent `close()` succeed.
+One session durability ledger tracks queued writes, immediate markers, removals, grant
+acknowledgements, both marker loaders and purge. Subscription disposal is separate from this
+barrier: a repeated `close()` consults current work rather than reusing an earlier success or failure.
 A failed identity stays blocked while deletion is pending. Storage errors do not make historical
-rows authorised.
+rows authorised. `persistenceError` is derived from the same ledger for the query and scope gates;
+a successful operation replaces its older error, and successful explicit recovery acknowledges
+prior completed storage failures. A skipped/fenced write cannot clear an error or prove a save.
+
+| Operation              | Waits for                                                                                                                                                                                          | Rejects when                                                                                                    | Caller action after rejection                                                                                                                            |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `close()`              | Stops subscriptions, releases collections, then waits for all outstanding session durable work, including a concurrently started purge and both marker loaders                                     | A remaining durable operation or subscription cleanup failed; admission/restore diagnostics alone do not reject | Keep this session closed. Recover storage and call `retryInvalidations()` or `purge()`, then call `close()` again                                        |
+| `purge()`              | Stops subscriptions immediately, records the scope marker immediately, drains accepted queued work, deletes the scope and acknowledges its covered markers                                         | Its marker, deletion or acknowledgement fails                                                                   | Quarantine persisted rows for this scope. Recover storage, then retry `purge()` or call `retryInvalidations()`                                           |
+| `awaitSync()`          | Current authoritative readiness, then the query's outstanding writes, removals and grant acknowledgements plus scope recovery/loading jobs; applies to memory-only reads and restarted cursors too | The query fails/stops, its subscription changes, or matching durable work/scope loading failed                  | Reacquire a terminal query; for storage failures recover storage and retry invalidations. Live rows may already be visible while durability is pending   |
+| `retryInvalidations()` | Earlier queued work, a fresh retention recovery and fence load, pending refusal/concrete/scope cleanup, and current grant acknowledgements; concurrent retries serialize                           | Any attempted recovery operation fails                                                                          | Fix storage and retry explicitly. It does not reopen closed subscriptions, clear authorisation denial, replay payload writes or replay preview discovery |
+
+A successful purge supersedes earlier completed storage failures, so a previously rejected close
+can succeed afterward. A successful retry acknowledges earlier completed cache failures as well
+as completing pending invalidations; this does **not** mean a failed payload write was replayed.
+Another authoritative response can save the current result. A newer failure is retained separately;
+a successful cache write cannot erase a newer refusal/removal failure. Oversized admission remains
+a diagnostic with live data usable, as described under retention below.
 
 A refusal identity is **scope + function name + canonical caller args without paginationOpts**.
 It excludes page size, cursor, version, order, resource kind, persistence mode, custom row-key
@@ -152,6 +164,20 @@ admission after acknowledgement. Tombstones are security metadata outside the pa
 can grow with distinct refused queries until grants or scope purge acknowledge them. Session
 refusal epochs, granted identities and retired-family callbacks also grow until session close;
 payload budgets do not bound this bookkeeping.
+
+Drivers must settle every call, rejecting on their own host-controlled timeout when storage cannot
+complete. The core adds no timeout or cancellation protocol. A never-settling call can keep queued
+writes, readiness, close, purge or recovery pending indefinitely; retry does not cancel an earlier
+invocation. A replacement load can recover future calls while a callback attached to the original
+hung load still waits. Drivers must preserve ordered effects, especially mark/unmark, and atomic
+payload/admission/metadata changes. A timeout must not let a late effect overtake a later marker.
+Resolved marker writes must satisfy the driver's promised durability, grouped marker writes must
+be atomic, and snapshot deletion must retain refusal tombstones until acknowledged. The host owns
+auth scope changes, driver deadlines and quarantine after unrecorded invalidation.
+
+`checkPersistence` is sequential conformance on a disposable driver. Its failure controls check
+rejection propagation and atomic effects; it cannot impose a deadline on a never-settling driver
+or prove crash durability, effect ordering across concurrent instances, or marker ownership.
 
 If a marker cannot be recorded, the next session cannot know about that failed invalidation. Stop
 rendering the scope and do not reopen its persisted rows until deletion or purge succeeds. Use a fresh

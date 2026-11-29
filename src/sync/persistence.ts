@@ -3,6 +3,11 @@ import { refusalForStorage, refusalIdentity } from './refusal'
  * Markers survive remove/purge until explicitly acknowledged with unmark.
  * mark must run independently of caller payload queues. Each write rechecks markers
  * atomically at admission/commit, including writes invoked before the marker.
+ * Every call must settle; drivers reject on their own host-controlled timeout.
+ * The core has no timeout/cancellation protocol: never-settling calls can block lifecycle
+ * and recovery indefinitely. Effects must remain ordered (especially mark/unmark), even
+ * on timeout; late effects must not overtake later markers. Grouped marks are atomic,
+ * and resolved marker writes provide the durability promised by this driver.
  * Callers retain exact-key markers until preceding writes drain and deletion completes.
  * Keys returned by snapshotRefusalIdentity are durable refusal tombstones: read (even
  * without policy) and write must atomically reject every covered storage key. Removing
@@ -129,7 +134,10 @@ export function createMemoryPersistence(): SyncPersistence {
 	}
 }
 
-/** Run against a disposable store. Throws when a driver violates the contract. */
+/** Run against a disposable store. Throws when a driver violates the contract.
+ * Sequential checks cannot impose settlement deadlines on a hung driver or prove
+ * crash durability, concurrent effect ordering, or cross-session marker ownership.
+ */
 export async function checkPersistence(driver: SyncPersistence): Promise<void> {
 	const scope = 'cvx-kit/conformance/' + crypto.randomUUID()
 	const other = scope + '/other'

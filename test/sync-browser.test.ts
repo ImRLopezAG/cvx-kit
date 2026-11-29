@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { IDBFactory } from 'fake-indexeddb'
-import { expect, test } from 'vite-plus/test'
+import { expect, test, vi } from 'vite-plus/test'
 import { checkPersistence } from '../src/sync'
 import { createBrowserPersistence } from '../src/sync/browser'
 import { ownedMarkers } from '../src/sync/ownership'
@@ -128,52 +128,59 @@ test.each([
 test('a timed-out refusal marker remains failed in the session ledger until recovery', async () => {
 	const { createSync } = await import('../src/sync')
 	const { makeFunctionReference } = await import('convex/server')
-	const indexedDB = new IDBFactory(),
-		name = crypto.randomUUID()
-	const driver = await createBrowserPersistence({ indexedDB, name, operationTimeoutMs: 20 })
-	let answer!: (value: { _id: string }[]) => void, fail!: (error: Error) => void
-	const sync = createSync({
-		scope: 's',
-		persistence: driver,
-		client: {
-			onUpdate(_r, _a, receive, error) {
-				answer = receive
-				fail = error!
-				const release = () => {}
-				return Object.assign(release, { unsubscribe: release, getCurrentValue: () => undefined })
-			},
-		},
-	})
-	const rows = sync.list(makeFunctionReference<'query', {}, { _id: string }[]>('tasks:list'), {})
-	void rows.preload().catch(() => {})
-	answer([{ _id: 'saved' }])
-	await rows.utils.awaitSync()
-	const request = indexedDB.open(name)
-	const other = await new Promise<IDBDatabase>((resolve) => {
-		request.onsuccess = () => resolve(request.result)
-	})
-	const blocker = other.transaction('scopes', 'readwrite')
-	let hold = true
-	const keep = () => {
-		const read = blocker.objectStore('scopes').get('s')
-		read.onsuccess = () => {
-			if (hold) keep()
-		}
-	}
-	keep()
+	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
 	try {
-		fail(new Error('Access refused'))
-		await expect(sync.close()).rejects.toMatchObject({ reason: 'timeout' })
-		expect(rows.toArray).toEqual([])
-		expect(rows.utils.getState().persistenceError).toMatchObject({ reason: 'timeout' })
-	} finally {
-		hold = false
-		await new Promise<void>((resolve) => {
-			blocker.oncomplete = () => resolve()
+		const indexedDB = new IDBFactory(),
+			name = crypto.randomUUID()
+		const driver = await createBrowserPersistence({ indexedDB, name, operationTimeoutMs: 20 })
+		let answer!: (value: { _id: string }[]) => void, fail!: (error: Error) => void
+		const sync = createSync({
+			scope: 's',
+			persistence: driver,
+			client: {
+				onUpdate(_r, _a, receive, error) {
+					answer = receive
+					fail = error!
+					const release = () => {}
+					return Object.assign(release, { unsubscribe: release, getCurrentValue: () => undefined })
+				},
+			},
 		})
-		other.close()
-		await sync.retryInvalidations()
-		await sync.close()
-		await driver.close()
+		const rows = sync.list(makeFunctionReference<'query', {}, { _id: string }[]>('tasks:list'), {})
+		void rows.preload().catch(() => {})
+		answer([{ _id: 'saved' }])
+		await rows.utils.awaitSync()
+		const request = indexedDB.open(name)
+		const other = await new Promise<IDBDatabase>((resolve) => {
+			request.onsuccess = () => resolve(request.result)
+		})
+		const blocker = other.transaction('scopes', 'readwrite')
+		let hold = true
+		const keep = () => {
+			const read = blocker.objectStore('scopes').get('s')
+			read.onsuccess = () => {
+				if (hold) keep()
+			}
+		}
+		keep()
+		try {
+			fail(new Error('Access refused'))
+			const closed = expect(sync.close()).rejects.toMatchObject({ reason: 'timeout' })
+			await vi.advanceTimersByTimeAsync(21)
+			await closed
+			expect(rows.toArray).toEqual([])
+			expect(rows.utils.getState().persistenceError).toMatchObject({ reason: 'timeout' })
+		} finally {
+			hold = false
+			await new Promise<void>((resolve) => {
+				blocker.oncomplete = () => resolve()
+			})
+			other.close()
+			await sync.retryInvalidations()
+			await sync.close()
+			await driver.close()
+		}
+	} finally {
+		vi.useRealTimers()
 	}
 })

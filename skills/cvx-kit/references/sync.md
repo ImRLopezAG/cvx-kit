@@ -57,7 +57,8 @@ An empty continuation can be terminal. Inspect `isDone` before asking for anothe
 `utils.getState()` distinguishes `loading`, `historical`, `live`, `error` and `closed`.
 `empty` is undefined before an answer, and otherwise describes whether that result has rows.
 An empty partial page does not establish an exhausted dataset. A restored empty result is
-historical and known empty as of its saved snapshot. A slower restore cannot replace a server
+historical and known empty only for its saved result range. For a grid, an empty head with
+`isDone: false` can still have rows ahead. A slower restore cannot replace a server
 answer. Historical rows do not establish current authorisation. Convex updates replace rows in
 the same collection. An error clears the visible result and attempts to delete its saved snapshot.
 An unanswered notification (`undefined`) cannot truncate historical rows. A server's empty list
@@ -169,7 +170,9 @@ Repair yields to the event loop after each batch of 64 split responses. The work
 to the mounted range, not an individual search object, and reset only when a complete frame is
 published. A single acquisition supports at most 4096 split responses; exceeding this explicit
 work limit fails the family with `Grid repair exceeds the supported limit of 4096 split responses`
-and retires its watches. This is a supported repair limit, not proof that the endpoint is broken.
+and retires its watches. With page size 1 and read budget 6, inserting 4,100 rows before one
+anchor can exceed this limit even when the anchor survives and every split progresses. This is
+a supported repair capacity, not proof that the endpoint is broken.
 A missing split boundary also fails the family. Opaque tokens are not compared to infer progress.
 Page row counts can grow within a range; `pageSize` is a
 request target, not a hard memory limit. Configure the kit read budget on the endpoint to limit

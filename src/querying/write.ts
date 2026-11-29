@@ -119,7 +119,11 @@ export function tableMutation<
 	I extends string = 'id',
 >(
 	definition: TableMutationDefinition<S, T, D, N, F, O, I>,
-): RegisteredMutation<'public', MutationArgs<F, O, N, I>, Promise<GenericId<N> | null>> {
+): RegisteredMutation<
+	'public',
+	MutationArgs<F, O, N, I>,
+	Promise<O extends 'insert' ? GenericId<N> : null>
+> {
 	const allowed = new Set([
 		'schema',
 		'relations',
@@ -324,7 +328,7 @@ export function tableMutation<
 	return endpoint as RegisteredMutation<
 		'public',
 		MutationArgs<F, O, N, I>,
-		Promise<GenericId<N> | null>
+		Promise<O extends 'insert' ? GenericId<N> : null>
 	>
 }
 const bounds = {

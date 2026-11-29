@@ -1,13 +1,15 @@
 # Sync (experimental)
 
 Screens read one local TanStack DB collection first. Convex is the source of truth and the
-sync engine that keeps that collection current. `sync.mutation` applies immediate optimistic
-changes to those same collections, then confirms or rolls them back through Convex mutations.
-This version has no durable offline write queue. Saved rows are historical and do not establish current
-authorisation.
+sync engine. Manifest-described `tableMutation` calls automatically update those collections,
+save an ordered offline outbox on the device, and replay through Convex when connected.
+Convex subscriptions and explicit refreshes supply authoritative rows; server rejection rolls back
+only that write. Saved rows are historical and never establish current authorisation.
 
-`cvx-kit/sync` provides local-first reads and online optimistic writes. Install the optional
-`@tanstack/db` and `@tanstack/convex-db-collection` peers at `1.0.0-rc.1.5` or a compatible version.
+`cvx-kit/sync` provides local-first reads, automatic optimistic writes and an optional persistent
+queue. Install the optional `@tanstack/db` and `@tanstack/convex-db-collection` peers at
+`1.0.0-rc.1.5` or a compatible version. Use a persistent platform driver for reload survival;
+`createMemoryPersistence()` and `persist:false` keep queues in memory and report `durable:false`.
 The core imports no React or platform storage. Existing server entries do not load sync.
 
 ```ts
@@ -189,86 +191,126 @@ memory-only store with the current authenticated scope if durable storage stays 
 treat failed marker recording or deletion as durable revocation. Failures remain observable through
 `persistenceError` and awaitable lifecycle operations; retry explicitly once storage is available.
 
-## Online optimistic writes
+## Automatic optimistic writes and the offline outbox
 
 ```ts
-await sync.mutation(
-	api.projects.rename,
-	{ id, name: 'New name' },
-	{
-		optimistic: (edit) => {
-			edit.patch(active, id, { name: 'New name' })
-			edit.patch(detail, 'singleton', { name: 'New name' })
-			edit.patch(first, id, { name: 'New name' })
-		},
+// Server: add this same boundary to defineSchema and defineRelations.
+const receipts = syncReceipts() // from cvx-kit/querying; table is named syncReceipts
+export const rename = tableMutation({
+	schema,
+	relations,
+	table: 'projects',
+	operation: 'patch',
+	fields: { name: k.string() },
+	receipts: 'syncReceipts',
+	lifetimeMs: 86400000,
+	context: async (host, args) => {
+		// Authorize EVERY invocation, including receipt hits. Supply your managed writer
+		// and a trusted deployment/viewer/tenant/grants scope; never trust args for scope.
+		return { db: await authorizedWriter(host, args), scope: await trustedScope(host) }
 	},
-)
+})
+// Client: generated manifest enables prediction and replay eligibility.
+await sync.mutation(api.projects.rename, { id, name: 'New name' })
 ```
 
-`sync.mutation(ref, args, options?)` infers args and the returned `Promise` result from a public
-mutation reference. No-argument mutations allow omitted args or `{}`. The name matches Convex's
-mutation call. It requires a client providing `mutation` and `query`, in addition to its read
-subscription API. Calling without `optimistic` sends an ordinary online mutation.
+`tableMutation(definition)` owns native public mutation registration and execution. It requires
+an exact registry/schema binding and a non-variant table. `operation` is `insert`, `patch` or
+hard `remove`; this is not the audited CRUD factory's soft archive. `fields` are native `k`
+validators matching storage, without transforms, refinements or defaults. `idArg` defaults to `id`;
+reserved, storage-field or ambiguous names reject. Fixed `constraints` restrict target rows and
+stamp inserts/patches. `server` declares field fillers receiving only the trusted scope; these fields
+are unpredictable on the client. Predictable/server/constraint overlaps, unknown fields, custom
+handlers and undeclared definition keys reject. The optional `before(args)` hook validates a cloned
+read-only declared field object and may reject; it gets no writer or replacement result. Hosts must
+not add hidden external side effects in hooks/adapters, and must change `version`/`policyVersion`
+when callback semantics change. The adapter enforces row policy and authorizes even receipt hits.
 
-The optional synchronous effect receives `insert(source, row)`, `patch(source, key, fields)` and
-`remove(source, key)`. Rows and fields are typed from each query reference. Targets must be ready
-`one`, `list` or `paginated` collections owned by this sync session; a restored historical source
-is ready but still historical. List keys follow its `getKey`; singleton keys default to
-`'singleton'`; page item keys require `_id`. The editor is valid only during the effect. An async
-effect, a retained editor, a foreign source or a grid collection rejects before a mutation is sent.
-Grid optimistic edits are explicitly unsupported: editing one adaptive frame could break its
-anchor and range contracts. Use the Convex mutation and let the grid's subscription update it.
+The kit receipt boundary has a `by_scope_key` index on `[scope,key]`. The owned native transaction
+authorizes, checks that receipt, applies the declared table effect and records the wire id/null result
+atomically. Repeated matching keys return the original result; different args or fingerprints
+conflict. Keys bind their issued timestamp (`issuedAt:uuid`); expired keys reject even after receipt
+cleanup and cannot acquire a fresh lifetime. Receipt cleanup is host-owned and must retain receipts
+through the replay lifetime. A queued write older than that lifetime fails visibly instead of
+executing again. Receipt keys and scope never grant authority; the host adapter derives scope.
+The manifest records only constructor-owned endpoints as writes, including validators, predictable
+fields, table, operation and fingerprint. Arbitrary mutations are opaque.
 
-The caller declares a temporary presentation change, not the server's validation, permissions or
-ordering logic. Insert needs a complete projected row and a temporary key if the server allocates
-its ID; patch needs only changed fields. The library does not map temporary IDs for dependent
-writes. Page insert appends within the displayed page; patch/remove affect only rows in that frame.
-Its continuation and split metadata remain the last authoritative metadata until confirmation.
-An optimistic page edit makes no claim about membership, sort position, page size or rows outside
-that frame. Use the server answer for navigation and final ordering.
+Automatic patch/remove finds `_id` across all mounted one/list/exact-page sources of this session,
+regardless of collection `getKey`. Browse filters are re-evaluated: non-matching rows leave, unknown
+membership stays conservative. Patches keep their current position until the server answers, including
+index-field changes. Automatic inserts enter only matching browse ranges with a decidable loaded
+index position; opaque sources, derived pages, split-required ranges, missing order/filter fields
+and undecidable boundaries get no insert. At index ties the root/exhaustion bounds must contain
+the position; server order remains authoritative. Grids wait for their subscriptions because editing
+an adaptive frame could break navigation and anchors.
 
-Session-owned TanStack DB transactions layer edits over the authoritative collection. After Convex
-returns, sync queries each touched source again, publishes those authoritative answers beneath the
-remaining proposals, then removes only that mutation's layer and waits for TanStack to accept the
-authoritative frame. The old frame does not flash between the two. Only raw query results are encoded for storage. Optimistic edits never satisfy
-`awaitSync`, establish authorisation or become server snapshots. Other untouched sources update
-through their normal subscriptions. Overlapping calls send immediately, in call order, without waiting for earlier calls to finish.
-Their proposals replay in call order over the latest authoritative rows. When a call settles or a
-new query answer arrives, surviving insert/patch/remove journals rebase without rerunning the
-caller's effect. A failure removes only that call's proposal; it does not cancel, roll back or
-reject another mutation. Each session has its own transaction scope, including sessions using the
-same storage identity. Page journals rebuild from the current frame instead of retaining a prior
-proposal's entire page array. Observers receive the rebased frame without an intermediate rollback
-frame. There is no client-imposed server completion order; Convex and the mutation decide ordering,
-validation and conflicts.
+A page item is `SyncReadRow<R> = R | SyncPendingRow<R>`. Pending rows have `_sync.pending`, a local
+string `_id`, predictable projected fields and no invented `_creationTime`; other projected fields
+may be absent. Use `collection.utils.getRowKey(row)` for a stable renderer key across local-to-real
+id confirmation. The alias lasts this session. Pages retain their last server continuation metadata;
+pending rows never authorize navigation, satisfy `awaitSync`, or become server snapshots.
 
-A surviving patch whose row disappeared keeps the row captured when that patch was declared as a
-presentation fallback until its own answer arrives. A surviving remove of a now-absent row stays a
-no-op; a surviving insert replaces that key in the proposal. This preserves independent local
-proposals and does not assert that the server will accept an insert-dependent patch or recreate a
-row. There is still no dependency mapping or offline queue.
+The optional synchronous `optimistic(edit)` callback runs AFTER automatic prediction and can add
+presentation effects. Its insert/patch/remove editor targets ready one/list/page collections from
+this session, follows their keys, and rejects async effects, foreign sources, retained editors and
+grids before save/send. Callback closures are session-only: restart reconstructs automatic effects
+from the manifest, not arbitrary callback effects. Opaque writes have no automatic effect or offline
+queue; offline calls reject immediately. Online opaque calls retain the independent overlapping
+transaction behavior: proposals rebase in call order, one rollback removes only its own proposal,
+and each promise reflects its own execution/refresh outcome. Constructor-owned writes use the
+ordered queue, so later transport sends wait for the earlier write's confirmation or durable failure.
+All transaction journals belong to their session, even with shared storage identities.
 
-| Outcome                                       | Local result                                                  | Mutation promise / caller action                                                                                                                                                                   |
-| --------------------------------------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Server success and successful refresh         | Confirmed rows replace the proposal                           | Resolves with the server result                                                                                                                                                                    |
-| Server success but refresh has not settled    | Proposal stays visible, rebased over any new query answers    | Promise remains pending even though the server may have committed; offline after send can leave it pending until refresh settles or refusal, purge or close cancels it; no silent timeout drops it |
-| Server mutation rejection                     | Transaction rolls back                                        | Rejects with the mutation error                                                                                                                                                                    |
-| Effect/target error                           | Transaction rolls back before sending                         | Correct the effect and call again                                                                                                                                                                  |
-| Server succeeds but a source refresh fails    | Proposal rolls back; normal source error/refusal rules apply  | Rejects with the refresh error; the write may already have committed, so do not blindly retry                                                                                                      |
-| Snapshot persistence fails after confirmation | Authoritative rows remain; `persistenceError` reports failure | Mutation still returns its server result; source `awaitSync` / session `close` expose durable failures; fix storage and call `retryInvalidations`                                                  |
-| Refusal of a touched source, purge or close   | Pending local effects clear and their local wait rejects      | The transmitted Convex mutation cannot be cancelled and may still commit                                                                                                                           |
+The per-trusted-scope outbox is atomic across driver connections and independent of snapshot cache
+budgets/eviction. An entry is `saving` until its append commits, then `queued`, `sending` or `confirming`.
+`getWriteState()`/`subscribeWrites()` expose connectivity, durability, held state, pending entries,
+failed entries with decoded `originalArgs`, and storage error. `writes.onFailed` receives original
+args too. Defaults: 1,000 pending+failed entries, 4 MB accounted byte budget (including conservative
+space reserved for dependency rewrites, result and bounded error metadata), exponential retry from
+250 ms to 30 seconds. Bounds reject admission; failures remain until `dismissFailedWrite(id)` or
+purge and consume capacity. Snapshots never contain optimistic rows. Drivers without atomic `outbox`
+capability reject owned writes. Injected drivers declare `durability:'persistent'` only when committed
+queue bytes survive reopening; absent declarations are conservatively memory-only.
 
-Close the old session before changing trusted scope. Pending effects never transfer to another
-session or viewer. The storage drivers do not change this in-memory transaction behavior: there
-is no durable queue to restore, no background replay and no guarantee of an optimistic edit after
-process restart. Convex's client may retain a pending online call in memory while reconnecting;
-that is its transport behavior, not an exactly-once outbox provided here.
+Only a pending insert's `sync:local:*` key may be used in a declared patch/remove id argument.
+Pass a unique `clientKey` insert option and reuse it (type `SyncLocalId`); constructor ref types admit
+it without pretending it is a Convex id. Nested references, references in other fields, missing
+parents, insert dependencies, reused or malformed client keys reject at enqueue. Insert confirmation
+atomically saves its wire result and rewrites dependent ids before refresh; the original args remain
+available on rejection. A rejected insert rejects and records all its direct dependents without
+sending them. Later independent writes continue.
 
-Durable offline replay is gated on a server-owned mutation constructor that takes a client key,
-derives trusted scope, and atomically authorises, deduplicates and stores the domain result in a
-native mutation. The current `transactionalIdempotency` host-callback protocol does not make an
-arbitrary public mutation reference eligible. The outbox, ordering across restart, dependency
-mapping and queue bounds are therefore not built in this version.
+Replay claims the scope's first entry with a 30-second connection lease, sends its immutable token,
+saves the result before refreshing, and removes only after confirmation. Lost acknowledgements
+retry the same receipt. Convex's real client owns network reconnection; custom transports use
+`SyncRetryableWriteError` for ambiguous/retryable send failures. Other server errors (validation,
+authorization, conflict, expiry) become durable observable failures. Changed manifest fingerprints
+never reconstruct old proposals and fail visibly on replay. Multiple connections serialize claims;
+receipts protect lease-expiry duplicate sends. An originating session that discovers a peer already
+finished its saved entry recovers the result with the same receipt before settling its own proposal;
+keep receipt retention through the declared replay lifetime. Replay happens only while a session is open, with
+no service worker/native background sending, cross-device queue or CRDT conflict resolution.
+
+| Event/operation                                  | Local state                                                                                         | Promise / action                                                                                                                  |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| Offline append commits                           | Proposal visible; queued, saved locally when driver is persistent                                   | Mutation pending until replay and authoritative refresh                                                                           |
+| Server success, refresh pending/offline          | Proposal stays rebased; wire result retained durably                                                | Mutation remains pending; no silent timeout drops a possibly applied proposal                                                     |
+| Success + refresh + queue removal                | Authoritative rows replace proposal without rollback flash                                          | Mutation resolves with its server result                                                                                          |
+| Server rejection                                 | Only that proposal and insert dependents roll back; durable failed list retains original args       | Mutation rejects; later independent queue entries continue                                                                        |
+| Invalid editor, unsupported dependency or bounds | Proposal rolls back; nothing sent/saved                                                             | Fix input/capacity and call again                                                                                                 |
+| Queue storage failure                            | Error in write state and session ledger; saved entry/receipt retained when already committed        | Fix storage, call `retryInvalidations()` and/or `flushWrites()`; never blindly send a fresh key after an ambiguous send           |
+| Refresh rejects after server success             | Source follows normal error rules; retained wire result prevents another effect                     | A terminal refresh failure may reject this call although the server committed; inspect state rather than issuing a fresh write    |
+| Query refusal / peer refusal                     | Refusal fence clears proposals and holds the entire scope queue synchronously and durably           | Host explicitly chooses `resumeWrites()` after trusted grant recovery or `purge()`; never reuse this scope for a different viewer |
+| `flushWrites()`                                  | Waits accepted appends; while online drains ordered send/refresh/removal                            | Rejects storage/load failure; offline resolves after local durability without implying server success                             |
+| `close()`                                        | Clears local proposals and stops replay; waits durable ledger calls, not an unresolved network call | Local mutation waits reject; saved entries survive for reopening the same trusted scope                                           |
+| `purge()`                                        | Closes session and deletes snapshots, pending and failed writes                                     | Waits durable deletion, rejects on storage failure; recover storage and retry purge                                               |
+
+All storage calls must settle (drivers own deadlines); queue failures use the same session ledger
+as snapshots and refusal markers. A new viewer must get a new trusted scope and a new session.
+Encryption is host/device responsibility; queued args have the same disk eligibility as saved rows.
+A memory-only session never promises reload survival. No exactly-once external side effects are
+promised outside the constructor's single native database transaction.
 
 ## Consumer leases and retention
 

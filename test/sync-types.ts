@@ -1,3 +1,4 @@
+import { makeFunctionReference } from 'convex/server'
 import { createSync, type SyncPageFrame } from '../src/sync'
 import { writeApi } from './fixture-sync/writes'
 import { api } from './fixture-sync/functions'
@@ -140,4 +141,27 @@ export function writeConsumer(
 	// @ts-expect-error query references are not mutation references
 	void sync.mutation(api.projects.list, { status: 'active' })
 	return result
+}
+
+export function declaredWriteConsumer(
+	sync: ReturnType<typeof createSync>,
+	id: FunctionArgs<typeof api.projects.byId>['id'],
+) {
+	// The registered constructor transport envelope is supplied by sync, never by the screen.
+	type Writes = import('convex/server').ApiFromModules<{
+		writes: typeof import('./fixture-sync/writes')
+	}>
+	const rename = importRef<Writes['writes']['renameOwned']>('writes:renameOwned')
+	const result = sync.mutation(rename, { id: 'sync:local:pending', name: 'new' })
+	// @ts-expect-error wrong declared field type
+	void sync.mutation(rename, { id, name: 42 })
+	// @ts-expect-error receipt envelope is not public caller input
+	void sync.mutation(rename, { id, name: 'new', _sync: { key: 'bad', issuedAt: 0 } })
+	return result
+}
+function importRef<R extends import('convex/server').FunctionReference<'mutation'>>(
+	name: string,
+): R {
+	// SAFETY: typed fixture names the exported native constructor above; no runtime use.
+	return makeFunctionReference(name) as R
 }

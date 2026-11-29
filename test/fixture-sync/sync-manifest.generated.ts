@@ -52,6 +52,52 @@ export const syncManifest = unsafeTrustGeneratedSyncManifest({
     ],
     "constraints": {}
   },
+  "projects:insertOwned": {
+    "format": 1,
+    "eligibility": "write",
+    "table": "projects",
+    "operation": "insert",
+    "fields": [
+      "budget",
+      "name",
+      "status"
+    ],
+    "validators": {
+      "name": {
+        "json": {
+          "type": "string"
+        },
+        "optional": false
+      },
+      "budget": {
+        "json": {
+          "type": "number"
+        },
+        "optional": false
+      },
+      "status": {
+        "json": {
+          "type": "union",
+          "value": [
+            {
+              "type": "literal",
+              "value": "active"
+            },
+            {
+              "type": "literal",
+              "value": "archived"
+            }
+          ]
+        },
+        "optional": false
+      }
+    },
+    "server": [],
+    "constraints": {},
+    "idArg": "id",
+    "lifetimeMs": 86400000,
+    "fingerprint": "c46d41436f039bebad66bffbf6ea3c0a8ec1b26c4af8874f1be0b2f9400f55de"
+  },
   "projects:list": {
     "eligibility": "exact",
     "fingerprint": ""
@@ -59,5 +105,40 @@ export const syncManifest = unsafeTrustGeneratedSyncManifest({
   "projects:page": {
     "eligibility": "exact",
     "fingerprint": ""
+  },
+  "projects:removeOwned": {
+    "format": 1,
+    "eligibility": "write",
+    "table": "projects",
+    "operation": "remove",
+    "fields": [],
+    "validators": {},
+    "server": [],
+    "constraints": {},
+    "idArg": "id",
+    "lifetimeMs": 86400000,
+    "fingerprint": "165f5123b85ceb6696fd44293755e83b948e24945cd49c4b56231819719125fe"
+  },
+  "projects:renameOwned": {
+    "format": 1,
+    "eligibility": "write",
+    "table": "projects",
+    "operation": "patch",
+    "fields": [
+      "name"
+    ],
+    "validators": {
+      "name": {
+        "json": {
+          "type": "string"
+        },
+        "optional": false
+      }
+    },
+    "server": [],
+    "constraints": {},
+    "idArg": "id",
+    "lifetimeMs": 86400000,
+    "fingerprint": "c6a435f14be516e2ecadc9a36f811bea118bdfd24e387abf1581ff93053e438d"
   }
 } as const)

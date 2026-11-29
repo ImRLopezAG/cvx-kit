@@ -24,6 +24,7 @@ writeFileSync(
 			'@tanstack/convex-db-collection': '1.0.0-rc.1.5',
 			typescript: '7.0.2',
 			'@types/node': '26.6.11',
+			'convex-test': '0.0.75',
 		},
 	}),
 )
@@ -34,7 +35,10 @@ cpSync(
 	join(directory, 'sync-manifest.generated.ts'),
 )
 mkdirSync(join(directory, 'convex'))
-writeFileSync(join(directory, 'convex/tasks.ts'), "export {browse,list,page} from '../consumer'\n")
+writeFileSync(
+	join(directory, 'convex/tasks.ts'),
+	"export {browse,list,page,ownedRename} from '../consumer'\n",
+)
 const generate = [
 	'node_modules/cvx-kit/tools/sync-manifest/index.mjs',
 	'convex',
@@ -65,6 +69,31 @@ writeFileSync(
 	"import {checkPersistence,createMemoryPersistence,createSync} from 'cvx-kit/sync'; import {createNodeSQLitePersistence} from 'cvx-kit/sync/node'; await checkPersistence(createMemoryPersistence()); const disk=createNodeSQLitePersistence(':memory:'); await checkPersistence(disk); await disk.close(); if(typeof createSync!=='function')throw Error('Missing createSync');\n",
 )
 run('node', ['smoke.mjs'], directory)
+writeFileSync(
+	join(directory, 'roundtrip.ts'),
+	`
+import {convexTest} from 'convex-test'
+import {schema,ownedRename,list,api} from './consumer'
+import {tableMutationMetadata} from 'cvx-kit/querying'
+import {unsafeTrustGeneratedSyncManifest} from 'cvx-kit/filters'
+import {createSync,createMemoryPersistence} from 'cvx-kit/sync'
+const t=convexTest(schema,{'./tasks.ts':async()=>({ownedRename,list}),'./_generated/server.ts':async()=>({})})
+const id=await t.run(ctx=>ctx.db.insert('tasks',{title:'old',status:'open'}))
+let online=false
+const listeners=new Set<()=>void>()
+const client={query:(ref:any,args:any)=>t.query(ref,args),mutation:(ref:any,args:any)=>t.mutation(ref,args),onUpdate(ref:any,args:any,receive:any){void t.query(ref,args).then(receive);return ()=>{}},connectionState:()=>({isWebSocketConnected:online}),subscribeToConnectionState(fn:()=>void){listeners.add(fn);return ()=>listeners.delete(fn)}}
+const persistence=createMemoryPersistence(),manifest=unsafeTrustGeneratedSyncManifest({'tasks:ownedRename':(await tableMutationMetadata(ownedRename))!})
+const first=createSync({client,scope:'fixture',persistence,manifest})
+const proposal=first.mutation(api.tasks.ownedRename,{id,title:'new'}).catch(e=>e)
+await first.flushWrites();await first.close();await proposal
+const second=createSync({client,scope:'fixture',persistence,manifest})
+online=true;listeners.forEach(fn=>fn());await second.flushWrites()
+if((await t.run(ctx=>ctx.db.get(id)))?.title!=='new')throw Error('Packed owned queue did not replay')
+if((await t.run(ctx=>ctx.db.query('syncReceipts').collect())).length!==1)throw Error('Missing packed receipt')
+await second.close()
+`,
+)
+run('bun', ['roundtrip.ts'], directory)
 console.log(`Packed sync consumer and both driver entry points passed. Evidence: ${directory}`)
 
 for (const condition of ['node', 'browser', 'react-native']) {

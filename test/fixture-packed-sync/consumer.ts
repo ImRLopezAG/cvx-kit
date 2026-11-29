@@ -2,7 +2,13 @@ import { createSync, createMemoryPersistence, createMemoryInvalidationChannel } 
 import { k } from 'cvx-kit/k'
 import { kTable } from 'cvx-kit/table'
 import { defineRelations } from 'cvx-kit/relations'
-import { createQueryEngine, browseQuery, registerQueryReader } from 'cvx-kit/querying'
+import {
+	createQueryEngine,
+	browseQuery,
+	registerQueryReader,
+	tableMutation,
+	syncReceipts,
+} from 'cvx-kit/querying'
 import { defineFilterContract } from 'cvx-kit/filters'
 import { v } from 'convex/values'
 import { syncManifest } from './sync-manifest.generated'
@@ -22,8 +28,12 @@ const tasks = kTable(
 	{ title: k.string(), status: k.enum(['open', 'done']) },
 	{ publicFields: ['title', 'status'] },
 )
-const schema = defineSchema({ tasks: tasks.table.index('by_title', ['title']) })
-const relations = defineRelations({ tasks }, () => ({}))
+const receipts = syncReceipts()
+export const schema = defineSchema({
+	tasks: tasks.table.index('by_title', ['title']),
+	syncReceipts: receipts.table,
+})
+const relations = defineRelations({ tasks, syncReceipts: receipts }, () => ({}))
 const native: QueryBuilder<DataModelFromSchemaDefinition<typeof schema>, 'public'> = queryGeneric
 const query = kCustomQuery(native, NoOp)
 export const list = query({
@@ -85,14 +95,30 @@ export const browse = browseQuery({
 		}),
 	}),
 })
+export const ownedRename = tableMutation({
+	schema,
+	relations,
+	table: 'tasks',
+	operation: 'patch',
+	fields: { title: k.string() },
+	receipts: 'syncReceipts',
+	lifetimeMs: 60000,
+	context: (host) => ({ db: host.db, scope: 'fixture' }),
+})
 type Api = ApiFromModules<{
-	tasks: { list: typeof list; page: typeof page; browse: typeof browse }
+	tasks: {
+		list: typeof list
+		page: typeof page
+		browse: typeof browse
+		ownedRename: typeof ownedRename
+	}
 }>
-const api: Api = {
+export const api: Api = {
 	tasks: {
 		list: makeFunctionReference('tasks:list'),
 		page: makeFunctionReference('tasks:page'),
 		browse: makeFunctionReference('tasks:browse'),
+		ownedRename: makeFunctionReference('tasks:ownedRename'),
 	},
 }
 export function consumer(client: Parameters<typeof createSync>[0]['client']) {
@@ -111,6 +137,22 @@ export function consumer(client: Parameters<typeof createSync>[0]['client']) {
 	})
 	const inferredTitle: string | undefined = inferredBrowse.toArray[0]?.page[0]?.title
 	void inferredTitle
+	const pendingRow = inferredBrowse.toArray[0]?.page[0]
+	if (pendingRow && '_sync' in pendingRow) {
+		const time: undefined = pendingRow._creationTime
+		void time
+	}
+	const owned: Promise<import('convex/values').GenericId<'tasks'> | null> = sync.mutation(
+		api.tasks.ownedRename,
+		{ id: 'sync:local:dependency', title: 'queued' },
+	)
+	void owned
+	void sync.mutation(api.tasks.ownedRename, {
+		id: 'sync:local:key',
+		title: 'queued',
+		// @ts-expect-error callers cannot provide the transport receipt envelope
+		_sync: { key: 'bad', issuedAt: 0 },
+	})
 	const frame = inferredBrowse.toArray[0]
 	// @ts-expect-error A derived page frame has no continuation string.
 	const uncheckedCursor: string = frame!.continueCursor

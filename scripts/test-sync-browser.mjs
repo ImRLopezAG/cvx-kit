@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, symlinkSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
 import { chromium } from '@playwright/test'
 const { build } = createRequire(import.meta.url)('esbuild')
 const bundle = await build({
 	stdin: {
 		contents:
-			"import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; globalThis.syncTest={...sync,...browser}",
+			"import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {unsafeTrustGeneratedSyncManifest} from './src/filters.ts'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={...sync,...browser,unsafeTrustGeneratedSyncManifest,makeFunctionReference,getFunctionName}",
 		resolveDir: process.cwd(),
 	},
 	bundle: true,
@@ -13,6 +16,33 @@ const bundle = await build({
 	format: 'iife',
 	platform: 'browser',
 })
+const fixture = mkdtempSync('/tmp/sync-browser-outbox-')
+symlinkSync(join(process.cwd(), 'node_modules'), join(fixture, 'node_modules'), 'dir')
+await build({
+	stdin: {
+		contents: `
+import {convexTest} from 'convex-test'
+import {makeFunctionReference} from 'convex/server'
+import {schema} from './test/fixture-sync/functions'
+import * as queries from './test/fixture-sync/functions'
+import * as writes from './test/fixture-sync/writes'
+import {tableMutationMetadata} from './src/querying'
+const t=convexTest(schema,{'./projects.ts':async()=>queries,'./writes.ts':async()=>writes,'./_generated/server.ts':async()=>({})})
+const reader=t.withIdentity({subject:'Alice'})
+export const id=await t.run(ctx=>ctx.db.insert('projects',{name:'before',budget:1,status:'active'}))
+export const metadata=await tableMutationMetadata(writes.renameOwned)
+export async function call(kind,name,args){return reader[kind](makeFunctionReference(name),args)}
+export async function receipts(){return t.run(ctx=>ctx.db.query('syncReceipts').collect())}
+`,
+		resolveDir: process.cwd(),
+	},
+	outfile: join(fixture, 'server.mjs'),
+	bundle: true,
+	platform: 'node',
+	format: 'esm',
+	packages: 'external',
+})
+const server = await import(pathToFileURL(join(fixture, 'server.mjs')).href)
 const browser = await chromium.launch({ headless: true })
 const results = []
 try {
@@ -36,6 +66,87 @@ try {
 		results.push(name)
 		console.log('PASS ' + name)
 	}
+	await page.exposeBinding('syncServer', (_source, kind, name, args) =>
+		server.call(kind, name, args),
+	)
+	await proof(
+		'real handlers: offline queue survives Chromium reload and replays once',
+		async () => {
+			const saved = await page.evaluate(
+				async ({ id, metadata }) => {
+					const persistence = await syncTest.createBrowserPersistence({ name: 'outbox-reload' })
+					const ref = syncTest.makeFunctionReference('projects:list')
+					const client = {
+						query: (ref, args) => syncServer('query', syncTest.getFunctionName(ref), args),
+						mutation: (ref, args) => syncServer('mutation', syncTest.getFunctionName(ref), args),
+						onUpdate(ref, args, receive) {
+							void syncServer('query', syncTest.getFunctionName(ref), args).then(receive)
+							return () => {}
+						},
+						connectionState: () => ({ isWebSocketConnected: false }),
+					}
+					const sync = syncTest.createSync({
+						client,
+						scope: 'Alice',
+						persistence,
+						manifest: syncTest.unsafeTrustGeneratedSyncManifest({ 'writes:renameOwned': metadata }),
+					})
+					const rows = sync.list(ref, { status: 'active' }),
+						release = rows.utils.retain()
+					await rows.utils.awaitSync()
+					const pending = sync
+						.mutation(syncTest.makeFunctionReference('writes:renameOwned'), {
+							id,
+							name: 'saved offline',
+						})
+						.catch((e) => e)
+					await sync.flushWrites()
+					const good =
+						rows.toArray[0]?.name === 'saved offline' &&
+						sync.getWriteState().durable &&
+						sync.getWriteState().pendingCount === 1
+					release()
+					await sync.close()
+					await pending
+					await persistence.close()
+					return good
+				},
+				{ id: server.id, metadata: server.metadata },
+			)
+			assert.equal(saved, true)
+			await ready(page)
+			const replayed = await page.evaluate(
+				async ({ metadata }) => {
+					const persistence = await syncTest.createBrowserPersistence({ name: 'outbox-reload' })
+					const client = {
+						query: (ref, args) => syncServer('query', syncTest.getFunctionName(ref), args),
+						mutation: (ref, args) => syncServer('mutation', syncTest.getFunctionName(ref), args),
+						onUpdate(ref, args, receive) {
+							void syncServer('query', syncTest.getFunctionName(ref), args).then(receive)
+							return () => {}
+						},
+						connectionState: () => ({ isWebSocketConnected: true }),
+					}
+					const sync = syncTest.createSync({
+						client,
+						scope: 'Alice',
+						persistence,
+						manifest: syncTest.unsafeTrustGeneratedSyncManifest({ 'writes:renameOwned': metadata }),
+					})
+					await sync.flushWrites()
+					const rows = await client.query(syncTest.makeFunctionReference('projects:list'), {
+						status: 'active',
+					})
+					const good = rows[0]?.name === 'saved offline' && sync.getWriteState().pendingCount === 0
+					await sync.close()
+					await persistence.close()
+					return good
+				},
+				{ metadata: server.metadata },
+			)
+			return replayed && (await server.receipts()).length === 1
+		},
+	)
 	await proof('real IndexedDB full conformance', () =>
 		page.evaluate(async () => {
 			const d = await syncTest.createBrowserPersistence({ name: 'conformance' })
@@ -259,4 +370,5 @@ try {
 	console.log(JSON.stringify({ engine: 'Chromium ' + browser.version(), passed: results }, null, 2))
 } finally {
 	await browser.close()
+	rmSync(fixture, { recursive: true, force: true })
 }

@@ -1,6 +1,8 @@
 // @vitest-environment node
 import { writeFileSync } from 'node:fs'
 import { expect, test } from 'vite-plus/test'
+import type { ConvexClient } from 'convex/browser'
+import type { FunctionReturnType } from 'convex/server'
 import { convexTest } from 'convex-test'
 import { api, schema } from './fixture-sync/functions'
 import { transport } from './fixture-sync/transport'
@@ -272,7 +274,7 @@ test('native search fails clearly on its first response rather than publishing a
 })
 
 test('396-row (66-screen) traversal bounds watches and row slots and retains no deep range at the top', async () => {
-	// 66 screens exceed both 32-entry bookmark tiers without a large database fixture.
+	// 66 screens exercise recent eviction and sparse insertion, not sparse-tier eviction.
 	const { sync, net, ids } = await setup(396)
 	const view = sync.grid(api.projects.page, { ...args, readLimit: 40 }, { pageSize: 6 })
 	await view.awaitSync()
@@ -677,7 +679,7 @@ test('head repair through an emptied left child preserves query start live and a
 	await net.deliver()
 	await view.awaitSync()
 	expect(view.getFrame()!.startCursor).toBeNull()
-	expect(view.getFrame()!.page[0]!.budget).toBe(1)
+	expect(view.getFrame()!.page).toEqual([])
 	await sync.close()
 	const delayed = transport(db.withIdentity({ subject: 'Alice' }), true)
 	const reopened = createSync({ client: delayed.client, scope: 'grid', persistence: memory })
@@ -685,7 +687,7 @@ test('head repair through an emptied left child preserves query start live and a
 	await restored.preload()
 	expect(restored.getState().status).toBe('historical')
 	expect(restored.getFrame()!.startCursor).toBeNull()
-	expect(restored.getFrame()!.page[0]!.budget).toBe(1)
+	expect(restored.getFrame()!.page).toEqual([])
 	await delayed.deliver()
 	await restored.awaitSync()
 	await db.run((ctx) =>
@@ -766,4 +768,155 @@ test('disposing before the first response cancels readiness and navigation witho
 	expect(left.getFrame()).toBeUndefined()
 	expect(right.getFrame()!.page.map((row) => row.budget)).toEqual([1, 2, 3])
 	await sync.close()
+})
+
+test('an empty complete root child terminates head repair without starving timers and remains navigable', async () => {
+	let calls = 0
+	let active = 0
+	let timerRan = false
+	let callsAtTimer = 0
+	const timer = new Promise<void>((resolve) =>
+		setTimeout(() => {
+			timerRan = true
+			callsAtTimer = calls
+			resolve()
+		}, 0),
+	)
+	const client: Pick<ConvexClient, 'onUpdate'> = {
+		onUpdate(ref, queryArgs, receive) {
+			const n = ++calls
+			active++
+			// SAFETY: this controlled transport is used only with the page fixture reference below.
+			const range = queryArgs.paginationOpts as { cursor: string | null; endCursor?: string }
+			queueMicrotask(() => {
+				if (n > 300) return
+				const result =
+					range.cursor === null && range.endCursor === 'cut'
+						? { page: [], continueCursor: 'cut', isDone: false }
+						: range.cursor === null
+							? {
+									page: [],
+									continueCursor: 'end',
+									isDone: false,
+									pageStatus: 'SplitRequired',
+									splitCursor: 'cut',
+								}
+							: { page: [{ _id: 'right', budget: 1 }], continueCursor: '', isDone: true }
+				// SAFETY: intentional wire responses exercise head boundary handling through the public client.
+				receive(result as FunctionReturnType<typeof ref>)
+			})
+			const release = () => {
+				active--
+			}
+			return Object.assign(release, { unsubscribe: release, getCurrentValue: () => undefined })
+		},
+	}
+	const sync = createSync({ client, scope: 'empty-root' })
+	const view = sync.grid(api.projects.page, args)
+	let ready = false
+	void view.awaitSync().then(
+		() => {
+			ready = true
+		},
+		() => {},
+	)
+	try {
+		await timer
+		expect(timerRan).toBe(true)
+		expect(callsAtTimer).toBeLessThan(64)
+		expect(ready).toBe(true)
+		expect(view.getFrame()!.startCursor).toBeNull()
+		expect(view.getFrame()!.page).toEqual([])
+		expect(view.getFrame()!.continueCursor).toBe('cut')
+		expect(await view.nextPage()).toBe(true)
+		expect(view.getFrame()!.page.map((row) => row._id)).toEqual(['right'])
+	} finally {
+		await sync.close()
+	}
+	expect(active).toBe(0)
+})
+
+test('first-response refusal rejects pending and later preload and navigation; disposal takes precedence', async () => {
+	const { db, net, sync } = await setup(2)
+	net.pause()
+	const view = sync.grid(api.projects.page, args)
+	let settled = false
+	const pending = view.preload().then(
+		() => 'resolved',
+		(error) => {
+			settled = true
+			return error.message
+		},
+	)
+	await new Promise(setImmediate)
+	await db.run((ctx) => ctx.db.insert('access', { allowed: false }))
+	await net.deliver()
+	await new Promise(setImmediate)
+	try {
+		expect(view.getState().status).toBe('error')
+		expect(settled).toBe(true)
+		expect(await pending).toContain('Access refused')
+		for (const operation of [
+			() => view.preload(),
+			() => view.awaitSync(),
+			() => view.nextPage(),
+			() => view.previousPage(),
+		])
+			await expect(operation()).rejects.toThrow('Access refused')
+	} finally {
+		await view.dispose()
+		await sync.close()
+	}
+	for (const operation of [
+		() => view.preload(),
+		() => view.awaitSync(),
+		() => view.nextPage(),
+		() => view.previousPage(),
+	])
+		await expect(operation()).rejects.toThrow('Grid has been disposed')
+})
+
+test('endless split responses yield work then fail the family at the documented repair limit', async () => {
+	let calls = 0
+	let active = 0
+	let callsAtTimer = 0
+	const timer = new Promise<void>((resolve) =>
+		setTimeout(() => {
+			callsAtTimer = calls
+			resolve()
+		}, 0),
+	)
+	const client: Pick<ConvexClient, 'onUpdate'> = {
+		onUpdate(ref, _args, receive) {
+			const n = ++calls
+			active++
+			queueMicrotask(() => {
+				// SAFETY: malformed endpoint responses test the explicit supported repair limit, with opaque tokens.
+				receive({
+					page: [],
+					continueCursor: 'end',
+					isDone: false,
+					pageStatus: 'SplitRequired',
+					splitCursor: String(n),
+				} as FunctionReturnType<typeof ref>)
+			})
+			const release = () => {
+				active--
+			}
+			return Object.assign(release, { unsubscribe: release, getCurrentValue: () => undefined })
+		},
+	}
+	const sync = createSync({ client, scope: 'endless-splits' })
+	const view = sync.grid(api.projects.page, args)
+	try {
+		await expect(view.awaitSync()).rejects.toThrow('supported limit of 4096 split responses')
+		await timer
+		expect(callsAtTimer).toBeLessThanOrEqual(64)
+		expect(calls).toBe(4097)
+		expect(active).toBe(0)
+		expect(view.getState().status).toBe('error')
+		await expect(view.preload()).rejects.toThrow('supported limit')
+	} finally {
+		await sync.close()
+	}
 })

@@ -56,6 +56,16 @@ export function gridFamily<R extends object>(
 	let ended = false
 	const events = new Set<() => void>()
 	const views = new Set<GridView<R>>()
+	const failure = deferred()
+	function failFamily(cause: unknown) {
+		if (ended) return
+		familyError = cause
+		ended = true
+		failure.reject(cause)
+		head.stop()
+		storage.invalidate()
+		for (const event of events) event()
+	}
 	const guardedWatch: Watch<R> = (range, receive, fail) => {
 		const identity = navigationId
 		let active = true
@@ -78,15 +88,12 @@ export function gridFamily<R extends object>(
 					})
 					return
 				}
-				familyError = cause
-				ended = true
-				head.stop()
-				storage.invalidate()
+				failFamily(cause)
 				fail(cause)
-				for (const event of events) event()
 			},
 		)
 		return () => {
+			if (!active) return
 			active = false
 			release()
 		}
@@ -103,7 +110,7 @@ export function gridFamily<R extends object>(
 					},
 					fail,
 				),
-			{ keyOf, head: true },
+			{ keyOf, head: true, onError: failFamily },
 		)
 		source.listeners.add(() => {
 			if (!ended && source.frame && !source.frame.historical) storage.write(source.frame.result)
@@ -258,6 +265,7 @@ export function gridFamily<R extends object>(
 					{
 						keyOf,
 						reverse: back,
+						onError: failFamily,
 					},
 				)
 				scratch = candidate
@@ -334,7 +342,8 @@ export function gridFamily<R extends object>(
 			getState: () => ({ ...state, persistenceError: storage.getError() }),
 			preload: async () => {
 				assertOpen()
-				await wait(collection.preload())
+				if (familyError !== undefined) throw familyError
+				await wait(Promise.race([collection.preload(), failure.promise]))
 				assertOpen()
 			},
 			awaitSync,
@@ -391,6 +400,7 @@ function mounted<R extends object>(
 		keyOf: (row: R) => Key
 		head?: boolean
 		reverse?: boolean
+		onError?: (error: unknown) => void
 	} = { keyOf: defaultKey },
 ) {
 	let frame: Frame<R> | undefined
@@ -403,7 +413,9 @@ function mounted<R extends object>(
 	let ready = deferred()
 	let preferred: Key | undefined
 	const listeners = new Set<() => void>()
-	let search: { todo: Range[]; key?: Key; fallback?: Range; batchSplits: number } | undefined
+	let batchSplits = 0
+	let totalSplits = 0
+	let search: { todo: Range[]; key?: Key; fallback?: Range } | undefined
 	function notify() {
 		for (const listener of listeners) listener()
 	}
@@ -416,6 +428,7 @@ function mounted<R extends object>(
 		stop()
 		ready.reject(cause)
 		notify()
+		settings.onError?.(cause)
 	}
 	function replace(range: Range, yieldWork = false) {
 		const generation = ++epoch
@@ -444,7 +457,6 @@ function mounted<R extends object>(
 							todo: [],
 							key:
 								!settings.head && !settings.reverse && anchor ? settings.keyOf(anchor) : undefined,
-							batchSplits: 0,
 						}
 					}
 					if (!raw.splitCursor) {
@@ -457,8 +469,12 @@ function mounted<R extends object>(
 					const right: Range = { start: cut, end }
 					search.todo.push(settings.reverse ? left : right)
 					// Keep the search and its readiness pending across cooperative work batches.
-					const yieldWork = ++search.batchSplits === 64
-					if (yieldWork) search.batchSplits = 0
+					if (++totalSplits > 4096) {
+						fail(new Error('Grid repair exceeds the supported limit of 4096 split responses'))
+						return
+					}
+					const yieldWork = ++batchSplits === 64
+					if (yieldWork) batchSplits = 0
 					replace(settings.reverse ? right : left, yieldWork)
 					return
 				}
@@ -466,7 +482,7 @@ function mounted<R extends object>(
 					const contains =
 						search.key !== undefined && raw.page.some((row) => settings.keyOf(row) === search!.key)
 					if (raw.page.length) search.fallback ??= range
-					if (!contains && (search.key !== undefined || !raw.page.length)) {
+					if (!settings.head && !contains && (search.key !== undefined || !raw.page.length)) {
 						const next = search.todo.pop()
 						if (next) {
 							replace(next)
@@ -481,11 +497,8 @@ function mounted<R extends object>(
 					}
 				}
 				search = undefined
-				if (settings.head && range.start !== initial.start) {
-					// A skipped empty prefix must remain live, and saved heads always describe a root range.
-					replace({ start: initial.start, end: range.end ?? { token: raw.continueCursor } })
-					return
-				}
+				batchSplits = 0
+				totalSplits = 0
 				frame = {
 					result: range.end ? { ...raw, continueCursor: range.end.token!, isDone: false } : raw,
 					range,

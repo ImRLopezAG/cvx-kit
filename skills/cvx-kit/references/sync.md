@@ -136,27 +136,42 @@ offsets and scroll positioning. This package does not implement a virtualizer or
 The last complete frame remains visible during navigation and split repair. Both `SplitRecommended`
 and `SplitRequired` trigger sequential child reads. A private range selects the complete child
 containing the chosen anchor, defaulting to its previous first row. If the anchor was deleted, it
-uses the first surviving child it found. Shared heads always choose the first surviving child.
+uses the first surviving child it found. Shared heads choose a complete child at query start, including an empty child. An empty head
+still watches the prefix; Forward starts at its upper boundary to reach later rows.
 Backward acquisition chooses the rightmost child first and drains the earlier children on later
 Back calls. Back bounds its request at the start of the screen just seen; Forward starts at the
 displayed upper boundary. A handoff retries if its origin changes while loading. A newer navigation
 supersedes an older pending operation, whose promise rejects. Each released watch is marked
 inactive before transport unsubscribe. Late success and error callbacks are ignored before row,
 family-error or persistence side effects. Recovery also checks the family generation.
-Disposing a viewport rejects its pending `preload()`, `awaitSync()` and navigation with
-`Grid has been disposed`, including while the shared head is offline or storage is pending.
-Later readiness calls reject too. Disposal does not cancel another viewport's shared head.
+All four asynchronous view operations follow this lifecycle contract. Historical data does not
+establish current authorisation.
+
+| Operation | Healthy family | Terminal family failure | Disposed view or closed session |
+| --- | --- | --- | --- |
+| `preload()` | Resolves when the collection can paint, including historical data | Pending and later calls reject with the family error | Pending and later calls reject with `Grid has been disposed` |
+| `awaitSync()` | Waits for current server readiness and queued persistence | Rejects after queued invalidation work; storage failure can reject too | Pending and later calls reject with `Grid has been disposed` |
+| `nextPage()` / `previousPage()` | Wait for readiness and complete handoff; return whether navigation occurred | Pending and later calls reject | Pending and later calls reject with `Grid has been disposed` |
+
+Disposal takes precedence for later calls. A preload that already resolved from historical data
+cannot be retroactively rejected; observe state for a later refusal. Disposing a viewport cancels
+its waits and private ranges. The shared head can keep repairing until session close or family
+failure, including when no viewport remains.
 
 There are at most 32 recent and 32 sparse cursor bookmarks per viewport. Forgotten interior cuts
 are rediscovered by bounded reads. Tokens are never compared for order or equality. Boundary
 objects track request lineage, frame revisions detect moving origins, and row keys establish
 whether a bounded top range can rejoin the shared head. A temporary bounded top watch remains
-when the shared head has different rows. If head repair skips an empty prefix, it reacquires a complete range
-from query start to the selected upper boundary before publishing or saving that head.
-Repair yields to the event loop after each batch of 64 split responses and resumes its saved
-search state. There is no fixed total split limit. A missing split boundary fails the range.
-Opaque tokens do not provide a general way to detect a non-progressing custom endpoint; endless
-otherwise shaped split responses can leave repair pending until disposal. Page row counts can grow within a range; `pageSize` is a
+when the shared head has different rows. A complete empty root child is published and persisted as an empty bounded head, rather than
+reacquiring a larger root range that might require the same split again. Rows and boundaries
+still publish together, and the head always starts at query start.
+Repair yields to the event loop after each batch of 64 split responses. The work counters belong
+to the mounted range, not an individual search object, and reset only when a complete frame is
+published. A single acquisition supports at most 4096 split responses; exceeding this explicit
+work limit fails the family with `Grid repair exceeds the supported limit of 4096 split responses`
+and retires its watches. This is a supported repair limit, not proof that the endpoint is broken.
+A missing split boundary also fails the family. Opaque tokens are not compared to infer progress.
+Page row counts can grow within a range; `pageSize` is a
 request target, not a hard memory limit. Configure the kit read budget on the endpoint to limit
 individual responses. Split hints may contain partial rows; those are not published as replacement
 frames. A terminal response can be empty, and relation terminal continuations can be `""`.

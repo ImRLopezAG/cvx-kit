@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
-import type { SyncPersistence } from './persistence'
+import { admission, type SnapshotEntry, type SyncPersistence } from './persistence'
 
 /** File-backed snapshots for Node. The caller closes the driver after sync.close(). */
 export function createNodeSQLitePersistence(
@@ -7,28 +7,93 @@ export function createNodeSQLitePersistence(
 ): SyncPersistence & { close(): Promise<void> } {
 	const database = new DatabaseSync(path)
 	database.exec(
-		'CREATE TABLE IF NOT EXISTS cvx_sync (scope TEXT NOT NULL, key TEXT NOT NULL, snapshot TEXT NOT NULL, PRIMARY KEY (scope, key))',
+		'CREATE TABLE IF NOT EXISTS cvx_sync (scope TEXT NOT NULL, key TEXT NOT NULL, snapshot TEXT NOT NULL, usedAt REAL NOT NULL DEFAULT 0, PRIMARY KEY (scope, key))',
+	)
+	if (
+		!database
+			.prepare('PRAGMA table_info(cvx_sync)')
+			.all()
+			.some((column) => column.name === 'usedAt')
+	)
+		database.exec('ALTER TABLE cvx_sync ADD COLUMN usedAt REAL NOT NULL DEFAULT 0')
+	database.exec(
+		'CREATE TABLE IF NOT EXISTS cvx_sync_pending (scope TEXT NOT NULL, identity TEXT NOT NULL, PRIMARY KEY(scope, identity))',
 	)
 	const read = database.prepare('SELECT snapshot FROM cvx_sync WHERE scope = ? AND key = ?')
+	const list = database.prepare(
+		'SELECT key, length(CAST(snapshot AS BLOB)) AS bytes, usedAt FROM cvx_sync WHERE scope = ?',
+	)
 	const write = database.prepare(
-		'INSERT INTO cvx_sync (scope,key,snapshot) VALUES (?,?,?) ON CONFLICT(scope,key) DO UPDATE SET snapshot=excluded.snapshot',
+		'INSERT INTO cvx_sync (scope,key,snapshot,usedAt) VALUES (?,?,?,?) ON CONFLICT(scope,key) DO UPDATE SET snapshot=excluded.snapshot, usedAt=excluded.usedAt',
 	)
 	const remove = database.prepare('DELETE FROM cvx_sync WHERE scope = ? AND key = ?')
 	const purge = database.prepare('DELETE FROM cvx_sync WHERE scope = ?')
+	const marked = database.prepare(
+		'SELECT identity FROM cvx_sync_pending WHERE scope = ? AND identity IN (?, ?)',
+	)
+	function entries(scope: string): SnapshotEntry[] {
+		// SAFETY: these columns are TEXT, integer byte length and a numeric timestamp.
+		return list.all(scope) as SnapshotEntry[]
+	}
 	return {
 		async read(scope, key) {
-			const row = read.get(scope, key)
-			// SAFETY: the table has a non-null TEXT snapshot column written only as strings.
-			return row?.snapshot as string | undefined
+			// SAFETY: snapshot is a non-null TEXT column.
+			return read.get(scope, key)?.snapshot as string | undefined
 		},
-		async write(scope, key, snapshot) {
-			write.run(scope, key, snapshot)
+		async write(scope, key, snapshot, policy) {
+			database.exec('BEGIN IMMEDIATE')
+			try {
+				if (marked.all(scope, JSON.stringify(null), JSON.stringify(key)).length) {
+					database.exec('COMMIT')
+					return { admitted: false, evicted: [] }
+				}
+				const plan = admission(
+					entries(scope),
+					key,
+					new TextEncoder().encode(snapshot).byteLength,
+					policy,
+				)
+				for (const victim of plan.evicted) remove.run(scope, victim)
+				if (plan.admitted) write.run(scope, key, snapshot, policy?.now ?? Date.now())
+				database.exec('COMMIT')
+				return plan
+			} catch (error) {
+				database.exec('ROLLBACK')
+				throw error
+			}
 		},
 		async remove(scope, key) {
 			remove.run(scope, key)
 		},
 		async purge(scope) {
 			purge.run(scope)
+		},
+		async entries(scope) {
+			return entries(scope)
+		},
+		async touch(scope, key, now) {
+			database
+				.prepare('UPDATE cvx_sync SET usedAt = ? WHERE scope = ? AND key = ?')
+				.run(now, scope, key)
+		},
+		async mark(scope, key) {
+			database
+				.prepare('INSERT OR IGNORE INTO cvx_sync_pending (scope,identity) VALUES (?,?)')
+				.run(scope, JSON.stringify(key))
+		},
+		async pending(scope) {
+			return database
+				.prepare('SELECT identity FROM cvx_sync_pending WHERE scope = ?')
+				.all(scope)
+				.map((row) => {
+					// SAFETY: identities are JSON-encoded string or null values written by mark.
+					return JSON.parse(row.identity as string) as string | null
+				})
+		},
+		async unmark(scope, key) {
+			database
+				.prepare('DELETE FROM cvx_sync_pending WHERE scope = ? AND identity = ?')
+				.run(scope, JSON.stringify(key))
 		},
 		async close() {
 			database.close()

@@ -1,34 +1,109 @@
-/** A snapshot is one encoded Convex result, including all page metadata.
- * Operations must be atomic and ordered per driver instance. Scope is an opaque namespace.
- * A resolved write must survive reopening a durable driver. Purge removes only its scope.
+/** Atomic scope storage. Writes, eviction and metadata changes commit together.
+ * Markers survive remove/purge until explicitly acknowledged with unmark.
  */
 export interface SyncPersistence {
 	read(scope: string, key: string): Promise<string | undefined>
-	write(scope: string, key: string, snapshot: string): Promise<void>
+	write(
+		scope: string,
+		key: string,
+		snapshot: string,
+		policy?: RetentionPolicy,
+	): Promise<Admission | void>
 	remove(scope: string, key: string): Promise<void>
 	purge(scope: string): Promise<void>
+	entries(scope: string): Promise<SnapshotEntry[]>
+	touch(scope: string, key: string, now: number): Promise<void>
+	mark(scope: string, key: string | null): Promise<void>
+	pending(scope: string): Promise<(string | null)[]>
+	unmark(scope: string, key: string | null): Promise<void>
+}
+export type SnapshotEntry = { key: string; bytes: number; usedAt: number }
+export type RetentionPolicy = {
+	now: number
+	maxEntries: number
+	maxBytes: number
+	maxEntryBytes: number
+	ttlMs: number
+}
+export type Admission = { admitted: boolean; evicted: string[] }
+
+/** Shared admission calculation; drivers apply the entire plan atomically. */
+export function admission(
+	entries: SnapshotEntry[],
+	key: string,
+	bytes: number,
+	policy?: RetentionPolicy,
+): Admission {
+	if (!policy) return { admitted: true, evicted: [] }
+	const evicted = entries
+		.filter((entry) => policy.now - entry.usedAt >= policy.ttlMs)
+		.map((entry) => entry.key)
+	if (bytes > policy.maxEntryBytes || bytes > policy.maxBytes || policy.maxEntries === 0) {
+		if (entries.some((entry) => entry.key === key) && !evicted.includes(key)) evicted.push(key)
+		return { admitted: false, evicted }
+	}
+	const remaining = entries
+		.filter((entry) => entry.key !== key && !evicted.includes(entry.key))
+		.sort((a, b) => a.usedAt - b.usedAt || a.key.localeCompare(b.key))
+	let total = remaining.reduce((sum, entry) => sum + entry.bytes, bytes)
+	while (remaining.length + 1 > policy.maxEntries || total > policy.maxBytes) {
+		const victim = remaining.shift()!
+		total -= victim.bytes
+		evicted.push(victim.key)
+	}
+	return { admitted: true, evicted }
 }
 
 /** Memory-only storage. Reuse the instance to restore across sessions. */
 export function createMemoryPersistence(): SyncPersistence {
-	const scopes = new Map<string, Map<string, string>>()
+	const scopes = new Map<string, Map<string, SnapshotEntry & { snapshot: string }>>()
+	const markers = new Map<string, Set<string | null>>()
 	return {
 		async read(scope, key) {
-			return scopes.get(scope)?.get(key)
+			return scopes.get(scope)?.get(key)?.snapshot
 		},
-		async write(scope, key, snapshot) {
-			let entries = scopes.get(scope)
-			if (!entries) {
-				entries = new Map()
-				scopes.set(scope, entries)
-			}
-			entries.set(key, snapshot)
+		async write(scope, key, snapshot, policy) {
+			if (markers.get(scope)?.has(null) || markers.get(scope)?.has(key))
+				return { admitted: false, evicted: [] }
+			const entries = new Map(scopes.get(scope))
+			const bytes = new TextEncoder().encode(snapshot).byteLength
+			const plan = admission([...entries.values()], key, bytes, policy)
+			for (const victim of plan.evicted) entries.delete(victim)
+			if (plan.admitted)
+				entries.set(key, { key, snapshot, bytes, usedAt: policy?.now ?? Date.now() })
+			scopes.set(scope, entries)
+			return plan
 		},
 		async remove(scope, key) {
 			scopes.get(scope)?.delete(key)
 		},
 		async purge(scope) {
 			scopes.delete(scope)
+		},
+		async entries(scope) {
+			return [...(scopes.get(scope)?.values() ?? [])].map(({ key, bytes, usedAt }) => ({
+				key,
+				bytes,
+				usedAt,
+			}))
+		},
+		async touch(scope, key, now) {
+			const entry = scopes.get(scope)?.get(key)
+			if (entry) entry.usedAt = now
+		},
+		async mark(scope, key) {
+			let pending = markers.get(scope)
+			if (!pending) {
+				pending = new Set()
+				markers.set(scope, pending)
+			}
+			pending.add(key)
+		},
+		async pending(scope) {
+			return [...(markers.get(scope) ?? [])]
+		},
+		async unmark(scope, key) {
+			markers.get(scope)?.delete(key)
 		},
 	}
 }

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vite-plus/test'
-import { createMemoryPersistence, checkPersistence } from '../src/sync'
+import { createMemoryPersistence, checkPersistence, type SyncPersistence } from '../src/sync'
 import { createNodeSQLitePersistence } from '../src/sync/node'
 
 test('memory driver satisfies the snapshot contract', async () => {
@@ -55,4 +55,84 @@ test('driver conformance rejects a driver that silently rewrites malformed snaps
 			},
 		}),
 	).rejects.toThrow('Persistence contract failed')
+})
+
+test.each(['memory', 'sqlite'])(
+	'%s retention atomically admits, expires and evicts by LRU',
+	async (kind) => {
+		const directory = mkdtempSync(join(tmpdir(), 'cvx-retention-'))
+		const driver =
+			kind === 'memory'
+				? createMemoryPersistence()
+				: createNodeSQLitePersistence(join(directory, 'cache.sqlite'))
+		const policy = { now: 1, maxEntries: 2, maxBytes: 6, maxEntryBytes: 4, ttlMs: 10 }
+		try {
+			await driver.write('A', 'a', 'aa', policy)
+			await driver.write('A', 'b', 'bb', { ...policy, now: 2 })
+			await driver.touch('A', 'a', 3)
+			expect(await driver.write('A', 'c', 'ccc', { ...policy, now: 4 })).toEqual({
+				admitted: true,
+				evicted: ['b'],
+			})
+			expect(await driver.read('A', 'b')).toBeUndefined()
+			expect((await driver.entries('A')).map((entry) => entry.key).sort()).toEqual(['a', 'c'])
+			await driver.write('B', 'a', 'other')
+			expect(await driver.write('A', 'a', '12345', { ...policy, now: 5 })).toEqual({
+				admitted: false,
+				evicted: ['a'],
+			})
+			expect(await driver.read('A', 'a')).toBeUndefined()
+			await driver.write('A', 'd', 'dddd', { ...policy, now: 6 })
+			expect(await driver.read('A', 'c')).toBeUndefined() // byte budget, below entry budget
+			await driver.write('A', 'e', 'e', { ...policy, now: 17 })
+			expect(await driver.read('A', 'd')).toBeUndefined() // TTL
+			expect(await driver.entries('A')).toEqual([{ key: 'e', bytes: 1, usedAt: 17 }])
+			expect(await driver.read('B', 'a')).toBe('other')
+			await driver.mark('A', 'e')
+			expect(await driver.pending('A')).toEqual(['e'])
+			expect(await driver.write('A', 'e', 'new', policy)).toEqual({ admitted: false, evicted: [] })
+			await driver.remove('A', 'e')
+			expect(await driver.entries('A')).toEqual([])
+			await driver.unmark('A', 'e')
+			expect(await driver.pending('A')).toEqual([])
+		} finally {
+			if ('close' in driver) await (driver as SyncPersistence & { close(): Promise<void> }).close()
+			rmSync(directory, { recursive: true, force: true })
+		}
+	},
+)
+
+test('SQLite rolls back eviction payload and metadata if replacement fails', async () => {
+	const directory = mkdtempSync(join(tmpdir(), 'cvx-atomic-'))
+	try {
+		const path = join(directory, 'cache.sqlite')
+		const driver = createNodeSQLitePersistence(path)
+		await driver.write('A', 'old', 'old', {
+			now: 1,
+			maxEntries: 1,
+			maxBytes: 10,
+			maxEntryBytes: 10,
+			ttlMs: 100,
+		})
+		const { DatabaseSync } = await import('node:sqlite')
+		const fault = new DatabaseSync(path)
+		fault.exec(
+			"CREATE TRIGGER fail_insert BEFORE INSERT ON cvx_sync WHEN NEW.key = 'new' BEGIN SELECT RAISE(ABORT, 'injected full disk'); END",
+		)
+		await expect(
+			driver.write('A', 'new', 'new', {
+				now: 2,
+				maxEntries: 1,
+				maxBytes: 10,
+				maxEntryBytes: 10,
+				ttlMs: 100,
+			}),
+		).rejects.toThrow('injected full disk')
+		expect(await driver.read('A', 'old')).toBe('old')
+		expect(await driver.entries('A')).toEqual([{ key: 'old', bytes: 3, usedAt: 1 }])
+		await driver.close()
+		fault.close()
+	} finally {
+		rmSync(directory, { recursive: true, force: true })
+	}
 })

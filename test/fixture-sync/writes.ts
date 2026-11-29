@@ -50,3 +50,11 @@ export const dropRef = makeFunctionReference<
 	{ id: import('convex/values').GenericId<'projects'> },
 	null
 >('writes:drop')
+export const ping = mutation({
+	args: {},
+	handler: async (ctx) => {
+		if (!(await ctx.auth.getUserIdentity())) throw new Error('Access refused')
+		return 'ok' as const
+	},
+})
+export const pingRef = makeFunctionReference<'mutation', {}, 'ok'>('writes:ping')

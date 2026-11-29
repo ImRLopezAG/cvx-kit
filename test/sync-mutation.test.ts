@@ -327,7 +327,7 @@ test.each(['node', 'indexeddb', 'expo', 'sqlite'] as const)(
 			else disk = await (await import('../src/sync/sqlite')).createSQLitePersistence(db)
 			close = () => db.closeAsync()
 		}
-		const { client, id, release } = await setup()
+		const { client, id, release, net } = await setup()
 		const sync = createSync({ client, scope: 'A', persistence: disk })
 		const source = sync.list(api.projects.list, { status: 'active' })
 		const hold = source.utils.retain()
@@ -340,6 +340,8 @@ test.each(['node', 'indexeddb', 'expo', 'sqlite'] as const)(
 				{ optimistic: (edit) => edit.patch(source, id, { name: 'proposal' }) },
 			)
 			expect(source.toArray[0]?.name).toBe('proposal')
+			await net.deliver()
+			await source.utils.awaitSync()
 			expect(await disk.read('A', before[0]!.key)).not.toContain('proposal')
 			release()
 			await pending
@@ -357,3 +359,146 @@ test.each(['node', 'indexeddb', 'expo', 'sqlite'] as const)(
 		}
 	},
 )
+
+test('async optimistic effects reject before sending a mutation', async () => {
+	const { client, id, release } = await setup()
+	release()
+	let sent = 0
+	const sync = createSync({
+		scope: 'A',
+		client: {
+			...client,
+			mutation: ((ref, args) => {
+				sent++
+				return client.mutation(ref, args)
+			}) satisfies ConvexClient['mutation'],
+		},
+	})
+	const rows = sync.list(api.projects.list, { status: 'active' })
+	const hold = rows.utils.retain()
+	await rows.utils.awaitSync()
+	await expect(
+		sync.mutation(
+			writeApi.writes.rename,
+			{ id, name: 'after' },
+			{
+				optimistic: async (edit) => {
+					edit.patch(rows, id, { name: 'proposal' })
+					await Promise.resolve()
+				},
+			},
+		),
+	).rejects.toThrow('must be synchronous')
+	expect(sent).toBe(0)
+	expect(rows.toArray[0]?.name).toBe('before')
+	hold()
+	await sync.close()
+})
+
+test('a refresh failure rejects even if the server mutation committed', async () => {
+	const { client, id, release, reader } = await setup()
+	release()
+	const sync = createSync({
+		scope: 'A',
+		client: {
+			...client,
+			query: async () => {
+				throw new Error('refresh offline')
+			},
+		},
+	})
+	const rows = sync.list(api.projects.list, { status: 'active' })
+	const hold = rows.utils.retain()
+	await rows.utils.awaitSync()
+	await expect(
+		sync.mutation(
+			writeApi.writes.rename,
+			{ id, name: 'after' },
+			{ optimistic: (edit) => edit.patch(rows, id, { name: 'proposal' }) },
+		),
+	).rejects.toThrow('refresh offline')
+	expect(rows.toArray[0]?.name).not.toBe('proposal')
+	expect((await reader.query(api.projects.byId, { id }))?.name).toBe('after')
+	hold()
+	await sync.close()
+})
+
+test('a confirmed write returns its result while snapshot failure remains in the recoverable ledger', async () => {
+	const { client, id, release } = await setup()
+	release()
+	const base = createMemoryPersistence()
+	let broken = false
+	const sync = createSync({
+		scope: 'A',
+		client,
+		persistence: {
+			...base,
+			async write(...args) {
+				if (broken) throw new Error('disk full')
+				return base.write(...args)
+			},
+		},
+	})
+	const rows = sync.list(api.projects.list, { status: 'active' })
+	const hold = rows.utils.retain()
+	await rows.utils.awaitSync()
+	broken = true
+	await expect(
+		sync.mutation(
+			writeApi.writes.rename,
+			{ id, name: 'after' },
+			{ optimistic: (edit) => edit.patch(rows, id, { name: 'proposal' }) },
+		),
+	).resolves.toBe('after')
+	await expect(rows.utils.awaitSync()).rejects.toThrow('disk full')
+	expect(rows.toArray[0]?.name).toBe('after')
+	expect(rows.utils.getState().persistenceError).toBeDefined()
+	broken = false
+	await sync.retryInvalidations()
+	await rows.utils.awaitSync()
+	expect(rows.utils.getState().persistenceError).toBeUndefined()
+	hold()
+	await sync.close()
+})
+
+test('mutation without an optimistic effect returns its server result', async () => {
+	const { client, id, release } = await setup()
+	release()
+	const sync = createSync({ scope: 'A', client })
+	expect(await sync.mutation(writeApi.writes.rename, { id, name: '  after ' })).toBe('after')
+	await sync.close()
+})
+
+test('a no-argument mutation accepts omitted or empty args', async () => {
+	const { client, release } = await setup()
+	release()
+	const sync = createSync({ client, scope: 'A' })
+	const { pingRef } = await import('./fixture-sync/writes')
+	expect(await sync.mutation(pingRef)).toBe('ok')
+	expect(await sync.mutation(pingRef, {})).toBe('ok')
+	await sync.close()
+})
+
+test('overlapping optimistic transactions settle to the server order', async () => {
+	const { client, id, release } = await setup()
+	const sync = createSync({ client, scope: 'A' })
+	const rows = sync.list(api.projects.list, { status: 'active' })
+	const hold = rows.utils.retain()
+	await rows.utils.awaitSync()
+	const first = sync.mutation(
+		writeApi.writes.rename,
+		{ id, name: ' first ' },
+		{ optimistic: (edit) => edit.patch(rows, id, { name: ' first ' }) },
+	)
+	const second = sync.mutation(
+		writeApi.writes.rename,
+		{ id, name: ' second ' },
+		{ optimistic: (edit) => edit.patch(rows, id, { name: ' second ' }) },
+	)
+	expect(rows.toArray[0]?.name).toBe(' second ')
+	release()
+	expect(await Promise.all([first, second])).toEqual(['first', 'second'])
+	expect(rows.toArray[0]?.name).toBe('second')
+	hold()
+	await sync.close()
+})

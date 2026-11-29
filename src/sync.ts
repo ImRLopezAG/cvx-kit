@@ -8,6 +8,7 @@ export type {
 	RestorePolicy,
 	Admission,
 	MarkerVersion,
+	PersistenceCleanup,
 } from './sync/persistence'
 export { createSync } from './sync/client'
 export type { SyncOptions, SyncState, SyncUtils, SyncPageFrame } from './sync/client'

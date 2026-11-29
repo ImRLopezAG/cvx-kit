@@ -1,11 +1,12 @@
 # Sync (experimental)
 
 Screens read one local TanStack DB collection first. Convex is the source of truth and the
-sync engine that keeps that collection current. Send online writes through Convex mutations;
-this version has no offline write queue. Saved rows are historical and do not establish current
+sync engine that keeps that collection current. `sync.mutation` applies immediate optimistic
+changes to those same collections, then confirms or rolls them back through Convex mutations.
+This version has no durable offline write queue. Saved rows are historical and do not establish current
 authorisation.
 
-`cvx-kit/sync` provides these local-first reads. Install the optional
+`cvx-kit/sync` provides local-first reads and online optimistic writes. Install the optional
 `@tanstack/db` and `@tanstack/convex-db-collection` peers at `1.0.0-rc.1.5` or a compatible version.
 The core imports no React or platform storage. Existing server entries do not load sync.
 
@@ -187,6 +188,73 @@ rendering the scope and do not reopen its persisted rows until deletion or purge
 memory-only store with the current authenticated scope if durable storage stays unavailable. Never
 treat failed marker recording or deletion as durable revocation. Failures remain observable through
 `persistenceError` and awaitable lifecycle operations; retry explicitly once storage is available.
+
+## Online optimistic writes
+
+```ts
+await sync.mutation(
+	api.projects.rename,
+	{ id, name: 'New name' },
+	{
+		optimistic: (edit) => {
+			edit.patch(active, id, { name: 'New name' })
+			edit.patch(detail, 'singleton', { name: 'New name' })
+			edit.patch(first, id, { name: 'New name' })
+		},
+	},
+)
+```
+
+`sync.mutation(ref, args, options?)` infers args and the returned `Promise` result from a public
+mutation reference. No-argument mutations allow omitted args or `{}`. The name matches Convex's
+mutation call. It requires a client providing `mutation` and `query`, in addition to its read
+subscription API. Calling without `optimistic` sends an ordinary online mutation.
+
+The optional synchronous effect receives `insert(source, row)`, `patch(source, key, fields)` and
+`remove(source, key)`. Rows and fields are typed from each query reference. Targets must be ready
+`one`, `list` or `paginated` collections owned by this sync session; a restored historical source
+is ready but still historical. List keys follow its `getKey`; singleton keys default to
+`'singleton'`; page item keys require `_id`. The editor is valid only during the effect. An async
+effect, a retained editor, a foreign source or a grid collection rejects before a mutation is sent.
+Grid optimistic edits are explicitly unsupported: editing one adaptive frame could break its
+anchor and range contracts. Use the Convex mutation and let the grid's subscription update it.
+
+The caller declares a temporary presentation change, not the server's validation, permissions or
+ordering logic. Insert needs a complete projected row and a temporary key if the server allocates
+its ID; patch needs only changed fields. The library does not map temporary IDs for dependent
+writes. Page insert appends within the displayed page; patch/remove affect only rows in that frame.
+Its continuation and split metadata remain the last authoritative metadata until confirmation.
+An optimistic page edit makes no claim about membership, sort position, page size or rows outside
+that frame. Use the server answer for navigation and final ordering.
+
+TanStack DB transactions layer edits over the authoritative collection. After Convex returns, sync
+queries each touched source again, publishes those authoritative answers under the optimistic
+layer, then removes that layer after TanStack accepts them. The old frame does not flash between
+the two. Only raw query results are encoded for storage. Optimistic edits never satisfy
+`awaitSync`, establish authorisation or become server snapshots. Other untouched sources update
+through their normal subscriptions. Overlapping transactions use TanStack DB's transaction and
+rollback semantics; this is not a conflict resolver. The server decides validation and conflicts.
+
+| Outcome                                       | Local result                                                  | Mutation promise / caller action                                                                                                                  |
+| --------------------------------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Server success and successful refresh         | Confirmed rows replace the proposal                           | Resolves with the server result                                                                                                                   |
+| Server mutation rejection                     | Transaction rolls back                                        | Rejects with the mutation error                                                                                                                   |
+| Effect/target error                           | Transaction rolls back before sending                         | Correct the effect and call again                                                                                                                 |
+| Server succeeds but a source refresh fails    | Proposal rolls back; normal source error/refusal rules apply  | Rejects with the refresh error; the write may already have committed, so do not blindly retry                                                     |
+| Snapshot persistence fails after confirmation | Authoritative rows remain; `persistenceError` reports failure | Mutation still returns its server result; source `awaitSync` / session `close` expose durable failures; fix storage and call `retryInvalidations` |
+| Refusal of a touched source, purge or close   | Pending local effects clear and their local wait rejects      | The transmitted Convex mutation cannot be cancelled and may still commit                                                                          |
+
+Close the old session before changing trusted scope. Pending effects never transfer to another
+session or viewer. The storage drivers do not change this in-memory transaction behavior: there
+is no durable queue to restore, no background replay and no guarantee of an optimistic edit after
+process restart. Convex's client may retain a pending online call in memory while reconnecting;
+that is its transport behavior, not an exactly-once outbox provided here.
+
+Durable offline replay is gated on a server-owned mutation constructor that takes a client key,
+derives trusted scope, and atomically authorises, deduplicates and stores the domain result in a
+native mutation. The current `transactionalIdempotency` host-callback protocol does not make an
+arbitrary public mutation reference eligible. The outbox, ordering across restart, dependency
+mapping and queue bounds are therefore not built in this version.
 
 ## Consumer leases and retention
 

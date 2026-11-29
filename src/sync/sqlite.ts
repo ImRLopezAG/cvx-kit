@@ -82,6 +82,7 @@ export async function createSQLitePersistence(database: SQLiteHandle): Promise<S
 					...(select?.head ? [scope] : []),
 					...where.params,
 				)
+				// SAFETY: the private JSON aggregation contains only stored OutboxRecord envelopes.
 				const records = JSON.parse(rows?.records ?? '[]') as OutboxRecord[]
 				const plan = planOutbox(meta, records, change)
 				for (const id of plan.removed)

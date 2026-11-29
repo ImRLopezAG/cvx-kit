@@ -430,3 +430,35 @@ test('a peer may finish a saved write without leaving the originating session pr
 	await first.close()
 	await peer.close()
 })
+
+test('ordered replay coalesces confirmation refresh without exposing an earlier frame', async () => {
+	const f = await setup()
+	let reads = 0
+	const sync = createSync({
+		scope: 'A',
+		manifest: f.manifest,
+		client: {
+			...f.client,
+			query: async (ref, args) => {
+				reads++
+				return f.client.query(ref, args)
+			},
+		},
+	})
+	const list = sync.list(api.projects.list, { status: 'active' }),
+		release = list.utils.retain()
+	await list.utils.awaitSync()
+	const promises = Array.from({ length: 10 }, (_, i) =>
+		sync.mutation(ref, { id: f.id, name: `queued-${i}` }),
+	)
+	await sync.flushWrites()
+	expect(list.toArray[0]?.name).toBe('queued-9')
+	reads = 0
+	f.online()
+	await sync.flushWrites()
+	await Promise.all(promises)
+	expect(reads).toBe(1)
+	expect(list.toArray[0]?.name).toBe('queued-9')
+	release()
+	await sync.close()
+})

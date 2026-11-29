@@ -468,6 +468,7 @@ export function createSync({
 			let run = readiness()
 			const saved = snapshotLease()
 			let discardHistorical = () => {}
+			let refreshInFlight: Promise<void> | undefined
 			let refreshServer: () => Promise<void> = async () => {
 				throw new Error('Sync source is not subscribed')
 			}
@@ -825,7 +826,10 @@ export function createSync({
 				// SAFETY: registered rows have this source's selected row shape; page item keys use _id.
 				key: (row) => (kind === 'page' ? getKey(row) : getKey(row as Row, options.getKey)),
 				retain: () => lifetime.retain(),
-				refresh: () => refreshServer(),
+				refresh: () =>
+					(refreshInFlight ??= refreshServer().finally(() => {
+						refreshInFlight = undefined
+					})),
 				accepted: () => acceptedSync,
 			})
 			return collection

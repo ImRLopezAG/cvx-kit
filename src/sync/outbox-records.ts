@@ -9,7 +9,7 @@ export type OutboxSelection = {
 export type OutboxMeta = { held: boolean; next: number; count: number; bytes: number }
 export type OutboxRecord = {
 	sequence: number
-	kind: 'pending' | 'failed'
+	kind: 'pending' | 'confirming' | 'failed'
 	value: SyncQueuedWrite | SyncFailedWrite
 	bytes: number
 }
@@ -33,10 +33,15 @@ export function planOutbox<T>(
 		count: meta.count,
 		bytes: meta.bytes,
 	}
-	for (const record of before)
-		if (record.kind === 'pending')
+	for (const record of before) {
+		if (record.kind !== 'failed') {
+			// SAFETY: kind is the private stored discriminant for pending/confirming and failed payloads.
 			state.entries.push(structuredClone(record.value as SyncQueuedWrite))
-		else state.failed.push(structuredClone(record.value as SyncFailedWrite))
+		} else {
+			// SAFETY: the failed discriminant selects SyncFailedWrite.
+			state.failed.push(structuredClone(record.value as SyncFailedWrite))
+		}
+	}
 	const result = structuredClone(change(state))
 	const previous = new Map(before.map((r) => [r.value.id, r]))
 	const writes: OutboxRecord[] = [],
@@ -50,7 +55,10 @@ export function planOutbox<T>(
 			previous.delete(value.id)
 			const record: OutboxRecord = {
 				sequence: old?.sequence ?? meta.next++,
-				kind,
+				kind:
+					kind === 'pending' && 'result' in value && value.result !== undefined
+						? 'confirming'
+						: kind,
 				value,
 				bytes: outboxCharge(value),
 			}
@@ -58,7 +66,7 @@ export function planOutbox<T>(
 				meta.count++
 				meta.bytes += record.bytes
 				writes.push(record)
-			} else if (old.kind !== kind || JSON.stringify(old.value) !== JSON.stringify(value)) {
+			} else if (old.kind !== record.kind || JSON.stringify(old.value) !== JSON.stringify(value)) {
 				meta.bytes += record.bytes - old.bytes
 				writes.push(record)
 			}
@@ -71,25 +79,9 @@ export function planOutbox<T>(
 	meta.held = state.held
 	return { result, meta, writes, removed }
 }
-export function selectOutbox(
-	records: Iterable<OutboxRecord>,
-	select?: OutboxSelection,
-): OutboxRecord[] {
-	const rows = [...records].sort((a, b) => a.sequence - b.sequence)
-	if (!select) return rows
-	const head = select.head ? rows.find((r) => r.kind === 'pending') : undefined
-	return rows.filter(
-		(r) =>
-			r === head ||
-			select.ids?.includes(r.value.id) ||
-			('clientKey' in r.value && select.clientKeys?.includes(r.value.clientKey!)) ||
-			('dependsOn' in r.value &&
-				select.dependsOn !== undefined &&
-				r.value.dependsOn === select.dependsOn),
-	)
-}
 /** Indexed point/head/dependency selection shared by both SQLite adapters. */
-export function outboxWhere(select?: OutboxSelection): { sql: string; params: string[] } {
+type OutboxPredicate = { sql: string; params: string[] }
+export function outboxWhere(select?: OutboxSelection): OutboxPredicate {
 	if (!select) return { sql: '', params: [] }
 	const clauses: string[] = [],
 		params: string[] = []
@@ -179,6 +171,8 @@ export class MemoryOutbox {
 				wasPending = this.pending.has(id)
 			// Updating an existing record retains its insertion position in the ordered pending map.
 			const old = this.records.get(id)
+			if (old && 'clientKey' in old.value && old.value.clientKey)
+				this.clients.delete(old.value.clientKey)
 			if (old && 'dependsOn' in old.value && old.value.dependsOn)
 				this.dependencies.get(old.value.dependsOn)?.delete(id)
 			this.records.set(id, r)

@@ -56,7 +56,8 @@ type Work = {
 	tx: Transaction<object>
 	layered: boolean
 	cancel(error: Error): void
-	reapply?: () => void
+	reapply?: (sources?: ReadonlySet<object>) => void
+	affects?: (source: object) => boolean
 }
 /** Session-owned operation journals rebase independent speculative layers over server rows. */
 export function optimisticWrites() {
@@ -111,18 +112,42 @@ export function optimisticWrites() {
 				Object.assign(draft, op.value)
 			})
 	}
-	function rebase() {
+	function rebase(works: Iterable<Work> = pending, sources?: ReadonlySet<object>) {
 		// Roll back all local layers before replaying in call order; page edits must not retain old arrays.
-		for (const work of pending) if (work.layered) rollback(work)
-		for (const work of pending) {
+		for (const work of works) if (work.layered) rollback(work)
+		for (const work of works) {
 			if (!work.layered) continue
 			work.tx = transaction()
 			work.tx.mutate(() => {
-				work.reapply?.()
+				work.reapply?.(sources)
 				for (const op of work.operations) apply(op, true)
 			})
 		}
 	}
+	function component(initial: Iterable<object>) {
+		const sources = new Set(initial),
+			works = new Set<Work>()
+		let changed = true
+		while (changed) {
+			changed = false
+			for (const work of pending) {
+				if (
+					!work.layered ||
+					works.has(work) ||
+					![...sources].some((source) => work.targets.has(source) || work.affects?.(source))
+				)
+					continue
+				works.add(work)
+				for (const source of work.targets)
+					if (!sources.has(source)) {
+						sources.add(source)
+						changed = true
+					}
+			}
+		}
+		return { sources, works }
+	}
+
 	function batch<T>(sources: Iterable<object>, action: () => T): T {
 		// Pinned TanStack publication deferral keeps rollback/replay one observable source change.
 		const deferrals = [...new Set(sources)].map((source) =>
@@ -134,19 +159,38 @@ export function optimisticWrites() {
 			for (const deferred of deferrals) deferred.publish()
 		}
 	}
-	const targets = () => [
-		...new Set(
-			[...pending].flatMap((work) => (work.reapply ? [...handles.keys()] : [...work.targets])),
-		),
-	]
+	const targets = () => [...new Set([...pending].flatMap((work) => [...work.targets]))]
 	function retire(work: Work) {
 		if (!work.layered) return
-		batch(targets(), () => {
+		const affected = component(work.targets)
+		batch(affected.sources, () => {
 			work.layered = false
 			rollback(work)
-			rebase()
+			rebase(affected.works, affected.sources)
 		})
 	}
+	const confirmedRetirements = new Set<Work>()
+	let retirements: Promise<void> | undefined
+	function retireConfirmed(work: Work): Promise<void> {
+		confirmedRetirements.add(work)
+		return (retirements ??= Promise.resolve()
+			.then(() => {
+				const affected = component([...confirmedRetirements].flatMap((item) => [...item.targets]))
+				batch(affected.sources, () => {
+					for (const item of confirmedRetirements) {
+						if (!item.layered) continue
+						item.layered = false
+						rollback(item)
+					}
+					confirmedRetirements.clear()
+					rebase(affected.works, affected.sources)
+				})
+			})
+			.finally(() => {
+				retirements = undefined
+			}))
+	}
+
 	return {
 		register(source: object, handle: Handle) {
 			// Collections and journals belong to this session, even when their storage identities match a peer.
@@ -154,11 +198,11 @@ export function optimisticWrites() {
 			handles.set(source, handle)
 		},
 		publish<T>(source: object, action: () => T): T {
-			if (![...pending].some((work) => work.layered && (work.reapply || work.targets.has(source))))
-				return action()
-			return batch(targets(), () => {
+			if (!pending.size) return action()
+			return batch([...targets(), source], () => {
 				const result = action()
-				rebase()
+				const affected = component([source])
+				rebase(affected.works, affected.sources)
 				return result
 			})
 		},
@@ -243,8 +287,23 @@ export function optimisticWrites() {
 				patch: (source, key, fields) => edit(source, 'patch', key, fields),
 				remove: (source, key) => edit(source, 'remove', key),
 			}
-			if (automatic)
-				work.reapply = () => {
+			if (automatic) {
+				work.affects = (source) => {
+					const handle = handles.get(source)
+					if (!handle?.allows() || !handle.ready()) return false
+					if (automatic.definition.operation === 'insert') return true
+					const local = collectionOf(source),
+						frame = local.toArray[0]
+					const rows: object[] =
+						handle.kind === 'page' && frame && 'page' in frame && Array.isArray(frame.page)
+							? frame.page
+							: local.toArray
+					return rows.some(
+						(row) =>
+							'_id' in row && handle.sameId(row._id, automatic.args[automatic.definition.idArg]),
+					)
+				}
+				work.reapply = (sources) => {
 					automaticEditing = true
 					editing = true
 					try {
@@ -258,6 +317,7 @@ export function optimisticWrites() {
 							)
 							if (definition.operation === 'insert' && automatic.clientKey)
 								for (const [source, handle] of handles) {
+									if (sources && !sources.has(source)) continue
 									if (!handle.allows() || !handle.ready()) continue
 									const local = collectionOf(source),
 										frame = local.toArray[0]
@@ -286,6 +346,7 @@ export function optimisticWrites() {
 								}
 							if (definition.operation !== 'insert')
 								for (const [source, handle] of handles) {
+									if (sources && !sources.has(source)) continue
 									const local = collectionOf(source)
 									if (!handle.allows() || !handle.ready()) continue
 									const frame = local.toArray[0]
@@ -309,6 +370,7 @@ export function optimisticWrites() {
 						editing = true
 					}
 				}
+			}
 
 			try {
 				work.tx.mutate(() => {
@@ -330,8 +392,8 @@ export function optimisticWrites() {
 					cancelled,
 				])
 				if (failure) throw failure
-				// The server's refresh is authoritative. Discard only this speculative layer, never commit siblings.
-				retire(work)
+				// The server refresh is authoritative; retire simultaneous confirmations in one rebase.
+				await retireConfirmed(work)
 				await Promise.race([
 					Promise.all([...work.targets].map((source) => handles.get(source)!.accepted())),
 					cancelled,

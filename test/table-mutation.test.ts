@@ -1,3 +1,4 @@
+/* oxlint-disable anti-slop/require-safety-comment-for-type-assertion, anti-slop/no-runtime-typeof -- Real-handler regression fixtures erase native overloaded client signatures only at their transport boundary. */
 // @vitest-environment node
 import { expect, test } from 'vite-plus/test'
 import { convexTest } from 'convex-test'

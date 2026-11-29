@@ -89,6 +89,7 @@ export function createNodeSQLitePersistence(
 						'SELECT record FROM cvx_sync_writes WHERE scope=?' + where.sql + ' ORDER BY sequence',
 					)
 					.all(scope, ...(select?.head ? [scope] : []), ...where.params)
+				// SAFETY: the private record column is written only with OutboxRecord envelopes.
 				const records = rows.map((row) => JSON.parse(String(row.record)) as OutboxRecord)
 				const plan = planOutbox(meta, records, change)
 				for (const id of plan.removed)

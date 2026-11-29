@@ -13,13 +13,9 @@ import * as functions from '../../../test/fixture-sync/functions'
 import { transport } from '../../../test/fixture-sync/transport'
 const { schema, api, browse } = functions
 const output = process.argv[2] ?? '/tmp/sync/bench'
-const state = {
-	uptime: execFileSync('uptime', { encoding: 'utf8' }).trim(),
-	power: execFileSync('sh', ['-c', 'pmset -g | grep lowpowermode'], { encoding: 'utf8' }).trim(),
-}
-console.log('Client timing state', state)
+
 const manifest = unsafeTrustGeneratedSyncManifest({
-	'projects:browse': (await browseQueryMetadata(browse))!,
+	'projects:browseList': (await browseQueryMetadata(browse))!,
 })
 const directory = mkdtempSync('/tmp/sync-client-bench-')
 const persistence = createNodeSQLitePersistence(join(directory, 'snapshots.sqlite'))
@@ -29,6 +25,13 @@ const percentile = (samples: number[], p: number) =>
 	[...samples].sort((a, b) => a - b)[Math.ceil(samples.length * p) - 1]!
 try {
 	for (const size of rowsizes) {
+		const state = {
+			uptime: execFileSync('uptime', { encoding: 'utf8' }).trim(),
+			power: execFileSync('sh', ['-c', 'pmset -g | grep lowpowermode'], {
+				encoding: 'utf8',
+			}).trim(),
+		}
+		console.log('Client timing state', size, state)
 		const db = convexTest(schema, {
 			'./projects.ts': async () => functions,
 			'./_generated/server.ts': async () => ({}),
@@ -41,14 +44,14 @@ try {
 		const net = transport(reader),
 			offline = transport(reader, true)
 		const warmScope = `warm-${size}`
-		const settings = { pageSize: size + 1 }
+		const settings = {}
 		const readargs = { tenant: 't', filters: {} }
 		const seed = createSync({ client: net.client, scope: warmScope, persistence, manifest })
-		const first = seed.paginated(api.projects.browse, readargs, settings)
+		const first = seed.list(api.projects.browseList, readargs, settings)
 		await first.utils.awaitSync()
-		const snapshot = JSON.stringify(convexToJson(first.toArray[0]!))
-		assert.equal(first.toArray[0]!.isDone, true)
-		const docs = first.toArray[0]!.page
+		const snapshot = JSON.stringify(convexToJson(first.toArray))
+		assert.equal(first.size, size)
+		const docs = first.toArray
 		await seed.close()
 		let counter = 0
 		const contract = defineFilterContract({
@@ -91,7 +94,7 @@ try {
 					persistence,
 					manifest,
 				})
-				const page = sync.paginated(api.projects.browse, args, settings)
+				const page = sync.list(api.projects.browseList, args, settings)
 				if (paused) await page.preload()
 				else await page.utils.awaitSync()
 				const elapsed = performance.now() - start
@@ -121,11 +124,15 @@ try {
 			counts[name] = percentile(pilot, 0.5) < 5 ? 1000 : 200
 			samples[name] = []
 		}
-		for (let i = 0; i < 1000; i++)
+		for (let i = 0; i < 1000; i++) {
 			for (let j = 0; j < names.length; j++) {
 				const name = names[(i + j) % names.length]!
 				if (i < counts[name]!) samples[name]!.push(await subjects[name]!())
 			}
+			if (i === 199)
+				for (const name of names)
+					if (counts[name] === 200 && percentile(samples[name]!, 0.5) < 5) counts[name] = 1000
+		}
 		const summary = Object.fromEntries(
 			names.map((name) => [
 				name,

@@ -211,3 +211,25 @@ test('candidate discovery inspects at most 32 newest entries and unowned manifes
 	expect(other.utils.getPreview()).toBeUndefined()
 	await exactOnly.close()
 })
+
+test('explicitly trusted list metadata derives typed rows through the same preview path', async () => {
+	const base = await setup()
+	const manifest = unsafeTrustGeneratedSyncManifest({
+		'projects:browseList': base.manifest['projects:browse'],
+	})
+	const scope = 'trusted-list-fixture'
+	const live = transport(base.db.withIdentity({ subject: 'viewer' }))
+	const first = createSync({ client: live.client, scope, persistence: base.persistence, manifest })
+	const rows = first.list(api.projects.browseList, { tenant: 't' })
+	await rows.utils.awaitSync()
+	await first.close()
+	const sync = createSync({ client: base.t.client, scope, persistence: base.persistence, manifest })
+	const narrowed = sync.list(api.projects.browseList, {
+		tenant: 't',
+		filters: { status: 'active' },
+	})
+	await narrowed.preload()
+	expect(narrowed.toArray.map((row) => row.budget)).toEqual([1, 3])
+	expect(narrowed.utils.getPreview()?.coverage).toBe('complete')
+	await sync.close()
+})

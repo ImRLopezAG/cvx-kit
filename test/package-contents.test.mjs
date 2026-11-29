@@ -57,8 +57,14 @@ describe('packed Convex components', () => {
 	})
 	it('ships the v2 codemod as a bin, without its fixtures', () => {
 		const manifest = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8'))
-		expect(manifest.bin).toEqual({ 'cvx-kit-codemod-v2': './tools/codemod-v2/index.mjs' })
-		const codemod = packedFiles.filter((file) => file.startsWith('tools/'))
+		expect(manifest.bin).toEqual({
+			'cvx-kit-codemod-v2': './tools/codemod-v2/index.mjs',
+			'cvx-kit-sync-manifest': './tools/sync-manifest/index.mjs',
+		})
+		expect(packedFiles.filter((file) => file.startsWith('tools/sync-manifest/'))).toEqual([
+			'tools/sync-manifest/index.mjs',
+		])
+		const codemod = packedFiles.filter((file) => file.startsWith('tools/codemod-v2/'))
 		expect(codemod).toContain('tools/codemod-v2/index.mjs')
 		expect(codemod).toContain('tools/codemod-v2/transforms/schema.mjs')
 		expect(
@@ -142,7 +148,10 @@ describe('packed Convex components', () => {
 		expect(packedFiles).toContain('dist/oxlint.d.mts')
 		expect(
 			packedFiles.filter(
-				(file) => file.startsWith('tools/') && !file.startsWith('tools/codemod-v2/'),
+				(file) =>
+					file.startsWith('tools/') &&
+					!file.startsWith('tools/codemod-v2/') &&
+					file !== 'tools/sync-manifest/index.mjs',
 			),
 		).toEqual([])
 	})

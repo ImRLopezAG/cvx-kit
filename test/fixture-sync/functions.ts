@@ -174,16 +174,46 @@ export const searchPage = query({
 	},
 })
 
+export const browseContract = defineFilterContract({
+	name: v.string(),
+	budget: v.number(),
+	status: v.union(v.literal('active'), v.literal('archived')),
+})
+// Benchmark-only list aggregation. The generator correctly keeps this free handler exact-only.
+export const browseList = query({
+	args: { tenant: k.string(), filters: browseContract.schema.optional() },
+	handler: async (ctx, { filters, tenant }) => {
+		const identity = await ctx.auth.getUserIdentity()
+		if (!identity) throw new Error('Access refused')
+		const db = registerQueryReader(ctx.db, ctx.db, {
+			scope: {
+				mode: 'authenticated',
+				principal: identity.subject,
+				organization: null,
+				tenant,
+				role: null,
+			},
+			rules: {},
+			defaultPolicy: 'allow',
+		})
+		const rows = []
+		let cursor: string | null = null
+		for (;;) {
+			const result = await querying({ db })
+				.projects.orderBy('by_budget')
+				.paginate({ numItems: 100, cursor, filters })
+			rows.push(...result.page)
+			if (result.isDone) return rows
+			cursor = result.continueCursor
+		}
+	},
+})
 export const browse = browseQuery({
 	schema,
 	relations,
 	table: 'projects',
 	index: 'by_budget',
-	contract: defineFilterContract({
-		name: v.string(),
-		budget: v.number(),
-		status: v.union(v.literal('active'), v.literal('archived')),
-	}),
+	contract: browseContract,
 	args: { tenant: v.string() },
 	cursor: { version: '1', currentKeyId: 'test', keys: { test: new Uint8Array(64).fill(7) } },
 	context: async (ctx, { tenant }) => {
@@ -209,6 +239,7 @@ export const browse = browseQuery({
 type Api = ApiFromModules<{
 	projects: Pick<
 		typeof import('./functions'),
+		| 'browseList'
 		| 'browse'
 		| 'byId'
 		| 'list'
@@ -223,6 +254,7 @@ type Api = ApiFromModules<{
 export const api: Api = {
 	projects: {
 		browse: makeFunctionReference('projects:browse'),
+		browseList: makeFunctionReference('projects:browseList'),
 		byId: makeFunctionReference('projects:byId'),
 		childPage: makeFunctionReference('projects:childPage'),
 		searchPage: makeFunctionReference('projects:searchPage'),

@@ -1,8 +1,8 @@
 import { createQueryEngine } from '../lib/querying'
 import { kCustomQuery } from '../lib/registration'
-import { queryGeneric } from 'convex/server'
+import { queryGeneric, paginationOptsValidator } from 'convex/server'
 import { NoOp } from 'convex-helpers/server/customFunctions'
 import { v } from 'convex/values'
 import { schema,relations,contract,cursor,context } from './schema'
 const engine = createQueryEngine({schema,relations},{cursor})
-export const run = kCustomQuery(queryGeneric,NoOp)({args:{nonce:v.number(),...relations.tables.items.filters(contract)},returns:relations.tables.items.pageDto({}),handler:(ctx,{filters,paginationOpts})=>engine(context(ctx)).items.orderBy('by_rank').paginate({...paginationOpts,filters})})
+export const run = kCustomQuery(queryGeneric,NoOp)({args:{nonce:v.number(),filters:contract.schema.optional(),paginationOpts:paginationOptsValidator},returns:relations.tables.items.pageDto({}),handler:(ctx,{filters,paginationOpts})=>engine(context(ctx)).items.orderBy('by_rank').paginate({...paginationOpts,filters})})

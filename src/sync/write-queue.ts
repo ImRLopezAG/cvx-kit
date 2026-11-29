@@ -181,6 +181,7 @@ export function writeQueue(config: QueueConfiguration) {
 			const doomed = next.entries.filter(
 				(item) => item.id === entry.id || item.dependsOn === entry.id,
 			)
+			if (!doomed.some((item) => item.id === entry.id)) doomed.unshift(entry)
 			next.entries = next.entries.filter((item) => !doomed.includes(item))
 			const failed = doomed.map((item) => ({
 				id: item.id,
@@ -220,15 +221,23 @@ export function writeQueue(config: QueueConfiguration) {
 			// A peer removed an accepted entry after confirmation. Recover its result with the
 			// same server-owned receipt, never a fresh key or an inferred successful outcome.
 			const entry = item.entry
-			const result = await config.execute(entry.name, {
-				...decodeWriteArgs(entry.args),
-				_sync: {
-					key: entry.id,
-					issuedAt: entry.createdAt,
-					clientKey: entry.clientKey,
-					fingerprint: entry.fingerprint,
-				},
-			})
+			let result: Value
+			try {
+				result = await config.execute(entry.name, {
+					...decodeWriteArgs(entry.args),
+					_sync: {
+						key: entry.id,
+						issuedAt: entry.createdAt,
+						clientKey: entry.clientKey,
+						fingerprint: entry.fingerprint,
+					},
+				})
+			} catch (error) {
+				if (closed || heldNow || state.held) return
+				if (!config.online() || error instanceof SyncRetryableWriteError) throw error
+				await reject(entry, error)
+				continue
+			}
 			if (closed) return
 			config.confirmed(entry, result)
 			if (entry.clientKey && typeof result === 'string')

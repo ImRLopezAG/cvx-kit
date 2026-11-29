@@ -85,7 +85,8 @@ export function retainedStore(
 		},
 		async write(key: string, snapshot: string) {
 			await ready
-			if (pending.has(null) || pending.has(key) || pending.has(refusalForStorage(key)!)) return
+			if (pending.has(null) || pending.has(key) || pending.has(refusalForStorage(key)!))
+				return false
 			const result = await driver.write(scope, key, snapshot, { ...policy, now: now() })
 			for (const victim of result?.evicted ?? []) notify(victim, 'evict')
 			return result?.admitted === false

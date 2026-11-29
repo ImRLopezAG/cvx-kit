@@ -206,12 +206,7 @@ export function createSync({
 		if (publish) channel?.publish({ scope, identity: key, origin, kind: 'invalidate' })
 		const pending = enqueue(async () => {
 			try {
-				await marking
-				// The number of entries is bounded by the host's retention budget. No snapshot bytes are read.
-				const keys = (await persistence.entries(scope))
-					.filter((entry) => refusalForStorage(entry.key) === key)
-					.map((entry) => entry.key)
-				await store.removeMany(keys, false)
+				await store.finishRefusal(key, marking)
 				invalidationErrors.delete(key)
 			} catch (cause) {
 				invalidationErrors.set(key, cause)

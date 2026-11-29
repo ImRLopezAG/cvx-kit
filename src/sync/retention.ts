@@ -23,12 +23,14 @@ export function retainedStore(
 			throw new Error(name + ' must be a nonnegative safe integer')
 	}
 	const pending = new Set<string | null>()
+	const refusals = new Set<string>()
 	function mark(keys: (string | null)[], publish = true) {
 		for (const key of keys) {
 			pending.add(key)
+			if (isRefusalMarker(key)) refusals.add(key)
 			if (publish) notify(key)
 		}
-		const marking = driver.mark(scope, ...keys)
+		const marking = (async () => driver.mark(scope, ...keys))()
 		void marking.catch(() => {})
 		return marking
 	}
@@ -42,6 +44,7 @@ export function retainedStore(
 					if (covered === null) continue
 					await driver.unmark(scope, covered)
 					pending.delete(covered)
+					refusals.delete(covered)
 				}
 			} else await driver.remove(scope, key)
 			await driver.unmark(scope, key)
@@ -49,10 +52,22 @@ export function retainedStore(
 		}
 	}
 	const erase = (key: string | null, publish = true) => eraseMany([key], publish)
+	async function finishRefusal(key: string, marking = mark([key], false)) {
+		await marking
+		const keys = (await driver.entries(scope))
+			.filter((entry) => refusalForStorage(entry.key) === key)
+			.map((entry) => entry.key)
+		await eraseMany(keys, false)
+		refusals.delete(key)
+	}
 	async function recover() {
-		for (const key of await driver.pending(scope)) pending.add(key)
+		for (const key of await driver.pending(scope)) {
+			pending.add(key)
+			if (isRefusalMarker(key)) refusals.add(key)
+		}
 		// Purge supersedes individual invalidations, but each marker needs acknowledgement.
 		if (pending.has(null)) await erase(null)
+		for (const key of [...refusals]) await finishRefusal(key)
 		for (const key of pending)
 			if (!isRefusalMarker(key)) {
 				if (key !== null) notify(key, 'evict')
@@ -78,7 +93,9 @@ export function retainedStore(
 				: undefined
 		},
 		mark,
+		finishRefusal,
 		async grant(key: string) {
+			if (refusals.has(key)) await finishRefusal(key)
 			await driver.unmark(scope, key)
 			pending.delete(key)
 		},

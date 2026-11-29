@@ -14,5 +14,4 @@ export type {
 	SyncManifest,
 	GeneratedSyncManifest,
 	CoverageDefinition,
-	SyncPreview,
 } from './querying/shared/coverage'

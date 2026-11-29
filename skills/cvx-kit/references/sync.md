@@ -1,6 +1,11 @@
 # Sync (experimental)
 
-`cvx-kit/sync` adds local-first reads to a client with TanStack DB. Install the optional
+Screens read one local TanStack DB collection first. Convex is the source of truth and the
+sync engine that keeps that collection current. Send online writes through Convex mutations;
+this version has no offline write queue. Saved rows are historical and do not establish current
+authorisation.
+
+`cvx-kit/sync` provides these local-first reads. Install the optional
 `@tanstack/db` and `@tanstack/convex-db-collection` peers at `1.0.0-rc.1.5` or a compatible version.
 The core imports no React or platform storage. Existing server entries do not load sync.
 
@@ -36,7 +41,8 @@ projection or custom key semantics.
 `sync.one(ref, args, options?)` yields a single-result collection. A live `null` produces zero
 rows. `sync.list(ref, args, options?)` yields a list collection. Their options are
 `{ version?, order?, getKey?, persist? }`. `sync.paginated(ref, args, options?)` yields a single-result
-collection containing the whole pagination result. Its options are
+collection containing a `SyncPageFrame<Row>`: an exact pagination result or a derived historical
+frame without continuation or exhaustion metadata. Its options are
 `{ pageSize?, cursor?, version?, order?, persist? }`; defaults are 25 rows and a `null` cursor.
 `sync.grid(ref, args, options?)` provides a live viewport with options
 `{ pageSize?, version?, order?, getKey?, persist? }`, described below.
@@ -365,7 +371,7 @@ and computed top-N are rejected at definition time.
 
 The semantic fingerprint includes scalar domains and optionality, the versioned operator and
 combination grammar, table, index and index fields, order, public projection, fixed constraints,
-residual validator JSON and version/policyVersion. Object declaration order and callback identity
+residual validator JSON plus each top-level optional flag, and version/policyVersion. Object declaration order and callback identity
 are excluded. Optional `version` and `policyVersion` default to `'1'`. Bump them when changing an
 access policy in the adapter or changing stored-field meaning in a migration; those semantics
 cannot be inferred from a function body. The fingerprint does not prove current authorisation.
@@ -402,7 +408,8 @@ Grids ignore derived previews entirely. The constructor currently registers pagi
 list coverage requires separately trusted metadata through the escape hatch. Arbitrary generated
 list handlers remain exact-only.
 
-`collection.utils.getPreview()` returns `{ rows, coverage: 'complete' | 'partial' }` or undefined:
+Derived rows flow through the same observed collection. `utils.getState().coverage` is
+`'complete'` or `'partial'` for a derived historical frame, and undefined for exact data or unknown coverage:
 
 | Saved candidate and target | Outcome |
 | --- | --- |
@@ -418,11 +425,43 @@ variants and unknown operators are unsupported. Real kit query tests cover null 
 int64 versus number, optional existence, strings and every operator listed here.
 
 Previews are historical and do not establish current authorisation. They are never persisted as
-exact results. List previews populate list rows. First-page previews expose only rows through
-`getPreview()`; the cursor-bearing collection stays empty until an exact answer. This explicit
-separation prevents derived rows from inventing cursors or exhaustion metadata. `preload()` may
-resolve from a preview; `awaitSync()` still waits for the exact server answer and accepted writes.
-The exact answer replaces the preview, including removing rows that no longer match. Exact refusal
-clears it and fences late discovery for that identity within the session. Scope/identity changes
-require a new session. Invalidation or eviction conservatively clears derived previews in that
-session and fences discovery already in progress. No derived result provides navigation cursors.
+exact results. List previews populate list rows. First-page previews populate the same query-scoped
+page slot as the eventual exact answer, with this discriminated `SyncPageFrame<Row>` shape:
+
+```ts
+type SyncPageFrame<Row extends object> =
+  | (PaginationResult<Row> & { derived: false })
+  | { derived: true; coverage: 'complete' | 'partial'; page: readonly Row[];
+      continueCursor: null; isDone?: never; pageStatus?: never; splitCursor?: never }
+
+const frame = first.toArray[0]
+const visibleRows = frame?.page ?? []
+if (frame?.derived) {
+  // Render these same rows with a saved-results indicator using frame.coverage.
+  // There is no continuation to navigate from this frame.
+} else if (frame && !frame.isDone) {
+  const nextCursor: string = frame.continueCursor
+  // Use nextCursor for an exact sync.paginated read when requested.
+}
+```
+
+The derived variant omits `isDone`, `pageStatus` and `splitCursor`; `continueCursor` is null.
+The exact variant preserves native pagination metadata and adds `derived: false`. Types require
+narrowing before treating the cursor as a string or exhaustion as a boolean. The state is
+`historical` with the same coverage marker for a derived frame, never `live`. There is no separate
+`getPreview()` API. Grids still ignore derived previews and cannot navigate from one.
+
+`preload()` may resolve from historical rows; `awaitSync()` still waits for the exact server answer
+and accepted writes. The exact answer replaces the frame in place, including removing stale rows.
+Exact refusal clears it and fences late discovery for that identity within the session. Received
+peer identity invalidations retain the same denial fence, even if no source was mounted or the
+source is reacquired after deletion finishes. Deletion/retry success does not clear that fence;
+only an authoritative answer for that identity does. Grid refusals fence both head and exact-page
+identities. Scope/identity changes require a new session. Invalidation or eviction conservatively
+clears derived previews and fences discovery in progress. Eviction alone is not a refusal.
+
+Coverage requires the manifest object returned by `unsafeTrustGeneratedSyncManifest`, registered
+in a private runtime WeakSet as well as nominally branded in TypeScript. A handwritten JavaScript
+object, JSON object or copied manifest is exact-only even if it says `eligibility: 'coverage'`.
+The explicit unsafe hatch is required to trust such a map; generated modules call it once. This
+boundary does not authenticate a manifest's deployment or make arbitrary metadata safe.

@@ -13,8 +13,25 @@ export function consumer(
 	const list = sync.list(api.projects.list, { status: 'active' })
 	const rows: FunctionReturnType<typeof api.projects.list> = list.toArray
 	const page = sync.paginated(api.projects.page, { status: 'active' }, { pageSize: 25 })
-	const result: FunctionReturnType<typeof api.projects.page> | undefined = page.toArray[0]
-	const previewBudget: number | undefined = page.utils.getPreview()?.rows[0]?.budget
+	const frame = page.toArray[0]
+	const previewBudget: number | undefined = frame?.page[0]?.budget
+	// @ts-expect-error A derived frame has no continuation string.
+	const uncheckedCursor: string = frame!.continueCursor
+	// @ts-expect-error A derived frame cannot assert dataset exhaustion.
+	const uncheckedDone: boolean = frame!.isDone
+	let result: FunctionReturnType<typeof api.projects.page> | undefined
+	if (frame?.derived) {
+		const cursor: null = frame.continueCursor
+		const coverage: 'complete' | 'partial' = frame.coverage
+		void cursor
+		void coverage
+	} else if (frame) {
+		result = frame
+		const cursor: string = frame.continueCursor
+		void cursor
+	}
+	void uncheckedCursor
+	void uncheckedDone
 	void previewBudget
 	const grid = sync.grid(api.projects.page, { status: 'active' })
 	const gridBudget: number | undefined = grid.getFrame()?.page[0]?.budget

@@ -111,6 +111,24 @@ export function consumer(client: Parameters<typeof createSync>[0]['client']) {
 	})
 	const inferredTitle: string | undefined = inferredBrowse.toArray[0]?.page[0]?.title
 	void inferredTitle
+	const frame = inferredBrowse.toArray[0]
+	// @ts-expect-error A derived page frame has no continuation string.
+	const uncheckedCursor: string = frame!.continueCursor
+	// @ts-expect-error Exhaustion is unasserted until the exact page arrives.
+	const uncheckedDone: boolean = frame!.isDone
+	if (frame?.derived) {
+		const cursor: null = frame.continueCursor
+		const coverage: 'complete' | 'partial' = frame.coverage
+		void cursor
+		void coverage
+	} else if (frame) {
+		const cursor: string = frame.continueCursor
+		const done: boolean = frame.isDone
+		void cursor
+		void done
+	}
+	void uncheckedCursor
+	void uncheckedDone
 	// @ts-expect-error residual args remain required
 	sync.paginated(api.tasks.browse, { filters: { status: 'open' } })
 	// @ts-expect-error filter values are inferred from the constructor

@@ -9,7 +9,7 @@ export type {
 	Admission,
 } from './sync/persistence'
 export { createSync } from './sync/client'
-export type { SyncOptions, SyncState, SyncUtils } from './sync/client'
+export type { SyncOptions, SyncState, SyncUtils, SyncPageFrame } from './sync/client'
 
 export type { GridFrame, GridView } from './sync/grid'
 
@@ -20,5 +20,4 @@ export type {
 	SyncManifest,
 	GeneratedSyncManifest,
 	CoverageDefinition,
-	SyncPreview,
 } from './querying/shared/coverage'

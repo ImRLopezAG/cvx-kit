@@ -101,7 +101,7 @@ try {
 				if (paused) await page.preload()
 				else await page.utils.awaitSync()
 				const elapsed = performance.now() - start
-				if (kind === 'derived-preview') assert.equal(page.utils.getPreview()?.coverage, 'complete')
+				if (kind === 'derived-preview') assert.equal(page.utils.getState().coverage, 'complete')
 				if (kind === 'warm-historical') assert.equal(page.utils.getState().status, 'historical')
 				await sync.close()
 				if (cold) await persistence.purge(scope)

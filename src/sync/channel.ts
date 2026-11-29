@@ -43,11 +43,36 @@ export function validInvalidation(message: unknown, scope: string): message is S
 		message.origin.length > 128
 	)
 		return false
-	if (!('kind' in message) || !['invalidate', 'evict'].includes(String(message.kind))) return false
+	if (
+		!('kind' in message) ||
+		typeof message.kind !== 'string' ||
+		!['invalidate', 'evict'].includes(message.kind)
+	)
+		return false
 	if (!('identity' in message)) return false
-	return message.identity === null
-		? message.kind === 'invalidate'
-		: typeof message.identity === 'string' &&
-				message.identity.length > 0 &&
-				message.identity.length <= 65536
+	if (message.identity === null) return message.kind === 'invalidate'
+	if (
+		typeof message.identity !== 'string' ||
+		message.identity.length === 0 ||
+		message.identity.length > 65536
+	)
+		return false
+	try {
+		if (message.identity.startsWith('refusal:')) {
+			const parts = JSON.parse(message.identity.slice(8))
+			return (
+				Array.isArray(parts) &&
+				parts.length === 3 &&
+				parts[0] === scope &&
+				typeof parts[1] === 'string' &&
+				parts[2] !== null &&
+				typeof parts[2] === 'object' &&
+				!Array.isArray(parts[2])
+			)
+		}
+		const parts = JSON.parse(message.identity)
+		return Array.isArray(parts) && parts.length === 9 && parts[0] === 1 && parts[1] === scope
+	} catch {
+		return false
+	}
 }

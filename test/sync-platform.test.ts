@@ -29,7 +29,12 @@ test('clock regression never moves LRU backwards or prolongs expired snapshots',
 })
 
 test('channel input validates scope, kind, origin and identities before delivery', () => {
-	const good = { scope: 's', identity: 'refusal:x', kind: 'invalidate', origin: 'peer' }
+	const good = {
+		scope: 's',
+		identity: 'refusal:' + JSON.stringify(['s', 'tasks:list', {}]),
+		kind: 'invalidate',
+		origin: 'peer',
+	}
 	expect(validInvalidation(good, 's')).toBe(true)
 	for (const input of [
 		null,
@@ -38,6 +43,9 @@ test('channel input validates scope, kind, origin and identities before delivery
 		{ ...good, kind: 'grant' },
 		{ ...good, origin: 5 },
 		{ ...good, identity: {} },
+		{ ...good, kind: new String('invalidate') },
+		{ ...good, identity: 'refusal:' + JSON.stringify(['other', 'tasks:list', {}]) },
+		{ ...good, identity: 'refusal:malformed' },
 		{ ...good, identity: null, kind: 'evict' },
 	])
 		expect(validInvalidation(input, 's')).toBe(false)

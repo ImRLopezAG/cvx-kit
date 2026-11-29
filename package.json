@@ -174,6 +174,14 @@
 		"./react": {
 			"types": "./dist/react.d.mts",
 			"import": "./dist/react.mjs"
+		},
+		"./sync": {
+			"types": "./dist/sync.d.mts",
+			"import": "./dist/sync.mjs"
+		},
+		"./sync/node": {
+			"types": "./dist/sync/node.d.mts",
+			"import": "./dist/sync/node.mjs"
 		}
 	},
 	"scripts": {
@@ -212,6 +220,8 @@
 	},
 	"devDependencies": {
 		"@edge-runtime/vm": "^5.0.0",
+		"@tanstack/convex-db-collection": "1.0.0-rc.1.5",
+		"@tanstack/db": "1.0.0-rc.1.5",
 		"@types/node": "^26.6.11",
 		"@types/react": "19.3.3",
 		"@types/react-dom": "19.3.0",
@@ -234,7 +244,9 @@
 		"convex-helpers": ">=0.1.130 <0.2.0",
 		"effect": ">=4.0.1 <5",
 		"react": "^18.0.0 || ^19.0.0",
-		"zod": "^4.6.7"
+		"zod": "^4.6.7",
+		"@tanstack/db": "^1.0.0-rc.1.5",
+		"@tanstack/convex-db-collection": "^1.0.0-rc.1.5"
 	},
 	"peerDependenciesMeta": {
 		"zod": {
@@ -244,6 +256,12 @@
 			"optional": true
 		},
 		"react": {
+			"optional": true
+		},
+		"@tanstack/db": {
+			"optional": true
+		},
+		"@tanstack/convex-db-collection": {
 			"optional": true
 		}
 	},

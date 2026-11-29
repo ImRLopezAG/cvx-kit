@@ -233,3 +233,51 @@ test('explicitly trusted list metadata derives typed rows through the same previ
 	expect(narrowed.utils.getPreview()?.coverage).toBe('complete')
 	await sync.close()
 })
+
+for (const kind of ['page', 'grid'] as const)
+	for (const mounted of [false, true])
+		test(`peer ${kind} refusal fences ${mounted ? 'mounted' : 'unmounted'} identity reacquisition until an authoritative answer`, async () => {
+			const base = await setup()
+			const { createMemoryInvalidationChannel } = await import('../src/sync')
+			const channel = createMemoryInvalidationChannel()
+			const net = transport(base.db.withIdentity({ subject: 'viewer' }), true)
+			const config = {
+				scope: 'viewer',
+				persistence: base.persistence,
+				manifest: base.manifest,
+				channel,
+			}
+			const a = createSync({ ...config, client: net.client })
+			const b = createSync({ ...config, client: base.t.client })
+			const args = { tenant: 't', filters: { status: 'active' as const } }
+			if (mounted) await b.paginated(api.projects.browse, args).preload()
+			const refused =
+				kind === 'page' ? a.paginated(api.projects.browse, args) : a.grid(api.projects.browse, args)
+			await base.db.run((ctx) => ctx.db.insert('access', { allowed: false }))
+			await net.deliver()
+			await expect(
+				'utils' in refused ? refused.utils.awaitSync() : refused.awaitSync(),
+			).rejects.toThrow('Access refused')
+			await b.retryInvalidations()
+			const again = b.paginated(api.projects.browse, args)
+			void again.preload().catch(() => {})
+			await new Promise((resolve) => setTimeout(resolve, 5))
+			expect(again.utils.getPreview()).toBeUndefined()
+			expect(again.toArray).toEqual([])
+			await base.db.run(async (ctx) => {
+				for (const row of await ctx.db.query('access').collect()) await ctx.db.delete(row._id)
+			})
+			await base.t.deliver()
+			await again.utils.awaitSync()
+			expect(again.utils.getState().status).toBe('live')
+			await again.cleanup()
+			base.t.pause()
+			const exact = (await base.persistence.entries('viewer')).find((entry) =>
+				entry.key.includes('active'),
+			)!
+			await base.persistence.remove('viewer', exact.key)
+			await again.preload()
+			expect(again.utils.getPreview()?.coverage).toBe('complete')
+			await a.close()
+			await b.close()
+		})

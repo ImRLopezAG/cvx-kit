@@ -137,6 +137,7 @@ export function createSync({
 			if (message.identity !== null) evictLocal(message.identity)
 			return
 		}
+		if (message.identity !== null) denied.add(message.identity)
 		const affected = message.identity === null ? [...sources.keys()] : [message.identity]
 		for (const key of affected) {
 			const source = sources.get(key)
@@ -414,6 +415,7 @@ export function createSync({
 							try {
 								received = true
 								publish(result, 'live')
+								denied.delete(key)
 								const snapshot = encode(result)
 								const admitted = saved.accept(snapshot)
 								// A recovered head is not a snapshot of the original cursor page.
@@ -461,7 +463,14 @@ export function createSync({
 					else
 						void store.read(key).then(
 							async (snapshot) => {
-								if (!valid() || received || blocked.has(key) || saved.epoch !== restoreEpoch) return
+								if (
+									!valid() ||
+									received ||
+									blocked.has(key) ||
+									denied.has(key) ||
+									saved.epoch !== restoreEpoch
+								)
+									return
 								if (snapshot === undefined) {
 									let derived: SyncPreview | undefined
 									try {
@@ -608,6 +617,7 @@ export function createSync({
 				function remove(keys: string[]) {
 					if (!eligible) return
 					for (const key of keys) {
+						denied.add(key)
 						blocked.add(key)
 						broadcast(key)
 					}
@@ -629,6 +639,7 @@ export function createSync({
 					void pending.catch(() => {})
 				}
 				function save(key: string, result: PaginationResult<R>) {
+					denied.delete(key)
 					if (!eligible) return
 					const snapshot = encode(result),
 						admitted = saved.get(key)!.accept(snapshot)
@@ -678,6 +689,7 @@ export function createSync({
 						async read() {
 							if (!eligible) return
 							for (const key of [headKey, exactKey]) {
+								if (denied.has(key)) continue
 								if (blocked.has(key)) {
 									remove([key])
 									continue

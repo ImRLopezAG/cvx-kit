@@ -49,6 +49,15 @@ the same collection. An error clears the visible result and attempts to delete i
 `utils.awaitSync()` waits for the first server answer and queued
 persistence work; it can remain pending while offline. Storage failures are exposed through
 `persistenceError`. `preload()` alone does not prove a durable write.
+Each collection subscription gets a new readiness promise. After collection cleanup and preload,
+`awaitSync()` waits for that subscription's server answer, even when a saved result is available.
+
+Restored snapshots are checked before a collection transaction. A singleton must be an object
+or null. A list must contain objects. A page must have object rows, a boolean `isDone`, a string
+`continueCursor` and valid optional split metadata. Invalid envelopes are ignored, reported through
+`persistenceError` and scheduled for removal. Until a server answer, the collection stays loading.
+These checks do not validate projection fields. An object with the wrong application fields can
+still pass the singleton check; full projection validation needs a future validator seam.
 
 An invalid cursor restarts that collection from the head, attempts to delete its saved page and sets
 `restarted: true`. The recovered head is not saved under the invalid page's identity.

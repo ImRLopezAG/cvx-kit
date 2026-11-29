@@ -129,3 +129,37 @@ test('cursor restart allowance is reset for each collection subscription', async
 	expect(net.queries()).toBe(4)
 	await sync.close()
 })
+
+test.each([
+	['one', '42'],
+	['one', '[]'],
+	['list', '{"wrong":123}'],
+	['list', '[42]'],
+	['page', '{"wrong":123}'],
+	['page', '{"page":[],"isDone":true}'],
+	['page', '{"page":[42],"isDone":true,"continueCursor":""}'],
+	['page', '{"page":[],"isDone":"yes","continueCursor":""}'],
+	['page', '{"page":[],"isDone":true,"continueCursor":"","splitCursor":42}'],
+	['page', '{"page":[],"isDone":true,"continueCursor":"","pageStatus":"wrong"}'],
+])('malformed %s snapshots are absent, reported and removed: %s', async (kind, snapshot) => {
+	const { reader, id } = await setup()
+	const persistence = createMemoryPersistence()
+	const sync = createSync({ client: transport(reader, true).client, scope: 'A', persistence })
+	const source =
+		kind === 'one'
+			? sync.one(api.projects.byId)({ id })
+			: kind === 'list'
+				? sync.list(api.projects.list)(status)
+				: sync.paginated(api.projects.page).page(status)
+	await persistence.write('A', source.id, snapshot)
+	void source.preload().catch(() => {})
+	await turn()
+	const state = source.utils.getState()
+	const rows = source.toArray
+	const stored = await persistence.read('A', source.id)
+	await sync.close()
+	expect(rows).toEqual([])
+	expect(state.status).toBe('loading')
+	expect(state.persistenceError).toBeInstanceOf(Error)
+	expect(stored).toBeUndefined()
+})

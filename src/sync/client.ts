@@ -146,6 +146,7 @@ export function createSync({
 					let unsubscribe = () => {}
 					const valid = () => active && !closed
 					function publish(result: R, status: 'live' | 'historical') {
+						if (!validShape(kind, result)) throw new Error('Invalid sync result shape')
 						const rows = select(result)
 						const keys = new Set<Key>()
 						for (const row of rows) {
@@ -248,6 +249,7 @@ export function createSync({
 									publish(jsonToConvex(JSON.parse(snapshot)) as R, 'historical')
 								} catch (error) {
 									state = { ...state, persistenceError: error }
+									invalidate()
 								}
 							},
 							(error) => {
@@ -364,6 +366,32 @@ function readiness() {
 	void live.catch(() => {})
 	return { live, resolve, reject, pending: Promise.resolve() }
 }
+
+// oxlint-disable anti-slop/no-runtime-typeof -- Persisted values are untrusted; validate only the resource envelope, not projection fields.
+function validShape(kind: string, value: unknown): boolean {
+	if (kind === 'one') return value === null || record(value)
+	if (kind === 'list') return Array.isArray(value) && value.every(record)
+	return (
+		record(value) &&
+		Array.isArray(value.page) &&
+		value.page.every(record) &&
+		typeof value.isDone === 'boolean' &&
+		typeof value.continueCursor === 'string' &&
+		(value.splitCursor === undefined ||
+			value.splitCursor === null ||
+			typeof value.splitCursor === 'string') &&
+		(value.pageStatus === undefined ||
+			value.pageStatus === null ||
+			value.pageStatus === 'SplitRequired' ||
+			value.pageStatus === 'SplitRecommended')
+	)
+}
+function record(value: unknown): value is Record<string, unknown> {
+	return (
+		value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype
+	)
+}
+// oxlint-enable anti-slop/no-runtime-typeof
 
 function getKey<R extends object>(row: R, custom?: (row: R) => Key): Key {
 	if (custom) return custom(row)

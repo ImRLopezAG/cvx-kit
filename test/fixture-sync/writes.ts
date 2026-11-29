@@ -8,7 +8,8 @@ import {
 import { NoOp } from 'convex-helpers/server/customFunctions'
 import { kCustomMutation } from '../../src/registration'
 import { k } from '../../src/k'
-import { schema } from './functions'
+import { schema, relations } from './functions'
+import { tableMutation } from '../../src/querying'
 const native: MutationBuilder<
 	DataModelFromSchemaDefinition<typeof schema>,
 	'public'
@@ -58,3 +59,24 @@ export const ping = mutation({
 	},
 })
 export const pingRef = makeFunctionReference<'mutation', {}, 'ok'>('writes:ping')
+
+const owned = {
+	schema,
+	relations,
+	table: 'projects' as const,
+	receipts: 'syncReceipts',
+	lifetimeMs: 86400000,
+	context: async (
+		ctx: import('convex/server').GenericMutationCtx<DataModelFromSchemaDefinition<typeof schema>>,
+	) => {
+		const viewer = await ctx.auth.getUserIdentity()
+		if (!viewer) throw new Error('Access refused')
+		return { db: ctx.db, scope: viewer.subject }
+	},
+}
+export const renameOwned = tableMutation({
+	...owned,
+	operation: 'patch',
+	fields: { name: k.string() },
+})
+export const removeOwned = tableMutation({ ...owned, operation: 'remove', fields: {} })

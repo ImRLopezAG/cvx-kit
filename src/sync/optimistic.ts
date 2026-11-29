@@ -5,6 +5,8 @@ import {
 	type Collection,
 	type VirtualRowProps,
 } from '@tanstack/db'
+import type { TableMutationMetadata } from '../querying/write'
+import type { DefaultFunctionArgs } from 'convex/server'
 import type { SyncPageFrame } from './client'
 
 type Key = string | number
@@ -25,6 +27,8 @@ type Handle = {
 	retain(): () => void
 	refresh(): Promise<void>
 	accepted(): Promise<void>
+	allows(): boolean
+	matches?(row: object): boolean | undefined
 }
 type Operation = {
 	source: object
@@ -43,7 +47,7 @@ type Work = {
 /** Session-owned operation journals rebase independent speculative layers over server rows. */
 export function optimisticWrites() {
 	const scope = new TransactionScope()
-	const handles = new WeakMap<object, Handle>()
+	const handles = new Map<object, Handle>()
 	const pending = new Set<Work>()
 	// SAFETY: only registered session collections enter this erased operation dispatcher.
 	const collectionOf = (source: object) => source as Collection<object, Key>
@@ -144,6 +148,7 @@ export function optimisticWrites() {
 		async run<Result>(
 			invoke: () => Promise<Result>,
 			options: SyncMutationOptions = {},
+			automatic?: { definition: TableMutationMetadata; args: DefaultFunctionArgs },
 		): Promise<Result> {
 			const releases: (() => void)[] = []
 			let failure: Error | undefined
@@ -207,6 +212,34 @@ export function optimisticWrites() {
 				work.tx.mutate(() => {
 					editing = true
 					try {
+						if (automatic) {
+							const { definition, args } = automatic
+							const id = args[definition.idArg]
+							const fields = Object.fromEntries(
+								definition.fields
+									.filter((name) => Object.hasOwn(args, name))
+									.map((name) => [name, args[name]]),
+							)
+							if (definition.operation !== 'insert')
+								for (const [source, handle] of handles) {
+									const local = collectionOf(source)
+									if (!handle.allows() || !local.isReady()) continue
+									const frame = local.toArray[0]
+									const rows: object[] =
+										handle.kind === 'page' && frame && 'page' in frame && Array.isArray(frame.page)
+											? frame.page
+											: local.toArray
+									for (const row of rows)
+										if ('_id' in row && row._id === id) {
+											if (
+												definition.operation === 'remove' ||
+												handle.matches?.({ ...row, ...fields }) === false
+											)
+												edit(source, 'remove', handle.key(row))
+											else edit(source, 'patch', handle.key(row), fields)
+										}
+								}
+						}
 						const returned: unknown = options.optimistic?.(editor)
 						if (returned !== undefined) {
 							void Promise.resolve(returned).catch(() => {})

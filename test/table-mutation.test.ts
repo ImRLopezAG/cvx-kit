@@ -17,7 +17,7 @@ const items = kTable(
 	{ name: k.string(), score: k.number(), owner: k.string() },
 	{ publicFields: ['name', 'score'] },
 )
-const schema = defineSchema({ items: items.table, syncReceipts: syncReceipts() })
+const schema = defineSchema({ items: items.table, syncReceipts: syncReceipts().table })
 const relations = defineRelations({ items }, () => ({}))
 const context = async (host: GenericMutationCtx<DataModelFromSchemaDefinition<typeof schema>>) => {
 	const viewer = await host.auth.getUserIdentity()

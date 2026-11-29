@@ -7,6 +7,7 @@ import {
 	type QueryBuilder,
 } from 'convex/server'
 import { NoOp } from 'convex-helpers/server/customFunctions'
+import { syncReceipts } from '../../src/querying'
 import { k } from '../../src/k'
 import { kTable } from '../../src/table'
 import { kCustomQuery } from '../../src/registration'
@@ -27,16 +28,21 @@ const children = kTable(
 	{ publicFields: ['ordinal'] },
 )
 const access = kTable('access', { allowed: k.boolean(), generation: k.number().optional() })
+const receipts = syncReceipts()
 export const schema = defineSchema({
+	syncReceipts: receipts.table,
 	projects: projects.table
 		.index('by_budget', ['budget'])
 		.searchIndex('search_name', { searchField: 'name' }),
 	children: children.table.index('by_project', ['projectId']),
 	access: access.table,
 })
-const relations = defineRelations({ projects, access, children }, (r) => ({
-	projects: { children: r.many.children({ from: r.projects._id, to: r.children.projectId }) },
-}))
+export const relations = defineRelations(
+	{ projects, access, children, syncReceipts: receipts },
+	(r) => ({
+		projects: { children: r.many.children({ from: r.projects._id, to: r.children.projectId }) },
+	}),
+)
 const querying = createQueryEngine({
 	schema,
 	relations,

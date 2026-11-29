@@ -730,6 +730,20 @@ export function createSync({
 			})
 			optimistic.register(collection, {
 				kind,
+				allows: () => !closed && !lifetime.retired && permit.allows(),
+				matches: (row) => {
+					const definition = manifest[getFunctionName(ref)]
+					if (!isTrustedSyncManifest(manifest) || definition?.eligibility !== 'coverage') return
+					// SAFETY: local query rows are Convex object projections.
+					const result = deriveCoverage(
+						definition,
+						{},
+						args.filters,
+						[row as Record<string, Value>],
+						true,
+					)
+					return result ? result.rows.length === 1 : undefined
+				},
 				// SAFETY: registered rows have this source's selected row shape; page item keys use _id.
 				key: (row) => (kind === 'page' ? getKey(row) : getKey(row as Row, options.getKey)),
 				retain: () => lifetime.retain(),
@@ -944,13 +958,35 @@ export function createSync({
 	return {
 		async mutation<A extends DefaultFunctionArgs, R>(
 			ref: FunctionReference<'mutation', 'public', A, R>,
-			...input: ReadInput<NoInfer<A>, SyncMutationOptions>
+			...input: ReadInput<
+				A extends { _sync: unknown } ? Omit<NoInfer<A>, '_sync'> : NoInfer<A>,
+				SyncMutationOptions
+			>
 		): Promise<R> {
 			if (closed) throw new Error('Sync session is closed')
 			if (!client.mutation || !client.query)
 				throw new Error('Sync mutations require client.mutation and client.query')
 			const [args, options] = input
-			return optimistic.run(() => client.mutation!(ref, queryArgs<A>(args)), options)
+			const definition = manifest[getFunctionName(ref)]
+			if (isTrustedSyncManifest(manifest) && definition?.eligibility === 'write') {
+				const caller = queryArgs<DefaultFunctionArgs>(args)
+				const issuedAt = now()
+				// SAFETY: constructor-owned mutations add this replay envelope to the declared caller arguments.
+				const wire = {
+					...caller,
+					_sync: { key: `${issuedAt}:${crypto.randomUUID()}`, issuedAt },
+				}
+				const endpoint: FunctionReference<'mutation', 'public', DefaultFunctionArgs, R> = ref
+				return optimistic.run(() => client.mutation!(endpoint, wire), options, {
+					definition,
+					args: caller,
+				})
+			}
+			// SAFETY: opaque references retain their original complete argument contract.
+			return optimistic.run(
+				() => client.mutation!(ref, queryArgs<A>(args as A | undefined)),
+				options,
+			)
 		},
 		one<A extends DefaultFunctionArgs, R extends object>(
 			ref: Query<A, R | null> &

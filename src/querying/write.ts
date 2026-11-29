@@ -1,6 +1,5 @@
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- Constructor validation and native transaction dispatch are runtime boundaries. */
 import {
-	defineTable,
 	mutationGeneric,
 	type GenericSchema,
 	type SchemaDefinition,
@@ -30,21 +29,25 @@ import {
 	type RelationRegistry,
 } from '../relations'
 import { canonicalConvexBytes } from '../modules/contracts/idempotency'
+import { kTable } from '../table'
 import { tableWriteValues } from '../modules/table-write'
 import { sameNative } from './shared/native-json'
 import { digest } from './planner'
 
 /** Keep this table for at least the longest configured replay lifetime. Expired tokens never execute. */
 export function syncReceipts() {
-	return defineTable({
-		scope: v.string(),
-		key: v.string(),
-		operation: v.string(),
-		input: v.string(),
-		result: v.union(v.string(), v.null()),
-		expiresAt: v.number(),
-	}).index('by_scope_key', ['scope', 'key'])
+	const table = kTable('syncReceipts', {
+		scope: k.string(),
+		key: k.string(),
+		operation: k.string(),
+		input: k.string(),
+		result: k.string().nullable(),
+		expiresAt: k.number(),
+	})
+	table.table.index('by_scope_key', ['scope', 'key'])
+	return table
 }
+
 export interface TableMutationMetadata {
 	readonly format: 1
 	readonly eligibility: 'write'

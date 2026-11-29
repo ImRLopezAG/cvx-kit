@@ -1,3 +1,4 @@
+import { jsonToConvex } from 'convex/values'
 /* oxlint-disable anti-slop/no-object-parameters, anti-slop/no-unknown-parameters -- The typed public editor erases heterogeneous session collection rows only inside this ownership-checked dispatcher. */
 import {
 	TransactionScope,
@@ -276,7 +277,7 @@ export function optimisticWrites() {
 									// oxlint-disable-next-line anti-slop/no-known-value-widening -- The native replay payload is the runtime boundary for a heterogeneous table row.
 									const candidate = {
 										...fields,
-										...definition.constraints,
+										...(jsonToConvex(definition.constraints) as Record<string, Value>),
 										_id: automatic.clientKey,
 										_sync: { pending: true, clientKey: automatic.clientKey },
 									} as Record<string, Value>

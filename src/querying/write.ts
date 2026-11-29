@@ -12,6 +12,8 @@ import {
 } from 'convex/server'
 import {
 	v,
+	convexToJson,
+	type JSONValue,
 	ConvexError,
 	type GenericId,
 	type Value,
@@ -58,7 +60,7 @@ export interface TableMutationMetadata {
 	readonly fields: readonly string[]
 	readonly validators: Readonly<Record<string, { json: ValidatorJSON; optional: boolean }>>
 	readonly server: readonly string[]
-	readonly constraints: Readonly<Record<string, Value>>
+	readonly constraints: JSONValue
 	readonly idArg: string
 	readonly lifetimeMs: number
 }
@@ -203,7 +205,7 @@ export function tableMutation<
 			]),
 		),
 		server: Object.keys(server).sort(),
-		constraints,
+		constraints: convexToJson(constraints),
 		idArg,
 		lifetimeMs,
 	}

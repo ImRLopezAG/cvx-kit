@@ -277,3 +277,35 @@ test('missing or mismatched fingerprint rejects before trusted adapter and hook 
 	expect(calls).toBe(0)
 	expect(await t.run((c) => c.db.query('syncReceipts').collect())).toEqual([])
 })
+
+test.each([1n, new Uint8Array([1, 2, 255]).buffer, NaN, -0])(
+	'constraint metadata survives manifest JSON and native queue encoding: %s',
+	async (value) => {
+		const { jsonToConvex } = await import('convex/values')
+		const { encodeWriteValue, decodeWriteValue } = await import('../src/sync/write-queue')
+		const boundary = kTable('native', {
+			tenant:
+				typeof value === 'bigint'
+					? k.int64()
+					: value instanceof ArrayBuffer
+						? k.bytes()
+						: k.number(),
+		})
+		const localSchema = defineSchema({ native: boundary.table, syncReceipts: receipts.table })
+		const localRelations = defineRelations({ native: boundary, syncReceipts: receipts }, () => ({}))
+		const endpoint = tableMutation({
+			schema: localSchema,
+			relations: localRelations,
+			table: 'native',
+			operation: 'insert',
+			fields: {},
+			constraints: { tenant: value },
+			receipts: 'syncReceipts',
+			lifetimeMs: 60000,
+			context: (host) => ({ db: host.db, scope: 'a' }),
+		})
+		const metadata = JSON.parse(JSON.stringify(await tableMutationMetadata(endpoint)))
+		expect(jsonToConvex(metadata.constraints)).toEqual({ tenant: value })
+		expect(decodeWriteValue(encodeWriteValue({ tenant: value }))).toEqual({ tenant: value })
+	},
+)

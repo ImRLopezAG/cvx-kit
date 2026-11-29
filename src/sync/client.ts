@@ -1,0 +1,361 @@
+/* oxlint-disable anti-slop/no-unknown-returns, anti-slop/no-unknown-parameters -- Convex subscriptions deliver opaque errors; cursor recovery inspects their public transport code. */
+import {
+	createCollection,
+	whenSyncAccepted,
+	type Collection,
+	type SyncConfig,
+	type UtilsRecord,
+} from '@tanstack/db'
+import type { ConvexCollectionClient } from '@tanstack/convex-db-collection'
+import {
+	getFunctionName,
+	type DefaultFunctionArgs,
+	type FunctionReference,
+	type PaginationOptions,
+	type PaginationResult,
+} from 'convex/server'
+import { convexToJson, jsonToConvex, type Value } from 'convex/values'
+import { createMemoryPersistence, type SyncPersistence } from './persistence'
+
+export type SyncState = Readonly<{
+	status: 'loading' | 'historical' | 'live' | 'error' | 'closed'
+	empty: boolean | undefined
+	error?: unknown
+	persistenceError?: unknown
+	restarted: boolean
+}>
+/** Reserved for future filter coverage. Phase 1 uses only the fingerprint in cache identity. */
+export type SyncManifest = Readonly<Record<string, { readonly fingerprint: string }>>
+export interface SyncUtils extends UtilsRecord {
+	getState(): SyncState
+	/** Wait for a server answer and all writes accepted before this call settles. */
+	awaitSync(): Promise<void>
+	getSyncError(): unknown
+}
+export type SyncOptions = {
+	client: ConvexCollectionClient
+	/** Trusted deployment, viewer and effective grants. Open a new session when it changes. */
+	scope: string
+	persistence?: SyncPersistence
+	manifest?: SyncManifest
+}
+type Query<A extends DefaultFunctionArgs, R> = FunctionReference<'query', 'public', A, R>
+type Key = string | number
+type Settings<R> = { version?: string; order?: string; getKey?: (row: R) => Key }
+type ListSettings<R> = Settings<R> &
+	([R] extends [{ _id: string }] ? object : { getKey: (row: R) => Key })
+type ListOptions<R> =
+	{} extends ListSettings<R> ? [options?: ListSettings<R>] : [options: ListSettings<R>]
+
+/** Open one authorized scope. Convex owns authorization and live delivery. */
+export function createSync({
+	client,
+	scope,
+	persistence = createMemoryPersistence(),
+	manifest = {},
+}: SyncOptions) {
+	let closed = false
+	let writes = Promise.resolve()
+	const sources = new Map<string, { collection: object; stop(): void; cleanup(): Promise<void> }>()
+	function enqueue(work: () => Promise<void>) {
+		const next = writes.then(work)
+		writes = next.catch(() => {})
+		return next
+	}
+	function resource<A extends DefaultFunctionArgs, R, Row extends object, Single extends boolean>(
+		kind: string,
+		ref: Query<A, R>,
+		options: Settings<Row>,
+		select: (result: R) => readonly Row[],
+		single: Single,
+		restart?: (args: A) => A,
+		empty?: (result: R) => boolean,
+	) {
+		return (args: A) => {
+			if (closed) throw new Error('Sync session is closed')
+			const name = getFunctionName(ref)
+			const key = JSON.stringify([
+				1,
+				scope,
+				kind,
+				name,
+				options.version ?? '1',
+				options.order ?? '',
+				manifest[name]?.fingerprint ?? '',
+				encode(args),
+			])
+			const cached = sources.get(key)
+			let state: SyncState = { status: 'loading', empty: undefined, restarted: false }
+			let resolveLive!: () => void
+			let rejectLive!: (error: unknown) => void
+			const live = new Promise<void>((resolve, reject) => {
+				resolveLive = resolve
+				rejectLive = reject
+			})
+			void live.catch(() => {})
+			let pending = Promise.resolve()
+			let stop = () => {}
+			const utils: SyncUtils = {
+				getState: () => state,
+				getSyncError: () => state.error,
+				async awaitSync() {
+					if (collection.status === 'idle') void collection.preload().catch(() => {})
+					await live
+					await pending
+					if (state.error !== undefined) throw state.error
+					if (state.status === 'closed') throw new Error('Sync session is closed')
+				},
+			}
+			const sync: SyncConfig<Row, Key> = {
+				rowUpdateMode: 'full',
+				sync(params) {
+					let active = true
+					let received = false
+					let epoch = 0
+					let unsubscribe = () => {}
+					const valid = () => active && !closed
+					function publish(result: R, status: 'live' | 'historical') {
+						const rows = select(result)
+						const keys = new Set<Key>()
+						for (const row of rows) {
+							const key = getKey(row, options.getKey)
+							if (keys.has(key)) throw new Error('Duplicate sync row key')
+							keys.add(key)
+						}
+						params.begin({ snapshot: true })
+						for (const row of rows) params.write({ type: 'insert', value: row })
+						state = {
+							...state,
+							status,
+							empty: empty ? empty(result) : rows.length === 0,
+							error: undefined,
+						}
+						const accepted = whenSyncAccepted(params.commit())
+						if (accepted === true) params.markReady()
+						else
+							void accepted.then(() => {
+								if (valid()) params.markReady()
+							})
+					}
+					function clear() {
+						params.begin()
+						params.truncate({ markReady: false })
+						params.commit()
+					}
+					function failed(error: unknown, args: A, generation: number) {
+						if (!valid() || generation !== epoch) return
+						if (restart && !state.restarted && invalidCursor(error)) {
+							received = true
+							state = { ...state, status: 'loading', empty: undefined, restarted: true }
+							clear()
+							pending = enqueue(() => persistence.remove(scope, key))
+							void pending.catch(() => {})
+							++epoch
+							unsubscribe()
+							// Defer re-opening until a synchronous registration has returned its handle.
+							queueMicrotask(() => {
+								if (valid()) open(restart!(args))
+							})
+							return
+						}
+						received = true
+						state = { ...state, status: 'error', empty: undefined, error }
+						clear()
+						params.fail(error)
+						rejectLive(error)
+						++epoch
+						unsubscribe()
+						pending = enqueue(() => persistence.remove(scope, key))
+						void pending.catch(() => {})
+					}
+					function open(args: A) {
+						const generation = ++epoch
+						const receive = (result: R) => {
+							if (!valid() || generation !== epoch || result === undefined) return
+							try {
+								received = true
+								publish(result, 'live')
+								const snapshot = encode(result)
+								// A recovered head is not a snapshot of the original cursor page.
+								if (!state.restarted) {
+									pending = enqueue(() => persistence.write(scope, key, snapshot))
+									void pending.catch((error) => {
+										if (valid()) state = { ...state, persistenceError: error }
+									})
+								}
+								resolveLive()
+							} catch (error) {
+								failed(error, args, generation)
+							}
+						}
+						const fail = (error: unknown) => failed(error, args, generation)
+						try {
+							const release = subscribe(client, ref, args, receive, fail)
+							if (!valid() || generation !== epoch) release()
+							else unsubscribe = release
+						} catch (error) {
+							fail(error)
+						}
+					}
+					stop = () => {
+						if (!active) return
+						active = false
+						++epoch
+						unsubscribe()
+						state = { ...state, status: 'closed', empty: undefined }
+						clear()
+						rejectLive(new Error('Sync session is closed'))
+					}
+					// Local I/O and the authoritative subscription race; the first server result wins forever.
+					void persistence.read(scope, key).then(
+						(snapshot) => {
+							if (!valid() || received || snapshot === undefined) return
+							try {
+								// SAFETY: each identity is written from this query's encoded result and versioned by the host.
+								publish(jsonToConvex(JSON.parse(snapshot)) as R, 'historical')
+							} catch (error) {
+								state = { ...state, persistenceError: error }
+							}
+						},
+						(error) => {
+							if (valid()) state = { ...state, persistenceError: error }
+						},
+					)
+					open(args)
+					return () => {
+						stop()
+					}
+				},
+			}
+			const config = { id: key, getKey: (row: Row) => getKey(row, options.getKey), sync, utils }
+			// SAFETY: the runtime flag and the inferred single-result marker are identical.
+			const collection = (
+				single
+					? createCollection<Row, Key, SyncUtils>({ ...config, singleResult: true })
+					: createCollection<Row, Key, SyncUtils>(config)
+			) as Collection<Row, Key, SyncUtils, never> &
+				(Single extends true ? { singleResult: true } : object)
+			if (cached) {
+				// SAFETY: the identity includes resource kind and projection version, so matching sources share their shape.
+				return cached.collection as typeof collection
+			}
+			sources.set(key, {
+				collection,
+				stop: () => stop(),
+				cleanup: () => collection.cleanup({ dependents: true }),
+			})
+			return collection
+		}
+	}
+	return {
+		one<A extends DefaultFunctionArgs, R extends object>(
+			ref: Query<A, R | null> &
+				(R extends readonly unknown[] | PaginationResult<unknown> ? never : object),
+			options: Settings<NoInfer<R>> = {},
+		) {
+			return resource(
+				'one',
+				ref,
+				{ ...options, getKey: options.getKey ?? (() => 'singleton') },
+				(result) => (result === null ? [] : [result]),
+				true,
+			)
+		},
+		list<A extends DefaultFunctionArgs, R extends object>(
+			ref: Query<A, R[]>,
+			...settings: ListOptions<NoInfer<R>>
+		) {
+			return resource('list', ref, settings[0] ?? {}, (result) => result, false)
+		},
+		paginated<
+			A extends DefaultFunctionArgs & { paginationOpts: PaginationOptions },
+			R extends object,
+		>(
+			ref: Query<A, PaginationResult<R>>,
+			options: { pageSize?: number; version?: string; order?: string } = {},
+		) {
+			const pageSize = options.pageSize ?? 25
+			if (!Number.isSafeInteger(pageSize) || pageSize < 1)
+				throw new Error('pageSize must be a positive integer')
+			const source = resource(
+				'page',
+				ref,
+				{ ...options, getKey: () => 'page' },
+				(result) => [result],
+				true,
+				(args) => {
+					// SAFETY: paginationOpts is the only field changed; A requires the native pagination contract.
+					return { ...args, paginationOpts: { cursor: null, numItems: pageSize } } as A
+				},
+				(result) => result.page.length === 0,
+			)
+			return {
+				page(
+					args: Omit<A, 'paginationOpts'> & { paginationOpts?: never },
+					cursor: string | null = null,
+				) {
+					// SAFETY: the caller supplies all non-pagination arguments, and the module supplies paginationOpts.
+					return source({ ...args, paginationOpts: { cursor, numItems: pageSize } } as A)
+				},
+			}
+		},
+		async close() {
+			if (closed) return
+			closed = true
+			const owned = [...sources.values()]
+			for (const source of owned) source.stop()
+			await Promise.all(owned.map((source) => source.cleanup()))
+			await writes
+			sources.clear()
+		},
+		/** Close this scope before deleting it. No late callback can recreate its snapshots. */
+		async purge() {
+			await this.close()
+			await persistence.purge(scope)
+		},
+	}
+}
+
+function getKey<R extends object>(row: R, custom?: (row: R) => Key): Key {
+	if (custom) return custom(row)
+	// oxlint-disable-next-line anti-slop/no-runtime-typeof -- Default document keys are validated at the external row boundary.
+	if ('_id' in row && typeof row._id === 'string') return row._id
+	throw new Error('Supply getKey for projected rows')
+}
+function encode<T>(value: T): string {
+	// SAFETY: Convex query arguments and results are native Convex values.
+	return JSON.stringify(convexToJson(value as Value))
+}
+function invalidCursor(error: unknown): boolean {
+	if (!error || !(error instanceof Object)) return false
+	if ('code' in error && error.code === 'invalid-cursor') return true
+	if ('data' in error && error.data instanceof Object) return invalidCursor(error.data)
+	return false
+}
+function subscribe<A extends DefaultFunctionArgs, R>(
+	client: ConvexCollectionClient,
+	ref: Query<A, R>,
+	args: A,
+	receive: (result: R) => void,
+	fail: (error: unknown) => void,
+): () => void {
+	if ('onUpdate' in client) return client.onUpdate(ref, args, receive, fail)
+	// SAFETY: this generic bridge always supplies the query's required arguments.
+	const watch = (
+		client.watchQuery as (
+			query: Query<A, R>,
+			args: A,
+		) => { localQueryResult(): R | undefined; onUpdate(callback: () => void): () => void }
+	)(ref, args)
+	const notify = () => {
+		try {
+			const value = watch.localQueryResult()
+			if (value !== undefined) receive(value)
+		} catch (error) {
+			fail(error)
+		}
+	}
+	const release = watch.onUpdate(notify)
+	notify()
+	return release
+}

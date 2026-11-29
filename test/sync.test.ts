@@ -1,0 +1,328 @@
+// @vitest-environment node
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createNodeSQLitePersistence } from '../src/sync/node'
+import { expect, test } from 'vite-plus/test'
+import { convexTest } from 'convex-test'
+import { createLiveQueryObserver } from '@tanstack/db'
+import { api, schema } from './fixture-sync/functions'
+import { transport } from './fixture-sync/transport'
+import { createSync, createMemoryPersistence, type SyncPersistence } from '../src/sync'
+
+function backend() {
+	return convexTest(schema, {
+		'./_generated/api.ts': async () => ({ api }),
+		'./projects.ts': () => import('./fixture-sync/functions'),
+	})
+}
+const status = { status: 'active' } as const
+async function setup() {
+	const db = backend()
+	const id = await db.run((ctx) =>
+		ctx.db.insert('projects', { name: 'first', budget: 10, status: 'active' }),
+	)
+	return { db, id, reader: db.withIdentity({ subject: 'Alice' }) }
+}
+
+test('warm list restores before server delivery, shares canonical args, and accepts deletion in place', async () => {
+	const { db, reader, id } = await setup()
+	const persistence = createMemoryPersistence()
+	const net = transport(reader)
+	const sync = createSync({ client: net.client, scope: 'dev/A/grants', persistence })
+	const list = sync.list(api.projects.list)
+	const source = list(status)
+	expect(source).toBe(sync.list(api.projects.list)({ ...status }))
+	const observer = createLiveQueryObserver(source)
+	await source.preload()
+	await source.utils.awaitSync()
+	expect(source.utils.getState().status).toBe('live')
+	expect(observer.getSnapshot().data).toHaveLength(1)
+	await sync.close()
+	await db.run((ctx) => ctx.db.delete('projects', id))
+	const delayed = transport(reader, true)
+	const resumed = createSync({ client: delayed.client, scope: 'dev/A/grants', persistence })
+	const warm = resumed.list(api.projects.list)(status)
+	const view = createLiveQueryObserver(warm)
+	await warm.preload()
+	expect(view.getSnapshot().data).toHaveLength(1)
+	expect(warm.utils.getState().status).toBe('historical')
+	await delayed.deliver()
+	await warm.utils.awaitSync()
+	expect(view.getSnapshot().data).toEqual([])
+	expect(warm.utils.getState()).toMatchObject({ status: 'live', empty: true })
+	await resumed.close()
+})
+
+test('cold start and known empty are distinct, including restored empty results', async () => {
+	const { reader } = await setup()
+	const persistence = createMemoryPersistence()
+	const net = transport(reader, true)
+	const sync = createSync({ client: net.client, scope: 'A', persistence })
+	const source = sync.list(api.projects.list)({ status: 'archived' })
+	const ready = source.preload()
+	await Promise.resolve()
+	expect(source.utils.getState().status).toBe('loading')
+	expect(source.isReady()).toBe(false)
+	await net.deliver()
+	await ready
+	await source.utils.awaitSync()
+	expect(source.utils.getState()).toMatchObject({ status: 'live', empty: true })
+	await sync.close()
+	const warm = createSync({ client: transport(reader, true).client, scope: 'A', persistence })
+	const empty = warm.list(api.projects.list)({ status: 'archived' })
+	await empty.preload()
+	expect(empty.utils.getState()).toMatchObject({ status: 'historical', empty: true })
+	await warm.close()
+})
+
+test('a late disk restore never overwrites a newer server result', async () => {
+	const { reader } = await setup()
+	const base = createMemoryPersistence()
+	let release!: () => void
+	const gate = new Promise<void>((resolve) => {
+		release = resolve
+	})
+	const disk: SyncPersistence = {
+		...base,
+		async read() {
+			await gate
+			return '[{"_id":"old","name":"old"}]'
+		},
+	}
+	const sync = createSync({ client: transport(reader).client, scope: 'A', persistence: disk })
+	const source = sync.list(api.projects.list)(status)
+	await source.preload()
+	expect(source.toArray[0]?.name).toBe('first')
+	release()
+	await source.utils.awaitSync()
+	expect(source.toArray[0]?.name).toBe('first')
+	await sync.close()
+})
+
+test('exact eager pages preserve metadata and are not truncated by an unanswered initial subscription', async () => {
+	const { reader } = await setup()
+	const persistence = createMemoryPersistence()
+	const first = createSync({ client: transport(reader).client, scope: 'A', persistence })
+	const page = first.paginated(api.projects.page, { pageSize: 2 }).page(status)
+	await page.preload()
+	await page.utils.awaitSync()
+	const saved = page.toArray[0]
+	await first.close()
+	const net = transport(reader, true)
+	const second = createSync({ client: net.client, scope: 'A', persistence })
+	const restored = second.paginated(api.projects.page, { pageSize: 2 }).page(status)
+	await restored.preload()
+	expect(restored.toArray).toEqual([saved])
+	expect(restored.utils.getState().status).toBe('historical')
+	await net.deliver()
+	expect(restored.toArray).toEqual([saved])
+	await second.close()
+})
+
+test('scope isolation, scope change fences a delayed restore, and purge removes active and stored rows', async () => {
+	const { reader } = await setup()
+	const persistence = createMemoryPersistence()
+	const sync = createSync({ client: transport(reader).client, scope: 'A', persistence })
+	const source = sync.list(api.projects.list)(status)
+	await source.preload()
+	await source.utils.awaitSync()
+	await sync.close()
+	const net = transport(reader, true)
+	const other = createSync({ client: net.client, scope: 'B', persistence })
+	const cold = other.list(api.projects.list)(status)
+	void cold.preload().catch(() => {})
+	await Promise.resolve()
+	expect(cold.toArray).toEqual([])
+	await other.close()
+	const current = createSync({ client: transport(reader, true).client, scope: 'A', persistence })
+	const warm = current.list(api.projects.list)(status)
+	await warm.preload()
+	await current.purge()
+	expect(warm.toArray).toEqual([])
+	const reopened = createSync({ client: transport(reader, true).client, scope: 'A', persistence })
+	const missing = reopened.list(api.projects.list)(status)
+	void missing.preload().catch(() => {})
+	await Promise.resolve()
+	expect(missing.isReady()).toBe(false)
+	await reopened.close()
+})
+
+test('a refused query hides and deletes the saved preview', async () => {
+	const { db, reader } = await setup()
+	const persistence = createMemoryPersistence()
+	const first = createSync({ client: transport(reader).client, scope: 'A', persistence })
+	const list = first.list(api.projects.list)(status)
+	await list.preload()
+	await list.utils.awaitSync()
+	await first.close()
+	const net = transport(db, true)
+	const sync = createSync({ client: net.client, scope: 'A', persistence })
+	const source = sync.list(api.projects.list)(status)
+	await source.preload()
+	expect(source.size).toBe(1)
+	await net.deliver()
+	await expect(source.utils.awaitSync()).rejects.toThrow('Access refused')
+	expect(source.toArray).toEqual([])
+	expect(source.utils.getState().status).toBe('error')
+	await sync.close()
+	const next = createSync({ client: transport(reader, true).client, scope: 'A', persistence })
+	const cold = next.list(api.projects.list)(status)
+	void cold.preload().catch(() => {})
+	await Promise.resolve()
+	expect(cold.isReady()).toBe(false)
+	await next.close()
+})
+
+test('a stale or foreign cursor drops the stored page and restarts from the head', async () => {
+	const { reader } = await setup()
+	const persistence = createMemoryPersistence()
+	const net = transport(reader)
+	const sync = createSync({ client: net.client, scope: 'A', persistence })
+	const page = sync.paginated(api.projects.page, { pageSize: 2 }).page(status, 'pre-rc5')
+	await page.preload()
+	await page.utils.awaitSync()
+	expect(page.toArray[0]?.page[0]?.name).toBe('first')
+	expect(page.utils.getState()).toMatchObject({ status: 'live', restarted: true })
+	expect(net.queries()).toBe(2)
+	await sync.close()
+})
+
+test('closing a scope fences disk reads already in flight', async () => {
+	const { reader } = await setup()
+	const base = createMemoryPersistence()
+	let release!: () => void
+	let loaded!: () => void
+	const started = new Promise<void>((resolve) => {
+		loaded = resolve
+	})
+	const gate = new Promise<void>((resolve) => {
+		release = resolve
+	})
+	const persistence: SyncPersistence = {
+		...base,
+		async read() {
+			loaded()
+			await gate
+			return '[{"_id":"old","name":"old"}]'
+		},
+	}
+	const net = transport(reader, true)
+	const sync = createSync({ client: net.client, scope: 'A', persistence })
+	const source = sync.list(api.projects.list)(status)
+	void source.preload().catch(() => {})
+	await started
+	await sync.close()
+	release()
+	await Promise.resolve()
+	await Promise.resolve()
+	expect(source.toArray).toEqual([])
+	expect(net.active()).toBe(0)
+	expect(source.utils.getState().status).toBe('closed')
+})
+
+test('singleton slots, projected keys and live null keep their inferred shapes', async () => {
+	const { db, reader, id } = await setup()
+	const net = transport(reader)
+	const sync = createSync({ client: net.client, scope: 'A' })
+	const one = sync.one(api.projects.byId)({ id })
+	const observer = createLiveQueryObserver(one)
+	const names = sync.list(api.projects.names, { getKey: (row) => row.ref })({})
+	const summary = sync.one(api.projects.summary)({})
+	await Promise.all([one.preload(), names.preload(), summary.preload()])
+	expect(observer.getSnapshot().data).toMatchObject({ name: 'first' })
+	expect(names.get(id)?.name).toBe('first')
+	expect(summary.toArray[0]?.count).toBe(1)
+	await db.run((ctx) => ctx.db.delete('projects', id))
+	await net.deliver()
+	expect(observer.getSnapshot().data).toBeUndefined()
+	expect(one.utils.getState()).toMatchObject({ status: 'live', empty: true })
+	observer.dispose()
+	await sync.close()
+})
+
+test('an exhausted empty page has a known empty state', async () => {
+	const { reader } = await setup()
+	const sync = createSync({ client: transport(reader).client, scope: 'A' })
+	const page = sync.paginated(api.projects.page).page({ status: 'archived' })
+	await page.preload()
+	expect(page.utils.getState()).toMatchObject({ status: 'live', empty: true })
+	expect(page.toArray[0]?.isDone).toBe(true)
+	await sync.close()
+})
+
+test('a persisted page with a cursor sealed for another viewer is dropped before head recovery', async () => {
+	const { db, reader } = await setup()
+	await db.run((ctx) => ctx.db.insert('projects', { name: 'second', budget: 20, status: 'active' }))
+	const saved = await reader.query(api.projects.page, {
+		...status,
+		paginationOpts: { cursor: null, numItems: 1 },
+	})
+	const persistence = createMemoryPersistence()
+	const net = transport(db.withIdentity({ subject: 'Bob' }), true)
+	const sync = createSync({ client: net.client, scope: 'Bob', persistence })
+	const page = sync.paginated(api.projects.page, { pageSize: 1 }).page(status, saved.continueCursor)
+	await persistence.write('Bob', page.id, JSON.stringify(saved))
+	await page.preload()
+	expect(page.utils.getState().status).toBe('historical')
+	await net.deliver()
+	await page.utils.awaitSync()
+	expect(page.utils.getState().restarted).toBe(true)
+	expect(page.toArray[0]?.page[0]?.name).toBe('first')
+	expect(await persistence.read('Bob', page.id)).toBeUndefined()
+	await sync.close()
+})
+
+test('file-backed SQLite restores list, singleton and exact page across independent sessions', async () => {
+	const { db, reader, id } = await setup()
+	const directory = mkdtempSync(join(tmpdir(), 'cvx-sync-restart-'))
+	const path = join(directory, 'cache.sqlite')
+	function open(paused: boolean) {
+		const persistence = createNodeSQLitePersistence(path)
+		const net = transport(reader, paused)
+		const sync = createSync({ client: net.client, scope: 'A', persistence })
+		return {
+			sync,
+			net,
+			list: sync.list(api.projects.list)(status),
+			one: sync.one(api.projects.byId)({ id }),
+			page: sync.paginated(api.projects.page, { pageSize: 2 }).page(status),
+			async close() {
+				await sync.close()
+				await persistence.close()
+			},
+		}
+	}
+	try {
+		const first = open(false)
+		await Promise.all([first.list.preload(), first.one.preload(), first.page.preload()])
+		await Promise.all([
+			first.list.utils.awaitSync(),
+			first.one.utils.awaitSync(),
+			first.page.utils.awaitSync(),
+		])
+		await first.close()
+		await db.run((ctx) => ctx.db.delete('projects', id))
+		const second = open(true)
+		await Promise.all([second.list.preload(), second.one.preload(), second.page.preload()])
+		expect(second.list.size).toBe(1)
+		expect(second.one.size).toBe(1)
+		expect(second.page.toArray[0]?.page).toHaveLength(1)
+		await second.net.deliver()
+		await Promise.all([
+			second.list.utils.awaitSync(),
+			second.one.utils.awaitSync(),
+			second.page.utils.awaitSync(),
+		])
+		await second.close()
+		const third = open(true)
+		await Promise.all([third.list.preload(), third.one.preload(), third.page.preload()])
+		expect(third.list.size).toBe(0)
+		expect(third.one.size).toBe(0)
+		expect(third.page.toArray[0]?.page).toEqual([])
+		expect(third.one.utils.getState().status).toBe('historical')
+		await third.close()
+	} finally {
+		rmSync(directory, { recursive: true, force: true })
+	}
+})

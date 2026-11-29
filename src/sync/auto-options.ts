@@ -28,3 +28,12 @@ export function persistenceFallback(
 	if (options.fallback !== 'memory') throw error
 	return { ...createMemoryPersistence(), backend: 'memory', unavailable: error }
 }
+
+/** Unsupported conditions must reject a supplied handle before considering fallback. */
+export function rejectUnsupportedDatabase(options: AutoPersistenceOptions) {
+	if (options.database !== undefined)
+		throw new PersistenceUnavailableError(
+			'unsupported',
+			'This platform entry cannot use the supplied database; use cvx-kit/sync/sqlite explicitly',
+		)
+}

@@ -393,7 +393,9 @@ runtime platform sniffing. Use a bundler that enables the matching condition. Th
 contains no Node or Expo imports, the React Native branch contains no IndexedDB or Node imports,
 and the Node branch contains neither browser nor Expo code. The unknown-runtime branch rejects.
 `createPersistence(options?)` is asynchronous on all platforms. Options are `{ name?, path?,
-database?, fallback? }`. `path` applies to Node; `database` applies to a host-provided mobile handle.
+database?, fallback? }`. `path` applies to Node. A supplied `database` is mandatory, never a hint: native uses that
+handle; browser, Node and default auto entries reject it as `unsupported` before fallback or
+opening another store. Use the explicit `cvx-kit/sync/sqlite` adapter on another platform.
 The result reports `backend` (`indexeddb`, `node-sqlite`, `expo-sqlite`, `sqlite` or `memory`).
 
 `fallback` defaults to `'error'`: storage availability must not silently discard durable refusal

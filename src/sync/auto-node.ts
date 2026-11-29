@@ -1,5 +1,6 @@
 import {
 	persistenceFallback,
+	rejectUnsupportedDatabase,
 	type AutoPersistenceOptions,
 	type SelectedPersistence,
 } from './auto-options'
@@ -9,6 +10,7 @@ export { PersistenceUnavailableError } from './unavailable'
 export async function createPersistence(
 	options: AutoPersistenceOptions = {},
 ): Promise<SelectedPersistence> {
+	rejectUnsupportedDatabase(options)
 	try {
 		const { createNodeSQLitePersistence } = await import('./node')
 		return {

@@ -49,3 +49,27 @@ test('an already opened host handle must never fall back when locked or unkeyed'
 		reason: 'unavailable',
 	})
 })
+
+for (const [condition, create] of Object.entries({
+	node: nodePersistence,
+	browser: browserPersistence,
+	default: unsupportedPersistence,
+	native: nativePersistence,
+}))
+	test(`${condition} never substitutes another store for a supplied locked handle`, async () => {
+		const database = {
+			async execAsync() {
+				throw new Error('locked')
+			},
+			async runAsync() {},
+			async getFirstAsync<T>(): Promise<T | null> {
+				return null
+			},
+			async withExclusiveTransactionAsync() {
+				throw new Error('locked')
+			},
+		}
+		await expect(create({ database, path: ':memory:', fallback: 'memory' })).rejects.toMatchObject({
+			reason: condition === 'native' ? 'unavailable' : 'unsupported',
+		})
+	})

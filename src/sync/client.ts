@@ -67,6 +67,25 @@ export function createSync({
 		writes = next.catch(() => {})
 		return next
 	}
+	function identity(
+		kind: string,
+		ref: FunctionReference<'query'>,
+		args: DefaultFunctionArgs,
+		options: { version?: string; order?: string },
+	) {
+		const name = getFunctionName(ref)
+		return JSON.stringify([
+			1,
+			scope,
+			kind,
+			name,
+			options.version ?? '1',
+			options.order ?? '',
+			manifest[name]?.fingerprint ?? '',
+			encode(args),
+		])
+	}
+
 	function resource<A extends DefaultFunctionArgs, R, Row extends object, Single extends boolean>(
 		kind: string,
 		ref: Query<A, R>,
@@ -78,17 +97,7 @@ export function createSync({
 	) {
 		return (args: A) => {
 			if (closed) throw new Error('Sync session is closed')
-			const name = getFunctionName(ref)
-			const key = JSON.stringify([
-				1,
-				scope,
-				kind,
-				name,
-				options.version ?? '1',
-				options.order ?? '',
-				manifest[name]?.fingerprint ?? '',
-				encode(args),
-			])
+			const key = identity(kind, ref, args, options)
 			const cached = sources.get(key)
 			let state: SyncState = { status: 'loading', empty: undefined, restarted: false }
 			let run = readiness()
@@ -334,19 +343,88 @@ export function createSync({
 							// SAFETY: the query, options and canonical arguments determine this family's row type.
 							return (cached.family as ReturnType<typeof gridFamily<R>>).view()
 						}
+						const queryArgs = { ...args, paginationOpts: { cursor: null, numItems: pageSize } }
+						const exactKey = identity('page', ref, queryArgs, options)
+						const headKey = identity('grid-head', ref, queryArgs, options)
+						let persistenceError: unknown
+						let pending = Promise.resolve()
+						function remove(keys: string[]) {
+							for (const key of keys) blocked.add(key)
+							pending = enqueue(async () => {
+								for (const key of keys) {
+									try {
+										await persistence.remove(scope, key)
+										blocked.delete(key)
+										invalidationErrors.delete(key)
+									} catch (error) {
+										persistenceError = error
+										invalidationErrors.set(key, error)
+										throw error
+									}
+								}
+							})
+							void pending.catch(() => {})
+						}
+						function save(key: string, result: PaginationResult<R>) {
+							pending = enqueue(async () => {
+								if (!blocked.has(key)) await persistence.write(scope, key, encode(result))
+							})
+							void pending.catch((error) => {
+								persistenceError = error
+							})
+						}
 						const family = gridFamily<R>(
 							(range, receive, fail) => {
-								// SAFETY: the caller supplies filters and the grid supplies the required pagination arguments.
+								// SAFETY: filters and required pagination options are assembled at this boundary.
 								return subscribe(
 									client,
 									ref,
 									{ ...args, paginationOpts: { ...range, numItems: pageSize } } as A,
-									receive,
+									(raw) => {
+										if (raw === undefined) return
+										if (!validResult('page', raw)) {
+											fail(new Error('Invalid sync result shape'))
+											return
+										}
+										receive(raw)
+									},
 									fail,
 								)
 							},
 							() => closed,
+							{
+								async read() {
+									for (const key of [headKey, exactKey]) {
+										if (blocked.has(key)) {
+											remove([key])
+											continue
+										}
+										try {
+											const bytes = await persistence.read(scope, key)
+											if (bytes === undefined || blocked.has(key)) continue
+											const value: unknown = jsonToConvex(JSON.parse(bytes))
+											if (!validResult('page', value))
+												throw new Error('Invalid grid snapshot shape')
+											// SAFETY: only envelope structure is checked. Projection fields remain a host versioning responsibility.
+											return value as PaginationResult<R>
+										} catch (error) {
+											persistenceError = error
+											remove([key])
+										}
+									}
+								},
+								write: (result) => save(headKey, result),
+								exact: (result) => save(exactKey, result),
+								invalidate: () => remove([headKey, exactKey]),
+								async flush() {
+									await pending
+									if (invalidationErrors.has(headKey) || invalidationErrors.has(exactKey))
+										throw persistenceError
+								},
+								getError: () => persistenceError,
+							},
 						)
+
 						grids.set(key, { family, close: family.close })
 						void viewOptions
 						return family.view()

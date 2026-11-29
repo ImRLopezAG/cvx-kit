@@ -1,4 +1,4 @@
-/* oxlint-disable anti-slop/no-unknown-parameters -- Subscription failures are opaque transport values. */
+/* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns -- Subscription failures are opaque transport values. */
 import { createCollection, type Collection, type SyncConfig, type UtilsRecord } from '@tanstack/db'
 import type { PaginationResult } from 'convex/server'
 import type { SyncState } from './client'
@@ -27,13 +27,46 @@ type Watch<R> = (
 	receive: (page: PaginationResult<R>) => void,
 	fail: (error: unknown) => void,
 ) => () => void
-type Frame<R> = { result: PaginationResult<R>; range: Range; upper: Boundary; revision: number }
+type Frame<R> = {
+	result: PaginationResult<R>
+	range: Range
+	upper: Boundary
+	revision: number
+	historical?: boolean
+}
 
 /** One shared query-start range, with private live ranges for each viewport. */
-export function gridFamily<R extends object>(watch: Watch<R>, sessionClosed: () => boolean) {
+export function gridFamily<R extends object>(
+	watch: Watch<R>,
+	sessionClosed: () => boolean,
+	storage: {
+		read(): Promise<PaginationResult<R> | undefined>
+		write(result: PaginationResult<R>): void
+		exact(result: PaginationResult<R>): void
+		invalidate(): void
+		flush(): Promise<void>
+		getError(): unknown
+	},
+) {
 	const root: Boundary = { token: null }
-	const head = mounted({ start: root }, watch)
+	const head = mounted<R>({ start: root }, (range, receive, fail) =>
+		watch(
+			range,
+			(raw) => {
+				storage.exact(raw)
+				receive(raw)
+			},
+			fail,
+		),
+	)
 	const views = new Set<GridView<R>>()
+	head.listeners.add(() => {
+		if (head.error !== undefined) storage.invalidate()
+		else if (head.frame && !head.frame.historical) storage.write(head.frame.result)
+	})
+	void storage.read().then((result) => {
+		if (result) head.restore(result)
+	})
 	function view(): GridView<R> {
 		let current = head
 		let scratch: ReturnType<typeof mounted<R>> | undefined
@@ -61,7 +94,12 @@ export function gridFamily<R extends object>(watch: Watch<R>, sessionClosed: () 
 				revision: visible.revision,
 				navigationId: 0,
 			}
-			state = { ...state, status: 'live', empty: frame.page.length === 0 }
+			state = {
+				...state,
+				status: visible.historical ? 'historical' : 'live',
+				empty: frame.page.length === 0,
+				persistenceError: storage.getError(),
+			}
 			params.begin({ snapshot: true })
 			params.write({ type: 'insert', value: frame })
 			params.commit()
@@ -92,6 +130,7 @@ export function gridFamily<R extends object>(watch: Watch<R>, sessionClosed: () 
 			if (disposed || sessionClosed()) throw new Error('Grid has been disposed')
 			void collection.preload().catch(() => {})
 			await current.awaitSync()
+			await storage.flush()
 			publish()
 		}
 		async function navigate(back: boolean) {
@@ -172,11 +211,13 @@ function mounted<R extends object>(initial: Range, watch: Watch<R>) {
 	let revision = 0
 	let error: unknown
 	let active = true
+	let received = false
 	let stop = () => {}
 	const ready = deferred()
 	const listeners = new Set<() => void>()
 	function fail(cause: unknown) {
 		if (!active) return
+		received = true
 		error = cause
 		frame = undefined
 		ready.reject(cause)
@@ -186,6 +227,7 @@ function mounted<R extends object>(initial: Range, watch: Watch<R>) {
 		{ cursor: initial.start.token, endCursor: initial.end?.token ?? undefined },
 		(raw) => {
 			if (!active || raw === undefined) return
+			received = true
 			frame = {
 				result: initial.end ? { ...raw, continueCursor: initial.end.token!, isDone: false } : raw,
 				range: initial,
@@ -205,6 +247,17 @@ function mounted<R extends object>(initial: Range, watch: Watch<R>) {
 			return error
 		},
 		listeners,
+		restore(result: PaginationResult<R>) {
+			if (!active || received) return
+			frame = {
+				result,
+				range: initial,
+				upper: { token: result.continueCursor },
+				revision: ++revision,
+				historical: true,
+			}
+			for (const listener of listeners) listener()
+		},
 		async awaitSync() {
 			await ready.promise
 			if (error !== undefined) throw error

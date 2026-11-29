@@ -8,7 +8,7 @@ import {
 } from '@tanstack/db'
 import type { ConvexCollectionClient } from '@tanstack/convex-db-collection'
 import type { ConvexClient } from 'convex/browser'
-import { browseInsertion } from './automatic'
+import { browseInsertion, browseMatches } from './automatic'
 import { writeQueue, decodeWriteArgs, type SyncWriteQueueOptions } from './write-queue'
 import { optimisticWrites, type SyncMutationOptions } from './optimistic'
 import {
@@ -820,14 +820,7 @@ export function createSync({
 					const definition = manifest[getFunctionName(ref)]
 					if (!isTrustedSyncManifest(manifest) || definition?.eligibility !== 'coverage') return
 					// SAFETY: local query rows are Convex object projections.
-					const result = deriveCoverage(
-						definition,
-						{},
-						args.filters,
-						[row as Record<string, Value>],
-						true,
-					)
-					return result ? result.rows.length === 1 : undefined
+					return browseMatches(definition, args, row as Record<string, Value>)
 				},
 				// SAFETY: registered rows have this source's selected row shape; page item keys use _id.
 				key: (row) => (kind === 'page' ? getKey(row) : getKey(row as Row, options.getKey)),

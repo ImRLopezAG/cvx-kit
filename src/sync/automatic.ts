@@ -24,13 +24,7 @@ export function browseInsertion(
 		frame.pageStatus === 'SplitRequired'
 	)
 		return
-	if (!deriveCoverage(definition, {}, args.filters, [candidate], true)?.rows.length) return
-	if (
-		definition.constraints &&
-		!deriveCoverage(definition, {}, jsonToConvex(definition.constraints), [candidate], true)?.rows
-			.length
-	)
-		return
+	if (browseMatches(definition, args, candidate) !== true) return
 	const row = Object.fromEntries(
 		Object.entries(candidate).filter(
 			([name]) => name === '_sync' || definition.projection.includes(name),
@@ -66,4 +60,20 @@ export function browseInsertion(
 		}
 	}
 	return { row, index }
+}
+
+/** Fixed server constraints and caller filters both constrain predicted membership. */
+export function browseMatches(
+	definition: CoverageDefinition,
+	args: DefaultFunctionArgs,
+	row: Candidate,
+): boolean | undefined {
+	const filters = [args.filters, definition.constraints ? jsonToConvex(definition.constraints) : {}]
+	let known = true
+	for (const filter of filters) {
+		const result = deriveCoverage(definition, {}, filter, [row], true)
+		if (result?.rows.length === 0) return false
+		if (!result) known = false
+	}
+	return known ? true : undefined
 }

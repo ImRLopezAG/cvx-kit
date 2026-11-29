@@ -1,4 +1,5 @@
 import { createSync } from '../src/sync'
+import { writeApi } from './fixture-sync/writes'
 import { api } from './fixture-sync/functions'
 import type { FunctionArgs, FunctionReturnType } from 'convex/server'
 
@@ -108,4 +109,33 @@ export function manifestBoundary(client: Parameters<typeof createSync>[0]['clien
 	} as const
 	// @ts-expect-error coverage metadata must pass the explicit generated-manifest trust boundary
 	return createSync({ client, scope: 'viewer', manifest })
+}
+
+export function writeConsumer(
+	sync: ReturnType<typeof createSync>,
+	id: FunctionArgs<typeof api.projects.byId>['id'],
+) {
+	const list = sync.list(api.projects.list, { status: 'active' })
+	const page = sync.paginated(api.projects.page, { status: 'active' })
+	const result: Promise<string> = sync.mutation(
+		writeApi.writes.rename,
+		{ id, name: 'new' },
+		{
+			optimistic: (edit) => {
+				edit.patch(list, id, { name: 'new' })
+				edit.patch(page, id, { budget: 12 })
+				// @ts-expect-error page item fields come from its query reference
+				edit.patch(page, id, { budget: 'wrong' })
+				// @ts-expect-error list item fields come from its query reference
+				edit.patch(list, id, { missing: 1 })
+			},
+		},
+	)
+	// @ts-expect-error mutation args are required
+	void sync.mutation(writeApi.writes.rename)
+	// @ts-expect-error wrong argument type
+	void sync.mutation(writeApi.writes.rename, { id, name: 1 })
+	// @ts-expect-error query references are not mutation references
+	void sync.mutation(api.projects.list, { status: 'active' })
+	return result
 }

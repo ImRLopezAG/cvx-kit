@@ -134,6 +134,24 @@ export function consumer(client: Parameters<typeof createSync>[0]['client']) {
 	// @ts-expect-error filter values are inferred from the constructor
 	sync.grid(api.tasks.browse, { tenant: 't', filters: { status: 'invalid' } })
 	const rows = sync.list(api.tasks.list, { status: 'open' }, { persist: false })
+	const rename = makeFunctionReference<'mutation', { id: string; title: string }, string>(
+		'tasks:rename',
+	)
+	const confirmation: Promise<string> = sync.mutation(
+		rename,
+		{ id: 'task', title: 'new' },
+		{
+			optimistic: (edit) => {
+				edit.patch(rows, 'task', { title: 'new' })
+				// @ts-expect-error projection fields are inferred
+				edit.patch(rows, 'task', { title: 42 })
+			},
+		},
+	)
+	void confirmation
+	// @ts-expect-error mutation args are required
+	void sync.mutation(rename)
+
 	const release = rows.utils.retain()
 	release()
 	sync.getStats()

@@ -25,3 +25,28 @@ export const rename = mutation({
 })
 type Api = ApiFromModules<{ writes: Pick<typeof import('./writes'), 'rename'> }>
 export const writeApi: Api = { writes: { rename: makeFunctionReference('writes:rename') } }
+export const add = mutation({
+	args: { name: k.string() },
+	handler: async (ctx, { name }) => {
+		if (!(await ctx.auth.getUserIdentity())) throw new Error('Access refused')
+		return ctx.db.insert('projects', { name: name.trim(), budget: 2, status: 'active' })
+	},
+})
+export const drop = mutation({
+	args: { id: k.id('projects') },
+	handler: async (ctx, { id }) => {
+		if (!(await ctx.auth.getUserIdentity())) throw new Error('Access refused')
+		await ctx.db.delete('projects', id)
+		return null
+	},
+})
+export const addRef = makeFunctionReference<
+	'mutation',
+	{ name: string },
+	import('convex/values').GenericId<'projects'>
+>('writes:add')
+export const dropRef = makeFunctionReference<
+	'mutation',
+	{ id: import('convex/values').GenericId<'projects'> },
+	null
+>('writes:drop')

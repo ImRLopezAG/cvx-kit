@@ -1,10 +1,10 @@
 /* oxlint-disable anti-slop/no-object-parameters -- The typed public editor erases heterogeneous session collection rows only inside this ownership-checked dispatcher. */
-import { createTransaction, type Collection } from '@tanstack/db'
+import { createTransaction, type Collection, type VirtualRowProps } from '@tanstack/db'
 import type { SyncPageFrame } from './client'
 
 type Key = string | number
 type Target<R extends object> = { readonly id: string; readonly toArray: R[] }
-type Item<R> = R extends SyncPageFrame<infer Row> ? Row : R
+type Item<R> = R extends SyncPageFrame<infer Row> ? Row : Omit<R, keyof VirtualRowProps>
 export interface SyncOptimisticEditor {
 	insert<R extends object>(source: Target<R>, row: Item<R>): void
 	patch<R extends object>(source: Target<R>, key: Key, fields: Partial<Item<R>>): void
@@ -56,6 +56,7 @@ export function optimisticWrites() {
 				},
 			}
 			pending.add(work)
+			let editing = false
 			// The public editor preserves each source's query row type. Runtime ownership is checked here.
 			function edit(
 				source: object,
@@ -63,6 +64,8 @@ export function optimisticWrites() {
 				key: Key | undefined,
 				value?: object,
 			) {
+				if (!editing)
+					throw new Error('An optimistic editor is usable only during its synchronous effect')
 				const handle = handles.get(source)
 				if (!handle)
 					throw new Error(
@@ -110,8 +113,16 @@ export function optimisticWrites() {
 			}
 			try {
 				tx.mutate(() => {
-					const returned: unknown = options.optimistic?.(editor)
-					if (returned instanceof Promise) throw new Error('Optimistic effects must be synchronous')
+					editing = true
+					try {
+						const returned: unknown = options.optimistic?.(editor)
+						if (returned !== undefined) {
+							void Promise.resolve(returned).catch(() => {})
+							throw new Error('Optimistic effects must be synchronous and return no value')
+						}
+					} finally {
+						editing = false
+					}
 				})
 				const result = await Promise.race([invoke(), cancelled])
 				await Promise.race([

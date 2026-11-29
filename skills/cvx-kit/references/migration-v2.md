@@ -859,7 +859,8 @@ The benchmark record is `docs/benchmarks/validators.md` in the repository. On on
 Set `CVX_QUERY_CURSOR_SECRET` to 64 hex characters from 32 random bytes for a
 single-key setup. The rotation pair `CVX_QUERY_CURSOR_KEYS_JSON` and
 `CVX_QUERY_CURSOR_CURRENT_KEY_ID` takes precedence and still accepts existing
-128-character hex keys. A partial rotation configuration fails closed.
+128-character hex keys, and 64-character ones. A partial rotation configuration fails closed.
+To rotate a single secret, list it under the key ID `default` in the rotation keys.
 
 Await `querying.cursorCodec(ctx, options).seal(payload)` and `.open(token)`.
 They now return `Promise<string>` and `Promise<SchemaOutput>`. Schema callbacks

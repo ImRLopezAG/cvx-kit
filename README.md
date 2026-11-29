@@ -260,7 +260,7 @@ export const querying = createQueryEngine({ schema, relations })
 One engine serves every registered table. Cursor keys load internally on first
 pagination from `CVX_QUERY_CURSOR_SECRET`, a random 64-character hexadecimal secret
 (32 bytes). For rotation, set `CVX_QUERY_CURSOR_KEYS_JSON` (key IDs mapped to
-128-character hex secrets) and `CVX_QUERY_CURSOR_CURRENT_KEY_ID`; this pair takes precedence.
+64- or 128-character hex secrets; a former single secret goes under `default`) and `CVX_QUERY_CURSOR_CURRENT_KEY_ID`; this pair takes precedence.
 Keep key material out of arguments, client code, and logs. Optional overrides
 belong in a separate second argument; see [querying](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/querying.md). The default codec
 uses native Web Crypto HMAC-SHA-256 and AES-256-CTR with a synthetic IV,

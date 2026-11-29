@@ -330,10 +330,12 @@ The engine loads cursor keys internally when pagination first runs. Set
 `CVX_QUERY_CURSOR_SECRET` to exactly 64 hexadecimal characters generated from
 32 random bytes. Short, non-hex or other lengths fail with `CursorConfigurationError`.
 Length checks cannot establish entropy, so use a cryptographic random generator.
-For rotation, set `CVX_QUERY_CURSOR_KEYS_JSON` to a JSON object mapping key IDs to 128 hexadecimal
-characters (64 secret bytes), and `CVX_QUERY_CURSOR_CURRENT_KEY_ID` to the ID
+For rotation, set `CVX_QUERY_CURSOR_KEYS_JSON` to a JSON object mapping key IDs to 64 or 128
+hexadecimal characters (32 or 64 secret bytes), and `CVX_QUERY_CURSOR_CURRENT_KEY_ID` to the ID
 used for new tokens. If either rotation variable is present, both must be valid;
 they take precedence over the single secret. Existing 128-character keys remain valid.
+To rotate away from a single secret, list it under the key ID `default` next to the new key.
+Cursors sealed with the single secret then keep opening.
 These are server environment variables, shared by all
 tables. Generate real secrets outside query execution and configure them through
 Convex environment settings; never put them in client arguments, source, or logs.

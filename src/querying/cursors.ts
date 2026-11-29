@@ -101,7 +101,7 @@ export function createEnvironmentCursorCodec() {
 			throw new CursorConfigurationError()
 		const keys = Object.fromEntries(
 			Object.entries(parsed).map(([id, key]) => {
-				if (typeof key !== 'string' || !/^[0-9a-fA-F]{128}$/.test(key))
+				if (typeof key !== 'string' || !/^(?:[0-9a-fA-F]{64}){1,2}$/.test(key))
 					throw new CursorConfigurationError()
 				return [id, hexToBytes(key)]
 			}),

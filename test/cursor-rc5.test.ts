@@ -112,3 +112,20 @@ it('partial rotation configuration fails even with a valid single secret', () =>
 	vi.stubEnv('CVX_QUERY_CURSOR_CURRENT_KEY_ID', 'test')
 	expect(() => createEnvironmentCursorCodec()).toThrow(CursorConfigurationError)
 })
+it('a single secret moves into the rotation keys under `default` and its cursors keep opening', async () => {
+	vi.stubEnv('CVX_QUERY_CURSOR_KEYS_JSON', undefined)
+	vi.stubEnv('CVX_QUERY_CURSOR_CURRENT_KEY_ID', undefined)
+	vi.stubEnv('CVX_QUERY_CURSOR_SECRET', 'ab'.repeat(32))
+	const token = await createEnvironmentCursorCodec().seal('position', binding())
+	vi.stubEnv('CVX_QUERY_CURSOR_CURRENT_KEY_ID', 'next')
+	vi.stubEnv(
+		'CVX_QUERY_CURSOR_KEYS_JSON',
+		JSON.stringify({ default: 'ab'.repeat(32), next: 'cd'.repeat(64) }),
+	)
+	const rotated = createEnvironmentCursorCodec()
+	expect(await rotated.open(token, binding())).toBe('position')
+	expect(await rotated.seal('position', binding())).toMatch(/^pc\.2\.next\./)
+	vi.stubEnv('CVX_QUERY_CURSOR_CURRENT_KEY_ID', 'default')
+	vi.stubEnv('CVX_QUERY_CURSOR_KEYS_JSON', JSON.stringify({ default: 'ab'.repeat(48) }))
+	expect(() => createEnvironmentCursorCodec()).toThrow(CursorConfigurationError)
+})

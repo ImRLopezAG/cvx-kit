@@ -136,3 +136,29 @@ test('SQLite rolls back eviction payload and metadata if replacement fails', asy
 		rmSync(directory, { recursive: true, force: true })
 	}
 })
+
+test.each(['memory', 'sqlite'])(
+	'%s restore checks expiry and touches LRU atomically',
+	async (kind) => {
+		const directory = mkdtempSync(join(tmpdir(), 'cvx-restore-'))
+		const sqlite =
+			kind === 'sqlite' ? createNodeSQLitePersistence(join(directory, 'cache.sqlite')) : undefined
+		const driver = sqlite ?? createMemoryPersistence()
+		try {
+			await driver.write('A', 'row', 'row', {
+				now: 1,
+				maxEntries: 2,
+				maxBytes: 10,
+				maxEntryBytes: 10,
+				ttlMs: 10,
+			})
+			expect(await driver.read('A', 'row', { now: 5, ttlMs: 10 })).toBe('row')
+			expect((await driver.entries('A'))[0]!.usedAt).toBe(5)
+			expect(await driver.read('A', 'row', { now: 15, ttlMs: 10 })).toBeUndefined()
+			expect(await driver.entries('A')).toEqual([])
+		} finally {
+			await sqlite?.close()
+			rmSync(directory, { recursive: true, force: true })
+		}
+	},
+)

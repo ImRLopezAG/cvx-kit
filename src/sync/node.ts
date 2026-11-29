@@ -19,7 +19,7 @@ export function createNodeSQLitePersistence(
 	database.exec(
 		'CREATE TABLE IF NOT EXISTS cvx_sync_pending (scope TEXT NOT NULL, identity TEXT NOT NULL, PRIMARY KEY(scope, identity))',
 	)
-	const read = database.prepare('SELECT snapshot FROM cvx_sync WHERE scope = ? AND key = ?')
+	const read = database.prepare('SELECT snapshot, usedAt FROM cvx_sync WHERE scope = ? AND key = ?')
 	const list = database.prepare(
 		'SELECT key, length(CAST(snapshot AS BLOB)) AS bytes, usedAt FROM cvx_sync WHERE scope = ?',
 	)
@@ -36,9 +36,27 @@ export function createNodeSQLitePersistence(
 		return list.all(scope) as SnapshotEntry[]
 	}
 	return {
-		async read(scope, key) {
-			// SAFETY: snapshot is a non-null TEXT column.
-			return read.get(scope, key)?.snapshot as string | undefined
+		async read(scope, key, policy) {
+			if (policy) database.exec('BEGIN IMMEDIATE')
+			try {
+				let row = read.get(scope, key)
+				if (policy && row) {
+					if (marked.all(scope, JSON.stringify(null), JSON.stringify(key)).length) row = undefined
+					else if (policy.now - Number(row.usedAt) >= policy.ttlMs) {
+						remove.run(scope, key)
+						row = undefined
+					} else
+						database
+							.prepare('UPDATE cvx_sync SET usedAt = ? WHERE scope = ? AND key = ?')
+							.run(policy.now, scope, key)
+				}
+				if (policy) database.exec('COMMIT')
+				// SAFETY: snapshot is a non-null TEXT column.
+				return row?.snapshot as string | undefined
+			} catch (error) {
+				if (policy) database.exec('ROLLBACK')
+				throw error
+			}
 		},
 		async write(scope, key, snapshot, policy) {
 			database.exec('BEGIN IMMEDIATE')
@@ -76,10 +94,18 @@ export function createNodeSQLitePersistence(
 				.prepare('UPDATE cvx_sync SET usedAt = ? WHERE scope = ? AND key = ?')
 				.run(now, scope, key)
 		},
-		async mark(scope, key) {
-			database
-				.prepare('INSERT OR IGNORE INTO cvx_sync_pending (scope,identity) VALUES (?,?)')
-				.run(scope, JSON.stringify(key))
+		async mark(scope, ...keys) {
+			database.exec('BEGIN IMMEDIATE')
+			try {
+				const mark = database.prepare(
+					'INSERT OR IGNORE INTO cvx_sync_pending (scope,identity) VALUES (?,?)',
+				)
+				for (const key of keys) mark.run(scope, JSON.stringify(key))
+				database.exec('COMMIT')
+			} catch (error) {
+				database.exec('ROLLBACK')
+				throw error
+			}
 		},
 		async pending(scope) {
 			return database

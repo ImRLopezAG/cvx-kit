@@ -2,7 +2,7 @@
  * Markers survive remove/purge until explicitly acknowledged with unmark.
  */
 export interface SyncPersistence {
-	read(scope: string, key: string): Promise<string | undefined>
+	read(scope: string, key: string, policy?: RestorePolicy): Promise<string | undefined>
 	write(
 		scope: string,
 		key: string,
@@ -13,10 +13,11 @@ export interface SyncPersistence {
 	purge(scope: string): Promise<void>
 	entries(scope: string): Promise<SnapshotEntry[]>
 	touch(scope: string, key: string, now: number): Promise<void>
-	mark(scope: string, key: string | null): Promise<void>
+	mark(scope: string, ...keys: (string | null)[]): Promise<void>
 	pending(scope: string): Promise<(string | null)[]>
 	unmark(scope: string, key: string | null): Promise<void>
 }
+export type RestorePolicy = { now: number; ttlMs: number }
 export type SnapshotEntry = { key: string; bytes: number; usedAt: number }
 export type RetentionPolicy = {
 	now: number
@@ -59,8 +60,17 @@ export function createMemoryPersistence(): SyncPersistence {
 	const scopes = new Map<string, Map<string, SnapshotEntry & { snapshot: string }>>()
 	const markers = new Map<string, Set<string | null>>()
 	return {
-		async read(scope, key) {
-			return scopes.get(scope)?.get(key)?.snapshot
+		async read(scope, key, policy) {
+			const entry = scopes.get(scope)?.get(key)
+			if (entry && policy) {
+				if (markers.get(scope)?.has(null) || markers.get(scope)?.has(key)) return
+				if (policy.now - entry.usedAt >= policy.ttlMs) {
+					scopes.get(scope)?.delete(key)
+					return
+				}
+				entry.usedAt = policy.now
+			}
+			return entry?.snapshot
 		},
 		async write(scope, key, snapshot, policy) {
 			if (markers.get(scope)?.has(null) || markers.get(scope)?.has(key))
@@ -91,13 +101,13 @@ export function createMemoryPersistence(): SyncPersistence {
 			const entry = scopes.get(scope)?.get(key)
 			if (entry) entry.usedAt = now
 		},
-		async mark(scope, key) {
+		async mark(scope, ...keys) {
 			let pending = markers.get(scope)
 			if (!pending) {
 				pending = new Set()
 				markers.set(scope, pending)
 			}
-			pending.add(key)
+			for (const key of keys) pending.add(key)
 		},
 		async pending(scope) {
 			return [...(markers.get(scope) ?? [])]
@@ -134,7 +144,32 @@ export async function checkPersistence(driver: SyncPersistence): Promise<void> {
 		equal(await driver.read(scope, 'page'), undefined)
 		equal(await driver.read(scope, 'another'), undefined)
 		equal(await driver.read(other, 'page'), 'other')
+		const policy = { now: 1, maxEntries: 1, maxBytes: 10, maxEntryBytes: 10, ttlMs: 10 }
+		await driver.write(scope, 'old', 'old', policy)
+		await driver.write(scope, 'new', 'new', { ...policy, now: 2 })
+		equal(await driver.read(scope, 'old'), undefined)
+		if ((await driver.entries(scope)).length !== 1)
+			throw new Error('Persistence metadata contract failed')
+		equal(await driver.read(scope, 'new', { now: 5, ttlMs: 10 }), 'new')
+		if ((await driver.entries(scope))[0]?.usedAt !== 5)
+			throw new Error('Persistence LRU contract failed')
+		await driver.mark(scope, 'new')
+		equal(await driver.read(scope, 'new', { now: 6, ttlMs: 10 }), undefined)
+		await driver.purge(scope)
+		if (!(await driver.pending(scope)).includes('new'))
+			throw new Error('Persistence marker contract failed')
+		await driver.unmark(scope, 'new')
+		await driver.mark(scope, null)
+		await driver.write(scope, 'blocked', 'blocked', policy)
+		equal(await driver.read(scope, 'blocked'), undefined)
+		await driver.unmark(scope, null)
+		await driver.write(scope, 'expired', 'old', policy)
+		equal(await driver.read(scope, 'expired', { now: 11, ttlMs: 10 }), undefined)
+		if ((await driver.entries(scope)).length !== 0)
+			throw new Error('Persistence expiry contract failed')
 	} finally {
+		await driver.unmark(scope, 'new')
+		await driver.unmark(scope, null)
 		await driver.purge(scope)
 		await driver.purge(other)
 	}

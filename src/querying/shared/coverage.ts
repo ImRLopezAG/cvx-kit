@@ -10,6 +10,7 @@ import {
 import { defineFilterContract, type FilterContract } from './contract'
 import { normalizeFilters, type FilterTree } from './filters'
 import { evaluateFilter } from './evaluate'
+import type { TableMutationMetadata } from '../write'
 import type { FilterAst } from './ast'
 
 export type CoverageDefinition = Readonly<{
@@ -19,12 +20,15 @@ export type CoverageDefinition = Readonly<{
 	fields: FilterContract<Record<string, GenericValidator>>['native']
 	projection: readonly string[]
 	order: 'asc' | 'desc'
+	table?: string
+	indexFields?: readonly string[]
+	constraints?: import('convex/values').JSONValue
 }>
-type ExactDefinition = Readonly<{ fingerprint: string; eligibility?: 'exact' }>
+type ExactDefinition = Readonly<{ fingerprint: string; eligibility?: 'exact' | 'opaque' }>
 declare const generatedManifest: unique symbol
 const trustedManifests = new WeakSet<object>()
 export type GeneratedSyncManifest = Readonly<
-	Record<string, CoverageDefinition | ExactDefinition>
+	Record<string, CoverageDefinition | ExactDefinition | TableMutationMetadata>
 > & { readonly [generatedManifest]: true }
 export type SyncManifest = Readonly<Record<string, ExactDefinition>> | GeneratedSyncManifest
 export type SyncPreview<R extends object = Record<string, Value>> = Readonly<{
@@ -34,7 +38,9 @@ export type SyncPreview<R extends object = Record<string, Value>> = Readonly<{
 
 /** Trust only generated metadata from server-owned browseQuery definitions. Handwritten use bypasses eligibility. */
 export function unsafeTrustGeneratedSyncManifest<
-	const M extends Readonly<Record<string, CoverageDefinition | ExactDefinition>>,
+	const M extends Readonly<
+		Record<string, CoverageDefinition | ExactDefinition | TableMutationMetadata>
+	>,
 >(manifest: M): M & GeneratedSyncManifest {
 	const trusted = freeze(structuredClone(manifest))
 	trustedManifests.add(trusted)

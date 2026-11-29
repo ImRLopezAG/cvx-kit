@@ -7,5 +7,6 @@ export function tableWriteValues(input: Fields, stamps: Fields): Record<string, 
 	const values: Record<string, Value> = {}
 	for (const [name, value] of Object.entries({ ...input, ...stamps }))
 		if (value !== undefined) values[name] = value
+	// oxlint-disable-next-line anti-slop/no-known-value-widening -- Storage dispatch returns an open set of registry-validated native fields.
 	return values
 }

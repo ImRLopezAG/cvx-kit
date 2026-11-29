@@ -38,6 +38,9 @@ export interface BrowseMetadata {
 	readonly fields: FilterContract<Record<string, GenericValidator>>['native']
 	readonly projection: readonly string[]
 	readonly order: 'asc' | 'desc'
+	readonly table: string
+	readonly indexFields: readonly string[]
+	readonly constraints: import('convex/values').JSONValue
 }
 const definitions = new WeakMap<object, () => Promise<BrowseMetadata>>()
 
@@ -212,6 +215,9 @@ export function browseQuery<
 					fields: contract.native,
 					projection,
 					order,
+					table,
+					indexFields: metadata.indexes.find((item) => item.name === index)!.fields,
+					constraints: encodedConstraints,
 				}),
 			)),
 	)

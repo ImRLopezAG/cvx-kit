@@ -18,7 +18,7 @@ test('manifest discovers constructor-owned queries, leaves arbitrary handlers ex
 	writeFileSync(
 		join(dir, 'items.ts'),
 		source +
-			`\nexport const browse = browseQuery(definition)\nexport { arbitrary } from '${resolve('test/fixture-sync/counterexample.ts')}'\n`,
+			`\nexport const browse = browseQuery(definition)\nexport { ping } from '${resolve('test/fixture-sync/writes.ts')}'\nimport { tableMutation } from '${querying}'\nexport const rename = tableMutation({ schema, relations, table: 'items', operation: 'patch', fields: { name: k.string() }, receipts: 'syncReceipts', lifetimeMs: 60000, context: host => ({ db: host.db, scope: 'trusted' }) })\nexport { arbitrary } from '${resolve('test/fixture-sync/counterexample.ts')}'\n`,
 	)
 	const args = ['tools/sync-manifest/index.mjs', dir, '--out', output, '--querying', querying]
 	try {
@@ -29,6 +29,10 @@ test('manifest discovers constructor-owned queries, leaves arbitrary handlers ex
 		expect(generated).toContain('"eligibility": "coverage"')
 		expect(generated).toContain('"items:arbitrary"')
 		expect(generated).toContain('"eligibility": "exact"')
+		expect(generated).toContain('"items:rename"')
+		expect(generated).toContain('"eligibility": "write"')
+		expect(generated).toContain('"items:ping"')
+		expect(generated).toContain('"eligibility": "opaque"')
 		expect(generated).not.toContain('src/querying')
 		execFileSync('bun', [...args, '--check'], { encoding: 'utf8' })
 		writeFileSync(output, generated + '// stale\n')

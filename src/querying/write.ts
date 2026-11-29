@@ -221,14 +221,13 @@ export function tableMutation<
 			const { _sync, ...valuesInput } = input as Replay & Record<string, Value>
 			// SAFETY: native registration limits input to Convex values.
 			const raw = valuesInput as Record<string, Value>
-			// SAFETY: registration validates declared field arguments; the id is intentionally not exposed to the adapter.
-			const declared = Object.freeze(
-				Object.fromEntries(
-					Object.keys(fields)
-						.filter((name) => Object.hasOwn(raw, name))
-						.map((name) => [name, raw[name]]),
-				),
-			) as Readonly<KArgsInput<F>>
+			const writeFields = Object.fromEntries(
+				Object.keys(fields)
+					.filter((name) => Object.hasOwn(raw, name))
+					.map((name) => [name, raw[name]]),
+			)
+			// SAFETY: registration validates exactly these native field arguments.
+			const declared = Object.freeze(writeFields) as Readonly<KArgsInput<F>>
 			// SAFETY: this native mutation has the schema supplied by the constructor's trusted app definition.
 			const ctx = await definition.context(
 				host as GenericMutationCtx<DataModelFromSchemaDefinition<S>>,
@@ -270,7 +269,7 @@ export function tableMutation<
 			}
 			// SAFETY: all dynamic table/id/field dispatch below is constrained by this registry definition and native validators.
 			const db = ctx.db
-			const values = tableWriteValues(declared, constraints)
+			const values = tableWriteValues(writeFields, constraints)
 			for (const [name, fill] of Object.entries(server)) values[name] = fill(ctx.scope)
 			let result: GenericId<string> | null = null
 			if (operation === 'insert') {

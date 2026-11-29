@@ -45,7 +45,12 @@ export const syncManifest = unsafeTrustGeneratedSyncManifest({
       "name",
       "status"
     ],
-    "order": "asc"
+    "order": "asc",
+    "table": "projects",
+    "indexFields": [
+      "budget"
+    ],
+    "constraints": {}
   },
   "projects:list": {
     "eligibility": "exact",

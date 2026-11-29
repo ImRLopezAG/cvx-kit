@@ -19,7 +19,7 @@ async function main() {
 	}
 	if (!output)
 		throw Error('Usage: cvx-kit-sync-manifest <convex-directory> --out <manifest.ts> [--check]')
-	const { browseQueryMetadata } = await import(querying)
+	const { browseQueryMetadata, tableMutationMetadata } = await import(querying)
 	const files = []
 	async function visit(dir) {
 		for (const entry of (await readdir(dir, { withFileTypes: true })).sort((a, b) =>
@@ -46,11 +46,13 @@ async function main() {
 	for (const file of files) {
 		const exports = await import(pathToFileURL(file).href)
 		for (const [name, endpoint] of Object.entries(exports).sort(([a], [b]) => a.localeCompare(b))) {
-			if (!endpoint?.isQuery || !endpoint?.isPublic) continue
+			if ((!endpoint?.isQuery && !endpoint?.isMutation) || !endpoint?.isPublic) continue
 			const id =
 				relative(directory, file).slice(0, -extname(file).length).replaceAll('\\', '/') + ':' + name
-			entries[id] = (await browseQueryMetadata(endpoint)) ?? {
-				eligibility: 'exact',
+			entries[id] = (await (endpoint.isQuery
+				? browseQueryMetadata(endpoint)
+				: tableMutationMetadata(endpoint))) ?? {
+				eligibility: endpoint.isMutation ? 'opaque' : 'exact',
 				fingerprint: '',
 			}
 		}
@@ -61,7 +63,7 @@ async function main() {
 			throw Error(`Sync manifest is stale: ${output}`)
 	} else await writeFile(output, text)
 	console.log(
-		`${check ? 'Checked' : 'Generated'} ${Object.keys(entries).length} queries: ${output}`,
+		`${check ? 'Checked' : 'Generated'} ${Object.keys(entries).length} functions: ${output}`,
 	)
 }
 main().catch((error) => {

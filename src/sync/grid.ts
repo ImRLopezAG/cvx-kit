@@ -58,13 +58,14 @@ export function gridFamily<R extends object>(
 	const views = new Set<GridView<R>>()
 	const guardedWatch: Watch<R> = (range, receive, fail) => {
 		const identity = navigationId
-		return watch(
+		let active = true
+		const release = watch(
 			range,
 			(raw) => {
-				if (!ended && identity === navigationId) receive(raw)
+				if (active && !ended && identity === navigationId) receive(raw)
 			},
 			(cause) => {
-				if (ended || identity !== navigationId) return
+				if (!active || ended || identity !== navigationId) return
 				if (isCursorError(cause) && navigationId === 0) {
 					++navigationId
 					storage.invalidate()
@@ -78,11 +79,17 @@ export function gridFamily<R extends object>(
 					return
 				}
 				familyError = cause
+				ended = true
+				head.stop()
 				storage.invalidate()
 				fail(cause)
 				for (const event of events) event()
 			},
 		)
+		return () => {
+			active = false
+			release()
+		}
 	}
 	function makeHead() {
 		const source = mounted<R>(
@@ -99,7 +106,7 @@ export function gridFamily<R extends object>(
 			{ keyOf, head: true },
 		)
 		source.listeners.add(() => {
-			if (source.frame && !source.frame.historical) storage.write(source.frame.result)
+			if (!ended && source.frame && !source.frame.historical) storage.write(source.frame.result)
 		})
 		return source
 	}
@@ -201,7 +208,7 @@ export function gridFamily<R extends object>(
 				} catch (cause) {
 					if (identity !== navigationId || source !== current) continue
 					await storage.flush()
-					throw cause
+					throw familyError ?? cause
 				}
 				if (source !== current) continue
 				await storage.flush()

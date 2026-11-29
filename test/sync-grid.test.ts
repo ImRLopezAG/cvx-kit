@@ -566,3 +566,93 @@ test('flat grid families keep the first key policy across fresh closures', async
 	expect(ignoredKeys).toBeGreaterThan(0)
 	await sync.close()
 })
+
+test('a terminal deep refusal retires the head and cannot recreate snapshots in this or a reopened session', async () => {
+	const memory = createMemoryPersistence()
+	const keys = new Set<string>()
+	const persistence: SyncPersistence = {
+		...memory,
+		async write(scope, key, bytes) {
+			keys.add(key)
+			await memory.write(scope, key, bytes)
+		},
+	}
+	const { db, sync, net } = await setup(12, persistence)
+	const view = sync.grid(api.projects.page, args, { pageSize: 3 })
+	await view.awaitSync()
+	await view.nextPage()
+	await db.run((ctx) => ctx.db.insert('access', { allowed: false }))
+	await net.deliverOnly((args) => {
+		const options = args.paginationOpts
+		return options instanceof Object && 'cursor' in options && options.cursor !== null
+	})
+	await expect(view.awaitSync()).rejects.toThrow('Access refused')
+	for (const key of keys) expect(await memory.read('grid', key)).toBeUndefined()
+	await db.run(async (ctx) => {
+		const access = await ctx.db.query('access').first()
+		await ctx.db.patch('access', access!._id, { allowed: true })
+	})
+	await net.deliver()
+	await net.deliverLate()
+	await new Promise(setImmediate)
+	for (const key of keys) expect(await memory.read('grid', key)).toBeUndefined()
+	expect(view.getState().status).toBe('error')
+	expect(view.getFrame()).toBeUndefined()
+	expect(net.active()).toBe(0)
+	await sync.close()
+	const reopened = createSync({
+		client: transport(db.withIdentity({ subject: 'Alice' }), true).client,
+		scope: 'grid',
+		persistence,
+	})
+	const restored = reopened.grid(api.projects.page, args, { pageSize: 3 })
+	void restored.preload().catch(() => {})
+	await new Promise(setImmediate)
+	expect(restored.getFrame()).toBeUndefined()
+	await reopened.close()
+})
+
+test('obsolete unbounded head success cannot rewrite exact or adaptive snapshots', async () => {
+	const memory = createMemoryPersistence()
+	const saved = new Map<string, string>()
+	const persistence: SyncPersistence = {
+		...memory,
+		async write(scope, key, bytes) {
+			saved.set(key, bytes)
+			await memory.write(scope, key, bytes)
+		},
+	}
+	const { db, sync, net, ids } = await setup(12, persistence)
+	const view = sync.grid(api.projects.page, args, { pageSize: 3 })
+	await view.awaitSync()
+	const before = new Map(saved)
+	await db.run((ctx) => ctx.db.patch('projects', ids[0]!, { name: 'obsolete delivery' }))
+	await net.deliverLateUnbounded()
+	await new Promise(setImmediate)
+	expect(saved).toEqual(before)
+	expect(view.getFrame()!.page[0]!.name).toBe('1')
+	for (const [key, bytes] of before) expect(await memory.read('grid', key)).toBe(bytes)
+	await sync.close()
+})
+
+test('obsolete unbounded head error cannot fail a healthy family or delete its snapshots', async () => {
+	const memory = createMemoryPersistence()
+	const saved = new Map<string, string>()
+	const persistence: SyncPersistence = {
+		...memory,
+		async write(scope, key, bytes) {
+			saved.set(key, bytes)
+			await memory.write(scope, key, bytes)
+		},
+	}
+	const { db, sync, net } = await setup(12, persistence)
+	const view = sync.grid(api.projects.page, args, { pageSize: 3 })
+	await view.awaitSync()
+	await db.run((ctx) => ctx.db.insert('access', { allowed: false }))
+	await net.deliverLateUnbounded()
+	await new Promise(setImmediate)
+	expect(view.getState().status).toBe('live')
+	expect(view.getFrame()!.page.map((row) => row.budget)).toEqual([1, 2, 3])
+	for (const [key, bytes] of saved) expect(await memory.read('grid', key)).toBe(bytes)
+	await sync.close()
+})

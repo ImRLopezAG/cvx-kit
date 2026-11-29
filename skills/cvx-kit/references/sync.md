@@ -124,8 +124,9 @@ Historical grid rows do not establish current authorisation.
 The adaptive head follows query start and has a separate storage identity because splitting can
 shorten its range. A shortened head never overwrites the exact first-page identity. Deeper ranges,
 repair candidates and cursor bookmarks are memory-only. Heads stay available until session close;
-eviction across inactive filters is not implemented. Disposing the final viewport keeps its shared
-head available for another mount in that session.
+eviction across inactive filters is not implemented. Session source and family registries live
+until close. Inactive valid shared head watches also live until close, including after the final
+viewport is disposed. Terminal failure retires all watches in that family.
 
 Each frame contains ordered `page` rows, `startCursor`, `continueCursor`, `isDone`, split metadata,
 `revision` and `navigationId`. Observe the frame as one value, so rows and navigation boundaries
@@ -139,14 +140,23 @@ uses the first surviving child it found. Shared heads always choose the first su
 Backward acquisition chooses the rightmost child first and drains the earlier children on later
 Back calls. Back bounds its request at the start of the screen just seen; Forward starts at the
 displayed upper boundary. A handoff retries if its origin changes while loading. A newer navigation
-supersedes an older pending operation, whose promise rejects. Dispose fences late callbacks.
+supersedes an older pending operation, whose promise rejects. Each released watch is marked
+inactive before transport unsubscribe. Late success and error callbacks are ignored before row,
+family-error or persistence side effects. Recovery also checks the family generation.
+Disposing a viewport rejects its pending `preload()`, `awaitSync()` and navigation with
+`Grid has been disposed`, including while the shared head is offline or storage is pending.
+Later readiness calls reject too. Disposal does not cancel another viewport's shared head.
 
 There are at most 32 recent and 32 sparse cursor bookmarks per viewport. Forgotten interior cuts
 are rediscovered by bounded reads. Tokens are never compared for order or equality. Boundary
 objects track request lineage, frame revisions detect moving origins, and row keys establish
 whether a bounded top range can rejoin the shared head. A temporary bounded top watch remains
-when the shared head has different rows. Repair stops with an error after 256 splits rather than
-looping forever on a broken endpoint. Page row counts can grow within a range; `pageSize` is a
+when the shared head has different rows. If head repair skips an empty prefix, it reacquires a complete range
+from query start to the selected upper boundary before publishing or saving that head.
+Repair yields to the event loop after each batch of 64 split responses and resumes its saved
+search state. There is no fixed total split limit. A missing split boundary fails the range.
+Opaque tokens do not provide a general way to detect a non-progressing custom endpoint; endless
+otherwise shaped split responses can leave repair pending until disposal. Page row counts can grow within a range; `pageSize` is a
 request target, not a hard memory limit. Configure the kit read budget on the endpoint to limit
 individual responses. Split hints may contain partial rows; those are not published as replacement
 frames. A terminal response can be empty, and relation terminal continuations can be `""`.
@@ -159,8 +169,9 @@ Only one cursor restart is attempted per family; a second cursor error fails it.
 rows are saved only under first-page and adaptive-head identities, never a deep-page identity.
 The endpoint must transport cursor errors using the structured contract described above.
 
-An endpoint refusal fails the grid family, clears its views and attempts to invalidate both saved
-head identities. Storage errors appear in `view.getState().persistenceError`; failed removals make
+An endpoint refusal terminally fails the grid family, clears its views, retires every family
+watch and attempts to invalidate both saved head identities. No later head callback can recreate
+a deleted snapshot in that failed family. Storage errors appear in `view.getState().persistenceError`; failed removals make
 `awaitSync()` and session `close()` reject and block restoration for those identities. The same host
 recovery rules above apply when durable invalidation fails. `preload()` alone does not establish
 current authorisation or durable persistence.
@@ -169,7 +180,10 @@ Grids require an endpoint that honours `(cursor, endCursor]` and supplies usable
 Kit native-search results identify themselves with `paginationMode: 'native-search'`; grids reject
 them on their first response, before publishing any rows. Function references do not generally
 carry a bounded-range capability type, so this check is at runtime. Other endpoints must implement
-the browse contract themselves. There is no search emulation or token-order inference.
+the browse contract themselves. A custom endpoint that omits the search marker and ignores
+`endCursor` is outside the supported contract; the client cannot generally detect that violation.
+There is no search emulation or token-order inference. For grids, a custom `getKey` must return
+unique, stable keys. Duplicate custom keys are an unchecked caller contract violation.
 The guarantee covers adjacent navigation with stable row keys and sort keys. Arbitrary ordinal
 jumps, rows moving between sort positions, numeric windows and filter coverage reuse are excluded.
 Live WebSocket delivery and real browser scroll positioning still need integration verification.

@@ -144,7 +144,8 @@ snapshots when changing that policy. Deeper grid ranges always stay in memory.
 
 `createSync({ retention, now })` configures a scope's working set. `now` defaults to `Date.now`.
 Use the same policy and clock domain for sessions sharing a scope. All numeric settings are
-nonnegative safe integers. A zero idle period releases on the next timer turn. Zero disk limits
+nonnegative safe integers. A zero idle period releases on the next timer turn. Idle and repair-yield timers use
+`unref()` when available, so they do not keep a Node process alive. Zero disk limits
 disable admission; a zero TTL makes saved entries expire immediately on restore.
 
 | Setting | Default | Meaning |
@@ -193,6 +194,8 @@ The in-process channel delivers synchronously. Hosts sharing a store must share 
 prompt invalidation; durable markers alone cannot synchronously clear another session's RAM.
 Identity messages contain scoped query identity metadata, including encoded args. Supply a trusted
 channel. No BroadcastChannel wiring, external message validation or browser coordination is built.
+Invalidation generations/marker ownership across concurrent sessions and defined behavior when the
+clock moves backward are owed to the drivers phase; this phase does not provide those protocols.
 
 ## Infinite grid
 

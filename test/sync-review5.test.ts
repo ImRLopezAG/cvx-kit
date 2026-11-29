@@ -15,8 +15,13 @@ function network(initial = true) {
 			receive = r
 			fail = f ?? (() => {})
 			if (initial) queueMicrotask(() => r([{ _id: 'old' }]))
-			const release = () => { active-- }
-			return Object.assign(release, {unsubscribe:release,getCurrentValue:()=>[{_id:'old'}]})
+			const release = () => {
+				active--
+			}
+			return Object.assign(release, {
+				unsubscribe: release,
+				getCurrentValue: () => [{ _id: 'old' }],
+			})
 		},
 	}
 	return {
@@ -135,14 +140,14 @@ test('disk eviction preserves a retained peer live source and does not rewrite u
 	expect(a.active()).toBe(1)
 	expect(first.getStats().sources).toBe(1)
 	expect(live.utils.getState().status).toBe('live')
-	expect(live.toArray.map(row=>row._id)).toEqual(['old'])
+	expect(live.toArray.map((row) => row._id)).toEqual(['old'])
 	expect(await persistence.read('A', live.id)).toBeUndefined()
 	await turn()
 	expect((await persistence.entries('A')).map((e) => e.key)).toEqual([other.id])
 	a.send('old')
- await live.utils.awaitSync()
- expect(await persistence.read('A', live.id)).toBeUndefined()
- a.send('changed')
+	await live.utils.awaitSync()
+	expect(await persistence.read('A', live.id)).toBeUndefined()
+	a.send('changed')
 	await live.utils.awaitSync()
 	expect(await persistence.read('A', live.id)).toBeDefined()
 	expect(b.active()).toBe(1)

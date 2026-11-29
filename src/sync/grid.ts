@@ -449,7 +449,7 @@ function mounted<R extends object>(
 		const resume = () => {
 			if (active && epoch === generation) open(range, generation)
 		}
-		if (yieldWork) setTimeout(resume, 0)
+		if (yieldWork) setTimeout(resume, 0).unref?.()
 		else queueMicrotask(resume)
 	}
 	function open(range: Range, generation: number) {

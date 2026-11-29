@@ -17,6 +17,7 @@ export function idleLease(idleMs: number, expire: () => void) {
 				retired = true
 				expire()
 			}, idleMs)
+			timer.unref?.()
 		}
 	}
 	touch()

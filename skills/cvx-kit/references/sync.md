@@ -102,7 +102,11 @@ whole scope when the host learns of a grant revocation.
 
 Failed removal sets `persistenceError` and makes `awaitSync()` and `close()` reject. Failed purge
 rejects its caller. `await sync.retryInvalidations()` retries pending identity and scope removals,
-including after close or purge failed. A successful retry lets a subsequent `close()` succeed.
+including after close or purge failed. It retries failed refusal-marker recording and the matching
+snapshot scan/deletion as one operation, reloads marker state, and retries grant acknowledgements.
+It reports recovery only after those operations succeed. A failed purge also makes subsequent
+`close()` reject until recovery; cached close success cannot hide that failure.
+A successful retry lets a subsequent `close()` succeed.
 A failed identity stays blocked while deletion is pending. Storage errors do not make historical
 rows authorised.
 
@@ -134,13 +138,20 @@ marker is recorded before this scan and held while preceding writes drain. Drive
 markers at admission/commit, including writes invoked before marking. Snapshot deletion and retry
 acknowledge concrete cleanup markers, but retain refusal tombstones until an authoritative grant or
 scope purge. Session recovery loads refusal tombstones before using saved data; purge takes priority.
+If initial marker loading fails, restores and derived previews remain blocked. Valid authoritative
+server answers can still paint: the server supplies current authorisation for that query. They do
+not make unknown saved data eligible. Storage errors stay observable, and persistence remains
+blocked until `retryInvalidations()` successfully reloads markers and completes pending cleanup.
+A fresh server grant is preserved across that reload; later refusal revokes it normally.
 
 The injected persistence interface is unchanged. Drivers use the exported
 `snapshotRefusalIdentity(storageKey)` helper to find a snapshot's covering tombstone. They must hide
 covered bytes even on raw `read` and reject covered writes regardless of retention policy. Conformance
 checks all four resource kinds, alternate pagination/cache keys, tombstone retention after removal and
 admission after acknowledgement. Tombstones are security metadata outside the payload budget; they
-can grow with distinct refused queries until grants or scope purge acknowledge them.
+can grow with distinct refused queries until grants or scope purge acknowledge them. Session
+refusal epochs, granted identities and retired-family callbacks also grow until session close;
+payload budgets do not bound this bookkeeping.
 
 If a marker cannot be recorded, the next session cannot know about that failed invalidation. Stop
 rendering the scope and do not reopen its persisted rows until deletion or purge succeeds. Use a fresh
@@ -178,12 +189,12 @@ nonnegative safe integers. A zero idle period releases on the next timer turn. I
 `unref()` when available, so they do not keep a Node process alive. Zero disk limits
 disable admission; a zero TTL makes saved entries expire immediately on restore.
 
-| Setting | Default | Meaning |
-| --- | --- | --- |
-| `retention.maxEntries` | 128 | Saved identities per scope; a grid can use two |
-| `retention.maxBytes` | 16 MiB | Sum of UTF-8 snapshot payload bytes |
-| `retention.maxEntryBytes` | 1 MiB | Largest admitted snapshot payload |
-| `retention.ttlMs` | 7 days | Expiry since last successful save or restore |
+| Setting                   | Default | Meaning                                        |
+| ------------------------- | ------- | ---------------------------------------------- |
+| `retention.maxEntries`    | 128     | Saved identities per scope; a grid can use two |
+| `retention.maxBytes`      | 16 MiB  | Sum of UTF-8 snapshot payload bytes            |
+| `retention.maxEntryBytes` | 1 MiB   | Largest admitted snapshot payload              |
+| `retention.ttlMs`         | 7 days  | Expiry since last successful save or restore   |
 
 Restore atomically checks expiry and touches LRU metadata. Expired snapshots are absent and removed.
 Before admission, drivers expire old entries, then evict least recently used entries until both
@@ -274,11 +285,11 @@ family-error or persistence side effects. Recovery also checks the family genera
 All four asynchronous view operations follow this lifecycle contract. Historical data does not
 establish current authorisation.
 
-| Operation | Healthy family | Terminal family failure | Disposed view or closed session |
-| --- | --- | --- | --- |
-| `preload()` | Resolves when the collection can paint, including historical data | Pending and later calls reject with the family error | Pending and later calls reject with `Grid has been disposed` |
-| `awaitSync()` | Waits for current server readiness and queued persistence | Rejects after queued invalidation work; storage failure can reject too | Pending and later calls reject with `Grid has been disposed` |
-| `nextPage()` / `previousPage()` | Wait for readiness and complete handoff; return whether navigation occurred | Pending and later calls reject | Pending and later calls reject with `Grid has been disposed` |
+| Operation                       | Healthy family                                                              | Terminal family failure                                                | Disposed view or closed session                              |
+| ------------------------------- | --------------------------------------------------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------ |
+| `preload()`                     | Resolves when the collection can paint, including historical data           | Pending and later calls reject with the family error                   | Pending and later calls reject with `Grid has been disposed` |
+| `awaitSync()`                   | Waits for current server readiness and queued persistence                   | Rejects after queued invalidation work; storage failure can reject too | Pending and later calls reject with `Grid has been disposed` |
+| `nextPage()` / `previousPage()` | Wait for readiness and complete handoff; return whether navigation occurred | Pending and later calls reject                                         | Pending and later calls reject with `Grid has been disposed` |
 
 Disposal takes precedence for later calls. A preload that already resolved from historical data
 cannot be retroactively rejected; observe state for a later refusal. Disposing a viewport cancels
@@ -372,7 +383,6 @@ No storage fallback opens an unencrypted database. Write replay, React hooks and
 A fingerprint-only manifest remains exact-args only. Generated manifests can enable the bounded
 historical previews described below.
 
-
 ## Server-owned browse definitions
 
 `browseQuery` and `registerQueryReader` are server exports from `cvx-kit/querying`.
@@ -435,11 +445,11 @@ list handlers remain exact-only.
 Derived rows flow through the same observed collection. `utils.getState().coverage` is
 `'complete'` or `'partial'` for a derived historical frame, and undefined for exact data or unknown coverage:
 
-| Saved candidate and target | Outcome |
-| --- | --- |
-| Exhausted broader result whose scalar conjunction contains the target | Complete as of the saved snapshot |
-| Truncated broader result, broadening such as Mine to All, or containment not proved | Partial matches only |
-| Hidden fields, unsupported predicates/domains, no usable candidate | Unknown; no derived rows |
+| Saved candidate and target                                                          | Outcome                           |
+| ----------------------------------------------------------------------------------- | --------------------------------- |
+| Exhausted broader result whose scalar conjunction contains the target               | Complete as of the saved snapshot |
+| Truncated broader result, broadening such as Mine to All, or containment not proved | Partial matches only              |
+| Hidden fields, unsupported predicates/domains, no usable candidate                  | Unknown; no derived rows          |
 
 Scalar evaluation supports eq, in, gt/gte/lt/lte for ordered domains, exists on optional fields,
 and bounded and/or/not/fields composition. Completeness inference is deliberately narrower:
@@ -454,18 +464,25 @@ page slot as the eventual exact answer, with this discriminated `SyncPageFrame<R
 
 ```ts
 type SyncPageFrame<Row extends object> =
-  | (PaginationResult<Row> & { derived: false })
-  | { derived: true; coverage: 'complete' | 'partial'; page: readonly Row[];
-      continueCursor: null; isDone?: never; pageStatus?: never; splitCursor?: never }
+	| (PaginationResult<Row> & { derived: false })
+	| {
+			derived: true
+			coverage: 'complete' | 'partial'
+			page: readonly Row[]
+			continueCursor: null
+			isDone?: never
+			pageStatus?: never
+			splitCursor?: never
+	  }
 
 const frame = first.toArray[0]
 const visibleRows = frame?.page ?? []
 if (frame?.derived) {
-  // Render these same rows with a saved-results indicator using frame.coverage.
-  // There is no continuation to navigate from this frame.
+	// Render these same rows with a saved-results indicator using frame.coverage.
+	// There is no continuation to navigate from this frame.
 } else if (frame && !frame.isDone) {
-  const nextCursor: string = frame.continueCursor
-  // Use nextCursor for an exact sync.paginated read when requested.
+	const nextCursor: string = frame.continueCursor
+	// Use nextCursor for an exact sync.paginated read when requested.
 }
 ```
 

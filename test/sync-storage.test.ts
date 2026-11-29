@@ -202,3 +202,18 @@ test('SQLite deletion markers survive reopening and grouped marker writes roll b
 		rmSync(directory, { recursive: true, force: true })
 	}
 })
+
+test.each(['read', 'write', 'remove', 'purge', 'entries', 'mark', 'pending', 'unmark'] as const)(
+	'driver conformance exposes rejected %s operations',
+	async (operation) => {
+		const unavailable = new Error(operation + ' unavailable')
+		await expect(
+			checkPersistence({
+				...createMemoryPersistence(),
+				[operation]: async () => {
+					throw unavailable
+				},
+			}),
+		).rejects.toBe(unavailable)
+	},
+)

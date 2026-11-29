@@ -117,3 +117,69 @@ for (const kind of ['list', 'grid'] as const)
 		expect(fresh.toArray.map((row) => row._id)).toEqual(['server'])
 		await sync.close()
 	})
+test('retry completes a failed grant acknowledgement before allowing persisted recovery', async () => {
+	const base = createMemoryPersistence()
+	let broken = false
+	const persistence = {
+		...base,
+		async unmark(...input: Parameters<typeof base.unmark>) {
+			if (broken) throw new Error('ack unavailable')
+			return base.unmark(...input)
+		},
+	}
+	const net = network(),
+		sync = createSync({ client: net.client, scope: 'A', persistence })
+	const first = sync.list(ref)
+	void first.preload().catch(() => {})
+	await turn()
+	net.slots.at(-1)!.fail()
+	await first.utils.awaitSync().catch(() => {})
+	broken = true
+	const granted = sync.list(ref)
+	void granted.preload().catch(() => {})
+	await turn()
+	net.slots.at(-1)!.send()
+	await turn()
+	expect(granted.toArray.map((row) => row._id)).toEqual(['server'])
+	await expect(sync.retryInvalidations()).rejects.toThrow('ack unavailable')
+	broken = false
+	await sync.retryInvalidations()
+	expect(await base.pending('A')).toEqual([])
+	await sync.close()
+})
+for (const operation of ['mark', 'purge', 'unmark'] as const)
+	test(`failed scope ${operation} remains observable until recovery`, async () => {
+		const base = createMemoryPersistence()
+		let broken = false
+		const persistence = {
+			...base,
+			async mark(...input: Parameters<typeof base.mark>) {
+				if (broken && operation === 'mark') throw new Error('scope unavailable')
+				return base.mark(...input)
+			},
+			async purge(...input: Parameters<typeof base.purge>) {
+				if (broken && operation === 'purge') throw new Error('scope unavailable')
+				return base.purge(...input)
+			},
+			async unmark(...input: Parameters<typeof base.unmark>) {
+				if (broken && operation === 'unmark') throw new Error('scope unavailable')
+				return base.unmark(...input)
+			},
+		}
+		const net = network(),
+			sync = createSync({ client: net.client, scope: 'A', persistence })
+		const source = sync.list(ref)
+		void source.preload().catch(() => {})
+		await turn()
+		net.slots.at(-1)!.send()
+		await source.utils.awaitSync()
+		broken = true
+		await expect(sync.purge()).rejects.toThrow('scope unavailable')
+		await expect(sync.close()).rejects.toThrow('scope unavailable')
+		await expect(sync.retryInvalidations()).rejects.toThrow('scope unavailable')
+		broken = false
+		await sync.retryInvalidations()
+		await sync.close()
+		expect(await base.entries('A')).toEqual([])
+		expect(await base.pending('A')).toEqual([])
+	})

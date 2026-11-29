@@ -124,6 +124,7 @@ export function createSync({
 	const fence = refusalFence(() => persistence.pending(scope))
 	const retiredGrids = new Set<() => Promise<void>>()
 	const invalidationErrors = new Map<string, unknown>()
+	const acknowledgements = new Map<string, RefusalPermit>()
 	const sources = new Map<
 		string,
 		{
@@ -177,14 +178,23 @@ export function createSync({
 		}
 	}
 	function grant(permit: RefusalPermit) {
-		const wasDenied = fence.has(permit.key)
+		const wasDenied = fence.has(permit.key) || !fence.loaded
 		if (!permit.grant()) return false
 		// Deletion accepted before this answer drains before its tombstone is acknowledged.
-		if (wasDenied)
+		if (wasDenied) {
+			acknowledgements.set(permit.key, permit)
 			void enqueue(async () => {
-				if (permit.allows()) await store.grant(permit.key)
+				await acknowledge(permit)
 			}).catch((error) => invalidationErrors.set(permit.key, error))
+		}
 		return true
+	}
+	async function acknowledge(permit: RefusalPermit) {
+		if (permit.allows()) {
+			await store.flush()
+			if (permit.allows()) await store.grant(permit.key)
+		}
+		if (acknowledgements.get(permit.key) === permit) acknowledgements.delete(permit.key)
 	}
 	function refuse(key: string, error: unknown, publish = true) {
 		fence.deny(key)
@@ -506,8 +516,11 @@ export function createSync({
 					function open(args: A) {
 						const epochId = ++epoch
 						const receive = (result: R) => {
-							void fence.ready.catch(() => {})
-								.then(() => deliver(result))
+							void fence.ready
+								.then(
+									() => deliver(result),
+									() => deliver(result),
+								)
 								.catch((error) => failed(error, args, epochId))
 						}
 						const deliver = (result: R) => {
@@ -773,25 +786,24 @@ export function createSync({
 							ref,
 							{ ...args, paginationOpts } as A,
 							(raw) => {
-								void fence.ready.catch(() => {})
-									.then(() => {
-										if (raw === undefined) return
-										received = true
-										if ('paginationMode' in raw && raw.paginationMode === 'native-search') {
-											fail(
-												new Error(
-													'Grid requires a bounded-range browse endpoint. Native search is unsupported',
-												),
-											)
-											return
-										}
-										if (!validResult('page', raw)) {
-											fail(new Error('Invalid sync result shape'))
-											return
-										}
-										receive(raw)
-									})
-									.catch(fail)
+								const deliver = () => {
+									if (raw === undefined) return
+									received = true
+									if ('paginationMode' in raw && raw.paginationMode === 'native-search') {
+										fail(
+											new Error(
+												'Grid requires a bounded-range browse endpoint. Native search is unsupported',
+											),
+										)
+										return
+									}
+									if (!validResult('page', raw)) {
+										fail(new Error('Invalid sync result shape'))
+										return
+									}
+									receive(raw)
+								}
+								void fence.ready.then(deliver, deliver).catch(fail)
 							},
 							fail,
 						)
@@ -929,6 +941,7 @@ export function createSync({
 			await enqueue(async () => {
 				await store.retry()
 				await fence.retry()
+				for (const permit of acknowledgements.values()) await acknowledge(permit)
 				for (const key of blocked) await store.remove(key)
 				blocked.clear()
 				invalidationErrors.clear()
@@ -936,7 +949,10 @@ export function createSync({
 			})
 		},
 		close() {
-			if (closing) return closing
+			if (closing)
+				return closing.then(() => {
+					if (invalidationErrors.size) throw invalidationErrors.values().next().value
+				})
 			closed = true
 			unsubscribeChannel?.()
 			const owned = [...sources.values()]
@@ -962,10 +978,15 @@ export function createSync({
 			const marking = store.mark([null], false)
 			// Purging is the recovery path when exact invalidation failed during close.
 			await this.close().catch(() => {})
-			await marking
-			await store.purge(false)
-			blocked.clear()
-			invalidationErrors.clear()
+			try {
+				await marking
+				await store.purge(false)
+				blocked.clear()
+				invalidationErrors.clear()
+			} catch (error) {
+				invalidationErrors.set('*', error)
+				throw error
+			}
 		},
 	}
 }

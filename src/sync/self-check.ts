@@ -1,8 +1,9 @@
-import { checkPersistence, type SyncPersistence } from './persistence'
+import { persistenceCheck, type PersistenceCleanup, type SyncPersistence } from './persistence'
 export type PersistenceCheckReport = {
 	ok: boolean
 	status: 'passed' | 'failed' | 'timeout'
 	elapsedMs: number
+	cleanup: PersistenceCleanup
 	error?: { name: string; message: string }
 }
 /** Development probe on a disposable scope. A deadline bounds the report, not driver effects. */
@@ -15,7 +16,10 @@ export async function checkPersistenceReport(
 		throw new Error('timeoutMs must be a positive safe integer')
 	const start = performance.now()
 	let timer: ReturnType<typeof setTimeout> | undefined
-	const run = checkPersistence(driver).then(
+	let cleanup: PersistenceCleanup = { status: 'pending', scopes: [], failures: [] }
+	const run = persistenceCheck(driver, (status) => {
+		cleanup = { ...status, failures: [...status.failures] }
+	}).then(
 		() => ({ status: 'passed' as const }),
 		(cause) => ({
 			status: 'failed' as const,
@@ -33,7 +37,12 @@ export async function checkPersistenceReport(
 				timer.unref?.()
 			}),
 		])
-		return { ...result, ok: result.status === 'passed', elapsedMs: performance.now() - start }
+		return {
+			...result,
+			cleanup,
+			ok: result.status === 'passed',
+			elapsedMs: performance.now() - start,
+		}
 	} finally {
 		clearTimeout(timer)
 	}

@@ -409,13 +409,13 @@ is `unsupported`, `unavailable`, `blocked`, `versionchange`, `deleted`, `closed`
 original error in `cause` where available. Optional Expo loading and Node SQLite loading occur
 inside selection, so a missing optional runtime can be reported rather than opening another store.
 
-| Platform / entry       | Store and integration                                | Automated evidence                                                                                                                                   | Remaining host verification                                              |
-| ---------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `cvx-kit/sync`         | Memory, default                                      | Core conformance and fault probes                                                                                                                    | No cross-process durability                                              |
-| `cvx-kit/sync/node`    | `node:sqlite`, caller path, Node with SQLite support | File restart, conformance, SQL rollback, fault probes                                                                                                | Host filesystem/power-loss policy                                        |
-| `cvx-kit/sync/browser` | IndexedDB + default BroadcastChannel                 | Real headless Chromium: conformance, reload, two-tab refusal, quota abort, blocked open, deletion, unavailable API; Node IndexedDB shim fault probes | Firefox/WebKit, host private-mode policy and browser eviction behavior   |
-| `cvx-kit/sync/expo`    | Optional `expo-sqlite`, opened handle                | Conformance and fault probes over real Node SQLite through the exact Expo API surface; compiled against Expo SQLite 58.0.18 declarations             | Run the self-check on the actual phone; no emulator/device proof claimed |
-| `cvx-kit/sync/sqlite`  | Minimal async host SQLite handle                     | Same SQL/transaction proof as Expo shim                                                                                                              | Host adapter exclusivity, encryption, deadlines and actual device        |
+| Platform / entry       | Store and integration                                | Automated evidence                                                                                                                                   | Remaining host verification                                                                                                                             |
+| ---------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cvx-kit/sync`         | Memory, default                                      | Core conformance and fault probes                                                                                                                    | No cross-process durability                                                                                                                             |
+| `cvx-kit/sync/node`    | `node:sqlite`, caller path, Node with SQLite support | File restart, conformance, SQL rollback, fault probes                                                                                                | Host filesystem/power-loss policy                                                                                                                       |
+| `cvx-kit/sync/browser` | IndexedDB + default BroadcastChannel                 | Real headless Chromium: conformance, reload, two-tab refusal, quota abort, blocked open, deletion, unavailable API; Node IndexedDB shim fault probes | Firefox/WebKit, host private-mode policy and browser eviction behavior                                                                                  |
+| `cvx-kit/sync/expo`    | Optional `expo-sqlite`, opened handle                | Conformance and fault probes over real Node SQLite through the exact Expo API surface; compiled against Expo SQLite 58.0.18 declarations             | Single-connection shim serializes transactions and does not prove real Expo connection contention or encryption; run the self-check on the actual phone |
+| `cvx-kit/sync/sqlite`  | Minimal async host SQLite handle                     | Same SQL/transaction proof as Expo shim                                                                                                              | Host adapter exclusivity, encryption, deadlines and actual device                                                                                       |
 
 IndexedDB is the browser backend: it supplies transactions without WASM, a worker or cross-origin
 isolation. The measured minified auto browser bundle is about 10 kB with no WASM. For comparison,
@@ -517,7 +517,14 @@ console.log(await checkPersistenceReport(persistence, { timeoutMs: 5000 }))
 ```
 
 The structured report contains `ok`, `status` (`passed`, `failed`, `timeout`), `elapsedMs` and an
-optional error name/message. It uses a random disposable scope and cleans its payload/markers.
+optional error name/message. `cleanup` contains `status` (`pending`, `passed`, `failed`), the two
+random disposable `scopes`, and per-step `failures` with scope, operation and message. Each marker
+cleanup and each payload purge is attempted even when an earlier step rejects; original and
+cleanup errors are both retained. It never cleans the host's application scopes. `pending` means
+cleanup is unfinished, including a check that timed out before reaching cleanup. After recovering
+or replacing a hung connection, remove markers and purge only those reported disposable scopes;
+failed steps identify what could not be confirmed removed. Do not run this check on a production
+connection with other in-flight work.
 The deadline bounds the report, not a hung driver's effects; do not close/reuse a hung connection
 on the assumption that the check cancelled it. `checkPersistence(driver)` remains the throwing,
 unbounded conformance primitive. Neither self-check proves power-loss durability or encryption.

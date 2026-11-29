@@ -163,8 +163,25 @@ export function createMemoryPersistence(): SyncPersistence {
  * acknowledgement and clock-regression guards. Use checkPersistenceReport on device for a bounded report.
  */
 export async function checkPersistence(driver: SyncPersistence): Promise<void> {
+	return persistenceCheck(driver, () => {})
+}
+export type PersistenceCleanup = {
+	status: 'pending' | 'passed' | 'failed'
+	scopes: readonly string[]
+	failures: { scope: string; operation: string; message: string }[]
+}
+/** Internal observer lets the bounded device report describe unfinished cleanup. */
+export async function persistenceCheck(
+	driver: SyncPersistence,
+	observe: (cleanup: PersistenceCleanup) => void,
+): Promise<void> {
 	const scope = 'cvx-kit/conformance/' + crypto.randomUUID()
 	const other = scope + '/other'
+	let original: unknown
+	let failed = false
+	const cleanup: PersistenceCleanup = { status: 'pending', scopes: [scope, other], failures: [] }
+	observe(cleanup)
+	const knownMarkers = new Set<string | null>(['new', 'one', 'two', 'owned', null])
 	const envelope = '{"page":[],"continueCursor":"","isDone":true,"splitCursor":null}'
 	try {
 		equal(await driver.read(scope, 'page'), undefined)
@@ -188,6 +205,7 @@ export async function checkPersistence(driver: SyncPersistence): Promise<void> {
 		equal(await driver.read(scope, 'another'), undefined)
 		equal(await driver.read(other, 'page'), 'other')
 		const refusal = refusalIdentity(scope, 'example:read', { filter: 'active' })
+		knownMarkers.add(refusal)
 		const aliases = ['one', 'list', 'page', 'grid-head'].map((kind, i) =>
 			JSON.stringify([
 				1,
@@ -289,15 +307,46 @@ export async function checkPersistence(driver: SyncPersistence): Promise<void> {
 			if (!(await driver.pending(scope)).includes('owned'))
 				throw new Error('Persistence marker ownership contract failed')
 		}
+	} catch (error) {
+		original = error
+		failed = true
 	} finally {
-		for (const marker of await driver.pending(scope)) await driver.unmark(scope, marker)
-		await driver.unmark(scope, 'new')
-		await driver.unmark(scope, 'one')
-		await driver.unmark(scope, 'two')
-		await driver.unmark(scope, null)
-		await driver.purge(scope)
-		await driver.purge(other)
+		async function attempt(scope: string, operation: string, action: () => Promise<void>) {
+			try {
+				await action()
+			} catch (error) {
+				cleanup.failures.push({
+					scope,
+					operation,
+					message: error instanceof Error ? error.message : String(error),
+				})
+			}
+		}
+		for (const target of cleanup.scopes) {
+			const keys = new Set(target === scope ? knownMarkers : [])
+			await attempt(target, 'pending', async () => {
+				for (const marker of await driver.pending(target)) keys.add(marker)
+			})
+			for (const key of keys)
+				await attempt(target, 'unmark:' + JSON.stringify(key), () => driver.unmark(target, key))
+			await attempt(target, 'purge', () => driver.purge(target))
+		}
+		cleanup.status = cleanup.failures.length ? 'failed' : 'passed'
+		observe(cleanup)
 	}
+	if (cleanup.failures.length) {
+		throw new AggregateError(
+			[
+				...(failed ? [original] : []),
+				...cleanup.failures.map((failure) => new Error(failure.operation + ': ' + failure.message)),
+			],
+			[
+				...(failed ? [original instanceof Error ? original.message : String(original)] : []),
+				...cleanup.failures.map((failure) => failure.operation + ': ' + failure.message),
+			].join('; '),
+		)
+	}
+	if (failed) throw original
 }
 
 function equal(actual: string | undefined, expected: string | undefined) {

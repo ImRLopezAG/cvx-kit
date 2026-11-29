@@ -92,6 +92,7 @@ test.each(storageKinds)(
 		await first.close()
 		expect(await cancelled).toBeInstanceOf(Error)
 		await storage.reopen()
+		f.net.pause()
 		const second = createSync({
 			client: f.client,
 			scope: 'A',
@@ -100,7 +101,8 @@ test.each(storageKinds)(
 		})
 		const restored = second.list(api.projects.list, { status: 'active' }),
 			release = restored.utils.retain()
-		await restored.utils.awaitSync()
+		await restored.preload()
+		expect(restored.utils.getState().status).toBe('historical')
 		await second.flushWrites()
 		expect(restored.toArray[0]?.name).toBe('saved')
 		f.online()

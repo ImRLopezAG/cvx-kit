@@ -118,14 +118,16 @@ try {
 			const replayed = await page.evaluate(
 				async ({ metadata }) => {
 					const persistence = await syncTest.createBrowserPersistence({ name: 'outbox-reload' })
+					let online = false
 					const client = {
 						query: (ref, args) => syncServer('query', syncTest.getFunctionName(ref), args),
 						mutation: (ref, args) => syncServer('mutation', syncTest.getFunctionName(ref), args),
 						onUpdate(ref, args, receive) {
-							void syncServer('query', syncTest.getFunctionName(ref), args).then(receive)
+							if (online)
+								void syncServer('query', syncTest.getFunctionName(ref), args).then(receive)
 							return () => {}
 						},
-						connectionState: () => ({ isWebSocketConnected: true }),
+						connectionState: () => ({ isWebSocketConnected: online }),
 					}
 					const sync = syncTest.createSync({
 						client,
@@ -133,11 +135,24 @@ try {
 						persistence,
 						manifest: syncTest.unsafeTrustGeneratedSyncManifest({ 'writes:renameOwned': metadata }),
 					})
+					const saved = sync.list(syncTest.makeFunctionReference('projects:list'), {
+							status: 'active',
+						}),
+						release = saved.utils.retain()
+					await saved.preload()
+					await sync.flushWrites()
+					if (
+						saved.utils.getState().status !== 'historical' ||
+						saved.toArray[0]?.name !== 'saved offline'
+					)
+						throw Error('Missing offline restored proposal')
+					online = true
 					await sync.flushWrites()
 					const rows = await client.query(syncTest.makeFunctionReference('projects:list'), {
 						status: 'active',
 					})
 					const good = rows[0]?.name === 'saved offline' && sync.getWriteState().pendingCount === 0
+					release()
 					await sync.close()
 					await persistence.close()
 					return good

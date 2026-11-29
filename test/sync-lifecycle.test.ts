@@ -163,3 +163,33 @@ test('memory-only awaitSync must wait for pending durable grant acknowledgement'
 	await sync.close()
 	expect(result).toBe('pending')
 })
+
+test('purge after close drains a recovery already queued on that session', async () => {
+	const base = createMemoryPersistence(),
+		entered = deferred(),
+		held = deferred()
+	let holding = false
+	const persistence = {
+		...base,
+		async pending(scope: string) {
+			if (holding) {
+				holding = false
+				entered.resolve()
+				await held.promise
+			}
+			return base.pending(scope)
+		},
+	}
+	const { sync } = await seeded(persistence)
+	await sync.close()
+	holding = true
+	const retry = sync.retryInvalidations()
+	await entered.promise
+	const purging = sync.purge()
+	const observed = await status(purging)
+	held.resolve()
+	await retry
+	await purging
+	await sync.close()
+	expect(observed).toBe('pending')
+})

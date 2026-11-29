@@ -297,6 +297,7 @@ export function createSync({
 		const marking = mark([null])
 		return durable.run('purge', 'purge', undefined, async () => {
 			await release()
+			await writes
 			await marking
 			await store.purge(false)
 			blocked.clear()

@@ -55,6 +55,7 @@ export function createSync({
 	manifest = {},
 }: SyncOptions) {
 	let closed = false
+	let closing: Promise<void> | undefined
 	let writes = Promise.resolve()
 	const sources = new Map<string, { collection: object; stop(): void; cleanup(): Promise<void> }>()
 	function enqueue(work: () => Promise<void>) {
@@ -94,7 +95,10 @@ export function createSync({
 			})
 			void live.catch(() => {})
 			let pending = Promise.resolve()
-			let stop = () => {}
+			let stop = () => {
+				state = { ...state, status: 'closed', empty: undefined }
+				rejectLive(new Error('Sync session is closed'))
+			}
 			const utils: SyncUtils = {
 				getState: () => state,
 				getSyncError: () => state.error,
@@ -299,14 +303,17 @@ export function createSync({
 				},
 			}
 		},
-		async close() {
-			if (closed) return
+		close() {
+			if (closing) return closing
 			closed = true
 			const owned = [...sources.values()]
 			for (const source of owned) source.stop()
-			await Promise.all(owned.map((source) => source.cleanup()))
-			await writes
-			sources.clear()
+			closing = (async () => {
+				await Promise.all(owned.map((source) => source.cleanup()))
+				await writes
+				sources.clear()
+			})()
+			return closing
 		},
 		/** Close this scope before deleting it. No late callback can recreate its snapshots. */
 		async purge() {

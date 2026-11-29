@@ -326,3 +326,48 @@ test('file-backed SQLite restores list, singleton and exact page across independ
 		rmSync(directory, { recursive: true, force: true })
 	}
 })
+
+test('purge waits for an already running close before deleting queued snapshots', async () => {
+	const { reader } = await setup()
+	const base = createMemoryPersistence()
+	let release!: () => void
+	const gate = new Promise<void>((resolve) => {
+		release = resolve
+	})
+	let purged = false
+	const persistence: SyncPersistence = {
+		...base,
+		async write(scope, key, value) {
+			await gate
+			await base.write(scope, key, value)
+		},
+		async purge(scope) {
+			purged = true
+			await base.purge(scope)
+		},
+	}
+	const sync = createSync({ client: transport(reader).client, scope: 'A', persistence })
+	const source = sync.list(api.projects.list)(status)
+	await source.preload()
+	const closing = sync.close()
+	const purging = sync.purge()
+	await new Promise((resolve) => setTimeout(resolve, 0))
+	const purgedBeforeWrite = purged
+	release()
+	await Promise.all([closing, purging])
+	expect(purgedBeforeWrite).toBe(false)
+	const resumed = createSync({ client: transport(reader, true).client, scope: 'A', persistence })
+	const missing = resumed.list(api.projects.list)(status)
+	void missing.preload().catch(() => {})
+	await new Promise((resolve) => setTimeout(resolve, 0))
+	expect(missing.utils.getState().status).toBe('loading')
+	await resumed.close()
+})
+
+test('close marks unstarted collections closed', async () => {
+	const { reader } = await setup()
+	const sync = createSync({ client: transport(reader, true).client, scope: 'A' })
+	const source = sync.list(api.projects.list)(status)
+	await sync.close()
+	expect(source.utils.getState().status).toBe('closed')
+})

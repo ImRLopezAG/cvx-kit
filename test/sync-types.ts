@@ -24,9 +24,10 @@ export function consumer(
 	sync.one(api.projects.list)
 	// @ts-expect-error Pages cannot be read as a singleton.
 	sync.one(api.projects.page)
-	// @ts-expect-error The module owns pagination options.
-	sync
-		.paginated(api.projects.page)
-		.page({ status: 'active', paginationOpts: { cursor: null, numItems: 10 } })
+	sync.paginated(api.projects.page).page({
+		status: 'active',
+		// @ts-expect-error The module owns pagination options.
+		paginationOpts: { cursor: null, numItems: 10 },
+	})
 	return { data, rows, result }
 }

@@ -47,6 +47,51 @@ try {
 			}
 		}),
 	)
+	await proof('held transaction reaches deadline and the aborted marker cannot commit later', () =>
+		page.evaluate(async () => {
+			const name = 'held-transaction'
+			const d = await syncTest.createBrowserPersistence({ name, operationTimeoutMs: 50 })
+			const request = indexedDB.open(name)
+			const other = await new Promise((resolve) => {
+				request.onsuccess = () => resolve(request.result)
+			})
+			const blocker = other.transaction('scopes', 'readwrite')
+			const finished = new Promise((resolve) => {
+				blocker.oncomplete = resolve
+			})
+			let hold = true
+			const keep = () => {
+				const read = blocker.objectStore('scopes').get('viewer')
+				read.onsuccess = () => {
+					if (hold) keep()
+				}
+			}
+			keep()
+			const watchdog = setTimeout(() => {
+				hold = false
+			}, 500)
+			let reason
+			try {
+				await d.mark('viewer', 'refused')
+			} catch (error) {
+				reason = error.reason
+			}
+			clearTimeout(watchdog)
+			hold = false
+			await finished
+			try {
+				return (
+					reason === 'timeout' &&
+					(await d.pending('viewer')).length === 0 &&
+					(await d.entries('viewer')).length === 0
+				)
+			} finally {
+				other.close()
+				await d.close()
+			}
+		}),
+	)
+
 	await proof('restart saved result round trip', async () => {
 		await page.evaluate(async () => {
 			const d = await syncTest.createBrowserPersistence({ name: 'restart' })

@@ -271,8 +271,9 @@ test('native search fails clearly on its first response rather than publishing a
 	await sync.close()
 })
 
-test('480-row traversal bounds watches and row slots and retains no deep range at the top', async () => {
-	const { sync, net, ids } = await setup(480)
+test('396-row (66-screen) traversal bounds watches and row slots and retains no deep range at the top', async () => {
+	// 66 screens exceed both 32-entry bookmark tiers without a large database fixture.
+	const { sync, net, ids } = await setup(396)
 	const view = sync.grid(api.projects.page, { ...args, readLimit: 40 }, { pageSize: 6 })
 	await view.awaitSync()
 	const down = view.getFrame()!.page.map((row) => row._id)
@@ -293,9 +294,9 @@ test('480-row traversal bounds watches and row slots and retains no deep range a
 	if (process.env.CVX_SYNC_RESOURCE_REPORT)
 		writeFileSync(
 			process.env.CVX_SYNC_RESOURCE_REPORT,
-			JSON.stringify({ rows: 480, pageSize: 6, bottom, top, closed: net.metrics() }, null, 2),
+			JSON.stringify({ rows: 396, pageSize: 6, bottom, top, closed: net.metrics() }, null, 2),
 		)
-}, 60000)
+})
 
 test('canonical grid args share the head and watchQuery transport delivers private ranges', async () => {
 	const { db, sync } = await setup(12)
@@ -698,16 +699,17 @@ test('head repair through an emptied left child preserves query start live and a
 })
 
 test('a large anchor repair resumes beyond 256 productive splits without dropping the old frame', async () => {
-	const { db, sync, net, ids } = await setup(12)
-	const view = sync.grid(api.projects.page, { ...args, readLimit: 20 }, { pageSize: 3 })
+	// Budget 6 splits each inserted row; 258 rows cross the former 256-split cap.
+	const { db, sync, net, ids } = await setup(4)
+	const view = sync.grid(api.projects.page, { ...args, readLimit: 6 }, { pageSize: 1 })
 	await view.awaitSync()
 	await view.nextPage()
 	await view.nextPage()
-	view.setAnchor(ids[7])
+	view.setAnchor(ids[2])
 	const before = view.getFrame()
 	await db.run(async (ctx) => {
-		for (let n = 1; n <= 3000; n++)
-			await ctx.db.insert('projects', { name: String(n), budget: 7 + n / 4000, status: 'active' })
+		for (let n = 1; n <= 258; n++)
+			await ctx.db.insert('projects', { name: String(n), budget: 2 + n / 600, status: 'active' })
 	})
 	await net.deliver(true)
 	expect(view.getFrame()).toBe(before)
@@ -717,11 +719,11 @@ test('a large anchor repair resumes beyond 256 productive splits without droppin
 	expect(await nextTurn).toBe(before)
 	expect(net.responses().required).toBeGreaterThan(256)
 	expect(view.getState().status).toBe('live')
-	expect(view.getFrame()!.page.some((row) => row._id === ids[7])).toBe(true)
+	expect(view.getFrame()!.page.some((row) => row._id === ids[2])).toBe(true)
 	expect(view.getFrame()!.pageStatus).not.toBe('SplitRequired')
 	await sync.close()
 	expect(net.active()).toBe(0)
-}, 60000)
+})
 
 test('disposing before the first response cancels readiness and navigation without stopping another head consumer', async () => {
 	const { sync, net } = await setup(12)

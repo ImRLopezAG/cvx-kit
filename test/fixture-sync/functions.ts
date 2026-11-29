@@ -40,6 +40,26 @@ const querying = createQueryEngine({
 	relations,
 	cursor: { version: '1', currentKeyId: 'test', keys: { test: new Uint8Array(64).fill(7) } },
 })
+// Reuse endpoint configuration as a real app does. Request readers remain scope-local.
+const pageEngines = new Map<string, typeof querying>()
+function pageEngine(readLimit: number | undefined, generation = 1) {
+	const key = JSON.stringify([readLimit, generation])
+	let engine = pageEngines.get(key)
+	if (!engine) {
+		engine = createQueryEngine({
+			schema,
+			relations,
+			cursor: {
+				version: String(generation),
+				currentKeyId: 'test',
+				keys: { test: new Uint8Array(64).fill(7) },
+			},
+			budgets: readLimit === undefined ? {} : { readOperations: readLimit },
+		})
+		pageEngines.set(key, engine)
+	}
+	return engine
+}
 const native: QueryBuilder<DataModelFromSchemaDefinition<typeof schema>, 'public'> = queryGeneric
 const query = kCustomQuery(native, NoOp)
 export const list = query({
@@ -103,19 +123,7 @@ export const page = query({
 			rules: {},
 			defaultPolicy: 'allow',
 		})
-		const engine =
-			readLimit === undefined && !grant?.generation
-				? querying
-				: createQueryEngine({
-						schema,
-						relations,
-						cursor: {
-							version: String(grant?.generation ?? 1),
-							currentKeyId: 'test',
-							keys: { test: new Uint8Array(64).fill(7) },
-						},
-						budgets: readLimit === undefined ? {} : { readOperations: readLimit },
-					})
+		const engine = pageEngine(readLimit, grant?.generation)
 		return engine({ db }).projects.where({ status }).orderBy('by_budget').paginate(paginationOpts)
 	},
 })

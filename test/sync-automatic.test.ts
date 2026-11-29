@@ -72,3 +72,47 @@ test.each(['patch', 'remove'] as const)(
 		await sync.close()
 	},
 )
+
+test('a source mounted while a declared write waits receives that proposal over its server base', async () => {
+	const t = convexTest(schema, {
+		'./projects.ts': () => import('./fixture-sync/functions'),
+		'./writes.ts': () => import('./fixture-sync/writes'),
+		'./_generated/server.ts': async () => ({}),
+	})
+	const id = await t.run((ctx) =>
+		ctx.db.insert('projects', { name: 'before', budget: 1, status: 'active' }),
+	)
+	const reader = t.withIdentity({ subject: 'Alice' }),
+		net = transport(reader)
+	let release!: () => void
+	const gate = new Promise<void>((yes) => {
+		release = yes
+	})
+	// SAFETY: production reference-only transport overloads are a subset of convex-test.
+	const query = reader.query as ConvexClient['query']
+	// SAFETY: same reference-only mutation transport.
+	const execute = reader.mutation as ConvexClient['mutation']
+	const sync = createSync({
+		client: {
+			...net.client,
+			query,
+			mutation: async (ref, args) => {
+				await gate
+				return execute(ref, args)
+			},
+		},
+		scope: 'A',
+		manifest: unsafeTrustGeneratedSyncManifest({
+			'writes:renameOwned': (await tableMutationMetadata(renameOwned))!,
+		}),
+	})
+	const pending = sync.mutation(renameRef, { id, name: 'pending' })
+	const list = sync.list(api.projects.list, { status: 'active' }),
+		hold = list.utils.retain()
+	await list.utils.awaitSync()
+	expect(list.toArray.map((row) => row.name)).toEqual(['pending'])
+	release()
+	await pending
+	hold()
+	await sync.close()
+})

@@ -1,4 +1,4 @@
-type Kind = 'load' | 'cache' | 'invalidation' | 'ack' | 'purge' | 'cleanup' | 'retry'
+type Kind = 'load' | 'cache' | 'invalidation' | 'ack' | 'purge' | 'cleanup' | 'retry' | 'queue'
 type Work = {
 	sequence: number
 	kind: Kind

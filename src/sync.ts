@@ -32,3 +32,6 @@ export type { PersistenceCheckReport } from './sync/self-check'
 export type { SyncMutationOptions, SyncOptimisticEditor } from './sync/optimistic'
 
 export type { SyncQueuedWrite, SyncFailedWrite, SyncOutboxState } from './sync/outbox-state'
+
+export { SyncRetryableWriteError } from './sync/write-queue'
+export type { SyncWriteState, SyncWriteQueueOptions } from './sync/write-queue'

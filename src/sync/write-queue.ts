@@ -1,0 +1,438 @@
+/* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- Server and transport errors remain opaque at the queue boundary. */
+import { type DefaultFunctionArgs } from 'convex/server'
+import { jsonToConvex, type Value } from 'convex/values'
+import { canonicalConvexBytes } from '../modules/contracts/idempotency'
+import { type SyncPersistence } from './persistence'
+import {
+	type SyncQueuedWrite,
+	type SyncFailedWrite,
+	type SyncOutboxState,
+	emptyOutbox,
+} from './outbox-state'
+import { type SyncManifest, isTrustedSyncManifest } from '../querying/shared/coverage'
+import type { SyncMutationOptions } from './optimistic'
+
+export class SyncRetryableWriteError extends Error {}
+export type SyncWriteState = Readonly<{
+	online: boolean
+	durable: boolean
+	held: boolean
+	pendingCount: number
+	pending: readonly (SyncQueuedWrite & { status: 'saving' | 'queued' | 'sending' | 'confirming' })[]
+	failed: readonly SyncFailedWrite[]
+	error?: unknown
+}>
+export type SyncWriteQueueOptions = {
+	maxEntries?: number
+	maxBytes?: number
+	retryMs?: number
+	onFailed?: (write: SyncFailedWrite & { originalArgs: DefaultFunctionArgs }) => void
+}
+type Reply = ReturnType<typeof deferred<Value>>
+type Work = {
+	entry: SyncQueuedWrite
+	reply: Reply
+	finished: Reply
+	proposal: Promise<Value>
+	saved: boolean
+}
+type QueueConfiguration = {
+	scope: string
+	storage: SyncPersistence
+	durable: boolean
+	manifest: SyncManifest
+	options: SyncWriteQueueOptions
+	online(): boolean
+	execute(name: string, args: DefaultFunctionArgs): Promise<Value>
+	activate(
+		entry: SyncQueuedWrite,
+		answer: Promise<Value>,
+		options?: SyncMutationOptions,
+	): Promise<Value>
+	ledger<T>(action: () => Promise<T>): Promise<T>
+}
+
+/** The queue owns transport ordering; the session editor owns presentation and refresh acceptance. */
+export function writeQueue(config: QueueConfiguration) {
+	const owner = crypto.randomUUID()
+	const maxEntries = config.options.maxEntries ?? 1000,
+		maxBytes = config.options.maxBytes ?? 4_000_000
+	const retryMs = config.options.retryMs ?? 250
+	for (const value of [maxEntries, maxBytes, retryMs])
+		if (!Number.isSafeInteger(value) || value < 1)
+			throw new Error('Write queue bounds must be positive safe integers')
+	let heldNow = false
+	let state = emptyOutbox(),
+		closed = false,
+		failure: unknown
+	let operations = Promise.resolve()
+	let running: Promise<void> | undefined
+	let timer: ReturnType<typeof setTimeout> | undefined
+	let attempt = 0
+	const work = new Map<string, Work>()
+	const listeners = new Set<() => void>()
+	function notify() {
+		for (const listener of listeners) listener()
+	}
+	function transact<T>(change: (state: SyncOutboxState) => T): Promise<T> {
+		const next = config.ledger(() =>
+			operations.then(async () => {
+				if (!config.storage.outbox)
+					throw new Error('This persistence driver does not support the offline outbox')
+				const result = await config.storage.outbox(config.scope, (next) => ({
+					result: change(next),
+					state: next,
+				}))
+				state = result.state
+				failure = undefined
+				notify()
+				return result.result
+			}),
+		)
+		operations = next.then(
+			() => {},
+			() => {},
+		)
+		return next.catch((error) => {
+			failure = error
+			notify()
+			throw error
+		})
+	}
+	function schedule(delay = Math.min(30_000, retryMs * 2 ** Math.min(attempt++, 7))) {
+		if (closed || timer) return
+		timer = setTimeout(() => {
+			timer = undefined
+			void drain().catch(() => {})
+		}, delay)
+		timer.unref?.()
+	}
+	function activate(entry: SyncQueuedWrite, options?: SyncMutationOptions) {
+		const existing = work.get(entry.id)
+		if (existing) return existing
+		const reply = deferred<Value>(),
+			finished = deferred<Value>()
+		const proposal = config.activate(entry, reply.promise, options)
+		void proposal.catch(() => {})
+		const item = { entry, reply, finished, proposal, saved: true }
+		work.set(entry.id, item)
+		return item
+	}
+	function load() {
+		return config.storage.outbox
+			? transact((next) => next.entries).then((entries) => {
+					if (closed) return
+					for (const entry of entries) activate(entry)
+				})
+			: Promise.resolve()
+	}
+	let ready = load()
+	void ready
+		.then(
+			() => drain(),
+			() => {},
+		)
+		.catch(() => {})
+	void ready.catch(() => {})
+	async function reject(entry: SyncQueuedWrite, error: unknown) {
+		const message = error instanceof Error ? error.message : String(error)
+		const removed = await transact((next) => {
+			const doomed = next.entries.filter(
+				(item) => item.id === entry.id || item.dependsOn === entry.id,
+			)
+			next.entries = next.entries.filter((item) => !doomed.includes(item))
+			const failed = doomed.map((item) => ({
+				id: item.id,
+				name: item.name,
+				args: item.args,
+				createdAt: item.createdAt,
+				message: item.id === entry.id ? message : 'Dependent insert was rejected: ' + message,
+			}))
+			next.failed.push(...failed)
+			return failed
+		})
+		for (const failed of removed) {
+			const item = work.get(failed.id)
+			const cause = new Error(failed.message)
+			item?.reply.reject(cause)
+			item?.finished.reject(cause)
+			work.delete(failed.id)
+			// Observer errors must not stop replay or change an already durable rejection.
+			try {
+				config.options.onFailed?.({ ...failed, originalArgs: decodeWriteArgs(failed.args) })
+			} catch {
+				/* host observer owns its exceptions */
+			}
+		}
+	}
+	async function run() {
+		await ready
+		while (!closed && config.online() && !state.held && !heldNow) {
+			const head = await transact((next) => {
+				const head = next.entries[0]
+				if (!head) return
+				if (head.owner && head.owner !== owner && (head.leaseUntil ?? 0) > Date.now()) return
+				head.owner = owner
+				head.leaseUntil = Date.now() + 30_000
+				return head
+			})
+			if (!head) {
+				if (state.entries.length) schedule(1000)
+				return
+			}
+			const item = activate(head)
+			const definition = config.manifest[head.name]
+			if (
+				!isTrustedSyncManifest(config.manifest) ||
+				definition?.eligibility !== 'write' ||
+				definition.fingerprint !== head.fingerprint
+			) {
+				await reject(
+					head,
+					new Error('Queued mutation definition changed or is no longer replayable'),
+				)
+				continue
+			}
+			try {
+				let result: Value
+				if (head.result !== undefined) result = decodeWriteValue(head.result)
+				else {
+					const args = decodeWriteArgs(head.args)
+					result = await config.execute(head.name, {
+						...args,
+						_sync: { key: head.id, issuedAt: head.createdAt, clientKey: head.clientKey },
+					})
+					if (closed) return
+					await transact((next) => {
+						const current = next.entries.find((entry) => entry.id === head.id)
+						if (current) current.result = encodeWriteValue(result)
+					})
+				}
+				if (closed) return
+				item.reply.resolve(result)
+				await item.proposal
+				if (closed) return
+				await transact((next) => {
+					const current = next.entries[0]
+					if (current?.id !== head.id) return
+					next.entries.shift()
+					if (head.clientKey && typeof result === 'string')
+						for (const dependent of next.entries)
+							if (dependent.dependsOn === head.id) {
+								const target = config.manifest[dependent.name]
+								if (target?.eligibility !== 'write') continue
+								dependent.args = encodeWriteValue({
+									...decodeWriteArgs(dependent.args),
+									[target.idArg]: result,
+								})
+								delete dependent.dependsOn
+							}
+				})
+				work.delete(head.id)
+				item.finished.resolve(result)
+				attempt = 0
+				notify()
+			} catch (error) {
+				if (closed || heldNow || state.held) return
+				// A storage or refresh failure after a successful send must retain its receipt and proposal for recovery.
+				if (failure !== undefined || !config.online() || error instanceof SyncRetryableWriteError) {
+					schedule()
+					return
+				}
+				await reject(head, error)
+			}
+		}
+	}
+	function drain() {
+		if (running) return running
+		if (closed) return Promise.resolve()
+		running = run().finally(() => {
+			running = undefined
+			if (state.entries.length && config.online() && !state.held && !heldNow) schedule()
+		})
+		void running.catch((error) => {
+			failure = error
+			notify()
+			schedule()
+		})
+		return running
+	}
+	return {
+		ready,
+		enqueue(name: string, args: DefaultFunctionArgs, options: SyncMutationOptions = {}) {
+			if (closed) return Promise.reject(new Error('Sync session is closed'))
+			const definition = config.manifest[name]
+			if (!isTrustedSyncManifest(config.manifest) || definition?.eligibility !== 'write')
+				return Promise.reject(new Error('Opaque mutations cannot be queued'))
+			const createdAt = Date.now(),
+				id = `${createdAt}:${crypto.randomUUID()}`
+			const entry: SyncQueuedWrite = {
+				id,
+				name,
+				args: encodeWriteValue(args),
+				createdAt,
+				fingerprint: definition.fingerprint,
+			}
+			if (definition.operation === 'insert')
+				entry.clientKey = options.clientKey ?? `sync:local:${crypto.randomUUID()}`
+			const item = activate(entry, options)
+			item.saved = false
+			void ready
+				.then(() =>
+					transact((next) => {
+						if (next.held)
+							throw new Error('Write queue is held after grant loss; resume or purge it explicitly')
+						if (
+							next.entries.length + next.failed.length >= maxEntries ||
+							new TextEncoder().encode(JSON.stringify([...next.entries, entry])).byteLength >
+								maxBytes
+						)
+							throw new Error('Write queue bounds exceeded')
+						const target = args[definition.idArg]
+						if (typeof target === 'string' && target.startsWith('sync:local:')) {
+							const parent = next.entries.find((parent) => parent.clientKey === target)
+							if (!parent || definition.operation === 'insert')
+								throw new Error(
+									'Unsupported queued dependency: expected a pending insert client key',
+								)
+							entry.dependsOn = parent.id
+						}
+						next.entries.push(entry)
+					}),
+				)
+				.then(
+					() => {
+						item.saved = true
+						notify()
+						void drain().catch(() => {})
+					},
+					(error) => {
+						item.reply.reject(error)
+						item.finished.reject(error)
+						work.delete(id)
+					},
+				)
+			notify()
+			return item.finished.promise
+		},
+		changed() {
+			if (timer) clearTimeout(timer)
+			timer = undefined
+			attempt = 0
+			notify()
+			void drain().catch(() => {})
+		},
+		async flush() {
+			await ready
+			await operations
+			if (failure !== undefined) {
+				await transact((next) => next.entries)
+			}
+			if (config.online() && !state.held && !heldNow) await drain()
+			await operations
+			if (failure !== undefined) throw failure
+		},
+		async retry() {
+			ready = load()
+			void ready.catch(() => {})
+			await ready
+			if (config.online() && !state.held && !heldNow) await drain()
+		},
+		hold() {
+			heldNow = true
+			state.held = true
+			void transact((next) => {
+				next.held = true
+			}).catch(() => {})
+		},
+		async resume() {
+			if (closed) throw new Error('Sync session is closed')
+			await transact((next) => {
+				next.held = false
+			})
+			heldNow = false
+			void drain().catch(() => {})
+		},
+		async purge() {
+			await transact((next) => {
+				next.entries = []
+				next.failed = []
+				next.held = false
+			})
+		},
+		dismiss(id: string) {
+			return transact((next) => {
+				next.failed = next.failed.filter((entry) => entry.id !== id)
+			})
+		},
+		state(): SyncWriteState {
+			const pending = [
+				...state.entries.map((entry) => ({
+					...entry,
+					status:
+						entry.result !== undefined
+							? ('confirming' as const)
+							: entry.owner === owner
+								? ('sending' as const)
+								: ('queued' as const),
+				})),
+				...[...work.values()]
+					.filter((item) => !item.saved)
+					.map((item) => ({ ...item.entry, status: 'saving' as const })),
+			]
+			return structuredClone({
+				online: config.online(),
+				durable: config.durable,
+				held: state.held || heldNow,
+				pendingCount: pending.length,
+				pending,
+				failed: state.failed,
+				error: failure,
+			})
+		},
+		subscribe(listener: () => void) {
+			listeners.add(listener)
+			return () => listeners.delete(listener)
+		},
+		close() {
+			closed = true
+			if (timer) clearTimeout(timer)
+			listeners.clear()
+			for (const item of work.values()) {
+				const error = new Error('Sync session is closed; saved writes remain queued')
+				item.reply.reject(error)
+				item.finished.reject(error)
+			}
+			work.clear()
+		},
+	}
+}
+export function encodeWriteValue(value: unknown): string {
+	return canonicalConvexBytes(value, {
+		maxDepth: 16,
+		maxNodes: 10000,
+		maxBytes: 1_000_000,
+		maxArrayLength: 4096,
+		maxObjectFields: 256,
+	})
+}
+export function decodeWriteValue(bytes: string): Value {
+	return jsonToConvex(JSON.parse(bytes))
+}
+export function decodeWriteArgs(bytes: string): DefaultFunctionArgs {
+	const value = decodeWriteValue(bytes)
+	if (!value || Array.isArray(value) || value instanceof ArrayBuffer || Object(value) !== value)
+		throw new Error('Corrupt queued mutation arguments')
+	// SAFETY: queued arguments are native Convex objects, validated before enqueue and by server registration on replay.
+	return value as DefaultFunctionArgs
+}
+
+function deferred<T>() {
+	let resolve!: (value: T) => void, reject!: (error: unknown) => void
+	const promise = new Promise<T>((yes, no) => {
+		resolve = yes
+		reject = no
+	})
+	void promise.catch(() => {})
+	return { promise, resolve, reject }
+}

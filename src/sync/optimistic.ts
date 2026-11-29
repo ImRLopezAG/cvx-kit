@@ -20,6 +20,8 @@ export interface SyncOptimisticEditor {
 export type SyncMutationOptions = {
 	/** Synchronous presentation changes against collections from this session. */
 	optimistic?: (edit: SyncOptimisticEditor) => void
+	/** Stable temporary row id for an insert and its queued dependents. */
+	clientKey?: string
 }
 type Handle = {
 	kind: string
@@ -28,6 +30,7 @@ type Handle = {
 	refresh(): Promise<void>
 	accepted(): Promise<void>
 	allows(): boolean
+	ready(): boolean
 	matches?(row: object): boolean | undefined
 }
 type Operation = {
@@ -43,6 +46,7 @@ type Work = {
 	tx: Transaction<object>
 	layered: boolean
 	cancel(error: Error): void
+	reapply?: () => void
 }
 /** Session-owned operation journals rebase independent speculative layers over server rows. */
 export function optimisticWrites() {
@@ -102,6 +106,7 @@ export function optimisticWrites() {
 			if (!work.layered) continue
 			work.tx = transaction()
 			work.tx.mutate(() => {
+				work.reapply?.()
 				for (const op of work.operations) apply(op, true)
 			})
 		}
@@ -117,7 +122,11 @@ export function optimisticWrites() {
 			for (const deferred of deferrals) deferred.publish()
 		}
 	}
-	const targets = () => [...pending].flatMap((work) => [...work.targets])
+	const targets = () => [
+		...new Set(
+			[...pending].flatMap((work) => (work.reapply ? [...handles.keys()] : [...work.targets])),
+		),
+	]
 	function retire(work: Work) {
 		if (!work.layered) return
 		batch(targets(), () => {
@@ -133,7 +142,8 @@ export function optimisticWrites() {
 			handles.set(source, handle)
 		},
 		publish<T>(source: object, action: () => T): T {
-			if (![...pending].some((work) => work.layered && work.targets.has(source))) return action()
+			if (![...pending].some((work) => work.layered && (work.reapply || work.targets.has(source))))
+				return action()
 			return batch(targets(), () => {
 				const result = action()
 				rebase()
@@ -171,6 +181,7 @@ export function optimisticWrites() {
 			}
 			pending.add(work)
 			let editing = false
+			let automaticEditing = false
 			function edit(source: object, kind: Operation['kind'], key: Key | undefined, value?: object) {
 				if (!editing)
 					throw new Error('An optimistic editor is usable only during its synchronous effect')
@@ -184,7 +195,8 @@ export function optimisticWrites() {
 					work.targets.add(source)
 				}
 				const collection = collectionOf(source)
-				if (!collection.isReady()) throw new Error('Optimistic writes require a ready local source')
+				if (!automaticEditing && !collection.isReady())
+					throw new Error('Optimistic writes require a ready local source')
 				const rowKey = kind === 'insert' ? handle.key(value!) : key!
 				const frame = collection.toArray[0]
 				// SAFETY: the checked page array contains this source's object projection rows.
@@ -200,7 +212,7 @@ export function optimisticWrites() {
 					fallback: before && { ...before },
 				}
 				apply(op, false)
-				work.operations.push(op)
+				if (!automaticEditing) work.operations.push(op)
 			}
 			const editor: SyncOptimisticEditor = {
 				// SAFETY: Item<R> always resolves to the query's object row or page item.
@@ -208,8 +220,9 @@ export function optimisticWrites() {
 				patch: (source, key, fields) => edit(source, 'patch', key, fields),
 				remove: (source, key) => edit(source, 'remove', key),
 			}
-			try {
-				work.tx.mutate(() => {
+			if (automatic)
+				work.reapply = () => {
+					automaticEditing = true
 					editing = true
 					try {
 						if (automatic) {
@@ -223,7 +236,7 @@ export function optimisticWrites() {
 							if (definition.operation !== 'insert')
 								for (const [source, handle] of handles) {
 									const local = collectionOf(source)
-									if (!handle.allows() || !local.isReady()) continue
+									if (!handle.allows() || !handle.ready()) continue
 									const frame = local.toArray[0]
 									const rows: object[] =
 										handle.kind === 'page' && frame && 'page' in frame && Array.isArray(frame.page)
@@ -240,6 +253,17 @@ export function optimisticWrites() {
 										}
 								}
 						}
+					} finally {
+						automaticEditing = false
+						editing = true
+					}
+				}
+
+			try {
+				work.tx.mutate(() => {
+					editing = true
+					try {
+						work.reapply?.()
 						const returned: unknown = options.optimistic?.(editor)
 						if (returned !== undefined) {
 							void Promise.resolve(returned).catch(() => {})

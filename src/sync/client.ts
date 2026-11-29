@@ -8,9 +8,11 @@ import {
 } from '@tanstack/db'
 import type { ConvexCollectionClient } from '@tanstack/convex-db-collection'
 import type { ConvexClient } from 'convex/browser'
+import { writeQueue, decodeWriteArgs, type SyncWriteQueueOptions } from './write-queue'
 import { optimisticWrites, type SyncMutationOptions } from './optimistic'
 import {
 	getFunctionName,
+	makeFunctionReference,
 	type DefaultFunctionArgs,
 	type FunctionReference,
 	type PaginationOptions,
@@ -67,7 +69,11 @@ export interface SyncUtils extends UtilsRecord {
 	retain(): () => void
 }
 export type SyncOptions = {
-	client: ConvexCollectionClient & Partial<Pick<ConvexClient, 'mutation' | 'query'>>
+	client: ConvexCollectionClient &
+		Partial<Pick<ConvexClient, 'mutation' | 'query'>> & {
+			connectionState?(): { isWebSocketConnected: boolean }
+			subscribeToConnectionState?(listener: () => void): () => void
+		}
 	/** Trusted deployment, viewer and effective grants. Open a new session when it changes. */
 	scope: string
 	persistence?: SyncPersistence
@@ -78,6 +84,7 @@ export type SyncOptions = {
 	now?: () => number
 	channel?: SyncInvalidationChannel
 	idleMs?: number
+	writes?: SyncWriteQueueOptions
 }
 type Query<A extends DefaultFunctionArgs, R> = FunctionReference<'query', 'public', A, R>
 type Key = string | number
@@ -109,6 +116,7 @@ export function createSync({
 	now = Date.now,
 	channel = persistence.channel,
 	idleMs = 15_000,
+	writes: writeOptions = {},
 }: SyncOptions) {
 	if (!Number.isSafeInteger(idleMs) || idleMs < 0)
 		throw new Error('idleMs must be a nonnegative safe integer')
@@ -130,6 +138,28 @@ export function createSync({
 	const fence = refusalFence(() =>
 		durable.run('fence-load', 'load', undefined, () => persistence.pending(scope)),
 	)
+	const online = () => client.connectionState?.().isWebSocketConnected ?? true
+	const outbox = writeQueue({
+		scope,
+		storage: persist ? persistence : createMemoryPersistence(),
+		durable: persist && persistence.outbox !== undefined,
+		manifest,
+		options: writeOptions,
+		online,
+		execute: (name, args) =>
+			client.mutation!(makeFunctionReference<'mutation', DefaultFunctionArgs, Value>(name), args),
+		activate: (entry, answer, options) => {
+			const definition = manifest[entry.name]
+			if (!isTrustedSyncManifest(manifest) || definition?.eligibility !== 'write')
+				return Promise.reject(new Error('Queued mutation definition is unavailable'))
+			return optimistic.run(() => answer, options, {
+				definition,
+				args: decodeWriteArgs(entry.args),
+			})
+		},
+		ledger: (action) => durable.run('outbox', 'queue', undefined, action),
+	})
+	const unsubscribeConnection = client.subscribeToConnectionState?.(() => outbox.changed())
 	const retiredGrids = new Set<() => Promise<void>>()
 	const acknowledgements = new Map<
 		string,
@@ -232,6 +262,7 @@ export function createSync({
 		if (acknowledgements.get(permit.key) === receipt) acknowledgements.delete(permit.key)
 	}
 	function refuse(key: string, error: unknown, publish = true) {
+		outbox.hold()
 		fence.deny(key)
 		invalidatePreviews()
 		// Mark immediately, independently of payload writes. Keep the tombstone after deletion.
@@ -279,6 +310,8 @@ export function createSync({
 	function release() {
 		if (releasing) return releasing
 		closed = true
+		outbox.close()
+		unsubscribeConnection?.()
 		optimistic.cancel(undefined, new Error('Sync session is closed'))
 		unsubscribeChannel?.()
 		const owned = [...sources.values()]
@@ -309,6 +342,7 @@ export function createSync({
 			await writes
 			await marking
 			await store.purge(false)
+			await outbox.purge()
 			blocked.clear()
 			acknowledgements.clear()
 			durable.recovered(through)
@@ -731,6 +765,7 @@ export function createSync({
 			optimistic.register(collection, {
 				kind,
 				allows: () => !closed && !lifetime.retired && permit.allows(),
+				ready: () => state.status === 'live' || state.status === 'historical',
 				matches: (row) => {
 					const definition = manifest[getFunctionName(ref)]
 					if (!isTrustedSyncManifest(manifest) || definition?.eligibility !== 'coverage') return
@@ -969,19 +1004,14 @@ export function createSync({
 			const [args, options] = input
 			const definition = manifest[getFunctionName(ref)]
 			if (isTrustedSyncManifest(manifest) && definition?.eligibility === 'write') {
-				const caller = queryArgs<DefaultFunctionArgs>(args)
-				const issuedAt = now()
-				// SAFETY: constructor-owned mutations add this replay envelope to the declared caller arguments.
-				const wire = {
-					...caller,
-					_sync: { key: `${issuedAt}:${crypto.randomUUID()}`, issuedAt },
-				}
-				const endpoint: FunctionReference<'mutation', 'public', DefaultFunctionArgs, R> = ref
-				return optimistic.run(() => client.mutation!(endpoint, wire), options, {
-					definition,
-					args: caller,
-				})
+				// SAFETY: the registered constructor returns R; the queue retains that exact wire receipt.
+				return outbox.enqueue(
+					getFunctionName(ref),
+					queryArgs<DefaultFunctionArgs>(args),
+					options,
+				) as Promise<R>
 			}
+			if (!online()) throw new Error('Opaque mutations cannot be called offline')
 			// SAFETY: opaque references retain their original complete argument contract.
 			return optimistic.run(
 				() => client.mutation!(ref, queryArgs<A>(args as A | undefined)),
@@ -1023,12 +1053,18 @@ export function createSync({
 			const [args, options = {}] = input
 			return paginatedResource(ref, options).grid(queryArgs<PageArgs<A>>(args), options)
 		},
+		getWriteState: () => outbox.state(),
+		subscribeWrites: (listener: () => void) => outbox.subscribe(listener),
+		flushWrites: () => outbox.flush(),
+		resumeWrites: () => outbox.resume(),
+		dismissFailedWrite: (id: string) => outbox.dismiss(id),
 		getStats: () => ({ sources: sources.size, grids: grids.size }),
 		async retryInvalidations() {
 			await enqueue('retry', 'retry', undefined, async () => {
 				const through = durable.checkpoint()
 				await durable.run('store-load', 'load', undefined, () => store.retry())
 				await fence.retry()
+				await outbox.retry()
 				for (const permit of acknowledgements.values()) await acknowledge(permit)
 				for (const key of blocked) await store.remove(key)
 				blocked.clear()

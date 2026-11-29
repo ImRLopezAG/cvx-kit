@@ -73,8 +73,10 @@ test.each(['memory', 'node', 'indexeddb', 'expo'] as const)(
 			await checkPersistence(store)
 		} finally {
 			// SAFETY: only the node and browser branches return this owned driver close method.
-			if ('close' in store)
+			if ('close' in store) {
+				// SAFETY: node and browser branches own the driver's close method.
 				await (store as import('../src/sync').SyncPersistence & { close(): Promise<void> }).close()
+			}
 			await handle?.closeAsync()
 		}
 	},

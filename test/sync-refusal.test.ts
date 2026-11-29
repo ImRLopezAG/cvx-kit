@@ -210,6 +210,7 @@ test('driver conformance rejects a driver that ignores refusal tombstones', asyn
 for (const error of [
 	new Error('offline'),
 	Object.assign(new Error('expired cursor'), { code: 'invalid-cursor' }),
+	Object.assign(new Error('Access refused for cursor token'), { code: 'invalid-cursor' }),
 ])
 	test(`a ${error.message} failure does not deny equivalent aliases`, async () => {
 		const net = network(),
@@ -256,5 +257,56 @@ test('late retired success and failure cannot grant or revoke a replacement', as
 	await turn()
 	expect(replacement.toArray.map((r) => r._id)).toEqual(['a'])
 	expect((await persistence.pending('A')).some((key) => key?.startsWith('refusal:'))).toBe(false)
+	await sync.close()
+})
+
+test('a queued grant acknowledgement cannot erase a later refusal tombstone', async () => {
+	const base = createMemoryPersistence()
+	let hold = false,
+		unlock!: () => void,
+		entered!: () => void
+	const held = new Promise<void>((resolve) => {
+		unlock = resolve
+	})
+	const started = new Promise<void>((resolve) => {
+		entered = resolve
+	})
+	const persistence = {
+		...base,
+		async write(...input: Parameters<typeof base.write>) {
+			if (hold) {
+				entered()
+				await held
+			}
+			return base.write(...input)
+		},
+	}
+	const net = network(),
+		sync = createSync({ client: net.client, scope: 'A', persistence })
+	const broad = sync.list(list, { tenant: 't', filters: {} })
+	broad.utils.retain()
+	void broad.preload().catch(() => {})
+	await turn()
+	net.slots.at(-1)!.receive([row])
+	await broad.utils.awaitSync()
+	hold = true
+	net.slots.at(-1)!.receive([{ ...row, _id: 'held' }])
+	await started
+	const first = sync.list(list, args, { persist: false })
+	first.utils.retain()
+	void first.preload().catch(() => {})
+	await turn()
+	net.slots.at(-1)!.fail(new Error('Access refused'))
+	const grant = sync.list(list, args, { persist: false, version: 'grant' })
+	grant.utils.retain()
+	void grant.preload().catch(() => {})
+	await turn()
+	net.slots.at(-1)!.receive([row])
+	await turn()
+	expect(grant.toArray.map((r) => r._id)).toEqual(['a'])
+	net.slots.at(-1)!.fail(new Error('Access refused'))
+	unlock()
+	await sync.retryInvalidations()
+	expect((await base.pending('A')).some((key) => key?.startsWith('refusal:'))).toBe(true)
 	await sync.close()
 })

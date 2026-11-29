@@ -181,9 +181,9 @@ export function createSync({
 		if (!permit.grant()) return false
 		// Deletion accepted before this answer drains before its tombstone is acknowledged.
 		if (wasDenied)
-			void enqueue(() => store.grant(permit.key)).catch((error) =>
-				invalidationErrors.set(permit.key, error),
-			)
+			void enqueue(async () => {
+				if (permit.allows()) await store.grant(permit.key)
+			}).catch((error) => invalidationErrors.set(permit.key, error))
 		return true
 	}
 	function refuse(key: string, error: unknown, publish = true) {
@@ -501,7 +501,7 @@ export function createSync({
 						generation.reject(error)
 						++epoch
 						unsubscribe()
-						if (authorizationRefusal(error)) {
+						if (authorizationRefusal(error) && !invalidCursor(error)) {
 							generation.pending = refuse(permit.key, error)
 							void generation.pending.catch((cause) => {
 								state = { ...state, persistenceError: cause }

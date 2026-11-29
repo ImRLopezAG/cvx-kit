@@ -868,3 +868,8 @@ must still be synchronous. Native Web Crypto replaces the former AES-SIV codec.
 Format 2 rejects previous tokens, so restart pagination after upgrading.
 Finished child pages return `continueCursor: ""`; sending it back rejects before
 row reads. Root pages still return sealed cursors, including finished pages.
+
+A background job that stores a kit cursor in a table and resumes from it (an
+export, a backfill) holds a previous-format token after the upgrade. Its next
+run throws `CursorError`. Let such jobs finish before deploying, or catch
+`CursorError` in the job and restart it from the beginning.

@@ -37,3 +37,41 @@ const client = await build({
 for (const input of Object.keys(client.metafile.inputs))
 	assert.doesNotMatch(input, /node:sqlite|convex\/react|react\//)
 console.log('cvx-kit/sync: browser bundle has no Node SQLite or React runtime')
+
+for (const entry of ['src/sync.ts', 'test/fixture-sync/sync-manifest.generated.ts']) {
+	const result = await build({
+		absWorkingDir: root,
+		entryPoints: [entry],
+		bundle: true,
+		write: false,
+		platform: 'browser',
+		format: 'esm',
+		metafile: true,
+	})
+	for (const [input, contribution] of Object.entries(
+		Object.values(result.metafile.outputs)[0].inputs,
+	)) {
+		if (!contribution.bytesInOutput) continue
+		assert.doesNotMatch(
+			input,
+			/src\/(?:table|relations|registration)(?:\/|\.)|src\/querying\/(?!shared\/)|convex\/dist\/esm\/server\/impl|node:sqlite/,
+		)
+	}
+	console.log(`${entry}: no server execution, registry, table or storage runtime`)
+}
+
+const portable = await build({
+	absWorkingDir: root,
+	entryPoints: ['src/filters.ts'],
+	bundle: true,
+	write: false,
+	platform: 'browser',
+	format: 'esm',
+	metafile: true,
+})
+for (const input of Object.keys(portable.metafile.inputs))
+	assert.doesNotMatch(
+		input,
+		/convex\/dist\/esm\/server\/|src\/sync\/|@tanstack|src\/(?:table|relations|registration)(?:\/|\.)/,
+	)
+console.log('Portable filters and manifest: no Convex server or sync runtime imports')

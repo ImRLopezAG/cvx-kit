@@ -7,10 +7,10 @@ import {
 	type ValidatorJSON,
 	type Value,
 } from 'convex/values'
-import { defineFilterContract, type FilterContract } from '../filters'
-import { normalizeFilters, type FilterTree } from '../querying/shared/filters'
-import { evaluateFilter } from '../querying/shared/evaluate'
-import type { FilterAst } from '../querying/shared/ast'
+import { defineFilterContract, type FilterContract } from './contract'
+import { normalizeFilters, type FilterTree } from './filters'
+import { evaluateFilter } from './evaluate'
+import type { FilterAst } from './ast'
 
 export type CoverageDefinition = Readonly<{
 	format: 1
@@ -26,9 +26,9 @@ export type GeneratedSyncManifest = Readonly<
 	Record<string, CoverageDefinition | ExactDefinition>
 > & { readonly [generatedManifest]: true }
 export type SyncManifest = Readonly<Record<string, ExactDefinition>> | GeneratedSyncManifest
-export type SyncPreview = Readonly<{
+export type SyncPreview<R extends object = Record<string, Value>> = Readonly<{
 	coverage: 'complete' | 'partial'
-	rows: readonly Record<string, Value>[]
+	rows: readonly R[]
 }>
 
 /** Trust only generated metadata from server-owned browseQuery definitions. Handwritten use bypasses eligibility. */

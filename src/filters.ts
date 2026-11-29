@@ -8,3 +8,11 @@ export {
 } from './querying/shared/contract'
 export { evaluateFilter } from './querying/shared/evaluate'
 export type { FilterAst, FilterOperator, FilterScalar } from './querying/shared/ast'
+
+export { unsafeTrustGeneratedSyncManifest } from './querying/shared/coverage'
+export type {
+	SyncManifest,
+	GeneratedSyncManifest,
+	CoverageDefinition,
+	SyncPreview,
+} from './querying/shared/coverage'

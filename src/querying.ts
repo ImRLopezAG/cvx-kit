@@ -48,6 +48,8 @@ import type { Value } from 'convex/values'
 
 import { planSearch, executeSearch, SearchError } from './querying/search'
 export { SearchError } from './querying/search'
+export { registerQueryReader } from './querying/security'
+export type { ManagedQueryContext, ManagedScope } from './querying/security'
 export type { SearchPaginationResult } from './querying/search'
 export { queryFailureContract } from './querying/failures'
 export { CursorError } from './querying/cursors'

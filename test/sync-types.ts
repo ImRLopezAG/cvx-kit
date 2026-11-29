@@ -14,6 +14,8 @@ export function consumer(
 	const rows: FunctionReturnType<typeof api.projects.list> = list.toArray
 	const page = sync.paginated(api.projects.page, { status: 'active' }, { pageSize: 25 })
 	const result: FunctionReturnType<typeof api.projects.page> | undefined = page.toArray[0]
+	const previewBudget: number | undefined = page.utils.getPreview()?.rows[0]?.budget
+	void previewBudget
 	const grid = sync.grid(api.projects.page, { status: 'active' })
 	const gridBudget: number | undefined = grid.getFrame()?.page[0]?.budget
 	grid.setAnchor(id)

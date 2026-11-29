@@ -20,7 +20,7 @@ import { gridFamily } from './grid'
 import { retainedStore, type SyncRetention } from './retention'
 import type { SyncInvalidationChannel } from './channel'
 import { idleLease } from './lease'
-import type { SyncManifest } from './manifest'
+import { deriveCoverage, type SyncManifest, type SyncPreview } from '../querying/shared/coverage'
 
 export type SyncState = Readonly<{
 	status: 'loading' | 'historical' | 'live' | 'error' | 'closed'
@@ -28,9 +28,13 @@ export type SyncState = Readonly<{
 	error?: unknown
 	persistenceError?: unknown
 	restarted: boolean
+	coverage?: 'complete' | 'partial' | 'unknown'
 }>
-export interface SyncUtils extends UtilsRecord {
+type PreviewRow<R extends object> = R extends PaginationResult<infer I extends object> ? I : R
+export interface SyncUtils<R extends object = Record<string, Value>> extends UtilsRecord {
 	getState(): SyncState
+	/** Derived historical rows without exact pagination metadata. */
+	getPreview(): SyncPreview<PreviewRow<R>> | undefined
 	/** Wait for a server answer and all writes accepted before this call settles. */
 	awaitSync(): Promise<void>
 	getSyncError(): unknown
@@ -85,18 +89,28 @@ export function createSync({
 		throw new Error('idleMs must be a nonnegative safe integer')
 	const origin = crypto.randomUUID()
 	const broadcast = (identity: string | null, kind: 'invalidate' | 'evict' = 'invalidate') => {
+		if (identity !== null) invalidatePreviews()
 		if (kind === 'evict' && identity !== null) evictLocal(identity)
 		channel?.publish({ scope, identity, origin, kind })
 	}
 	const store = retainedStore(persistence, scope, retention, now, broadcast)
+	let coverageEpoch = 0
 	let closed = false
 	let closing: Promise<void> | undefined
 	let writes = Promise.resolve()
 	const blocked = new Set<string>()
+	const denied = new Set<string>()
 	const invalidationErrors = new Map<string, unknown>()
 	const sources = new Map<
 		string,
-		{ collection: object; touch(): void; evict(): void; stop(): void; cleanup(): Promise<void> }
+		{
+			collection: object
+			touch(): void
+			evict(): void
+			discardPreview(): void
+			stop(): void
+			cleanup(): Promise<void>
+		}
 	>()
 	const grids = new Map<
 		string,
@@ -108,12 +122,17 @@ export function createSync({
 		return next
 	}
 	const retiring = new Set<Promise<void>>()
+	function invalidatePreviews() {
+		++coverageEpoch
+		for (const source of sources.values()) source.discardPreview()
+	}
 	function evictLocal(key: string) {
 		sources.get(key)?.evict()
 		for (const grid of grids.values()) if (grid.keys.includes(key)) grid.evict(key)
 	}
 	const unsubscribeChannel = channel?.subscribe((message) => {
 		if (message.origin === origin || message.scope !== scope || closed) return
+		invalidatePreviews()
 		if (message.kind === 'evict') {
 			if (message.identity !== null) evictLocal(message.identity)
 			return
@@ -180,6 +199,65 @@ export function createSync({
 		])
 	}
 
+	async function findPreview(key: string, kind: string, args: DefaultFunctionArgs) {
+		if (kind !== 'list' && kind !== 'page') return
+		const identityParts = JSON.parse(key)
+		const definition = manifest[identityParts[3]]
+		if (definition?.eligibility !== 'coverage' || denied.has(key)) return
+		if (kind === 'page' && (!record(args.paginationOpts) || args.paginationOpts.cursor !== null))
+			return
+		const discoveryEpoch = coverageEpoch
+		await store.flush()
+		// Bound both candidate inspection and reads, including unrelated identities.
+		const candidates = (await persistence.entries(scope))
+			.sort((a, b) => b.usedAt - a.usedAt)
+			.slice(0, 32)
+		for (const entry of candidates) {
+			if (entry.key === key || blocked.has(entry.key) || denied.has(entry.key)) continue
+			try {
+				const parts = JSON.parse(entry.key)
+				if (
+					!Array.isArray(parts) ||
+					parts.length !== identityParts.length ||
+					parts.some((part, i) => i !== 7 && part !== identityParts[i])
+				)
+					continue
+				const baseArgs = jsonToConvex(JSON.parse(parts[7]))
+				if (!record(baseArgs)) continue
+				const { filters: baseFilter, ...baseResidual } = baseArgs
+				const { filters: targetFilter, ...targetResidual } = args
+				if (encode(baseResidual) !== encode(targetResidual)) continue
+				const snapshot = await store.read(entry.key)
+				if (snapshot === undefined) continue
+				const result = jsonToConvex(JSON.parse(snapshot))
+				if (!validResult(kind, result)) continue
+				if (kind === 'list' && Array.isArray(result)) {
+					// SAFETY: validResult checked the list envelope; Convex decoding checked every row value.
+					const preview = deriveCoverage(
+						definition,
+						baseFilter,
+						targetFilter,
+						result as Record<string, Value>[],
+						true,
+					)
+					if (preview && discoveryEpoch === coverageEpoch) return preview
+				} else if (record(result) && Array.isArray(result.page) && !result.pageStatus) {
+					// SAFETY: validResult checked the page envelope; Convex decoding checked every row value.
+					const preview = deriveCoverage(
+						definition,
+						baseFilter,
+						targetFilter,
+						result.page as Record<string, Value>[],
+						result.isDone === true,
+					)
+					if (preview && discoveryEpoch === coverageEpoch) return preview
+				}
+			} catch {
+				/* Malformed candidate is unusable. Exact restore owns invalidation/reporting. */
+			}
+		}
+	}
+
 	function resource<A extends DefaultFunctionArgs, R, Row extends object, Single extends boolean>(
 		kind: string,
 		ref: Query<A, R>,
@@ -196,6 +274,7 @@ export function createSync({
 			const cached = sources.get(key)
 			let lifetime: ReturnType<typeof idleLease>
 			let state: SyncState = { status: 'loading', empty: undefined, restarted: false }
+			let preview: SyncPreview | undefined
 			let run = readiness()
 			const saved = snapshotLease()
 			let discardHistorical = () => {}
@@ -223,8 +302,12 @@ export function createSync({
 				state = { ...state, status: 'closed', empty: undefined }
 				run.reject(new Error('Sync session is closed'))
 			}
-			const utils: SyncUtils = {
+			const utils: SyncUtils<Row> = {
 				getState: () => state,
+				getPreview: () => {
+					// SAFETY: candidates share this source's function, projection and version; only its row data is exposed.
+					return preview as SyncPreview<PreviewRow<Row>> | undefined
+				},
 				getSyncError: () => state.error,
 				retain: () => lifetime.retain(),
 				async awaitSync() {
@@ -249,6 +332,7 @@ export function createSync({
 					if (lifetime.retired || closed) throw new Error('Sync source has been released')
 					const generation = readiness()
 					run = generation
+					preview = undefined
 					state = {
 						status: 'loading',
 						empty: undefined,
@@ -262,6 +346,7 @@ export function createSync({
 					const valid = () => active && !closed
 					function publish(result: R, status: 'live' | 'historical') {
 						if (!validResult(kind, result)) throw new Error('Invalid sync result shape')
+						preview = undefined
 						const rows = select(result)
 						const keys = new Set<Key>()
 						for (const row of rows) {
@@ -276,6 +361,7 @@ export function createSync({
 							status,
 							empty: empty ? empty(result) : rows.length === 0,
 							error: undefined,
+							coverage: undefined,
 						}
 						const accepted = whenSyncAccepted(params.commit())
 						if (accepted === true) params.markReady()
@@ -286,6 +372,7 @@ export function createSync({
 					}
 					discardHistorical = () => {
 						if (state.status !== 'historical') return
+						preview = undefined
 						state = { ...state, status: 'loading', empty: undefined }
 						clear()
 					}
@@ -310,6 +397,8 @@ export function createSync({
 							return
 						}
 						received = true
+						denied.add(key)
+						preview = undefined
 						state = { ...state, status: 'error', empty: undefined, error }
 						clear()
 						params.fail(error)
@@ -358,26 +447,54 @@ export function createSync({
 						active = false
 						++epoch
 						unsubscribe()
+						preview = undefined
 						state = { ...state, status: 'closed', empty: undefined }
 						clear()
 						generation.reject(new Error('Sync subscription was stopped'))
 					}
 					const restoreEpoch = saved.epoch
+					const previewEpoch = coverageEpoch
 					// Local I/O and the authoritative subscription race; the first server result wins forever.
 					if (!eligible) {
 						/* Memory-only reads never consult storage. */
 					} else if (blocked.has(key)) invalidate()
 					else
 						void store.read(key).then(
-							(snapshot) => {
-								if (
-									!valid() ||
-									received ||
-									blocked.has(key) ||
-									saved.epoch !== restoreEpoch ||
-									snapshot === undefined
-								)
+							async (snapshot) => {
+								if (!valid() || received || blocked.has(key) || saved.epoch !== restoreEpoch) return
+								if (snapshot === undefined) {
+									let derived: SyncPreview | undefined
+									try {
+										derived = await findPreview(key, kind, args)
+									} catch (error) {
+										if (valid()) state = { ...state, persistenceError: error }
+										return
+									}
+									if (
+										!derived ||
+										previewEpoch !== coverageEpoch ||
+										!valid() ||
+										received ||
+										blocked.has(key) ||
+										denied.has(key) ||
+										saved.epoch !== restoreEpoch
+									)
+										return
+									if (kind === 'list') {
+										// SAFETY: candidate identity fixes the same query, projection and version; list envelope was validated.
+										publish(derived.rows as R, 'historical')
+									}
+									preview = derived
+									state = {
+										...state,
+										status: 'historical',
+										empty: derived.rows.length === 0,
+										coverage: derived.coverage,
+									}
+									// Exact pages keep their cursor-bearing envelope empty; previews expose rows separately.
+									params.markReady()
 									return
+								}
 								try {
 									// SAFETY: each identity is written from this query's encoded result and versioned by the host.
 									publish(jsonToConvex(JSON.parse(snapshot)) as R, 'historical')
@@ -404,9 +521,9 @@ export function createSync({
 			// SAFETY: the runtime flag and the inferred single-result marker are identical.
 			const collection = (
 				single
-					? createCollection<Row, Key, SyncUtils>({ ...config, singleResult: true })
-					: createCollection<Row, Key, SyncUtils>(config)
-			) as Collection<Row, Key, SyncUtils, never> &
+					? createCollection<Row, Key, SyncUtils<Row>>({ ...config, singleResult: true })
+					: createCollection<Row, Key, SyncUtils<Row>>(config)
+			) as Collection<Row, Key, SyncUtils<Row>, never> &
 				(Single extends true ? { singleResult: true } : object)
 			if (cached) {
 				cached.touch()
@@ -426,6 +543,9 @@ export function createSync({
 			sources.set(key, {
 				collection,
 				touch: lifetime.touch,
+				discardPreview: () => {
+					if (preview) discardHistorical()
+				},
 				evict: () => {
 					saved.evict()
 					discardHistorical()

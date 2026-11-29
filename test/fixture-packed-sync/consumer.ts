@@ -2,7 +2,10 @@ import { createSync, createMemoryPersistence, createMemoryInvalidationChannel } 
 import { k } from 'cvx-kit/k'
 import { kTable } from 'cvx-kit/table'
 import { defineRelations } from 'cvx-kit/relations'
-import { createQueryEngine } from 'cvx-kit/querying'
+import { createQueryEngine, browseQuery, registerQueryReader } from 'cvx-kit/querying'
+import { defineFilterContract } from 'cvx-kit/filters'
+import { v } from 'convex/values'
+import { syncManifest } from './sync-manifest.generated'
 import { kCustomQuery } from 'cvx-kit/registration'
 import { NoOp } from 'convex-helpers/server/customFunctions'
 import {
@@ -19,7 +22,7 @@ const tasks = kTable(
 	{ title: k.string(), status: k.enum(['open', 'done']) },
 	{ publicFields: ['title', 'status'] },
 )
-const schema = defineSchema({ tasks: tasks.table })
+const schema = defineSchema({ tasks: tasks.table.index('by_title', ['title']) })
 const relations = defineRelations({ tasks }, () => ({}))
 const native: QueryBuilder<DataModelFromSchemaDefinition<typeof schema>, 'public'> = queryGeneric
 const query = kCustomQuery(native, NoOp)
@@ -64,19 +67,54 @@ export const page = query({
 		return querying(ctx).tasks.paginate(paginationOpts)
 	},
 })
-type Api = ApiFromModules<{ tasks: { list: typeof list; page: typeof page } }>
+export const browse = browseQuery({
+	schema,
+	relations,
+	table: 'tasks',
+	index: 'by_title',
+	contract: defineFilterContract({
+		title: v.string(),
+		status: v.union(v.literal('open'), v.literal('done')),
+	}),
+	args: { tenant: v.string() },
+	context: (ctx, { tenant }) => ({
+		db: registerQueryReader(ctx.db, ctx.db, {
+			scope: { mode: 'trusted', principal: 'fixture', organization: null, tenant, role: null },
+			rules: {},
+			defaultPolicy: 'allow',
+		}),
+	}),
+})
+type Api = ApiFromModules<{
+	tasks: { list: typeof list; page: typeof page; browse: typeof browse }
+}>
 const api: Api = {
-	tasks: { list: makeFunctionReference('tasks:list'), page: makeFunctionReference('tasks:page') },
+	tasks: {
+		list: makeFunctionReference('tasks:list'),
+		page: makeFunctionReference('tasks:page'),
+		browse: makeFunctionReference('tasks:browse'),
+	},
 }
 export function consumer(client: Parameters<typeof createSync>[0]['client']) {
 	const sync = createSync({
 		client,
 		scope: 'fixture',
+		manifest: syncManifest,
 		persistence: createMemoryPersistence(),
 		channel: createMemoryInvalidationChannel(),
 		idleMs: 1000,
 		retention: { maxEntries: 8, maxBytes: 4096, maxEntryBytes: 1024, ttlMs: 60000 },
 	})
+	const inferredBrowse = sync.paginated(api.tasks.browse, {
+		tenant: 't',
+		filters: { status: 'open' },
+	})
+	const inferredTitle: string | undefined = inferredBrowse.toArray[0]?.page[0]?.title
+	void inferredTitle
+	// @ts-expect-error residual args remain required
+	sync.paginated(api.tasks.browse, { filters: { status: 'open' } })
+	// @ts-expect-error filter values are inferred from the constructor
+	sync.grid(api.tasks.browse, { tenant: 't', filters: { status: 'invalid' } })
 	const rows = sync.list(api.tasks.list, { status: 'open' }, { persist: false })
 	const release = rows.utils.retain()
 	release()

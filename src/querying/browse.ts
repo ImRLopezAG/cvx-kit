@@ -42,7 +42,9 @@ export interface BrowseMetadata {
 const definitions = new WeakMap<object, () => Promise<BrowseMetadata>>()
 
 /** Build-time discovery only certifies queries whose execution this constructor owns. */
-export function browseQueryMetadata(query: { readonly isQuery: boolean }): Promise<BrowseMetadata> | undefined {
+export function browseQueryMetadata(query: {
+	readonly isQuery: boolean
+}): Promise<BrowseMetadata> | undefined {
 	return definitions.get(query)?.()
 }
 
@@ -148,22 +150,33 @@ export function browseQuery<
 	)
 	// SAFETY: the shared scalar contract parses constraints into Convex values.
 	const encodedConstraints = convexToJson(constraints as Value)
-	const semantic = JSON.stringify({
-		format: 1,
-		grammar: 'scalar-1-depth4',
-		table,
-		fields: contract.native,
-		index,
-		indexFields: metadata.indexes.find((item) => item.name === index)!.fields,
-		order,
-		projection: page.value,
-		constraints: encodedConstraints,
-		args: Object.fromEntries(
-			Object.entries(args).map(([name, validator]) => [name, nativeJson(validator)]),
-		),
-		version: definition.version ?? '1',
-		policyVersion: definition.policyVersion ?? '1',
-	})
+	const semantic = JSON.stringify(
+		{
+			format: 1,
+			grammar: 'scalar-1-depth4',
+			table,
+			fields: contract.native,
+			index,
+			indexFields: metadata.indexes.find((item) => item.name === index)!.fields,
+			order,
+			projection: page.value,
+			constraints: encodedConstraints,
+			args: Object.fromEntries(
+				Object.entries(args).map(([name, validator]) => [name, nativeJson(validator)]),
+			),
+			version: definition.version ?? '1',
+			policyVersion: definition.policyVersion ?? '1',
+		},
+		(_key, value) =>
+			Object(value) === value && !Array.isArray(value)
+				? Object.fromEntries(
+						Object.keys(value)
+							.sort()
+							.map((key) => [key, value[key]]),
+					)
+				: value,
+	)
+
 	const endpoint = kCustomQuery(
 		queryGeneric,
 		NoOp,

@@ -1,7 +1,7 @@
 import { expect, test } from 'vite-plus/test'
 import { v } from 'convex/values'
 import { defineFilterContract } from '../src/filters'
-import { deriveCoverage, unsafeTrustGeneratedSyncManifest } from '../src/sync/manifest'
+import { deriveCoverage, unsafeTrustGeneratedSyncManifest } from '../src/querying/shared/coverage'
 const fields = defineFilterContract({
 	score: v.number(),
 	owner: v.string(),

@@ -11,7 +11,9 @@ import { k } from '../../src/k'
 import { kTable } from '../../src/table'
 import { kCustomQuery } from '../../src/registration'
 import { defineRelations } from '../../src/relations'
-import { createQueryEngine } from '../../src/querying'
+import { createQueryEngine, browseQuery } from '../../src/querying'
+import { defineFilterContract } from '../../src/filters'
+import { v } from 'convex/values'
 import { registerQueryReader } from '../../src/querying/security'
 
 const projects = kTable(
@@ -172,14 +174,55 @@ export const searchPage = query({
 	},
 })
 
+export const browse = browseQuery({
+	schema,
+	relations,
+	table: 'projects',
+	index: 'by_budget',
+	contract: defineFilterContract({
+		name: v.string(),
+		budget: v.number(),
+		status: v.union(v.literal('active'), v.literal('archived')),
+	}),
+	args: { tenant: v.string() },
+	cursor: { version: '1', currentKeyId: 'test', keys: { test: new Uint8Array(64).fill(7) } },
+	context: async (ctx, { tenant }) => {
+		const identity = await ctx.auth.getUserIdentity()
+		const grant = await ctx.db.query('access').first()
+		if (!identity || grant?.allowed === false) throw new Error('Access refused')
+		return {
+			db: registerQueryReader(ctx.db, ctx.db, {
+				scope: {
+					mode: 'authenticated',
+					principal: identity.subject,
+					organization: null,
+					tenant,
+					role: null,
+				},
+				rules: {},
+				defaultPolicy: 'allow',
+			}),
+		}
+	},
+})
+
 type Api = ApiFromModules<{
 	projects: Pick<
 		typeof import('./functions'),
-		'byId' | 'list' | 'names' | 'summary' | 'page' | 'nested' | 'childPage' | 'searchPage'
+		| 'browse'
+		| 'byId'
+		| 'list'
+		| 'names'
+		| 'summary'
+		| 'page'
+		| 'nested'
+		| 'childPage'
+		| 'searchPage'
 	>
 }>
 export const api: Api = {
 	projects: {
+		browse: makeFunctionReference('projects:browse'),
 		byId: makeFunctionReference('projects:byId'),
 		childPage: makeFunctionReference('projects:childPage'),
 		searchPage: makeFunctionReference('projects:searchPage'),

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { cpSync, mkdtempSync, writeFileSync, readdirSync } from 'node:fs'
+import { cpSync, mkdtempSync, writeFileSync, readdirSync, mkdirSync, readFileSync } from 'node:fs'
 import { resolve, join } from 'node:path'
 
 const root = resolve(import.meta.dirname, '..')
@@ -29,6 +29,22 @@ writeFileSync(
 )
 run('bun', ['install', '--ignore-scripts'], directory)
 cpSync(join(root, 'test/fixture-packed-sync/consumer.ts'), join(directory, 'consumer.ts'))
+cpSync(
+	join(root, 'test/fixture-packed-sync/sync-manifest.generated.ts'),
+	join(directory, 'sync-manifest.generated.ts'),
+)
+mkdirSync(join(directory, 'convex'))
+writeFileSync(join(directory, 'convex/tasks.ts'), "export {browse,list,page} from '../consumer'\n")
+const generate = [
+	'node_modules/cvx-kit/tools/sync-manifest/index.mjs',
+	'convex',
+	'--out',
+	'sync-manifest.generated.ts',
+]
+run('bun', generate, directory)
+run('bun', [...generate, '--check'], directory)
+assert.match(readFileSync(join(directory, 'sync-manifest.generated.ts'), 'utf8'), /"tasks:browse"/)
+
 writeFileSync(
 	join(directory, 'tsconfig.json'),
 	JSON.stringify({

@@ -16,10 +16,9 @@ export type { GridFrame, GridView } from './sync/grid'
 export { createMemoryInvalidationChannel } from './sync/channel'
 export type { SyncInvalidation, SyncInvalidationChannel } from './sync/channel'
 
-export { unsafeTrustGeneratedSyncManifest } from './sync/manifest'
 export type {
 	SyncManifest,
 	GeneratedSyncManifest,
 	CoverageDefinition,
 	SyncPreview,
-} from './sync/manifest'
+} from './querying/shared/coverage'

@@ -95,6 +95,20 @@ test('browse metadata changes with fixed semantics but never callback identity',
 		browseQuery({ ...definition, context: (ctx, args) => definition.context(ctx, args) }),
 	)
 	expect(a?.fingerprint).toBe(b?.fingerprint)
+	expect(
+		(
+			await browseQueryMetadata(
+				browseQuery({
+					...definition,
+					contract: defineFilterContract({
+						owner: v.string(),
+						score: v.number(),
+						name: v.string(),
+					}),
+				}),
+			)
+		)?.fingerprint,
+	).toBe(a?.fingerprint)
 	for (const change of [
 		{ version: '2' },
 		{ policyVersion: '2' },

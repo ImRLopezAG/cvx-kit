@@ -446,6 +446,11 @@ function mounted<R extends object>(
 					}
 				}
 				search = undefined
+				if (settings.head && range.start !== initial.start) {
+					// A skipped empty prefix must remain live, and saved heads always describe a root range.
+					replace({ start: initial.start, end: range.end ?? { token: raw.continueCursor } })
+					return
+				}
 				frame = {
 					result: range.end ? { ...raw, continueCursor: range.end.token!, isDone: false } : raw,
 					range,

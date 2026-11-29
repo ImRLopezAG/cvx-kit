@@ -2,7 +2,7 @@
 import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import type { ConvexCollectionClient } from '@tanstack/convex-db-collection'
-import { createMemoryPersistence, createSync } from '../src/sync'
+import { createMemoryPersistence, createSync, snapshotRefusalIdentity } from '../src/sync'
 const ref = makeFunctionReference<'query', {}, { _id: string }[]>('test:list')
 const turn = () => new Promise<void>((r) => setTimeout(r, 0))
 function network(initial = true) {
@@ -57,7 +57,9 @@ for (const action of ['refusal', 'purge'] as const)
 		else purging = sync.purge()
 		try {
 			await turn()
-			expect(await base.pending('A')).toContain(action === 'refusal' ? c.id : null)
+			expect(await base.pending('A')).toContain(
+				action === 'refusal' ? snapshotRefusalIdentity(c.id) : null,
+			)
 			const cold = createSync({ client: network(false).client, scope: 'A', persistence: base })
 			const restored = cold.list(ref)
 			void restored.preload().catch(() => {})

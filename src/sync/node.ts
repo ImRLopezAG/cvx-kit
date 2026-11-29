@@ -1,3 +1,4 @@
+import { refusalForStorage } from './refusal'
 import { DatabaseSync } from 'node:sqlite'
 import { admission, type SnapshotEntry, type SyncPersistence } from './persistence'
 
@@ -29,7 +30,7 @@ export function createNodeSQLitePersistence(
 	const remove = database.prepare('DELETE FROM cvx_sync WHERE scope = ? AND key = ?')
 	const purge = database.prepare('DELETE FROM cvx_sync WHERE scope = ?')
 	const marked = database.prepare(
-		'SELECT identity FROM cvx_sync_pending WHERE scope = ? AND identity IN (?, ?)',
+		'SELECT identity FROM cvx_sync_pending WHERE scope = ? AND identity IN (?, ?, ?)',
 	)
 	function entries(scope: string): SnapshotEntry[] {
 		// SAFETY: these columns are TEXT, integer byte length and a numeric timestamp.
@@ -40,8 +41,24 @@ export function createNodeSQLitePersistence(
 			if (policy) database.exec('BEGIN IMMEDIATE')
 			try {
 				let row = read.get(scope, key)
+				const refusal = refusalForStorage(key)
+				if (
+					refusal &&
+					database
+						.prepare('SELECT identity FROM cvx_sync_pending WHERE scope = ? AND identity = ?')
+						.get(scope, JSON.stringify(refusal))
+				)
+					row = undefined
 				if (policy && row) {
-					if (marked.all(scope, JSON.stringify(null), JSON.stringify(key)).length) row = undefined
+					if (
+						marked.all(
+							scope,
+							JSON.stringify(null),
+							JSON.stringify(key),
+							JSON.stringify(refusalForStorage(key) ?? key),
+						).length
+					)
+						row = undefined
 					else if (policy.now - Number(row.usedAt) >= policy.ttlMs) {
 						remove.run(scope, key)
 						row = undefined
@@ -61,7 +78,14 @@ export function createNodeSQLitePersistence(
 		async write(scope, key, snapshot, policy) {
 			database.exec('BEGIN IMMEDIATE')
 			try {
-				if (marked.all(scope, JSON.stringify(null), JSON.stringify(key)).length) {
+				if (
+					marked.all(
+						scope,
+						JSON.stringify(null),
+						JSON.stringify(key),
+						JSON.stringify(refusalForStorage(key) ?? key),
+					).length
+				) {
 					database.exec('COMMIT')
 					return { admitted: false, evicted: [] }
 				}

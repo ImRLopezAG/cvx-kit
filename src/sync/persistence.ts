@@ -1,8 +1,13 @@
+import { refusalForStorage, refusalIdentity } from './refusal'
 /** Atomic scope storage. Writes, eviction and metadata changes commit together.
  * Markers survive remove/purge until explicitly acknowledged with unmark.
  * mark must run independently of caller payload queues. Each write rechecks markers
  * atomically at admission/commit, including writes invoked before the marker.
- * Callers retain markers until preceding writes drain and deletion completes.
+ * Callers retain exact-key markers until preceding writes drain and deletion completes.
+ * Keys returned by snapshotRefusalIdentity are durable refusal tombstones: read (even
+ * without policy) and write must atomically reject every covered storage key. Removing
+ * snapshots must retain these tombstones. Only an authoritative grant or scope purge
+ * acknowledges them. Session recovery must not acknowledge them as completed deletions.
  */
 export interface SyncPersistence {
 	read(scope: string, key: string, policy?: RestorePolicy): Promise<string | undefined>
@@ -58,6 +63,7 @@ export function createMemoryPersistence(): SyncPersistence {
 	const markers = new Map<string, Set<string | null>>()
 	return {
 		async read(scope, key, policy) {
+			if (markers.get(scope)?.has(refusalForStorage(key)!)) return
 			const entry = scopes.get(scope)?.get(key)
 			if (entry && policy) {
 				if (markers.get(scope)?.has(null) || markers.get(scope)?.has(key)) return
@@ -72,7 +78,11 @@ export function createMemoryPersistence(): SyncPersistence {
 			return entry?.snapshot
 		},
 		async write(scope, key, snapshot, policy) {
-			if (markers.get(scope)?.has(null) || markers.get(scope)?.has(key))
+			if (
+				markers.get(scope)?.has(null) ||
+				markers.get(scope)?.has(key) ||
+				markers.get(scope)?.has(refusalForStorage(key)!)
+			)
 				return { admitted: false, evicted: [] }
 			const entries = new Map(scopes.get(scope))
 			const bytes = new TextEncoder().encode(snapshot).byteLength
@@ -145,6 +155,40 @@ export async function checkPersistence(driver: SyncPersistence): Promise<void> {
 		equal(await driver.read(scope, 'page'), undefined)
 		equal(await driver.read(scope, 'another'), undefined)
 		equal(await driver.read(other, 'page'), 'other')
+		const refusal = refusalIdentity(scope, 'example:read', { filter: 'active' })
+		const aliases = ['one', 'list', 'page', 'grid-head'].map((kind, i) =>
+			JSON.stringify([
+				1,
+				scope,
+				kind,
+				'example:read',
+				String(i),
+				'order',
+				'fingerprint',
+				JSON.stringify({
+					filter: 'active',
+					paginationOpts: { cursor: String(i), numItems: i + 1 },
+				}),
+				true,
+			]),
+		)
+		for (const key of aliases) await driver.write(scope, key, envelope)
+		await driver.mark(scope, refusal)
+		if (!(await driver.pending(scope)).includes(refusal))
+			throw new Error('Persistence refusal marker contract failed')
+		for (const key of aliases) {
+			equal(await driver.read(scope, key), undefined)
+			if ((await driver.write(scope, key, 'stale'))?.admitted)
+				throw new Error('Persistence refusal admission contract failed')
+			await driver.remove(scope, key)
+		}
+		if (!(await driver.pending(scope)).includes(refusal))
+			throw new Error('Persistence refusal survives deletion contract failed')
+		await driver.unmark(scope, refusal)
+		await driver.write(scope, aliases[0]!, envelope)
+		equal(await driver.read(scope, aliases[0]!), envelope)
+		await driver.remove(scope, aliases[0]!)
+
 		const policy = { now: 1, maxEntries: 1, maxBytes: 10, maxEntryBytes: 10, ttlMs: 10 }
 		await driver.write(scope, 'old', 'old', policy)
 		const admitted = await driver.write(scope, 'new', 'new', { ...policy, now: 2 })
@@ -198,6 +242,7 @@ export async function checkPersistence(driver: SyncPersistence): Promise<void> {
 		if ((await driver.entries(scope)).length !== 1)
 			throw new Error('Persistence byte metadata contract failed')
 	} finally {
+		for (const marker of await driver.pending(scope)) await driver.unmark(scope, marker)
 		await driver.unmark(scope, 'new')
 		await driver.unmark(scope, 'one')
 		await driver.unmark(scope, 'two')

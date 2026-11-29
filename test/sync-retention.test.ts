@@ -1,3 +1,4 @@
+import { snapshotRefusalIdentity } from '../src/sync'
 // @vitest-environment node
 import { writeFileSync } from 'node:fs'
 import { expect, test, vi } from 'vite-plus/test'
@@ -122,7 +123,7 @@ test('failed identity deletion leaves a durable marker and a reopened session re
 	const refused = createSync({ client: transport(db).client, scope: 'A', persistence })
 	await expect(refused.list(api.projects.list, args).utils.awaitSync()).rejects.toThrow('locked')
 	await expect(refused.close()).rejects.toThrow('locked')
-	expect(await base.pending('A')).toEqual([source.id])
+	expect(await base.pending('A')).toEqual([snapshotRefusalIdentity(source.id), source.id])
 	const net = transport(reader, true)
 	const reopened = createSync({ client: net.client, scope: 'A', persistence })
 	const cold = reopened.list(api.projects.list, args)
@@ -132,7 +133,7 @@ test('failed identity deletion leaves a durable marker and a reopened session re
 	expect(cold.utils.getState().persistenceError).toMatchObject({ message: 'locked' })
 	locked = false
 	await reopened.retryInvalidations()
-	expect(await base.pending('A')).toEqual([])
+	expect(await base.pending('A')).toEqual([snapshotRefusalIdentity(source.id)])
 	expect(await base.read('A', source.id)).toBeUndefined()
 	await net.deliver()
 	await cold.utils.awaitSync()
@@ -463,7 +464,7 @@ test('a refusal broadcasts before an in-flight write or an idle release can dela
 		await sync.close()
 		await sibling.close()
 		expect(await base.read('A', source.id)).toBeUndefined()
-		expect(await base.pending('A')).toEqual([])
+		expect(await base.pending('A')).toEqual([snapshotRefusalIdentity(source.id)])
 		expect(net.active()).toBe(0)
 	} finally {
 		unlock()
@@ -491,7 +492,8 @@ test('a refused grid durably marks both head identities before either deletion c
 	const grid = refused.grid(api.projects.page, args)
 	await expect(grid.awaitSync()).rejects.toThrow()
 	await expect(refused.close()).rejects.toThrow('locked')
-	expect(await base.pending('A')).toHaveLength(2)
+	expect(await base.pending('A')).toHaveLength(3)
+	expect((await base.pending('A')).filter((key) => key?.startsWith('refusal:'))).toHaveLength(1)
 	locked = false
 	const reopened = createSync({ client: transport(reader, true).client, scope: 'A', persistence })
 	const cold = reopened.grid(api.projects.page, args)
@@ -500,7 +502,7 @@ test('a refused grid durably marks both head identities before either deletion c
 	await turn()
 	expect(cold.getFrame()).toBeUndefined()
 	expect(await base.entries('A')).toEqual([])
-	expect(await base.pending('A')).toEqual([])
+	expect((await base.pending('A')).filter((key) => key?.startsWith('refusal:'))).toHaveLength(1)
 	await reopened.close()
 })
 
@@ -527,5 +529,8 @@ test('a returning lease during cursor recovery keeps the replacement watch alive
 		await vi.advanceTimersByTimeAsync(0)
 		expect(net.active()).toBe(0)
 		expect(sync.getStats().sources).toBe(0)
-	} finally { await sync.close(); vi.useRealTimers() }
+	} finally {
+		await sync.close()
+		vi.useRealTimers()
+	}
 })

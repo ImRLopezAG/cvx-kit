@@ -21,6 +21,14 @@ import { retainedStore, type SyncRetention } from './retention'
 import type { SyncInvalidationChannel } from './channel'
 import { idleLease } from './lease'
 import {
+	refusalIdentity,
+	refusalForStorage,
+	isRefusalMarker,
+	refusalFence,
+	authorizationRefusal,
+	type RefusalPermit,
+} from './refusal'
+import {
 	deriveCoverage,
 	isTrustedSyncManifest,
 	type SyncManifest,
@@ -113,22 +121,31 @@ export function createSync({
 	let closing: Promise<void> | undefined
 	let writes = Promise.resolve()
 	const blocked = new Set<string>()
-	const denied = new Set<string>()
+	const fence = refusalFence(() => persistence.pending(scope))
+	const retiredGrids = new Set<() => Promise<void>>()
 	const invalidationErrors = new Map<string, unknown>()
 	const sources = new Map<
 		string,
 		{
 			collection: object
+			refusal: string
 			touch(): void
 			evict(): void
 			discardPreview(): void
-			stop(): void
+			stop(error?: unknown): void
 			cleanup(): Promise<void>
 		}
 	>()
 	const grids = new Map<
 		string,
-		{ family: object; keys: string[]; evict(key: string): void; close(): Promise<void> }
+		{
+			family: object
+			refusal: string
+			deny(error: unknown): void
+			keys: string[]
+			evict(key: string): void
+			close(): Promise<void>
+		}
 	>()
 	function enqueue(work: () => Promise<void>) {
 		const next = writes.then(work)
@@ -144,49 +161,96 @@ export function createSync({
 		sources.get(key)?.evict()
 		for (const grid of grids.values()) if (grid.keys.includes(key)) grid.evict(key)
 	}
+	function storage(permit: RefusalPermit) {
+		return {
+			async read(key: string) {
+				await fence.ready
+				await store.flush()
+				if (!permit.allows()) return
+				const bytes = await store.read(key)
+				return permit.allows() ? bytes : undefined
+			},
+			async write(key: string, bytes: string) {
+				await fence.ready
+				if (permit.allows()) return store.write(key, bytes)
+			},
+		}
+	}
+	function grant(permit: RefusalPermit) {
+		const wasDenied = fence.has(permit.key)
+		if (!permit.grant()) return false
+		// Deletion accepted before this answer drains before its tombstone is acknowledged.
+		if (wasDenied)
+			void enqueue(() => store.grant(permit.key)).catch((error) =>
+				invalidationErrors.set(permit.key, error),
+			)
+		return true
+	}
+	function refuse(key: string, error: unknown, publish = true) {
+		fence.deny(key)
+		invalidatePreviews()
+		// Mark immediately, independently of payload writes. Keep the tombstone after deletion.
+		const marking = store.mark([key], false)
+		for (const [id, source] of sources)
+			if (source.refusal === key) {
+				sources.delete(id)
+				source.stop(error)
+				retire(source.cleanup())
+			}
+		for (const [id, grid] of grids)
+			if (grid.refusal === key) {
+				grids.delete(id)
+				grid.deny(error)
+				retiredGrids.add(grid.close)
+			}
+		if (publish) channel?.publish({ scope, identity: key, origin, kind: 'invalidate' })
+		const pending = enqueue(async () => {
+			try {
+				await marking
+				// The number of entries is bounded by the host's retention budget. No snapshot bytes are read.
+				const keys = (await persistence.entries(scope))
+					.filter((entry) => refusalForStorage(entry.key) === key)
+					.map((entry) => entry.key)
+				await store.removeMany(keys, false)
+				invalidationErrors.delete(key)
+			} catch (cause) {
+				invalidationErrors.set(key, cause)
+				throw cause
+			}
+		})
+		void pending.catch(() => {})
+		return pending
+	}
 	const unsubscribeChannel = channel?.subscribe((message) => {
 		if (message.origin === origin || message.scope !== scope || closed) return
-		if (message.kind === 'invalidate' && message.identity !== null) denied.add(message.identity)
-		invalidatePreviews()
 		if (message.kind === 'evict') {
+			invalidatePreviews()
 			if (message.identity !== null) evictLocal(message.identity)
 			return
 		}
-		const affected = message.identity === null ? [...sources.keys()] : [message.identity]
-		for (const key of affected) {
-			const source = sources.get(key)
-			if (source) {
-				source.stop()
-				sources.delete(key)
-				retire(source.cleanup())
-			}
+		if (message.identity !== null) {
+			const key = isRefusalMarker(message.identity)
+				? message.identity
+				: refusalForStorage(message.identity)
+			if (key) refuse(key, new Error('Access refused by a peer session'), false)
+			return
 		}
-		for (const [key, grid] of grids) {
-			if (message.identity === null || grid.keys.includes(message.identity)) {
-				grids.delete(key)
-				retire(grid.close())
-			}
+		invalidatePreviews()
+		closed = true
+		fence.clear()
+		unsubscribeChannel?.()
+		for (const source of sources.values()) {
+			source.stop()
+			retire(source.cleanup())
 		}
-		if (message.identity === null) {
-			// Stop the session synchronously so no queued callback can recreate a purged scope.
-			closed = true
-			unsubscribeChannel?.()
-			const marking = store.mark([null], false)
-			void enqueue(async () => {
-				await marking
-				await store.purge(false)
-			}).catch((error) => invalidationErrors.set('*', error))
-		} else {
-			const key = message.identity
-			blocked.add(key)
-			const marking = store.mark([key], false)
-			void enqueue(async () => {
-				await marking
-				await store.remove(key, false)
-				blocked.delete(key)
-				invalidationErrors.delete(key)
-			}).catch((error) => invalidationErrors.set(key, error))
-		}
+		sources.clear()
+		for (const grid of grids.values()) retire(grid.close())
+		grids.clear()
+		const marking = store.mark([null], false)
+		void enqueue(async () => {
+			await marking
+			await store.purge(false)
+		}).catch((error) => invalidationErrors.set('*', error))
 	})
 	function retire(work: Promise<void>) {
 		retiring.add(work)
@@ -219,7 +283,7 @@ export function createSync({
 		if (kind !== 'list' && kind !== 'page') return
 		const identityParts = JSON.parse(key)
 		const definition = manifest[identityParts[3]]
-		if (definition?.eligibility !== 'coverage' || denied.has(key)) return
+		if (definition?.eligibility !== 'coverage' || fence.has(refusalForStorage(key)!)) return
 		if (kind === 'page' && (!record(args.paginationOpts) || args.paginationOpts.cursor !== null))
 			return
 		const discoveryEpoch = coverageEpoch
@@ -229,7 +293,8 @@ export function createSync({
 			.sort((a, b) => b.usedAt - a.usedAt)
 			.slice(0, 32)
 		for (const entry of candidates) {
-			if (entry.key === key || blocked.has(entry.key) || denied.has(entry.key)) continue
+			if (entry.key === key || blocked.has(entry.key) || fence.has(refusalForStorage(entry.key)!))
+				continue
 			try {
 				const parts = JSON.parse(entry.key)
 				if (
@@ -243,7 +308,7 @@ export function createSync({
 				const { filters: baseFilter, ...baseResidual } = baseArgs
 				const { filters: targetFilter, ...targetResidual } = args
 				if (encode(baseResidual) !== encode(targetResidual)) continue
-				const snapshot = await store.read(entry.key)
+				const snapshot = await storage(fence.acquire(refusalForStorage(entry.key)!)).read(entry.key)
 				if (snapshot === undefined) continue
 				const result = jsonToConvex(JSON.parse(snapshot))
 				if (!validResult(kind, result)) continue
@@ -287,6 +352,8 @@ export function createSync({
 		return (args: A) => {
 			if (closed) throw new Error('Sync session is closed')
 			const key = identity(kind, ref, args, options)
+			const permit = fence.acquire(refusalIdentity(scope, getFunctionName(ref), args))
+			const disk = storage(permit)
 			const eligible = options.persist ?? persist
 			const cached = sources.get(key)
 			let lifetime: ReturnType<typeof idleLease>
@@ -298,7 +365,7 @@ export function createSync({
 				if (!eligible) return
 				const generation = run
 				blocked.add(key)
-				broadcast(key)
+				broadcast(key, 'evict')
 				const marking = store.mark([key], false)
 				generation.pending = enqueue(async () => {
 					try {
@@ -314,9 +381,15 @@ export function createSync({
 				})
 				void generation.pending.catch(() => {})
 			}
-			let stop = () => {
-				state = { ...state, status: 'closed', empty: undefined, coverage: undefined }
-				run.reject(new Error('Sync session is closed'))
+			let stop = (error?: unknown) => {
+				state = {
+					...state,
+					status: error === undefined ? 'closed' : 'error',
+					error,
+					empty: undefined,
+					coverage: undefined,
+				}
+				run.reject(error ?? new Error('Sync session is closed'))
 			}
 			const utils: SyncUtils = {
 				getState: () => state,
@@ -333,6 +406,7 @@ export function createSync({
 					}
 					await generation.pending
 					if (generation !== run) throw new Error('Sync subscription was stopped')
+					if (invalidationErrors.has(permit.key)) throw invalidationErrors.get(permit.key)
 					if (invalidationErrors.has(key)) throw invalidationErrors.get(key)
 					if (state.error !== undefined) throw state.error
 					if (state.status === 'closed') throw new Error('Sync session is closed')
@@ -366,6 +440,7 @@ export function createSync({
 						empty: boolean,
 						coverage?: 'complete' | 'partial',
 					) {
+						if (!permit.allows()) return
 						const keys = new Set<Key>()
 						for (const row of rows) {
 							const key = getKey(row, options.getKey)
@@ -385,7 +460,7 @@ export function createSync({
 						if (accepted === true) params.markReady()
 						else
 							void accepted.then(() => {
-								if (valid()) params.markReady()
+								if (valid() && permit.allows()) params.markReady()
 							})
 					}
 					discardHistorical = () => {
@@ -420,30 +495,40 @@ export function createSync({
 							return
 						}
 						received = true
-						denied.add(key)
 						state = { ...state, status: 'error', empty: undefined, coverage: undefined, error }
 						clear()
 						params.fail(error)
 						generation.reject(error)
 						++epoch
 						unsubscribe()
-						invalidate()
+						if (authorizationRefusal(error)) {
+							generation.pending = refuse(permit.key, error)
+							void generation.pending.catch((cause) => {
+								state = { ...state, persistenceError: cause }
+							})
+						} else invalidate()
 					}
 					function open(args: A) {
 						const epochId = ++epoch
 						const receive = (result: R) => {
+							void fence.ready
+								.then(() => deliver(result))
+								.catch((error) => failed(error, args, epochId))
+						}
+						const deliver = (result: R) => {
 							if (!valid() || epochId !== epoch || result === undefined) return
 							try {
+								if (!validResult(kind, result)) throw new Error('Invalid sync result shape')
+								if (!grant(permit)) return
 								received = true
 								publish(result, 'live')
-								denied.delete(key)
 								const snapshot = encode(result)
 								const admitted = saved.accept(snapshot)
 								// A recovered head is not a snapshot of the original cursor page.
 								if (!state.restarted && eligible) {
 									generation.pending = enqueue(async () => {
 										if (!blocked.has(key) && admitted()) {
-											const error = await store.write(key, snapshot)
+											const error = await disk.write(key, snapshot)
 											if (error) state = { ...state, persistenceError: error }
 										}
 									})
@@ -465,14 +550,20 @@ export function createSync({
 							fail(error)
 						}
 					}
-					stop = () => {
+					stop = (error?: unknown) => {
 						if (!active) return
 						active = false
 						++epoch
 						unsubscribe()
-						state = { ...state, status: 'closed', empty: undefined, coverage: undefined }
+						state = {
+							...state,
+							status: error === undefined ? 'closed' : 'error',
+							error,
+							empty: undefined,
+							coverage: undefined,
+						}
 						clear()
-						generation.reject(new Error('Sync subscription was stopped'))
+						generation.reject(error ?? new Error('Sync subscription was stopped'))
 					}
 					const restoreEpoch = saved.epoch
 					const previewEpoch = coverageEpoch
@@ -481,13 +572,13 @@ export function createSync({
 						/* Memory-only reads never consult storage. */
 					} else if (blocked.has(key)) invalidate()
 					else
-						void store.read(key).then(
+						void disk.read(key).then(
 							async (snapshot) => {
 								if (
 									!valid() ||
 									received ||
 									blocked.has(key) ||
-									denied.has(key) ||
+									!permit.allows() ||
 									saved.epoch !== restoreEpoch
 								)
 									return
@@ -505,7 +596,7 @@ export function createSync({
 										!valid() ||
 										received ||
 										blocked.has(key) ||
-										denied.has(key) ||
+										!permit.allows() ||
 										saved.epoch !== restoreEpoch
 									)
 										return
@@ -563,6 +654,7 @@ export function createSync({
 			)
 			sources.set(key, {
 				collection,
+				refusal: permit.key,
 				touch: lifetime.touch,
 				discardPreview: () => {
 					if (state.coverage === 'complete' || state.coverage === 'partial') discardHistorical()
@@ -571,10 +663,10 @@ export function createSync({
 					saved.evict()
 					discardHistorical()
 				},
-				stop: () => {
+				stop: (error) => {
 					lifetime.stop()
 					unlisten()
-					stop()
+					stop(error)
 				},
 				cleanup: () => collection.cleanup({ dependents: true }),
 			})
@@ -621,6 +713,8 @@ export function createSync({
 				const queryArgs = { ...args, paginationOpts: { cursor: null, numItems: pageSize } }
 				const eligible = options.persist ?? persist
 				const key = identity('grid-head', ref, queryArgs, options)
+				const permit = fence.acquire(refusalIdentity(scope, getFunctionName(ref), args))
+				const disk = storage(permit)
 				const cached = grids.get(key)
 				if (cached) {
 					// SAFETY: the query, options and canonical arguments determine this family's row type.
@@ -638,9 +732,8 @@ export function createSync({
 				function remove(keys: string[]) {
 					if (!eligible) return
 					for (const key of keys) {
-						denied.add(key)
 						blocked.add(key)
-						broadcast(key)
+						broadcast(key, 'evict')
 					}
 					const marking = store.mark(keys, false)
 					pending = enqueue(async () => {
@@ -660,12 +753,11 @@ export function createSync({
 					void pending.catch(() => {})
 				}
 				function save(key: string, result: PaginationResult<R>) {
-					denied.delete(key)
 					if (!eligible) return
 					const snapshot = encode(result),
 						admitted = saved.get(key)!.accept(snapshot)
 					pending = enqueue(async () => {
-						if (!blocked.has(key) && admitted()) persistenceError = await store.write(key, snapshot)
+						if (!blocked.has(key) && admitted()) persistenceError = await disk.write(key, snapshot)
 					})
 					void pending.catch((error) => {
 						persistenceError = error
@@ -686,21 +778,25 @@ export function createSync({
 							ref,
 							{ ...args, paginationOpts } as A,
 							(raw) => {
-								if (raw === undefined) return
-								received = true
-								if ('paginationMode' in raw && raw.paginationMode === 'native-search') {
-									fail(
-										new Error(
-											'Grid requires a bounded-range browse endpoint. Native search is unsupported',
-										),
-									)
-									return
-								}
-								if (!validResult('page', raw)) {
-									fail(new Error('Invalid sync result shape'))
-									return
-								}
-								receive(raw)
+								void fence.ready
+									.then(() => {
+										if (raw === undefined) return
+										received = true
+										if ('paginationMode' in raw && raw.paginationMode === 'native-search') {
+											fail(
+												new Error(
+													'Grid requires a bounded-range browse endpoint. Native search is unsupported',
+												),
+											)
+											return
+										}
+										if (!validResult('page', raw)) {
+											fail(new Error('Invalid sync result shape'))
+											return
+										}
+										receive(raw)
+									})
+									.catch(fail)
 							},
 							fail,
 						)
@@ -709,17 +805,17 @@ export function createSync({
 					{
 						async read() {
 							if (!eligible) return
-							const refused = () => denied.has(headKey) || denied.has(exactKey)
+							const refused = () => !permit.allows()
 							if (refused()) return
 							for (const key of [headKey, exactKey]) {
-								if (denied.has(key)) continue
+								if (!permit.allows()) continue
 								if (blocked.has(key)) {
 									remove([key])
 									continue
 								}
 								try {
 									const restoreEpoch = saved.get(key)!.epoch
-									const bytes = await store.read(key)
+									const bytes = await disk.read(key)
 									if (closed || refused() || saved.get(key)!.epoch !== restoreEpoch) return
 									if (bytes === undefined || blocked.has(key)) continue
 									const value: unknown = jsonToConvex(JSON.parse(bytes))
@@ -741,9 +837,17 @@ export function createSync({
 						},
 						write: (result) => save(headKey, result),
 						exact: (result) => save(exactKey, result),
-						invalidate: () => remove([headKey, exactKey]),
+						invalidate: (error) => {
+							if (authorizationRefusal(error) && !invalidCursor(error)) {
+								pending = refuse(permit.key, error)
+								void pending.catch((cause) => {
+									persistenceError = cause
+								})
+							} else if (permit.allows()) remove([headKey, exactKey])
+						},
 						async flush() {
 							await pending
+							if (invalidationErrors.has(permit.key)) throw invalidationErrors.get(permit.key)
 							if (invalidationErrors.has(headKey) || invalidationErrors.has(exactKey))
 								throw persistenceError
 						},
@@ -752,10 +856,16 @@ export function createSync({
 					viewOptions.getKey,
 					invalidCursor,
 					lifetime.consumers,
+					{ ...permit, grant: () => grant(permit) },
 				)
 
 				grids.set(key, {
 					family,
+					refusal: permit.key,
+					deny: (error) => {
+						lifetime.stop()
+						family.deny(error)
+					},
 					keys: [headKey, exactKey],
 					evict: (key) => {
 						saved.get(key)!.evict()
@@ -831,12 +941,15 @@ export function createSync({
 			for (const source of owned) source.stop()
 			closing = (async () => {
 				await Promise.all([...grids.values()].map((grid) => grid.close()))
+				await Promise.all([...retiredGrids].map((close) => close()))
+				retiredGrids.clear()
 				grids.clear()
 				await Promise.all(owned.map((source) => source.cleanup()))
 				await writes
 				await Promise.all(retiring)
 				await store.flush()
 				sources.clear()
+				fence.clear()
 				if (invalidationErrors.size) throw invalidationErrors.values().next().value
 			})()
 			return closing

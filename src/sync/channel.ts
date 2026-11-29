@@ -4,7 +4,10 @@ export type SyncInvalidation = Readonly<{
 	origin: string
 	kind: 'invalidate' | 'evict'
 }>
-/** Delivery must preserve publication order. Null identity invalidates the whole scope. */
+/** Delivery preserves publication order. Null invalidates the scope. Invalidate identities
+ * are refusal keys (legacy snapshot keys are normalized to their refusal identity).
+ * Eviction identities are concrete storage keys and never revoke authorization.
+ */
 export interface SyncInvalidationChannel {
 	publish(message: SyncInvalidation): void
 	subscribe(receive: (message: SyncInvalidation) => void): () => void

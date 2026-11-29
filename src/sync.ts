@@ -21,3 +21,6 @@ export type {
 	GeneratedSyncManifest,
 	CoverageDefinition,
 } from './querying/shared/coverage'
+
+/** Driver helper: the durable refusal marker covering a snapshot storage key. */
+export { refusalForStorage as snapshotRefusalIdentity } from './sync/refusal'

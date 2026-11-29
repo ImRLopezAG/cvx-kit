@@ -1,3 +1,4 @@
+import { isRefusalMarker, refusalForStorage } from './refusal'
 import type { RetentionPolicy, SyncPersistence } from './persistence'
 
 export type SyncRetention = Omit<RetentionPolicy, 'now'>
@@ -52,20 +53,24 @@ export function retainedStore(
 		for (const key of await driver.pending(scope)) pending.add(key)
 		// Purge supersedes individual invalidations, but each marker needs acknowledgement.
 		if (pending.has(null)) await erase(null)
-		for (const key of pending) await erase(key)
+		for (const key of pending)
+			if (!isRefusalMarker(key)) {
+				if (key !== null) notify(key, 'evict')
+				await erase(key, false)
+			}
 	}
 	let ready = recover()
 	void ready.catch(() => {})
 	return {
 		async read(key: string) {
 			await ready
-			if (pending.has(null) || pending.has(key)) return
+			if (pending.has(null) || pending.has(key) || pending.has(refusalForStorage(key)!)) return
 			const snapshot = await driver.read(scope, key, { now: now(), ttlMs: policy.ttlMs })
 			return snapshot
 		},
 		async write(key: string, snapshot: string) {
 			await ready
-			if (pending.has(null) || pending.has(key)) return
+			if (pending.has(null) || pending.has(key) || pending.has(refusalForStorage(key)!)) return
 			const result = await driver.write(scope, key, snapshot, { ...policy, now: now() })
 			for (const victim of result?.evicted ?? []) notify(victim, 'evict')
 			return result?.admitted === false
@@ -73,6 +78,10 @@ export function retainedStore(
 				: undefined
 		},
 		mark,
+		async grant(key: string) {
+			await driver.unmark(scope, key)
+			pending.delete(key)
+		},
 		removeMany: eraseMany,
 		remove: (key: string, publish = true) => erase(key, publish),
 		purge: (publish = true) => erase(null, publish),

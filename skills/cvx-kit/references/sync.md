@@ -97,32 +97,56 @@ it. On account or permission changes, stop rendering the previous session and cl
 before constructing the next one. `await sync.purge()` immediately closes this session's sources
 and publishes a scope invalidation, then attempts durable deletion even if close failed.
 `close()` releases subscriptions and collections, drains accepted writes and preserves valid
-snapshots. Do not reuse a closed session. A refused exact query clears that result. Purge the
+snapshots. Do not reuse a closed session. A refused query clears every local read shape of the same caller query. Purge the
 whole scope when the host learns of a grant revocation.
 
 Failed removal sets `persistenceError` and makes `awaitSync()` and `close()` reject. Failed purge
 rejects its caller. `await sync.retryInvalidations()` retries pending identity and scope removals,
 including after close or purge failed. A successful retry lets a subsequent `close()` succeed.
-A failed identity stays blocked from restoration while deletion is pending. A collection restart
-also retries removal. Storage errors do not make historical rows authorised.
+A failed identity stays blocked while deletion is pending. Storage errors do not make historical
+rows authorised.
 
-Refusal and purge start marker recording immediately, ahead of the session payload queue.
-The marker stays held until earlier accepted writes drain and deletion completes. Drivers must
-check markers atomically at write admission, including writes invoked before marking.
-Before deletion, drivers atomically record durable markers for every affected identity, or a
-scope marker for purge. Both grid head identities are marked before either delete starts.
-Markers prevent admission and restore until deletion succeeds and they are acknowledged.
-Session-open recovery retries recorded deletions before allowing any disk restore or write.
-A pending scope purge takes priority over identity deletions. A successful scope purge
-acknowledges all covered identity markers before releasing the scope marker.
-A failure to recover leaves disk use blocked; live queries can still answer, but storage work
-and close report the error. Retry explicitly once the store is available.
+A refusal identity is **scope + function name + canonical caller args without paginationOpts**.
+It excludes page size, cursor, version, order, resource kind, persistence mode, custom row-key
+functions and manifest fingerprint. Those select a cache representation, not an access decision.
+A local refusal or received peer invalidation synchronously retires all matching sources and grid
+families, clears mounted rows, and fences cached families, delayed restores, discovery, repair
+publication and queued writes. A memory-only declaration participates in refusal handling too.
+Reacquire through `sync` to start a fresh authoritative subscription; retired handles stay retired.
+A successful authoritative answer in any shape clears that session's fence. No historical answer,
+retry or completed deletion clears it. Close releases the session registry; purge closes the session
+and removes all covered durable markers. Different functions or caller args cannot be inferred to
+share an access policy; the host must purge the scope for a wider revocation.
 
-If the store cannot record a marker, the next session cannot know about that failed invalidation.
-Stop rendering the scope and do not reopen its persisted rows until deletion or purge succeeds.
-Use a fresh memory-only store with the current authenticated scope if durable storage stays
-unavailable. Never treat failed marker recording or deletion as durable revocation. Markers are
-deleted only after their payload is deleted; ordinary scope purge preserves markers for retry.
+Authorization refusals are errors with `code` equal to `FORBIDDEN`, `UNAUTHORIZED`, `access-denied`
+or `authorization-refused` (including nested Convex error `data`), or messages containing the phrase
+`Access refused` or exactly `denied`, preserving the existing fixture convention. Prefer a structured
+code in application endpoints. Cursor errors (`code: "invalid-cursor"`, including nested `data`)
+and ordinary transport/handler errors do not set the refusal fence. They still fail the affected read
+and invalidate its exact snapshot. Cursor recovery retains its existing restart behavior.
+
+Refusal and purge record markers immediately, ahead of the payload queue. A refusal tombstone
+covers every storage key with its refusal identity and survives completed deletion and session close.
+It prevents a later offline session from deriving the refused query from a surviving broader snapshot.
+Snapshot keys contain the function and canonical args; deletion scans entry keys, bounded by the
+admitted entries in that scope, without reading snapshot payloads or adding an index. The durable
+marker is recorded before this scan and held while preceding writes drain. Drivers atomically check
+markers at admission/commit, including writes invoked before marking. Snapshot deletion and retry
+acknowledge concrete cleanup markers, but retain refusal tombstones until an authoritative grant or
+scope purge. Session recovery loads refusal tombstones before using saved data; purge takes priority.
+
+The injected persistence interface is unchanged. Drivers use the exported
+`snapshotRefusalIdentity(storageKey)` helper to find a snapshot's covering tombstone. They must hide
+covered bytes even on raw `read` and reject covered writes regardless of retention policy. Conformance
+checks all four resource kinds, alternate pagination/cache keys, tombstone retention after removal and
+admission after acknowledgement. Tombstones are security metadata outside the payload budget; they
+can grow with distinct refused queries until grants or scope purge acknowledge them.
+
+If a marker cannot be recorded, the next session cannot know about that failed invalidation. Stop
+rendering the scope and do not reopen its persisted rows until deletion or purge succeeds. Use a fresh
+memory-only store with the current authenticated scope if durable storage stays unavailable. Never
+treat failed marker recording or deletion as durable revocation. Failures remain observable through
+`persistenceError` and awaitable lifecycle operations; retry explicitly once storage is available.
 
 ## Consumer leases and retention
 
@@ -198,7 +222,7 @@ server result arrives; identical emissions do not re-admit it or churn the disk 
 
 The in-process channel delivers synchronously. Hosts sharing a store must share a channel for
 prompt invalidation; durable markers alone cannot synchronously clear another session's RAM.
-Identity messages contain scoped query identity metadata, including encoded args. Supply a trusted
+Refusal messages contain the scoped refusal identity, including canonical caller args. Eviction messages contain a storage key. Supply a trusted
 channel. No BroadcastChannel wiring, external message validation or browser coordination is built.
 Invalidation generations/marker ownership across concurrent sessions and defined behavior when the
 clock moves backward are owed to the drivers phase; this phase does not provide those protocols.
@@ -456,9 +480,9 @@ and accepted writes. The exact answer replaces the frame in place, including rem
 Exact refusal clears it and fences late discovery for that identity within the session. Received
 peer identity invalidations retain the same denial fence, even if no source was mounted or the
 source is reacquired after deletion finishes. Deletion/retry success does not clear that fence;
-only an authoritative answer for that identity does. Grid refusals fence both head and exact-page
-identities. A refused exact first page also prevents restoration through its saved grid-head
-alias. Scope/identity changes require a new session. Invalidation or eviction conservatively
+only an authoritative answer for the refusal identity does. All page sizes, cursors, cache versions,
+orders, persistence modes and resource kinds share that fence, including already-mounted grids.
+A durable tombstone preserves it for later sessions, including preview derivation. Scope/identity changes require a new session. Invalidation or eviction conservatively
 clears derived previews and fences discovery in progress. Eviction alone is not a refusal.
 
 Coverage requires the manifest object returned by `unsafeTrustGeneratedSyncManifest`, registered

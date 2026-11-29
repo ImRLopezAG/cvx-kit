@@ -1,0 +1,76 @@
+/* oxlint-disable anti-slop/no-unknown-parameters -- Refusal classification inspects opaque errors delivered by Convex. */
+import type { DefaultFunctionArgs } from 'convex/server'
+import { convexToJson, type Value } from 'convex/values'
+
+/** Refusals cover caller args, never a client cache or pagination configuration. */
+export function refusalIdentity(scope: string, name: string, args: DefaultFunctionArgs): string {
+	const { paginationOpts: _pagination, ...caller } = args
+	// SAFETY: public query arguments are Convex values; convexToJson sorts object keys recursively.
+	return 'refusal:' + JSON.stringify([scope, name, convexToJson(caller as Value)])
+}
+export function isRefusalMarker(key: string | null): key is string {
+	return key !== null && key.startsWith('refusal:')
+}
+/** Storage identities carry the caller args, so no secondary metadata index is needed. */
+export function refusalForStorage(key: string): string | undefined {
+	try {
+		const parts = JSON.parse(key)
+		if (!Array.isArray(parts) || parts[0] !== 1 || parts.length !== 9) return
+		// The args have already been canonicalized as native Convex JSON.
+		const { paginationOpts: _pagination, ...caller } = JSON.parse(parts[7])
+		return 'refusal:' + JSON.stringify([parts[1], parts[3], caller])
+	} catch {
+		return
+	}
+}
+
+/** One revocable capability used by every publication and persisted write. */
+export function refusalFence(load: () => Promise<(string | null)[]>) {
+	const denied = new Set<string>()
+	const epochs = new Map<string, number>()
+	const ready = load().then((markers) => {
+		for (const key of markers) if (isRefusalMarker(key)) denied.add(key)
+	})
+	void ready.catch(() => {})
+	return {
+		ready,
+		deny(key: string) {
+			denied.add(key)
+			epochs.set(key, (epochs.get(key) ?? 0) + 1)
+		},
+		has: (key: string) => denied.has(key),
+		clear() {
+			denied.clear()
+			epochs.clear()
+		},
+		acquire(key: string) {
+			const epoch = epochs.get(key) ?? 0
+			const current = () => epoch === (epochs.get(key) ?? 0)
+			const allows = () => current() && !denied.has(key)
+			return {
+				key,
+				allows,
+				grant() {
+					if (!current()) return false
+					denied.delete(key)
+					return true
+				},
+			}
+		},
+	}
+}
+export type RefusalPermit = ReturnType<ReturnType<typeof refusalFence>['acquire']>
+
+/** Explicit application refusal signals. Ordinary transport/handler errors are not denials. */
+export function authorizationRefusal(error: unknown): boolean {
+	if (!(error instanceof Object)) return false
+	if ('data' in error && authorizationRefusal(error.data)) return true
+	if (
+		'code' in error &&
+		['FORBIDDEN', 'UNAUTHORIZED', 'access-denied', 'authorization-refused'].includes(
+			String(error.code),
+		)
+	)
+		return true
+	return 'message' in error && /\bAccess refused\b|^denied$/.test(String(error.message))
+}

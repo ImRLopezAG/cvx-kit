@@ -2,6 +2,7 @@
 import { createCollection, type Collection, type SyncConfig, type UtilsRecord } from '@tanstack/db'
 import type { PaginationResult } from 'convex/server'
 import type { SyncState } from './client'
+import type { RefusalPermit } from './refusal'
 
 type Key = string | number
 type Boundary = { token: string | null }
@@ -43,13 +44,14 @@ export function gridFamily<R extends object>(
 		read(): Promise<PaginationResult<R> | undefined>
 		write(result: PaginationResult<R>): void
 		exact(result: PaginationResult<R>): void
-		invalidate(): void
+		invalidate(error?: unknown): void
 		flush(): Promise<void>
 		getError(): unknown
 	},
 	keyOf: (row: R) => Key = defaultKey,
 	isCursorError: (error: unknown) => boolean = () => false,
 	consumers: (count: number) => void = () => {},
+	permit: RefusalPermit,
 ) {
 	let root: Boundary = { token: null }
 	let navigationId = 0
@@ -58,13 +60,13 @@ export function gridFamily<R extends object>(
 	const events = new Set<() => void>()
 	const views = new Set<GridView<R>>()
 	const failure = deferred()
-	function failFamily(cause: unknown) {
+	function failFamily(cause: unknown, invalidate = true) {
 		if (ended) return
 		familyError = cause
 		ended = true
 		failure.reject(cause)
 		head.stop()
-		storage.invalidate()
+		if (invalidate) storage.invalidate(cause)
 		for (const event of events) event()
 	}
 	const guardedWatch: Watch<R> = (range, receive, fail) => {
@@ -73,7 +75,7 @@ export function gridFamily<R extends object>(
 		const release = watch(
 			range,
 			(raw) => {
-				if (active && !ended && identity === navigationId) receive(raw)
+				if (active && !ended && identity === navigationId && permit.grant()) receive(raw)
 			},
 			(cause) => {
 				if (!active || ended || identity !== navigationId) return
@@ -121,7 +123,7 @@ export function gridFamily<R extends object>(
 	let head = makeHead()
 	const restoring = head
 	void storage.read().then((result) => {
-		if (result && head === restoring) head.restore(result)
+		if (result && head === restoring && permit.allows()) head.restore(result)
 	})
 	function view(): GridView<R> {
 		let current = head
@@ -166,6 +168,7 @@ export function gridFamily<R extends object>(
 		let unsubscribe = () => {}
 		function publish() {
 			if (disposed || !params) return
+			if (!permit.allows() && familyError === undefined) return
 			if (familyError !== undefined || current.error !== undefined) {
 				state = { ...state, status: 'error', error: familyError ?? current.error, empty: undefined }
 				frame = undefined
@@ -386,6 +389,7 @@ export function gridFamily<R extends object>(
 	}
 	return {
 		view,
+		deny: (cause: unknown) => failFamily(cause, false),
 		evictHistorical: () => head.evictHistorical(),
 		async close() {
 			ended = true

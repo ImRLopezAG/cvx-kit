@@ -6,7 +6,9 @@ export function consumer(
 	sync: ReturnType<typeof createSync>,
 	id: FunctionArgs<typeof api.projects.byId>['id'],
 ) {
-	const detail = sync.one(api.projects.byId, { id })
+	const detail = sync.one(api.projects.byId, { id }, { persist: false })
+	const release = detail.utils.retain()
+	release()
 	const data: FunctionReturnType<typeof api.projects.byId> | undefined = detail.toArray[0]
 	const list = sync.list(api.projects.list, { status: 'active' })
 	const rows: FunctionReturnType<typeof api.projects.list> = list.toArray
@@ -15,6 +17,8 @@ export function consumer(
 	const grid = sync.grid(api.projects.page, { status: 'active' })
 	const gridBudget: number | undefined = grid.getFrame()?.page[0]?.budget
 	grid.setAnchor(id)
+	sync.getStats()
+	void sync.retryInvalidations()
 	// @ts-expect-error Grid arguments are required directly.
 	sync.grid(api.projects.page)
 	// @ts-expect-error The native status union is preserved.

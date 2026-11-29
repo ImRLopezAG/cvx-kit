@@ -1,4 +1,4 @@
-import { createSync, createMemoryPersistence } from 'cvx-kit/sync'
+import { createSync, createMemoryPersistence, createMemoryInvalidationChannel } from 'cvx-kit/sync'
 import { k } from 'cvx-kit/k'
 import { kTable } from 'cvx-kit/table'
 import { defineRelations } from 'cvx-kit/relations'
@@ -69,8 +69,19 @@ const api: Api = {
 	tasks: { list: makeFunctionReference('tasks:list'), page: makeFunctionReference('tasks:page') },
 }
 export function consumer(client: Parameters<typeof createSync>[0]['client']) {
-	const sync = createSync({ client, scope: 'fixture', persistence: createMemoryPersistence() })
-	const rows = sync.list(api.tasks.list, { status: 'open' })
+	const sync = createSync({
+		client,
+		scope: 'fixture',
+		persistence: createMemoryPersistence(),
+		channel: createMemoryInvalidationChannel(),
+		idleMs: 1000,
+		retention: { maxEntries: 8, maxBytes: 4096, maxEntryBytes: 1024, ttlMs: 60000 },
+	})
+	const rows = sync.list(api.tasks.list, { status: 'open' }, { persist: false })
+	const release = rows.utils.retain()
+	release()
+	sync.getStats()
+	void sync.retryInvalidations()
 	const title: string | undefined = rows.toArray[0]?.title
 	const first = sync.paginated(api.tasks.page, {}, { pageSize: 2 })
 	const pageTitle: string | undefined = first.toArray[0]?.page[0]?.title

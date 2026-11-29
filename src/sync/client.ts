@@ -625,7 +625,7 @@ export function createSync({
 				grids.clear()
 				await Promise.all(owned.map((source) => source.cleanup()))
 				await writes
-				await Promise.all([...retiring])
+				await Promise.all(retiring)
 				await store.flush()
 				sources.clear()
 				if (invalidationErrors.size) throw invalidationErrors.values().next().value

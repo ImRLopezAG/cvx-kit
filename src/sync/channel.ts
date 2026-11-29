@@ -9,6 +9,8 @@ export function createMemoryInvalidationChannel(): SyncInvalidationChannel {
 	const listeners = new Set<(message: SyncInvalidation) => void>()
 	return {
 		publish(message) {
+			// A subscriber added during delivery must not receive the message already being delivered.
+			// oxlint-disable-next-line unicorn/no-useless-spread -- Snapshot the recipients before callbacks can change them.
 			for (const listener of [...listeners]) listener(message)
 		},
 		subscribe(receive) {

@@ -16,10 +16,12 @@ const sync = createSync({
 const detail = sync.one(api.projects.byId, { id })
 const active = sync.list(api.projects.list, { status: 'active' })
 const first = sync.paginated(api.projects.page, { status: 'active' }, { pageSize: 25 })
+const release = active.utils.retain() // imperative ownership; observers retain automatically
 await active.preload()
 const rows = active.toArray
 const state = active.utils.getState()
 await active.utils.awaitSync()
+release() // start the idle grace
 await sync.close()
 ```
 
@@ -33,19 +35,21 @@ projection or custom key semantics.
 
 `sync.one(ref, args, options?)` yields a single-result collection. A live `null` produces zero
 rows. `sync.list(ref, args, options?)` yields a list collection. Their options are
-`{ version?, order?, getKey? }`. `sync.paginated(ref, args, options?)` yields a single-result
+`{ version?, order?, getKey?, persist? }`. `sync.paginated(ref, args, options?)` yields a single-result
 collection containing the whole pagination result. Its options are
-`{ pageSize?, cursor?, version?, order? }`; defaults are 25 rows and a `null` cursor.
+`{ pageSize?, cursor?, version?, order?, persist? }`; defaults are 25 rows and a `null` cursor.
 `sync.grid(ref, args, options?)` provides a live viewport with options
-`{ pageSize?, version?, order?, getKey? }`, described below.
+`{ pageSize?, version?, order?, getKey?, persist? }`, described below.
 Arguments may be omitted or `{}` when the reference has no required arguments. Supply `{}`
 before options on those calls. Page and grid arguments never include `paginationOpts`.
 The API has no curried factories or `page` alias.
 
 Identity includes the reference name, canonical args, version, order and, for exact pages,
-pageSize and cursor. A grid head includes pageSize and always begins at query start.
+pageSize and cursor. Disk eligibility (`persist`) also separates sources, so a memory-only
+caller never inherits a disk-eligible source. A grid head includes pageSize and always begins at query start.
 A fresh `getKey` closure does not create a new source. The first caller's `getKey` stands for
-that collection or grid family for the life of the session, including after cleanup or disposal.
+that collection or grid family until idle eviction, including collection cleanup or viewport disposal
+during the grace period.
 Later callers' key functions are ignored. If a new key policy would change row keys, choose a
 new `version`. For projections without `_id`, lists and grids require `getKey`.
 Singletons use a query-scoped slot unless supplied a custom key.
@@ -84,20 +88,105 @@ recovery across a real Convex transport. Plain server error messages are not par
 
 Scope is trusted host input. Establish deployment, viewer and effective grants before opening
 it. On account or permission changes, stop rendering the previous session and close or purge it
-before constructing the next one. `await sync.purge()` immediately closes its active sources,
-then attempts to delete this scope's snapshots, even if close reports an invalidation failure.
-`close()` preserves valid disk snapshots and releases subscriptions
-and collections. Do not reuse a closed session. Refusal clears the failed exact visible result; hosts
-must purge the entire scope when they learn of a grant revocation. Cross-tab invalidation is
-not implemented.
+before constructing the next one. `await sync.purge()` immediately closes this session's sources
+and publishes a scope invalidation, then attempts durable deletion even if close failed.
+`close()` releases subscriptions and collections, drains accepted writes and preserves valid
+snapshots. Do not reuse a closed session. A refused exact query clears that result. Purge the
+whole scope when the host learns of a grant revocation.
 
-Failed snapshot removal sets `persistenceError` and makes `awaitSync()` and `close()` reject.
-The identity stays blocked from historical restore in this session. A collection restart retries
-its removal. `purge()` can retry cleanup for the whole scope after close rejects, and rejects if
-that purge fails. A new session cannot know that deletion failed in a prior session. If durable
-invalidation fails, stop rendering that scope and do not reopen its store until deletion or scope
-purge succeeds. If storage is unavailable, use a fresh memory-only store after establishing the
-current authenticated scope. Never treat a failed deletion as durable revocation.
+Failed removal sets `persistenceError` and makes `awaitSync()` and `close()` reject. Failed purge
+rejects its caller. `await sync.retryInvalidations()` retries pending identity and scope removals,
+including after close or purge failed. A successful retry lets a subsequent `close()` succeed.
+A failed identity stays blocked from restoration while deletion is pending. A collection restart
+also retries removal. Storage errors do not make historical rows authorised.
+
+Before deletion, drivers atomically record durable markers for every affected identity, or a
+scope marker for purge. Both grid head identities are marked before either delete starts.
+Markers prevent admission and restore until deletion succeeds and they are acknowledged.
+Session-open recovery retries recorded deletions before allowing any disk restore or write.
+A failure to recover leaves disk use blocked; live queries can still answer, but storage work
+and close report the error. Retry explicitly once the store is available.
+
+If the store cannot record a marker, the next session cannot know about that failed invalidation.
+Stop rendering the scope and do not reopen its persisted rows until deletion or purge succeeds.
+Use a fresh memory-only store with the current authenticated scope if durable storage stays
+unavailable. Never treat failed marker recording or deletion as durable revocation. Markers are
+deleted only after their payload is deleted; ordinary scope purge preserves markers for retry.
+
+## Consumer leases and retention
+
+`createSync` accepts `idleMs` (default 15,000). TanStack collection subscribers hold one/list/exact
+page sources automatically. Imperative readers call `const release = collection.utils.retain()`
+before preload or other asynchronous work, and call `release()` when finished. The release is
+idempotent. Do not use collection cleanup to release a shared reader. A bare API call keeps a
+source warm for the idle grace; it does not establish indefinite ownership.
+
+After the final lease or subscriber leaves, a source stays warm for the grace period. A returning
+caller reuses the source and its watch. On expiry, its generation is retired, its watch and
+collection are released, and its registry entry is removed. A later call creates a fresh collection
+and restores from disk. Expired handles cannot acquire a lease; reacquire through `sync`.
+Queued writes drain through the session queue. Idle cleanup cannot stop a replacement generation.
+Each grid viewport holds a family lease from creation until `dispose()` completes. After the
+last viewport disposes, the same grace governs the family and shared head. `sync.getStats()`
+reports current `{ sources, grids }` registry sizes. Close cancels all idle timers and drains
+pending cleanup and persistence work.
+
+`persist: false` in any read's options disables both snapshot restore and writes for that source.
+The session option `persist` defaults to true and supplies each call's default. Per-call settings
+override it. Memory-only sources have separate identities and may use separate live watches.
+Declaring a call memory-only does not erase earlier disk-eligible calls; purge earlier sensitive
+snapshots when changing that policy. Deeper grid ranges always stay in memory.
+
+`createSync({ retention, now })` configures a scope's working set. `now` defaults to `Date.now`.
+Use the same policy and clock domain for sessions sharing a scope. All numeric settings are
+nonnegative safe integers. A zero idle period releases on the next timer turn. Zero disk limits
+disable admission; a zero TTL makes saved entries expire immediately on restore.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `retention.maxEntries` | 128 | Saved identities per scope; a grid can use two |
+| `retention.maxBytes` | 16 MiB | Sum of UTF-8 snapshot payload bytes |
+| `retention.maxEntryBytes` | 1 MiB | Largest admitted snapshot payload |
+| `retention.ttlMs` | 7 days | Expiry since last successful save or restore |
+
+Restore atomically checks expiry and touches LRU metadata. Expired snapshots are absent and removed.
+Before admission, drivers expire old entries, then evict least recently used entries until both
+entry and byte budgets fit. Replacement, payload eviction and metadata changes commit together.
+An oversized result remains usable live, but its old saved copy is removed. It sets
+`persistenceError` to `Snapshot exceeds the retention budget` without throwing from `awaitSync()`.
+Other storage failures can reject awaitable persistence operations. `preload()` does not prove a
+write. These budgets exclude identity strings, metadata, SQLite pages, journals and filesystem
+overhead; they bound logical payload, not physical file size. Raw driver writes without a policy
+are maintenance operations outside these budgets.
+
+Active sources and arrivals within the idle grace have no count cap. Their rows depend on endpoint
+response budgets. Failed invalidation markers and error records remain until successful retry;
+they are intentionally retained even when the data budget is full. Cursor bookmarks retain their
+grid limits below. This phase does not measure heap reclamation or impose an active-screen cap.
+
+## Invalidation channel
+
+```ts
+import { createMemoryInvalidationChannel } from 'cvx-kit/sync'
+const channel = createMemoryInvalidationChannel()
+const a = createSync({ client: clientA, scope, persistence, channel })
+const b = createSync({ client: clientB, scope, persistence, channel })
+```
+
+An injected `SyncInvalidationChannel` supplies `publish(message)` and
+`subscribe(receive): unsubscribe`. Messages contain `{ scope, identity, origin }`. A null identity
+invalidates the whole scope; `origin` is the opaque session identifier used to ignore echoes.
+Delivery must preserve publication order. Refusal and purge publish before waiting for storage.
+Admission eviction also publishes the removed identity. Peers retire affected sources, clear their
+rows and fence queued writes with deletion. A scope message closes the receiving session. Other
+scopes stay live. Reacquire an identity after its invalidation, or open a new trusted session after
+scope purge. Eviction messages also retire a peer's affected live source, so applications should
+expect to reacquire it under disk pressure.
+
+The in-process channel delivers synchronously. Hosts sharing a store must share a channel for
+prompt invalidation; durable markers alone cannot synchronously clear another session's RAM.
+Identity messages contain scoped query identity metadata, including encoded args. Supply a trusted
+channel. No BroadcastChannel wiring, external message validation or browser coordination is built.
 
 ## Infinite grid
 
@@ -124,10 +213,8 @@ Historical grid rows do not establish current authorisation.
 
 The adaptive head follows query start and has a separate storage identity because splitting can
 shorten its range. A shortened head never overwrites the exact first-page identity. Deeper ranges,
-repair candidates and cursor bookmarks are memory-only. Heads stay available until session close;
-eviction across inactive filters is not implemented. Session source and family registries live
-until close. Inactive valid shared head watches also live until close, including after the final
-viewport is disposed. Terminal failure retires all watches in that family.
+repair candidates and cursor bookmarks are memory-only. Heads stay warm during the configured idle grace after the last viewport disposes.
+Idle expiry retires the family, drops its registry entry and releases the head watch. Terminal failure retires all watches in that family.
 
 Each frame contains ordered `page` rows, `startCursor`, `continueCursor`, `isDone`, split metadata,
 `revision` and `navigationId`. Observe the frame as one value, so rows and navigation boundaries
@@ -156,8 +243,8 @@ establish current authorisation.
 
 Disposal takes precedence for later calls. A preload that already resolved from historical data
 cannot be retroactively rejected; observe state for a later refusal. Disposing a viewport cancels
-its waits and private ranges. The shared head can keep repairing until session close or family
-failure, including when no viewport remains.
+its waits and private ranges. The shared head can keep repairing during idle grace, until
+idle expiry, session close or family failure.
 
 There are at most 32 recent and 32 sparse cursor bookmarks per viewport. Forgotten interior cuts
 are rediscovered by bounded reads. Tokens are never compared for order or equality. Boundary
@@ -209,14 +296,27 @@ Live WebSocket delivery and real browser scroll positioning still need integrati
 ## Storage drivers
 
 Memory storage is the default. Reuse a memory driver instance to restore within one process.
-The injected `SyncPersistence` interface has asynchronous `read(scope, key)`,
-`write(scope, key, snapshot)`, `remove(scope, key)` and `purge(scope)` methods. Snapshots are
-encoded Convex results, not ordinary JSON documents. Each write replaces one whole snapshot
-atomically, including all page metadata. Drivers must preserve operation order per instance.
-A completed durable write must survive reopening. Purge must affect only its scope.
+The injected `SyncPersistence` interface has these asynchronous operations:
+
+```ts
+read(scope, key, policy?: { now, ttlMs }) // atomic expiry check and LRU touch when policy is supplied
+write(scope, key, snapshot, policy?) // atomic admission; { admitted, evicted }
+entries(scope) // { key, bytes, usedAt }[]
+remove(scope, key) // payload and metadata together
+purge(scope) // all payload and metadata in the scope; preserve markers
+mark(scope, ...identities) // atomically record string identities or null for a scope
+pending(scope) // durable markers
+unmark(scope, identity) // acknowledge successful deletion
+```
+
+The write policy contains `now`, `maxEntries`, `maxBytes`, `maxEntryBytes` and `ttlMs`.
+Policy writes must return admission information and honour markers. Policy reads must not return
+marked data. Raw reads without a policy inspect opaque bytes for maintenance. Snapshots are encoded
+Convex results. Operations preserve order per instance; drivers sharing a durable store serialize
+admission transactions across instances. A completed durable write or marker survives reopening.
 Run `await checkPersistence(disposableDriver)` from `cvx-kit/sync` against each new driver.
-It checks round trips, replacement, removal and scope isolation. Also test restart durability
-and interrupted-write behavior on the target platform.
+It checks round trips, shape-agnostic bytes, deletion, policy admission, metadata, LRU, TTL, markers
+and scope isolation. Also test restart durability and interrupted transactions on the target platform.
 
 ```ts
 import { createNodeSQLitePersistence } from 'cvx-kit/sync/node'
@@ -228,7 +328,8 @@ await persistence.close()
 ```
 
 The Node driver uses `node:sqlite`. Browser OPFS, Expo, encryption and locked-store behavior
-are unverified. No storage fallback opens an unencrypted database. This phase does not include
-write replay, React hooks, filter reuse, eviction, TTL, budgets, or reference counting.
+still need platform verification. Node tests inject failed deletes, purge and transaction failure.
+No storage fallback opens an unencrypted database. Write replay, React hooks, filter reuse and
+real browser messaging are not included.
 An optional typed `manifest` maps function names to `{ fingerprint: string }`; fingerprints
 separate cache identities but do not enable cross-filter coverage.

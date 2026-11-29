@@ -70,20 +70,30 @@ const api: Api = {
 }
 export function consumer(client: Parameters<typeof createSync>[0]['client']) {
 	const sync = createSync({ client, scope: 'fixture', persistence: createMemoryPersistence() })
-	const rows = sync.list(api.tasks.list)({ status: 'open' })
+	const rows = sync.list(api.tasks.list, { status: 'open' })
 	const title: string | undefined = rows.toArray[0]?.title
-	const first = sync.paginated(api.tasks.page, { pageSize: 2 }).page({})
+	const first = sync.paginated(api.tasks.page, {}, { pageSize: 2 })
 	const pageTitle: string | undefined = first.toArray[0]?.page[0]?.title
-	const grid = sync.paginated(api.tasks.page, { pageSize: 2 }).grid({})
+	const grid = sync.grid(api.tasks.page, {}, { pageSize: 2 })
 	const gridTitle: string | undefined = grid.getFrame()?.page[0]?.title
 	grid.setAnchor('fixture-id')
 	void grid.nextPage()
-	// @ts-expect-error Grid args are required directly.
-	sync.paginated(api.tasks.page).grid()
+	const noArgsGrid = sync.grid(api.tasks.page)
+	const noArgsPage = sync.paginated(api.tasks.page)
+	void noArgsGrid
+	void noArgsPage
 	void gridTitle
 	// @ts-expect-error Native validator unions remain in inferred args.
-	sync.list(api.tasks.list)({ status: 'invalid' })
+	sync.list(api.tasks.list, { status: 'invalid' })
 	// @ts-expect-error The module owns paginationOpts.
-	sync.paginated(api.tasks.page).page({ paginationOpts: { numItems: 3, cursor: null } })
+	sync.paginated(api.tasks.page, { paginationOpts: { numItems: 3, cursor: null } })
+	// @ts-expect-error A list reference cannot supply a grid envelope.
+	sync.grid(api.tasks.list, { status: 'open' })
+	// @ts-expect-error Paginated references are not singleton references.
+	sync.one(api.tasks.page, { paginationOpts: { cursor: null, numItems: 2 } })
+	// @ts-expect-error Paginated references are not list references.
+	sync.list(api.tasks.page, { paginationOpts: { cursor: null, numItems: 2 } })
+	// @ts-expect-error Required list args cannot be omitted.
+	sync.list(api.tasks.list)
 	return { title, pageTitle }
 }

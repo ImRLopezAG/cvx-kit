@@ -13,10 +13,9 @@ const sync = createSync({
 	scope: 'deployment/viewer/effective-grants-v1',
 	persistence,
 })
-const byId = sync.one(api.projects.byId)
-const active = sync.list(api.projects.list)({ status: 'active' })
-const browse = sync.paginated(api.projects.page, { pageSize: 25 })
-const first = browse.page({ status: 'active' })
+const detail = sync.one(api.projects.byId, { id })
+const active = sync.list(api.projects.list, { status: 'active' })
+const first = sync.paginated(api.projects.page, { status: 'active' }, { pageSize: 25 })
 await active.preload()
 const rows = active.toArray
 const state = active.utils.getState()
@@ -32,13 +31,28 @@ Use `{ version: 'projection-v2', order: 'due-asc' }` to separate incompatible re
 Server sort arguments also participate in identity. Increment the version when changing a
 projection or custom key semantics.
 
-`one(ref)(args)` yields a single-result collection. A live `null` produces zero rows.
-`list(ref)(args)` yields a list collection. `paginated(ref, { pageSize }).page(args, cursor?)`
-yields a single-result collection containing the whole pagination result. The default cursor is
-`null`. The result retains row order, continuation, exhaustion and split metadata together.
-Only use continuations for the same query and arguments. Treat every cursor as opaque.
+`sync.one(ref, args, options?)` yields a single-result collection. A live `null` produces zero
+rows. `sync.list(ref, args, options?)` yields a list collection. Their options are
+`{ version?, order?, getKey? }`. `sync.paginated(ref, args, options?)` yields a single-result
+collection containing the whole pagination result. Its options are
+`{ pageSize?, cursor?, version?, order? }`; defaults are 25 rows and a `null` cursor.
+`sync.grid(ref, args, options?)` provides a live viewport with options
+`{ pageSize?, version?, order?, getKey? }`, described below.
+Arguments may be omitted or `{}` when the reference has no required arguments. Supply `{}`
+before options on those calls. Page and grid arguments never include `paginationOpts`.
+The API has no curried factories or `page` alias.
+
+Identity includes the reference name, canonical args, version, order and, for exact pages,
+pageSize and cursor. A grid head includes pageSize and always begins at query start.
+A fresh `getKey` closure does not create a new source. The first caller's `getKey` stands for
+that collection or grid family for the life of the session, including after cleanup or disposal.
+Later callers' key functions are ignored. If a new key policy would change row keys, choose a
+new `version`. For projections without `_id`, lists and grids require `getKey`.
+Singletons use a query-scoped slot unless supplied a custom key.
+
+The exact pagination result retains row order, continuation, exhaustion and split metadata
+together. Only use continuations for the same query and arguments. Treat every cursor as opaque.
 An empty continuation can be terminal. Inspect `isDone` before asking for another page.
-For a live grid, use `browse.grid(args, options?)` as described below.
 
 `utils.getState()` distinguishes `loading`, `historical`, `live`, `error` and `closed`.
 `empty` is undefined before an answer, and otherwise describes whether that result has rows.
@@ -87,8 +101,7 @@ current authenticated scope. Never treat a failed deletion as durable revocation
 ## Infinite grid
 
 ```ts
-const browse = sync.paginated(api.projects.page, { pageSize: 25 })
-const view = browse.grid({ status: 'active' })
+const view = sync.grid(api.projects.page, { status: 'active' }, { pageSize: 25 })
 await view.preload() // historical rows can paint before the server answers
 await view.awaitSync() // current authoritative frame and queued storage work
 const frame = view.getFrame()
@@ -99,11 +112,11 @@ await view.previousPage() // false at query start
 await view.dispose() // release this viewport; other viewports continue
 ```
 
-Grid arguments are passed directly, like `.page(args, cursor?)`. For projections without `_id`,
-pass `{ getKey: row => row.stableKey }` as the second argument. The inferred row and argument types
+Grid arguments follow the reference. For projections without `_id`, pass
+`{ getKey: row => row.stableKey }` in the third argument. The inferred row and argument types
 come from the Convex function reference. `GridView<Row>` and `GridFrame<Row>` are exported types.
 Canonical arguments share one adaptive head within a session. Each viewport owns its deep live
-range. Exact `.page()` and grid heads have separate live subscriptions when both are mounted.
+range. Exact `sync.paginated()` reads and grid heads have separate live subscriptions when both are mounted.
 They share the persisted exact first page. A grid can restore that page if it has no adaptive head
 snapshot. Partial split snapshots and native-search snapshots are ineligible for grid restore.
 Historical grid rows do not establish current authorisation.

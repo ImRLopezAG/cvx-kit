@@ -45,8 +45,13 @@ type Key = string | number
 type Settings<R> = { version?: string; order?: string; getKey?: (row: R) => Key }
 type ListSettings<R> = Settings<R> &
 	([R] extends [{ _id: string }] ? object : { getKey: (row: R) => Key })
-type ListOptions<R> =
-	{} extends ListSettings<R> ? [options?: ListSettings<R>] : [options: ListSettings<R>]
+type ReadInput<A, O> = {} extends A ? [args?: A, options?: O] : [args: A, options?: O]
+type ListInput<A, R, Extra = object> =
+	{} extends ListSettings<R>
+		? ReadInput<A, ListSettings<R> & Extra>
+		: [args: A, options: ListSettings<R> & Extra]
+type PageArgs<A> = Omit<A, 'paginationOpts'> & { paginationOpts?: never }
+type PageSettings = { pageSize?: number; cursor?: string | null; version?: string; order?: string }
 
 /** Open one authorized scope. Convex owns authorization and live delivery. */
 export function createSync({
@@ -291,177 +296,190 @@ export function createSync({
 			return collection
 		}
 	}
+	function paginatedResource<
+		A extends DefaultFunctionArgs & { paginationOpts: PaginationOptions },
+		R extends object,
+	>(
+		ref: Query<A, PaginationResult<R>>,
+		options: { pageSize?: number; version?: string; order?: string } = {},
+	) {
+		const pageSize = options.pageSize ?? 25
+		if (!Number.isSafeInteger(pageSize) || pageSize < 1)
+			throw new Error('pageSize must be a positive integer')
+		const source = resource(
+			'page',
+			ref,
+			{ ...options, getKey: () => 'page' },
+			(result) => [result],
+			true,
+			(args) => {
+				// SAFETY: paginationOpts is the only field changed; A requires the native pagination contract.
+				return { ...args, paginationOpts: { cursor: null, numItems: pageSize } } as A
+			},
+			(result) => result.page.length === 0,
+		)
+		return {
+			grid(
+				args: Omit<A, 'paginationOpts'> & { paginationOpts?: never },
+				viewOptions: { getKey?: (row: R) => Key } = {},
+			) {
+				if (closed) throw new Error('Sync session is closed')
+				const queryArgs = { ...args, paginationOpts: { cursor: null, numItems: pageSize } }
+				const key = identity('grid-head', ref, queryArgs, options)
+				const cached = grids.get(key)
+				if (cached) {
+					// SAFETY: the query, options and canonical arguments determine this family's row type.
+					return (cached.family as ReturnType<typeof gridFamily<R>>).view()
+				}
+				const exactKey = identity('page', ref, queryArgs, options)
+				const headKey = identity('grid-head', ref, queryArgs, options)
+				let persistenceError: unknown
+				let received = false
+				let pending = Promise.resolve()
+				function remove(keys: string[]) {
+					for (const key of keys) blocked.add(key)
+					pending = enqueue(async () => {
+						for (const key of keys) {
+							try {
+								await persistence.remove(scope, key)
+								blocked.delete(key)
+								invalidationErrors.delete(key)
+							} catch (error) {
+								persistenceError = error
+								invalidationErrors.set(key, error)
+								throw error
+							}
+						}
+					})
+					void pending.catch(() => {})
+				}
+				function save(key: string, result: PaginationResult<R>) {
+					pending = enqueue(async () => {
+						if (!blocked.has(key)) await persistence.write(scope, key, encode(result))
+					})
+					void pending.catch((error) => {
+						persistenceError = error
+					})
+				}
+				const family = gridFamily<R>(
+					(range, receive, fail) => {
+						const paginationOpts: PaginationOptions = { cursor: range.cursor, numItems: pageSize }
+						if (range.endCursor !== undefined) paginationOpts.endCursor = range.endCursor
+						// SAFETY: filters and required pagination options are assembled at this boundary.
+						return subscribe(
+							client,
+							ref,
+							{ ...args, paginationOpts } as A,
+							(raw) => {
+								if (raw === undefined) return
+								received = true
+								if ('paginationMode' in raw && raw.paginationMode === 'native-search') {
+									fail(
+										new Error(
+											'Grid requires a bounded-range browse endpoint. Native search is unsupported',
+										),
+									)
+									return
+								}
+								if (!validResult('page', raw)) {
+									fail(new Error('Invalid sync result shape'))
+									return
+								}
+								receive(raw)
+							},
+							fail,
+						)
+					},
+					() => closed,
+					{
+						async read() {
+							for (const key of [headKey, exactKey]) {
+								if (blocked.has(key)) {
+									remove([key])
+									continue
+								}
+								try {
+									const bytes = await persistence.read(scope, key)
+									if (closed) return
+									if (bytes === undefined || blocked.has(key)) continue
+									const value: unknown = jsonToConvex(JSON.parse(bytes))
+									if (!validResult('page', value)) throw new Error('Invalid grid snapshot shape')
+									if (
+										record(value) &&
+										(value.paginationMode === 'native-search' ||
+											value.pageStatus === 'SplitRequired' ||
+											value.pageStatus === 'SplitRecommended')
+									)
+										continue
+									// SAFETY: only envelope structure is checked. Projection fields remain a host versioning responsibility.
+									return value as PaginationResult<R>
+								} catch (error) {
+									persistenceError = error
+									if (!received && !closed) remove([key])
+								}
+							}
+						},
+						write: (result) => save(headKey, result),
+						exact: (result) => save(exactKey, result),
+						invalidate: () => remove([headKey, exactKey]),
+						async flush() {
+							await pending
+							if (invalidationErrors.has(headKey) || invalidationErrors.has(exactKey))
+								throw persistenceError
+						},
+						getError: () => persistenceError,
+					},
+					viewOptions.getKey,
+					invalidCursor,
+				)
+
+				grids.set(key, { family, close: family.close })
+				return family.view()
+			},
+			page(
+				args: Omit<A, 'paginationOpts'> & { paginationOpts?: never },
+				cursor: string | null = null,
+			) {
+				// SAFETY: the caller supplies all non-pagination arguments, and the module supplies paginationOpts.
+				return source({ ...args, paginationOpts: { cursor, numItems: pageSize } } as A)
+			},
+		}
+	}
 	return {
 		one<A extends DefaultFunctionArgs, R extends object>(
 			ref: Query<A, R | null> &
 				(R extends readonly unknown[] | PaginationResult<unknown> ? never : object),
-			options: Settings<NoInfer<R>> = {},
+			...input: ReadInput<NoInfer<A>, Settings<NoInfer<R>>>
 		) {
+			const [args, options = {}] = input
 			return resource(
 				'one',
 				ref,
 				{ ...options, getKey: options.getKey ?? (() => 'singleton') },
 				(result) => (result === null ? [] : [result]),
 				true,
-			)
+			)(queryArgs<A>(args))
 		},
 		list<A extends DefaultFunctionArgs, R extends object>(
-			ref: Query<A, R[]>,
-			...settings: ListOptions<NoInfer<R>>
+			ref: Query<A, R[]> & (R extends PaginationResult<unknown> ? never : object),
+			...input: ListInput<NoInfer<A>, NoInfer<R>>
 		) {
-			return resource('list', ref, settings[0] ?? {}, (result) => result, false)
+			const [args, options = {}] = input
+			return resource('list', ref, options, (result) => result, false)(queryArgs<A>(args))
 		},
 		paginated<
 			A extends DefaultFunctionArgs & { paginationOpts: PaginationOptions },
 			R extends object,
-		>(
+		>(ref: Query<A, PaginationResult<R>>, ...input: ReadInput<PageArgs<NoInfer<A>>, PageSettings>) {
+			const [args, options = {}] = input
+			return paginatedResource(ref, options).page(queryArgs<PageArgs<A>>(args), options.cursor)
+		},
+		grid<A extends DefaultFunctionArgs & { paginationOpts: PaginationOptions }, R extends object>(
 			ref: Query<A, PaginationResult<R>>,
-			options: { pageSize?: number; version?: string; order?: string } = {},
+			...input: ListInput<PageArgs<NoInfer<A>>, NoInfer<R>, { pageSize?: number }>
 		) {
-			const pageSize = options.pageSize ?? 25
-			if (!Number.isSafeInteger(pageSize) || pageSize < 1)
-				throw new Error('pageSize must be a positive integer')
-			const source = resource(
-				'page',
-				ref,
-				{ ...options, getKey: () => 'page' },
-				(result) => [result],
-				true,
-				(args) => {
-					// SAFETY: paginationOpts is the only field changed; A requires the native pagination contract.
-					return { ...args, paginationOpts: { cursor: null, numItems: pageSize } } as A
-				},
-				(result) => result.page.length === 0,
-			)
-			return {
-				grid(
-					args: Omit<A, 'paginationOpts'> & { paginationOpts?: never },
-					...settings: [R] extends [{ _id: string }]
-						? [options?: { getKey?: (row: NoInfer<R>) => Key }]
-						: [options: { getKey: (row: NoInfer<R>) => Key }]
-				) {
-					const viewOptions: { getKey?: (row: R) => Key } = settings[0] ?? {}
-					if (closed) throw new Error('Sync session is closed')
-					const queryArgs = { ...args, paginationOpts: { cursor: null, numItems: pageSize } }
-					const key = identity('grid-head', ref, queryArgs, options)
-					const cached = grids.get(key)
-					if (cached) {
-						// SAFETY: the query, options and canonical arguments determine this family's row type.
-						return (cached.family as ReturnType<typeof gridFamily<R>>).view()
-					}
-					const exactKey = identity('page', ref, queryArgs, options)
-					const headKey = identity('grid-head', ref, queryArgs, options)
-					let persistenceError: unknown
-					let received = false
-					let pending = Promise.resolve()
-					function remove(keys: string[]) {
-						for (const key of keys) blocked.add(key)
-						pending = enqueue(async () => {
-							for (const key of keys) {
-								try {
-									await persistence.remove(scope, key)
-									blocked.delete(key)
-									invalidationErrors.delete(key)
-								} catch (error) {
-									persistenceError = error
-									invalidationErrors.set(key, error)
-									throw error
-								}
-							}
-						})
-						void pending.catch(() => {})
-					}
-					function save(key: string, result: PaginationResult<R>) {
-						pending = enqueue(async () => {
-							if (!blocked.has(key)) await persistence.write(scope, key, encode(result))
-						})
-						void pending.catch((error) => {
-							persistenceError = error
-						})
-					}
-					const family = gridFamily<R>(
-						(range, receive, fail) => {
-							const paginationOpts: PaginationOptions = { cursor: range.cursor, numItems: pageSize }
-							if (range.endCursor !== undefined) paginationOpts.endCursor = range.endCursor
-							// SAFETY: filters and required pagination options are assembled at this boundary.
-							return subscribe(
-								client,
-								ref,
-								{ ...args, paginationOpts } as A,
-								(raw) => {
-									if (raw === undefined) return
-									received = true
-									if ('paginationMode' in raw && raw.paginationMode === 'native-search') {
-										fail(
-											new Error(
-												'Grid requires a bounded-range browse endpoint. Native search is unsupported',
-											),
-										)
-										return
-									}
-									if (!validResult('page', raw)) {
-										fail(new Error('Invalid sync result shape'))
-										return
-									}
-									receive(raw)
-								},
-								fail,
-							)
-						},
-						() => closed,
-						{
-							async read() {
-								for (const key of [headKey, exactKey]) {
-									if (blocked.has(key)) {
-										remove([key])
-										continue
-									}
-									try {
-										const bytes = await persistence.read(scope, key)
-										if (closed) return
-										if (bytes === undefined || blocked.has(key)) continue
-										const value: unknown = jsonToConvex(JSON.parse(bytes))
-										if (!validResult('page', value)) throw new Error('Invalid grid snapshot shape')
-										if (
-											record(value) &&
-											(value.paginationMode === 'native-search' ||
-												value.pageStatus === 'SplitRequired' ||
-												value.pageStatus === 'SplitRecommended')
-										)
-											continue
-										// SAFETY: only envelope structure is checked. Projection fields remain a host versioning responsibility.
-										return value as PaginationResult<R>
-									} catch (error) {
-										persistenceError = error
-										if (!received && !closed) remove([key])
-									}
-								}
-							},
-							write: (result) => save(headKey, result),
-							exact: (result) => save(exactKey, result),
-							invalidate: () => remove([headKey, exactKey]),
-							async flush() {
-								await pending
-								if (invalidationErrors.has(headKey) || invalidationErrors.has(exactKey))
-									throw persistenceError
-							},
-							getError: () => persistenceError,
-						},
-						viewOptions.getKey,
-						invalidCursor,
-					)
-
-					grids.set(key, { family, close: family.close })
-					return family.view()
-				},
-				page(
-					args: Omit<A, 'paginationOpts'> & { paginationOpts?: never },
-					cursor: string | null = null,
-				) {
-					// SAFETY: the caller supplies all non-pagination arguments, and the module supplies paginationOpts.
-					return source({ ...args, paginationOpts: { cursor, numItems: pageSize } } as A)
-				},
-			}
+			const [args, options = {}] = input
+			return paginatedResource(ref, options).grid(queryArgs<PageArgs<A>>(args), options)
 		},
 		close() {
 			if (closing) return closing
@@ -487,6 +505,11 @@ export function createSync({
 			invalidationErrors.clear()
 		},
 	}
+}
+
+function queryArgs<A>(args: A | undefined): A {
+	// SAFETY: only references with no required arguments permit omission in the public tuples.
+	return (args ?? {}) as A
 }
 
 function readiness() {

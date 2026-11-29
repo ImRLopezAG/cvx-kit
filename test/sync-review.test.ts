@@ -23,7 +23,7 @@ test('failed refusal invalidation is visible, blocks restoration and makes close
 	const { db, reader } = await setup()
 	const base = createMemoryPersistence()
 	const first = createSync({ client: transport(reader).client, scope: 'A', persistence: base })
-	const saved = first.list(api.projects.list)(status)
+	const saved = first.list(api.projects.list, status)
 	await saved.utils.awaitSync()
 	await first.close()
 	const locked = new Error('disk locked')
@@ -37,7 +37,7 @@ test('failed refusal invalidation is visible, blocks restoration and makes close
 	}
 	const net = transport(db, true)
 	const sync = createSync({ client: net.client, scope: 'A', persistence })
-	const source = sync.list(api.projects.list)(status)
+	const source = sync.list(api.projects.list, status)
 	await source.preload()
 	await net.deliver()
 	await expect(source.utils.awaitSync()).rejects.toThrow()
@@ -67,7 +67,7 @@ test('cursor invalidation failures reject awaitSync and close even after head re
 		},
 	}
 	const sync = createSync({ client: transport(reader).client, scope: 'A', persistence })
-	const page = sync.paginated(api.projects.page).page(status, 'pre-rc5')
+	const page = sync.paginated(api.projects.page, status, { cursor: 'pre-rc5' })
 	await page.preload()
 	await expect(page.utils.awaitSync()).rejects.toBe(locked)
 	expect(page.utils.getState()).toMatchObject({
@@ -83,7 +83,7 @@ test('awaitSync waits for a new authoritative answer after cleanup and historica
 	const { reader } = await setup()
 	const net = transport(reader)
 	const sync = createSync({ client: net.client, scope: 'A' })
-	const source = sync.list(api.projects.list)(status)
+	const source = sync.list(api.projects.list, status)
 	await source.utils.awaitSync()
 	await source.cleanup()
 	net.pause()
@@ -105,7 +105,7 @@ test('cleanup before an answer does not poison the next subscription readiness',
 	const { reader } = await setup()
 	const net = transport(reader, true)
 	const sync = createSync({ client: net.client, scope: 'A' })
-	const source = sync.list(api.projects.list)(status)
+	const source = sync.list(api.projects.list, status)
 	void source.preload().catch(() => {})
 	await source.cleanup()
 	const ready = source.preload()
@@ -120,7 +120,7 @@ test('cursor restart allowance is reset for each collection subscription', async
 	const { reader } = await setup()
 	const net = transport(reader)
 	const sync = createSync({ client: net.client, scope: 'A' })
-	const source = sync.paginated(api.projects.page).page(status, 'pre-rc5')
+	const source = sync.paginated(api.projects.page, status, { cursor: 'pre-rc5' })
 	await source.utils.awaitSync()
 	expect(source.utils.getState().restarted).toBe(true)
 	await source.cleanup()
@@ -148,10 +148,10 @@ test.each([
 	const sync = createSync({ client: transport(reader, true).client, scope: 'A', persistence })
 	const source =
 		kind === 'one'
-			? sync.one(api.projects.byId)({ id })
+			? sync.one(api.projects.byId, { id })
 			: kind === 'list'
-				? sync.list(api.projects.list)(status)
-				: sync.paginated(api.projects.page).page(status)
+				? sync.list(api.projects.list, status)
+				: sync.paginated(api.projects.page, status)
 	await persistence.write('A', source.id, snapshot)
 	void source.preload().catch(() => {})
 	await turn()
@@ -169,10 +169,10 @@ test('canonical args reorder nested object keys and share one subscription', asy
 	const { reader } = await setup()
 	const net = transport(reader)
 	const sync = createSync({ client: net.client, scope: 'A' })
-	const first = sync.list(api.projects.nested)({
+	const first = sync.list(api.projects.nested, {
 		filter: { status: 'active', bounds: { min: 0, max: 20 } },
 	})
-	const second = sync.list(api.projects.nested)({
+	const second = sync.list(api.projects.nested, {
 		filter: { bounds: { max: 20, min: 0 }, status: 'active' },
 	})
 	await first.utils.awaitSync()
@@ -196,7 +196,7 @@ test('late restore after refusal cannot republish the saved preview', async () =
 		},
 	}
 	const sync = createSync({ client: transport(db).client, scope: 'A', persistence })
-	const source = sync.list(api.projects.list)(status)
+	const source = sync.list(api.projects.list, status)
 	void source.preload().catch(() => {})
 	await expect(source.utils.awaitSync()).rejects.toThrow('Access refused')
 	release()
@@ -210,8 +210,8 @@ test('disposing one consumer leaves the shared source live for the other', async
 	const { db, id, reader } = await setup()
 	const net = transport(reader)
 	const sync = createSync({ client: net.client, scope: 'A' })
-	const source = sync.list(api.projects.list)(status)
-	const same = sync.list(api.projects.list)(status)
+	const source = sync.list(api.projects.list, status)
+	const same = sync.list(api.projects.list, status)
 	expect(same).toBe(source)
 	const first = createLiveQueryObserver(source)
 	const second = createLiveQueryObserver(same)
@@ -233,7 +233,7 @@ test('watchQuery delivery handles unanswered initial state, live updates and ref
 	const { db, reader, id } = await setup()
 	const net = transport(reader, true)
 	const sync = createSync({ client: net.watchClient, scope: 'A' })
-	const source = sync.list(api.projects.list)(status)
+	const source = sync.list(api.projects.list, status)
 	const ready = source.preload()
 	net.emitInitialEmpty()
 	expect(source.utils.getState().status).toBe('loading')
@@ -248,8 +248,51 @@ test('watchQuery delivery handles unanswered initial state, live updates and ref
 	expect(net.active()).toBe(0)
 	const refused = transport(db)
 	const next = createSync({ client: refused.watchClient, scope: 'A' })
-	const denied = next.list(api.projects.list)(status)
+	const denied = next.list(api.projects.list, status)
 	await expect(denied.utils.awaitSync()).rejects.toThrow('Access refused')
 	expect(denied.toArray).toEqual([])
 	await next.close()
+})
+
+test('flat reads share identity across fresh getKey closures and keep the first key policy', async () => {
+	const { reader } = await setup()
+	const net = transport(reader)
+	const sync = createSync({ client: net.client, scope: 'flat-api' })
+	const first = sync.list(api.projects.names, {}, { getKey: (row) => row.ref })
+	const same = sync.list(api.projects.names, {}, { getKey: (row) => `changed:${row.ref}` })
+	expect(same).toBe(first)
+	await first.utils.awaitSync()
+	const row = first.toArray[0]!
+	expect(first.get(row.ref)).toEqual(row)
+	expect(first.get(`changed:${row.ref}`)).toBeUndefined()
+	const versioned = sync.list(
+		api.projects.names,
+		{},
+		{
+			version: 'changed-keys',
+			getKey: (row) => `changed:${row.ref}`,
+		},
+	)
+	expect(versioned).not.toBe(first)
+	await versioned.utils.awaitSync()
+	expect(versioned.get(`changed:${row.ref}`)).toMatchObject({ ref: row.ref, name: row.name })
+	const summary = sync.one(api.projects.summary)
+	expect(summary).toBe(sync.one(api.projects.summary, {}))
+	await summary.utils.awaitSync()
+	expect(summary.toArray).toHaveLength(1)
+	await sync.close()
+})
+
+test('flat exact pages normalize defaults and separate identity options', async () => {
+	const { reader } = await setup()
+	const sync = createSync({ client: transport(reader).client, scope: 'flat-page' })
+	const page = sync.paginated(api.projects.page, status)
+	expect(page).toBe(
+		sync.paginated(api.projects.page, { ...status }, { pageSize: 25, cursor: null }),
+	)
+	for (const options of [{ pageSize: 2 }, { cursor: 'other' }, { version: 'v2' }, { order: 'new' }])
+		expect(sync.paginated(api.projects.page, status, options)).not.toBe(page)
+	await page.utils.awaitSync()
+	expect(page.toArray[0]?.page).toHaveLength(1)
+	await sync.close()
 })

@@ -29,7 +29,7 @@ const args = { status: 'active' } as const
 
 test('adjacent grid round trip keeps every id in order and releases deep watches at the top', async () => {
 	const { sync, ids, net } = await setup()
-	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid(args)
+	const view = sync.grid(api.projects.page, args, { pageSize: 3 })
 	await view.awaitSync()
 	const down = view.getFrame()!.page.map((row) => row._id)
 	while (await view.nextPage()) down.push(...view.getFrame()!.page.map((row) => row._id))
@@ -53,12 +53,12 @@ test('grid restores the exact first page and writes only exact and adaptive head
 		},
 	}
 	const { db, sync } = await setup(18, persistence)
-	const exact = sync.paginated(api.projects.page, { pageSize: 3 }).page(args)
+	const exact = sync.paginated(api.projects.page, args, { pageSize: 3 })
 	await exact.utils.awaitSync()
 	await sync.close()
 	const net = transport(db.withIdentity({ subject: 'Alice' }), true)
 	const warm = createSync({ client: net.client, scope: 'grid', persistence })
-	const view = warm.paginated(api.projects.page, { pageSize: 3 }).grid(args)
+	const view = warm.grid(api.projects.page, args, { pageSize: 3 })
 	await view.preload()
 	expect(view.getState().status).toBe('historical')
 	expect(view.getFrame()!.page.map((row) => row.budget)).toEqual([1, 2, 3])
@@ -72,7 +72,7 @@ test('grid restores the exact first page and writes only exact and adaptive head
 
 test('Back drains required split children in reverse across inserts and a deleted boundary', async () => {
 	const { db, sync, net, ids } = await setup(12)
-	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid({ ...args, readLimit: 20 })
+	const view = sync.grid(api.projects.page, { ...args, readLimit: 20 }, { pageSize: 3 })
 	await view.awaitSync()
 	await view.nextPage()
 	await view.nextPage()
@@ -103,7 +103,7 @@ test('Back drains required split children in reverse across inserts and a delete
 
 test('stationary repair holds the complete frame during two bursts and retains the selected anchor', async () => {
 	const { db, sync, net, ids } = await setup(12)
-	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid({ ...args, readLimit: 20 })
+	const view = sync.grid(api.projects.page, { ...args, readLimit: 20 }, { pageSize: 3 })
 	await view.awaitSync()
 	await view.nextPage()
 	await view.nextPage()
@@ -133,7 +133,7 @@ test('stationary repair holds the complete frame during two bursts and retains t
 
 test('deleted anchor falls back to a surviving child', async () => {
 	const { db, sync, net, ids } = await setup(12)
-	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid({ ...args, readLimit: 20 })
+	const view = sync.grid(api.projects.page, { ...args, readLimit: 20 }, { pageSize: 3 })
 	await view.awaitSync()
 	await view.nextPage()
 	await view.nextPage()
@@ -154,7 +154,7 @@ test('deleted anchor falls back to a surviving child', async () => {
 
 test('Back retries when stationary repair moves its origin during acquisition', async () => {
 	const { db, sync, net, ids } = await setup(12)
-	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid({ ...args, readLimit: 20 })
+	const view = sync.grid(api.projects.page, { ...args, readLimit: 20 }, { pageSize: 3 })
 	await view.awaitSync()
 	await view.nextPage()
 	await view.nextPage()
@@ -177,7 +177,7 @@ test('Back retries when stationary repair moves its origin during acquisition', 
 
 test('refusal during a delayed repair clears the old parent and rejects readiness', async () => {
 	const { db, sync, net } = await setup(12)
-	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid({ ...args, readLimit: 20 })
+	const view = sync.grid(api.projects.page, { ...args, readLimit: 20 }, { pageSize: 3 })
 	await view.awaitSync()
 	await view.nextPage()
 	await view.nextPage()
@@ -197,9 +197,8 @@ test('refusal during a delayed repair clears the old parent and rejects readines
 
 test('disposing during repair fences late callbacks while another consumer keeps its own range', async () => {
 	const { db, sync, net } = await setup(12)
-	const factory = sync.paginated(api.projects.page, { pageSize: 3 })
-	const left = factory.grid({ ...args, readLimit: 20 })
-	const right = factory.grid({ ...args, readLimit: 20 })
+	const left = sync.grid(api.projects.page, { ...args, readLimit: 20 }, { pageSize: 3 })
+	const right = sync.grid(api.projects.page, { ...args, readLimit: 20 }, { pageSize: 3 })
 	await left.awaitSync()
 	await right.awaitSync()
 	await left.nextPage()
@@ -223,7 +222,7 @@ test('disposing during repair fences late callbacks while another consumer keeps
 
 test('middle-grid CursorError resets navigation identity and publishes only a recovered head', async () => {
 	const { db, sync, net } = await setup(12)
-	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid(args)
+	const view = sync.grid(api.projects.page, args, { pageSize: 3 })
 	await view.awaitSync()
 	await view.nextPage()
 	await view.nextPage()
@@ -251,7 +250,7 @@ test('relation grid treats the empty terminal continuation as exhausted and roun
 			result.push(await ctx.db.insert('children', { projectId: ids[0]!, ordinal }))
 		return result
 	})
-	const view = sync.paginated(api.projects.childPage, { pageSize: 3 }).grid({ id: ids[0]! })
+	const view = sync.grid(api.projects.childPage, { id: ids[0]! }, { pageSize: 3 })
 	await view.awaitSync()
 	const down = view.getFrame()!.page.map((row) => row._id)
 	while (await view.nextPage()) down.push(...view.getFrame()!.page.map((row) => row._id))
@@ -266,7 +265,7 @@ test('relation grid treats the empty terminal continuation as exhausted and roun
 
 test('native search fails clearly on its first response rather than publishing a grid', async () => {
 	const { sync } = await setup(2)
-	const view = sync.paginated(api.projects.searchPage).grid({ text: '1' })
+	const view = sync.grid(api.projects.searchPage, { text: '1' })
 	await expect(view.awaitSync()).rejects.toThrow('Grid requires a bounded-range browse endpoint')
 	expect(view.getFrame()).toBeUndefined()
 	await sync.close()
@@ -274,7 +273,7 @@ test('native search fails clearly on its first response rather than publishing a
 
 test('480-row traversal bounds watches and row slots and retains no deep range at the top', async () => {
 	const { sync, net, ids } = await setup(480)
-	const view = sync.paginated(api.projects.page, { pageSize: 6 }).grid({ ...args, readLimit: 40 })
+	const view = sync.grid(api.projects.page, { ...args, readLimit: 40 }, { pageSize: 6 })
 	await view.awaitSync()
 	const down = view.getFrame()!.page.map((row) => row._id)
 	while (await view.nextPage()) down.push(...view.getFrame()!.page.map((row) => row._id))
@@ -303,12 +302,8 @@ test('canonical grid args share the head and watchQuery transport delivers priva
 	await sync.close()
 	const net = transport(db.withIdentity({ subject: 'Alice' }))
 	const session = createSync({ client: net.watchClient, scope: 'watchQuery-grid' })
-	const one = session
-		.paginated(api.projects.page, { pageSize: 3 })
-		.grid({ status: 'active', readLimit: 20 })
-	const two = session
-		.paginated(api.projects.page, { pageSize: 3 })
-		.grid({ readLimit: 20, status: 'active' })
+	const one = session.grid(api.projects.page, { status: 'active', readLimit: 20 }, { pageSize: 3 })
+	const two = session.grid(api.projects.page, { readLimit: 20, status: 'active' }, { pageSize: 3 })
 	await one.awaitSync()
 	await two.awaitSync()
 	expect(net.active()).toBe(1)
@@ -324,7 +319,7 @@ test('canonical grid args share the head and watchQuery transport delivers priva
 
 test('stationary native SplitRecommended repairs to a complete anchored child', async () => {
 	const { db, sync, net, ids } = await setup(12)
-	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid(args)
+	const view = sync.grid(api.projects.page, args, { pageSize: 3 })
 	await view.awaitSync()
 	await view.nextPage()
 	await view.nextPage()
@@ -351,7 +346,7 @@ test('a delayed grid restore cannot replace a refusal or recreate the retired fr
 		release = resolve
 	})
 	const { db, sync } = await setup(3, memory)
-	const first = sync.paginated(api.projects.page, { pageSize: 3 }).grid(args)
+	const first = sync.grid(api.projects.page, args, { pageSize: 3 })
 	await first.awaitSync()
 	await sync.close()
 	const held: SyncPersistence = {
@@ -368,7 +363,7 @@ test('a delayed grid restore cannot replace a refusal or recreate the retired fr
 		scope: 'grid',
 		persistence: held,
 	})
-	const refused = resumed.paginated(api.projects.page, { pageSize: 3 }).grid(args)
+	const refused = resumed.grid(api.projects.page, args, { pageSize: 3 })
 	await expect(refused.awaitSync()).rejects.toThrow('Access refused')
 	release()
 	await new Promise(setImmediate)
@@ -379,7 +374,7 @@ test('a delayed grid restore cannot replace a refusal or recreate the retired fr
 test('a delayed grid restore cannot overwrite a newer live frame', async () => {
 	const memory = createMemoryPersistence()
 	const { db, sync, ids } = await setup(3, memory)
-	await sync.paginated(api.projects.page, { pageSize: 3 }).grid(args).awaitSync()
+	await sync.grid(api.projects.page, args, { pageSize: 3 }).awaitSync()
 	await sync.close()
 	let release!: () => void
 	let entered!: () => void
@@ -400,7 +395,7 @@ test('a delayed grid restore cannot overwrite a newer live frame', async () => {
 	}
 	const net = transport(db.withIdentity({ subject: 'Alice' }), true)
 	const resumed = createSync({ client: net.client, scope: 'grid', persistence: held })
-	const view = resumed.paginated(api.projects.page, { pageSize: 3 }).grid(args)
+	const view = resumed.grid(api.projects.page, args, { pageSize: 3 })
 	await reading
 	await db.run((ctx) => ctx.db.patch('projects', ids[0]!, { name: 'newer' }))
 	await net.deliver()
@@ -439,7 +434,7 @@ test('a late corrupt grid read cannot invalidate a newer saved head', async () =
 	}
 	const net = transport(db.withIdentity({ subject: 'Alice' }), true)
 	const resumed = createSync({ client: net.client, scope: 'grid', persistence: held })
-	const view = resumed.paginated(api.projects.page, { pageSize: 3 }).grid(args)
+	const view = resumed.grid(api.projects.page, args, { pageSize: 3 })
 	await reading
 	await net.deliver()
 	await view.awaitSync()
@@ -451,7 +446,7 @@ test('a late corrupt grid read cannot invalidate a newer saved head', async () =
 
 test('Forward retries when stationary repair shortens its displayed upper boundary', async () => {
 	const { db, sync, net } = await setup(12)
-	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid({ ...args, readLimit: 20 })
+	const view = sync.grid(api.projects.page, { ...args, readLimit: 20 }, { pageSize: 3 })
 	await view.awaitSync()
 	await view.nextPage()
 	await view.nextPage()
@@ -481,8 +476,8 @@ test('shared grid head follows query start and saves shortened ranges separately
 		},
 	}
 	const { db, sync, net } = await setup(12, persistence)
-	const one = sync.paginated(api.projects.page, { pageSize: 3 }).grid({ ...args, readLimit: 20 })
-	const two = sync.paginated(api.projects.page, { pageSize: 3 }).grid({ readLimit: 20, ...args })
+	const one = sync.grid(api.projects.page, { ...args, readLimit: 20 }, { pageSize: 3 })
+	const two = sync.grid(api.projects.page, { readLimit: 20, ...args }, { pageSize: 3 })
 	await one.awaitSync()
 	await two.awaitSync()
 	await db.run(async (ctx) => {
@@ -509,11 +504,9 @@ test.each(['search', 'partial'] as const)(
 		const memory = createMemoryPersistence()
 		const { db, sync } = await setup(30, memory)
 		if (kind === 'search')
-			await sync.paginated(api.projects.searchPage).page({ text: '1' }).utils.awaitSync()
+			await sync.paginated(api.projects.searchPage, { text: '1' }).utils.awaitSync()
 		else {
-			const page = sync
-				.paginated(api.projects.page, { pageSize: 25 })
-				.page({ ...args, readLimit: 20 })
+			const page = sync.paginated(api.projects.page, { ...args, readLimit: 20 }, { pageSize: 25 })
 			await page.utils.awaitSync()
 			expect(page.toArray[0]!.pageStatus).toBe('SplitRequired')
 		}
@@ -522,11 +515,54 @@ test.each(['search', 'partial'] as const)(
 		const resumed = createSync({ client: net.client, scope: 'grid', persistence: memory })
 		const view =
 			kind === 'search'
-				? resumed.paginated(api.projects.searchPage).grid({ text: '1' })
-				: resumed.paginated(api.projects.page, { pageSize: 25 }).grid({ ...args, readLimit: 20 })
+				? resumed.grid(api.projects.searchPage, { text: '1' })
+				: resumed.grid(api.projects.page, { ...args, readLimit: 20 }, { pageSize: 25 })
 		void view.preload().catch(() => {})
 		await new Promise(setImmediate)
 		expect(view.getFrame()).toBeUndefined()
 		await resumed.close()
 	},
 )
+
+test('flat grid families keep the first key policy across fresh closures', async () => {
+	const { sync } = await setup(12)
+	let firstKeys = 0
+	let ignoredKeys = 0
+	const first = sync.grid(api.projects.page, args, {
+		pageSize: 3,
+		getKey: (row) => {
+			firstKeys++
+			return row._id
+		},
+	})
+	const second = sync.grid(
+		api.projects.page,
+		{ ...args },
+		{
+			pageSize: 3,
+			getKey: (row) => {
+				ignoredKeys++
+				return `changed:${row._id}`
+			},
+		},
+	)
+	await first.awaitSync()
+	await second.awaitSync()
+	await second.nextPage()
+	await second.previousPage()
+	expect(firstKeys).toBeGreaterThan(0)
+	expect(ignoredKeys).toBe(0)
+	const versioned = sync.grid(api.projects.page, args, {
+		pageSize: 3,
+		version: 'changed-keys',
+		getKey: (row) => {
+			ignoredKeys++
+			return `changed:${row._id}`
+		},
+	})
+	await versioned.awaitSync()
+	await versioned.nextPage()
+	await versioned.previousPage()
+	expect(ignoredKeys).toBeGreaterThan(0)
+	await sync.close()
+})

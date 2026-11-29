@@ -1,0 +1,4 @@
+import { browseQuery } from '../lib/querying'
+import { v } from 'convex/values'
+import { schema,relations,contract,cursor,context } from './schema'
+export const run = browseQuery({schema,relations,contract,cursor,context,table:'items',index:'by_rank',args:{nonce:v.number()}})

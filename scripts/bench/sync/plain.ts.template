@@ -1,0 +1,3 @@
+import { queryGeneric,paginationOptsValidator } from 'convex/server'
+import { v } from 'convex/values'
+export const run = queryGeneric({args:{nonce:v.number(),filters:v.object({active:v.boolean()}),paginationOpts:paginationOptsValidator},handler:(ctx,{filters,paginationOpts})=>ctx.db.query('items').withIndex('by_rank').filter(q=>q.eq(q.field('active'),filters.active)).paginate(paginationOpts)})

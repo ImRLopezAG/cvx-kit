@@ -75,3 +75,45 @@ for (const operation of ['mark', 'entries', 'remove'] as const)
 		expect(restored.toArray).toEqual([])
 		await cold.close()
 	})
+for (const kind of ['list', 'grid'] as const)
+	test(`initial marker read failure blocks historical ${kind} but permits live answers and retry`, async () => {
+		const base = createMemoryPersistence(),
+			seedNet = network()
+		const seed = createSync({ client: seedNet.client, scope: 'A', persistence: base })
+		const saved = kind === 'list' ? seed.list(ref) : seed.grid(page)
+		void saved.preload().catch(() => {})
+		await turn()
+		seedNet.slots.at(-1)!.send()
+		await ('utils' in saved ? saved.utils.awaitSync() : saved.awaitSync())
+		await seed.close()
+		let broken = true
+		const persistence = {
+			...base,
+			async pending(scope: string) {
+				if (broken) throw new Error('marker read unavailable')
+				return base.pending(scope)
+			},
+		}
+		const net = network(),
+			sync = createSync({ client: net.client, scope: 'A', persistence })
+		const view = kind === 'list' ? sync.list(ref) : sync.grid(page)
+		if ('utils' in view) view.utils.retain()
+		void view.preload().catch(() => {})
+		await turn()
+		const rows = () => ('utils' in view ? view.toArray : (view.getFrame()?.page ?? []))
+		expect(rows()).toEqual([])
+		net.slots.at(-1)!.send()
+		await turn()
+		expect(rows().map((row) => row._id)).toEqual(['server'])
+		await expect(sync.retryInvalidations()).rejects.toThrow('marker read unavailable')
+		broken = false
+		await sync.retryInvalidations()
+		const fresh = sync.list(ref, {}, { version: 'after-retry' })
+		fresh.utils.retain()
+		void fresh.preload().catch(() => {})
+		await turn()
+		net.slots.at(-1)!.send()
+		await fresh.utils.awaitSync()
+		expect(fresh.toArray.map((row) => row._id)).toEqual(['server'])
+		await sync.close()
+	})

@@ -506,7 +506,7 @@ export function createSync({
 					function open(args: A) {
 						const epochId = ++epoch
 						const receive = (result: R) => {
-							void fence.ready
+							void fence.ready.catch(() => {})
 								.then(() => deliver(result))
 								.catch((error) => failed(error, args, epochId))
 						}
@@ -773,7 +773,7 @@ export function createSync({
 							ref,
 							{ ...args, paginationOpts } as A,
 							(raw) => {
-								void fence.ready
+								void fence.ready.catch(() => {})
 									.then(() => {
 										if (raw === undefined) return
 										received = true
@@ -800,6 +800,12 @@ export function createSync({
 					{
 						async read() {
 							if (!eligible) return
+							try {
+								await fence.ready
+							} catch (error) {
+								persistenceError = error
+								return
+							}
 							const refused = () => !permit.allows()
 							if (refused()) return
 							for (const key of [headKey, exactKey]) {
@@ -922,6 +928,7 @@ export function createSync({
 		async retryInvalidations() {
 			await enqueue(async () => {
 				await store.retry()
+				await fence.retry()
 				for (const key of blocked) await store.remove(key)
 				blocked.clear()
 				invalidationErrors.clear()

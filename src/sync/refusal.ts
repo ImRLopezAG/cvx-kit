@@ -28,31 +28,49 @@ export function refusalForStorage(key: string): string | undefined {
 export function refusalFence(load: () => Promise<(string | null)[]>) {
 	const denied = new Set<string>()
 	const epochs = new Map<string, number>()
-	const ready = load().then((markers) => {
-		for (const key of markers) if (isRefusalMarker(key)) denied.add(key)
-	})
+	const granted = new Set<string>()
+	let loaded = false
+	async function reload() {
+		const markers = await load()
+		for (const key of markers) if (isRefusalMarker(key) && !granted.has(key)) denied.add(key)
+		loaded = true
+	}
+	let ready = reload()
 	void ready.catch(() => {})
 	return {
-		ready,
+		get ready() {
+			return ready
+		},
+		get loaded() {
+			return loaded
+		},
+		async retry() {
+			ready = reload()
+			void ready.catch(() => {})
+			await ready
+		},
 		deny(key: string) {
 			denied.add(key)
+			granted.delete(key)
 			epochs.set(key, (epochs.get(key) ?? 0) + 1)
 		},
 		has: (key: string) => denied.has(key),
 		clear() {
 			denied.clear()
 			epochs.clear()
+			granted.clear()
 		},
 		acquire(key: string) {
 			const epoch = epochs.get(key) ?? 0
 			const current = () => epoch === (epochs.get(key) ?? 0)
-			const allows = () => current() && !denied.has(key)
+			const allows = () => current() && !denied.has(key) && (loaded || granted.has(key))
 			return {
 				key,
 				allows,
 				grant() {
 					if (!current()) return false
 					denied.delete(key)
+					granted.add(key)
 					return true
 				},
 			}

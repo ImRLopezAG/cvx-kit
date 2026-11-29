@@ -2,7 +2,7 @@
 
 Run `node scripts/bench-perdoc.mjs --rows 1000,10000 --runs 50 --output /tmp/rc5/final.json`.
 Repeat the same command with a second output path. A is this source tree, D is the immutable
-`4032011` source extracted with `git archive`, and B is hand-written Convex. All execute in
+`e0d394a` source extracted with `git archive`, and B is hand-written Convex. All execute in
 one isolated, seeded local backend with the pinned client/backend used by `bench-scan.mjs`.
 No application environment files or cloud deployment are used. The runner owns and cleans its
 process groups and temporary fixture.
@@ -16,8 +16,8 @@ makes that scan dominated by local storage behavior; see `../scan/REPORT.md`.
 Each probe gets a discarded warm call. Timed calls run serially in rotating implementation
 order with changing nonces. Each response must match its warm response, including syscall
 counts. Before timing, the selected pages must match across implementations. The complete
-A and D responses, including child and root cursor metadata, must also match at each page
-size. Child metadata is stripped only for the timed transfers to native B. Counters observe
+A and D responses must also match at each page size after replacing cursor strings
+with a fixed marker. rc.5 deliberately changes token bytes and finished child cursors. Child metadata is stripped only for the timed transfers to native B. Counters observe
 native API document deliveries and payload bytes, not physical backend I/O.
 
 `--experiments all` adds two diagnostic-only source copies inside the fixture:
@@ -28,7 +28,7 @@ native API document deliveries and payload bytes, not physical backend I/O.
   normalizeId only when the document object and unchanged ID match that provenance. It is a
   hypothesis test, not an approved optimization or a promise about arbitrary custom readers.
 
-The fixture instruments codec seal/open counts without reading the frozen backend clock.
+The fixture instruments codec seal/open and common-binding preparation counts without reading the frozen backend clock.
 Both normal and diagnostic runs also probe Web Crypto in query and mutation functions,
 invalidate a query dependency between identical-argument calls, and time repeated primitive
 sealing operations with a 200-byte plaintext and 300-byte AAD. The native experiments use

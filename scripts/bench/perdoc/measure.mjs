@@ -1,3 +1,4 @@
+/* oxlint-disable anti-slop/no-runtime-typeof -- The benchmark recursively compares JSON response representations. */
 import assert from 'node:assert/strict'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { setTimeout } from 'node:timers/promises'
@@ -13,6 +14,20 @@ async function call(kind, name, args) {
 	const data = await response.json()
 	assert.equal(data.status, 'success', data.errorMessage ?? JSON.stringify(data))
 	return data.value
+}
+// Cursor bytes change in rc.5; all page data and pagination metadata must still match.
+function withoutCursorBytes(value) {
+	if (Array.isArray(value)) return value.map(withoutCursorBytes)
+	if (value && typeof value === 'object')
+		return Object.fromEntries(
+			Object.entries(value).map(([key, item]) => [
+				key,
+				['continueCursor', 'splitCursor'].includes(key) && typeof item === 'string'
+					? '<cursor>'
+					: withoutCursorBytes(item),
+			]),
+		)
+	return value
 }
 const results = []
 function queryArgs(probe) {
@@ -46,20 +61,24 @@ for (const rows of config.rows) {
 	}
 	for (const numItems of [1, 10, 25])
 		assert.deepEqual(
-			await call('query', 'A:run', {
-				scenario: 4,
-				numItems,
-				cursor: null,
-				full: true,
-				nonce: nonce++,
-			}),
-			await call('query', 'D:run', {
-				scenario: 4,
-				numItems,
-				cursor: null,
-				full: true,
-				nonce: nonce++,
-			}),
+			withoutCursorBytes(
+				await call('query', 'A:run', {
+					scenario: 4,
+					numItems,
+					cursor: null,
+					full: true,
+					nonce: nonce++,
+				}),
+			),
+			withoutCursorBytes(
+				await call('query', 'D:run', {
+					scenario: 4,
+					numItems,
+					cursor: null,
+					full: true,
+					nonce: nonce++,
+				}),
+			),
 		)
 	const samples = Object.fromEntries(probes.map((p) => [p.name, []]))
 	const warm = {}
@@ -89,7 +108,7 @@ for (const rows of config.rows) {
 			rows,
 			name: p.name,
 			p50: values[Math.ceil(values.length * 0.5) - 1],
-			p99: values.at(-1),
+			p99: values[Math.ceil(values.length * 0.99) - 1],
 			counts: warm[p.name]?.counts ?? null,
 			samples: samples[p.name],
 		}
@@ -117,20 +136,24 @@ for (const algorithm of ['siv', 'siv-open', 'HMAC', 'AES-GCM', 'AES-CTR', 'AES-C
 	for (const iterations of [1, 1000]) {
 		for (const numItems of [1, 10, 25])
 			assert.deepEqual(
-				await call('query', 'A:run', {
-					scenario: 4,
-					numItems,
-					cursor: null,
-					full: true,
-					nonce: nonce++,
-				}),
-				await call('query', 'D:run', {
-					scenario: 4,
-					numItems,
-					cursor: null,
-					full: true,
-					nonce: nonce++,
-				}),
+				withoutCursorBytes(
+					await call('query', 'A:run', {
+						scenario: 4,
+						numItems,
+						cursor: null,
+						full: true,
+						nonce: nonce++,
+					}),
+				),
+				withoutCursorBytes(
+					await call('query', 'D:run', {
+						scenario: 4,
+						numItems,
+						cursor: null,
+						full: true,
+						nonce: nonce++,
+					}),
+				),
 			)
 		const samples = []
 		for (let repeat = 0; repeat < 10; repeat++) {

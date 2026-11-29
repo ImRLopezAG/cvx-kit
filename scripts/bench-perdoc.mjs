@@ -148,7 +148,7 @@ try {
 	const implementations = ['A', 'D', 'B']
 	const base = join(fixture, 'lib-base')
 	mkdirSync(base)
-	const archive = execFileSync('git', ['archive', '4032011', 'src'], {
+	const archive = execFileSync('git', ['archive', 'e0d394a', 'src'], {
 		cwd: root,
 		maxBuffer: 32 * 1024 * 1024,
 	})
@@ -184,8 +184,8 @@ try {
 				writeFileSync(
 					file,
 					readFileSync(file, 'utf8').replace(
-						'seal(raw: string, binding: CursorBinding): string {',
-						'seal(raw: string, binding: CursorBinding): string { return raw;',
+						'async seal(raw: string, binding: CursorBinding): Promise<string> {',
+						'async seal(raw: string, binding: CursorBinding): Promise<string> { return raw;',
 					),
 				)
 			} else {
@@ -221,7 +221,22 @@ try {
 			implementations.push(label)
 		}
 	}
-	// Count codec operations in fixture copies only. No clock calls inside Convex.
+	// The archived rc.4 implementation needs its former dependency only inside this fixture.
+	const legacyDeps = join(fixture, 'legacy-deps')
+	execFileSync(
+		'npm',
+		['install', '--prefix', legacyDeps, '--no-audit', '--no-fund', '@noble/ciphers@2.4.0'],
+		{ env, stdio: 'pipe' },
+	)
+	const legacyCursor = join(base, 'querying/cursors.ts')
+	writeFileSync(
+		legacyCursor,
+		readFileSync(legacyCursor, 'utf8').replaceAll(
+			"'@noble/ciphers/",
+			"'../../legacy-deps/node_modules/@noble/ciphers/",
+		),
+	)
+	// Count both async native and synchronous legacy transport operations in fixture copies.
 	for (const directory of [
 		'lib-v2',
 		'lib-base',
@@ -232,16 +247,27 @@ try {
 			file,
 			readFileSync(file, 'utf8')
 				.replace(
-					'seal(raw: string, binding: CursorBinding): string {',
-					'seal(raw: string, binding: CursorBinding): string { if (globalThis.__cursorOperations) globalThis.__cursorOperations.seals++;',
+					/(seal\(raw: string, binding: CursorBinding\): (?:Promise<string>|string) \{)/,
+					'$1 if (globalThis.__cursorOperations) globalThis.__cursorOperations.seals++;',
 				)
 				.replace(
-					'open(token: string, binding: CursorBinding): string {',
-					'open(token: string, binding: CursorBinding): string { if (globalThis.__cursorOperations) globalThis.__cursorOperations.opens++;',
+					/(open\(token: string, binding: CursorBinding\): (?:Promise<string>|string) \{)/,
+					'$1 if (globalThis.__cursorOperations) globalThis.__cursorOperations.opens++;',
+				)
+				.replace(
+					'checkDescriptors(binding)',
+					'if (globalThis.__cursorOperations) globalThis.__cursorOperations.bindings++; checkDescriptors(binding)',
 				),
 		)
 	}
-	cpSync(join(root, 'scripts/bench/perdoc/crypto.ts.template'), join(fixture, 'convex/crypto.ts'))
+
+	writeFileSync(
+		join(fixture, 'convex/crypto.ts'),
+		readFileSync(join(root, 'scripts/bench/perdoc/crypto.ts.template'), 'utf8').replaceAll(
+			"'@noble/ciphers/",
+			"'../legacy-deps/node_modules/@noble/ciphers/",
+		),
+	)
 	const cloud = await port()
 	let site = await port()
 	while (site === cloud) site = await port()
@@ -261,7 +287,7 @@ try {
 			sourceDiff: execFileSync('git', ['diff', '--', 'src'], { cwd: root, encoding: 'utf8' }),
 			implementations,
 			sourceHead,
-			base: '4032011',
+			base: 'e0d394a',
 			convex: '1.51.0',
 			backendVersion,
 			measurement:

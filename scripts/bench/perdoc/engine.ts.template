@@ -16,7 +16,7 @@ export const run = query({
  args: { scenario: v.number(), cursor: v.union(v.string(), v.null()), nonce: v.number(), numItems: v.optional(v.number()), full: v.optional(v.boolean()) },
  returns: v.any(),
  handler: async (ctx, { scenario, cursor, numItems, full }) => {
-  globalThis.__cursorOperations = { seals: 0, opens: 0 }
+  globalThis.__cursorOperations = { seals: 0, opens: 0, bindings: 0 }
   const o = observed(ctx.db)
   try {
   let result

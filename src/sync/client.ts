@@ -505,7 +505,7 @@ export function createSync({
 							error: undefined,
 							coverage,
 						}
-						const accepted = whenSyncAccepted(params.commit())
+						const accepted = whenSyncAccepted(optimistic.publish(collection, () => params.commit()))
 						acceptedSync = accepted === true ? Promise.resolve() : accepted.then(() => {})
 						if (accepted === true) params.markReady()
 						else
@@ -730,7 +730,8 @@ export function createSync({
 			})
 			optimistic.register(collection, {
 				kind,
-				key: (row) => getKey(row),
+				// SAFETY: registered rows have this source's selected row shape; page item keys use _id.
+				key: (row) => (kind === 'page' ? getKey(row) : getKey(row as Row, options.getKey)),
 				retain: () => lifetime.retain(),
 				refresh: () => refreshServer(),
 				accepted: () => acceptedSync,

@@ -1,5 +1,10 @@
 /* oxlint-disable anti-slop/no-object-parameters -- The typed public editor erases heterogeneous session collection rows only inside this ownership-checked dispatcher. */
-import { createTransaction, type Collection, type VirtualRowProps } from '@tanstack/db'
+import {
+	TransactionScope,
+	type Transaction,
+	type Collection,
+	type VirtualRowProps,
+} from '@tanstack/db'
 import type { SyncPageFrame } from './client'
 
 type Key = string | number
@@ -21,23 +26,125 @@ type Handle = {
 	refresh(): Promise<void>
 	accepted(): Promise<void>
 }
-/** Local transactions layer over the authoritative collection; only server results enter sync. */
+type Operation = {
+	source: object
+	kind: 'insert' | 'patch' | 'remove'
+	key: Key
+	value?: object
+	fallback?: object
+}
+type Work = {
+	targets: Set<object>
+	operations: Operation[]
+	tx: Transaction<object>
+	layered: boolean
+	cancel(error: Error): void
+}
+/** Session-owned operation journals rebase independent speculative layers over server rows. */
 export function optimisticWrites() {
+	const scope = new TransactionScope()
 	const handles = new WeakMap<object, Handle>()
-	const pending = new Set<{ targets: Set<object>; cancel(error: Error): void }>()
-	function cancel(source: object | undefined, error: Error) {
-		for (const work of pending) if (!source || work.targets.has(source)) work.cancel(error)
+	const pending = new Set<Work>()
+	// SAFETY: only registered session collections enter this erased operation dispatcher.
+	const collectionOf = (source: object) => source as Collection<object, Key>
+	const transaction = () =>
+		scope.createTransaction<object>({ autoCommit: false, mutationFn: async () => {} })
+	function rollback(work: Work) {
+		if (work.tx.state === 'pending') {
+			// Each journal is independent. TanStack's default cascading rollback is inappropriate here.
+			work.tx.rollback({ isSecondaryRollback: true })
+		}
+	}
+	function apply(op: Operation, replay: boolean) {
+		const collection = collectionOf(op.source)
+		const handle = handles.get(op.source)!
+		if (handle.kind === 'page') {
+			const frame = collection.toArray[0]
+			if (!frame || !('page' in frame) || !Array.isArray(frame.page))
+				throw new Error('Missing local page frame')
+			const rows: object[] = frame.page
+			const exists = rows.some((row) => handle.key(row) === op.key)
+			if (!replay && op.kind !== 'insert' && !exists)
+				throw new Error('Optimistic row is not in the local page')
+			if (!replay && op.kind === 'insert' && exists) throw new Error('Duplicate optimistic row key')
+			collection.update('page', (draft) => {
+				if (!('page' in draft)) return
+				if (op.kind === 'remove') draft.page = rows.filter((row) => handle.key(row) !== op.key)
+				else if (op.kind === 'insert')
+					draft.page = [...rows.filter((row) => handle.key(row) !== op.key), op.value!]
+				else if (exists)
+					draft.page = rows.map((row) =>
+						handle.key(row) === op.key ? { ...row, ...op.value } : row,
+					)
+				else draft.page = [...rows, { ...op.fallback, ...op.value }]
+			})
+		} else if (op.kind === 'remove') {
+			if (!replay || collection.has(op.key)) collection.delete(op.key)
+		} else if (op.kind === 'insert') {
+			if (replay && collection.has(op.key)) collection.delete(op.key)
+			collection.insert(op.value!)
+		} else if (replay && !collection.has(op.key)) {
+			// A prior speculative insert may have failed. Keep this proposal until its own server answer.
+			collection.insert({ ...op.fallback, ...op.value })
+		} else
+			collection.update(op.key, (draft) => {
+				Object.assign(draft, op.value)
+			})
+	}
+	function rebase() {
+		// Roll back all local layers before replaying in call order; page edits must not retain old arrays.
+		for (const work of pending) if (work.layered) rollback(work)
+		for (const work of pending) {
+			if (!work.layered) continue
+			work.tx = transaction()
+			work.tx.mutate(() => {
+				for (const op of work.operations) apply(op, true)
+			})
+		}
+	}
+	function batch<T>(sources: Iterable<object>, action: () => T): T {
+		// Pinned TanStack publication deferral keeps rollback/replay one observable source change.
+		const deferrals = [...new Set(sources)].map((source) =>
+			collectionOf(source)._deferPublication(),
+		)
+		try {
+			return action()
+		} finally {
+			for (const deferred of deferrals) deferred.publish()
+		}
+	}
+	const targets = () => [...pending].flatMap((work) => [...work.targets])
+	function retire(work: Work) {
+		if (!work.layered) return
+		batch(targets(), () => {
+			work.layered = false
+			rollback(work)
+			rebase()
+		})
 	}
 	return {
 		register(source: object, handle: Handle) {
+			// Collections and journals belong to this session, even when their storage identities match a peer.
+			collectionOf(source)._setTransactionScope(scope)
 			handles.set(source, handle)
 		},
-		cancel,
+		publish<T>(source: object, action: () => T): T {
+			if (![...pending].some((work) => work.layered && work.targets.has(source))) return action()
+			return batch(targets(), () => {
+				const result = action()
+				rebase()
+				return result
+			})
+		},
+		cancel(source: object | undefined, error: Error) {
+			batch(targets(), () => {
+				for (const work of pending) if (!source || work.targets.has(source)) work.cancel(error)
+			})
+		},
 		async run<Result>(
 			invoke: () => Promise<Result>,
 			options: SyncMutationOptions = {},
 		): Promise<Result> {
-			const targets = new Set<object>()
 			const releases: (() => void)[] = []
 			let failure: Error | undefined
 			let reject!: (error: Error) => void
@@ -45,25 +152,21 @@ export function optimisticWrites() {
 				reject = no
 			})
 			void cancelled.catch(() => {})
-			const tx = createTransaction({ autoCommit: false, mutationFn: async () => {} })
-			const work = {
-				targets,
-				cancel(error: Error) {
+			const work: Work = {
+				targets: new Set(),
+				operations: [],
+				tx: transaction(),
+				layered: true,
+				cancel(error) {
 					if (failure) return
 					failure = error
-					if (tx.state === 'pending' || tx.state === 'persisting') tx.rollback()
+					retire(work)
 					reject(error)
 				},
 			}
 			pending.add(work)
 			let editing = false
-			// The public editor preserves each source's query row type. Runtime ownership is checked here.
-			function edit(
-				source: object,
-				operation: 'insert' | 'patch' | 'remove',
-				key: Key | undefined,
-				value?: object,
-			) {
+			function edit(source: object, kind: Operation['kind'], key: Key | undefined, value?: object) {
 				if (!editing)
 					throw new Error('An optimistic editor is usable only during its synchronous effect')
 				const handle = handles.get(source)
@@ -71,39 +174,28 @@ export function optimisticWrites() {
 					throw new Error(
 						'Optimistic writes require a one, list or paginated source from this session. Grid writes are unsupported',
 					)
-				if (!targets.has(source)) {
+				if (!work.targets.has(source)) {
 					releases.push(handle.retain())
-					targets.add(source)
+					work.targets.add(source)
 				}
-				// SAFETY: only registered session collections cross this erased operation dispatch boundary.
-				const collection = source as Collection<object, Key>
+				const collection = collectionOf(source)
 				if (!collection.isReady()) throw new Error('Optimistic writes require a ready local source')
-				if (handle.kind === 'page') {
-					const frame = collection.toArray[0]
-					if (!frame || !('page' in frame) || !Array.isArray(frame.page))
-						throw new Error('Missing local page frame')
-					const rows: object[] = frame.page
-					const exists = rows.some((row) => handle.key(row) === key)
-					if (operation !== 'insert' && !exists)
-						throw new Error('Optimistic row is not in the local page')
-					collection.update('page', (draft) => {
-						if (!('page' in draft)) return
-						if (operation === 'insert') {
-							if (rows.some((row) => handle.key(row) === handle.key(value!)))
-								throw new Error('Duplicate optimistic row key')
-							draft.page = [...rows, value!]
-						} else
-							draft.page =
-								operation === 'remove'
-									? rows.filter((row) => handle.key(row) !== key)
-									: rows.map((row) => (handle.key(row) === key ? { ...row, ...value } : row))
-					})
-				} else if (operation === 'insert') collection.insert(value!)
-				else if (operation === 'remove') collection.delete(key!)
-				else
-					collection.update(key!, (draft) => {
-						Object.assign(draft, value)
-					})
+				const rowKey = kind === 'insert' ? handle.key(value!) : key!
+				const frame = collection.toArray[0]
+				// SAFETY: the checked page array contains this source's object projection rows.
+				const before =
+					handle.kind === 'page' && frame && 'page' in frame && Array.isArray(frame.page)
+						? (frame.page as object[]).find((row) => handle.key(row) === rowKey)
+						: collection.get(rowKey)
+				const op: Operation = {
+					source,
+					kind,
+					key: rowKey,
+					value: value && structuredClone(value),
+					fallback: before && { ...before },
+				}
+				apply(op, false)
+				work.operations.push(op)
 			}
 			const editor: SyncOptimisticEditor = {
 				// SAFETY: Item<R> always resolves to the query's object row or page item.
@@ -112,7 +204,7 @@ export function optimisticWrites() {
 				remove: (source, key) => edit(source, 'remove', key),
 			}
 			try {
-				tx.mutate(() => {
+				work.tx.mutate(() => {
 					editing = true
 					try {
 						const returned: unknown = options.optimistic?.(editor)
@@ -126,21 +218,20 @@ export function optimisticWrites() {
 				})
 				const result = await Promise.race([invoke(), cancelled])
 				await Promise.race([
-					Promise.all([...targets].map((source) => handles.get(source)!.refresh())),
+					Promise.all([...work.targets].map((source) => handles.get(source)!.refresh())),
 					cancelled,
 				])
 				if (failure) throw failure
-				await tx.commit()
+				// The server's refresh is authoritative. Discard only this speculative layer, never commit siblings.
+				retire(work)
 				await Promise.race([
-					Promise.all([...targets].map((source) => handles.get(source)!.accepted())),
+					Promise.all([...work.targets].map((source) => handles.get(source)!.accepted())),
 					cancelled,
 				])
 				if (failure) throw failure
 				return result
-			} catch (error) {
-				if (tx.state === 'pending' || tx.state === 'persisting') tx.rollback()
-				throw error
 			} finally {
+				retire(work)
 				pending.delete(work)
 				for (const release of releases) release()
 			}

@@ -227,22 +227,36 @@ Its continuation and split metadata remain the last authoritative metadata until
 An optimistic page edit makes no claim about membership, sort position, page size or rows outside
 that frame. Use the server answer for navigation and final ordering.
 
-TanStack DB transactions layer edits over the authoritative collection. After Convex returns, sync
-queries each touched source again, publishes those authoritative answers under the optimistic
-layer, then removes that layer after TanStack accepts them. The old frame does not flash between
-the two. Only raw query results are encoded for storage. Optimistic edits never satisfy
+Session-owned TanStack DB transactions layer edits over the authoritative collection. After Convex
+returns, sync queries each touched source again, publishes those authoritative answers beneath the
+remaining proposals, then removes only that mutation's layer and waits for TanStack to accept the
+authoritative frame. The old frame does not flash between the two. Only raw query results are encoded for storage. Optimistic edits never satisfy
 `awaitSync`, establish authorisation or become server snapshots. Other untouched sources update
-through their normal subscriptions. Overlapping transactions use TanStack DB's transaction and
-rollback semantics; this is not a conflict resolver. The server decides validation and conflicts.
+through their normal subscriptions. Overlapping calls send immediately, in call order, without waiting for earlier calls to finish.
+Their proposals replay in call order over the latest authoritative rows. When a call settles or a
+new query answer arrives, surviving insert/patch/remove journals rebase without rerunning the
+caller's effect. A failure removes only that call's proposal; it does not cancel, roll back or
+reject another mutation. Each session has its own transaction scope, including sessions using the
+same storage identity. Page journals rebuild from the current frame instead of retaining a prior
+proposal's entire page array. Observers receive the rebased frame without an intermediate rollback
+frame. There is no client-imposed server completion order; Convex and the mutation decide ordering,
+validation and conflicts.
 
-| Outcome                                       | Local result                                                  | Mutation promise / caller action                                                                                                                  |
-| --------------------------------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Server success and successful refresh         | Confirmed rows replace the proposal                           | Resolves with the server result                                                                                                                   |
-| Server mutation rejection                     | Transaction rolls back                                        | Rejects with the mutation error                                                                                                                   |
-| Effect/target error                           | Transaction rolls back before sending                         | Correct the effect and call again                                                                                                                 |
-| Server succeeds but a source refresh fails    | Proposal rolls back; normal source error/refusal rules apply  | Rejects with the refresh error; the write may already have committed, so do not blindly retry                                                     |
-| Snapshot persistence fails after confirmation | Authoritative rows remain; `persistenceError` reports failure | Mutation still returns its server result; source `awaitSync` / session `close` expose durable failures; fix storage and call `retryInvalidations` |
-| Refusal of a touched source, purge or close   | Pending local effects clear and their local wait rejects      | The transmitted Convex mutation cannot be cancelled and may still commit                                                                          |
+A surviving patch whose row disappeared keeps the row captured when that patch was declared as a
+presentation fallback until its own answer arrives. A surviving remove of a now-absent row stays a
+no-op; a surviving insert replaces that key in the proposal. This preserves independent local
+proposals and does not assert that the server will accept an insert-dependent patch or recreate a
+row. There is still no dependency mapping or offline queue.
+
+| Outcome                                       | Local result                                                  | Mutation promise / caller action                                                                                                                                                                   |
+| --------------------------------------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Server success and successful refresh         | Confirmed rows replace the proposal                           | Resolves with the server result                                                                                                                                                                    |
+| Server success but refresh has not settled    | Proposal stays visible, rebased over any new query answers    | Promise remains pending even though the server may have committed; offline after send can leave it pending until refresh settles or refusal, purge or close cancels it; no silent timeout drops it |
+| Server mutation rejection                     | Transaction rolls back                                        | Rejects with the mutation error                                                                                                                                                                    |
+| Effect/target error                           | Transaction rolls back before sending                         | Correct the effect and call again                                                                                                                                                                  |
+| Server succeeds but a source refresh fails    | Proposal rolls back; normal source error/refusal rules apply  | Rejects with the refresh error; the write may already have committed, so do not blindly retry                                                                                                      |
+| Snapshot persistence fails after confirmation | Authoritative rows remain; `persistenceError` reports failure | Mutation still returns its server result; source `awaitSync` / session `close` expose durable failures; fix storage and call `retryInvalidations`                                                  |
+| Refusal of a touched source, purge or close   | Pending local effects clear and their local wait rejects      | The transmitted Convex mutation cannot be cancelled and may still commit                                                                                                                           |
 
 Close the old session before changing trusted scope. Pending effects never transfer to another
 session or viewer. The storage drivers do not change this in-memory transaction behavior: there

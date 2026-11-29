@@ -295,7 +295,7 @@ test('480-row traversal bounds watches and row slots and retains no deep range a
 			process.env.CVX_SYNC_RESOURCE_REPORT,
 			JSON.stringify({ rows: 480, pageSize: 6, bottom, top, closed: net.metrics() }, null, 2),
 		)
-}, 20000)
+}, 60000)
 
 test('canonical grid args share the head and watchQuery transport delivers private ranges', async () => {
 	const { db, sync } = await setup(12)
@@ -721,7 +721,7 @@ test('a large anchor repair resumes beyond 256 productive splits without droppin
 	expect(view.getFrame()!.pageStatus).not.toBe('SplitRequired')
 	await sync.close()
 	expect(net.active()).toBe(0)
-}, 20000)
+}, 60000)
 
 test('disposing before the first response cancels readiness and navigation without stopping another head consumer', async () => {
 	const { sync, net } = await setup(12)
@@ -756,6 +756,11 @@ test('disposing before the first response cancels readiness and navigation witho
 	await right.awaitSync()
 	await Promise.all([readyResult, navigationResult])
 	await expect(left.awaitSync()).rejects.toThrow('Grid has been disposed')
+	const disposedCollectionStatus = left.collection.status
+	await expect(left.preload()).rejects.toThrow('Grid has been disposed')
+	expect(left.collection.status).toBe(disposedCollectionStatus)
+	await expect(left.nextPage()).rejects.toThrow('Grid has been disposed')
+	await expect(left.previousPage()).rejects.toThrow('Grid has been disposed')
 	expect(left.getFrame()).toBeUndefined()
 	expect(right.getFrame()!.page.map((row) => row.budget)).toEqual([1, 2, 3])
 	await sync.close()

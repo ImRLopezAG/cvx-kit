@@ -241,6 +241,7 @@ export function gridFamily<R extends object>(
 		}
 		let operation = 0
 		async function navigate(back: boolean) {
+			assertOpen()
 			const id = ++operation
 			scratch?.stop()
 			for (;;) {
@@ -332,6 +333,7 @@ export function gridFamily<R extends object>(
 			getFrame: () => frame,
 			getState: () => ({ ...state, persistenceError: storage.getError() }),
 			preload: async () => {
+				assertOpen()
 				await wait(collection.preload())
 				assertOpen()
 			},

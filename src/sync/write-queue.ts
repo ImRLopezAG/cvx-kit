@@ -222,7 +222,12 @@ export function writeQueue(config: QueueConfiguration) {
 			const entry = item.entry
 			const result = await config.execute(entry.name, {
 				...decodeWriteArgs(entry.args),
-				_sync: { key: entry.id, issuedAt: entry.createdAt, clientKey: entry.clientKey },
+				_sync: {
+					key: entry.id,
+					issuedAt: entry.createdAt,
+					clientKey: entry.clientKey,
+					fingerprint: entry.fingerprint,
+				},
 			})
 			if (closed) return
 			config.confirmed(entry, result)
@@ -278,7 +283,12 @@ export function writeQueue(config: QueueConfiguration) {
 					const args = decodeWriteArgs(head.args)
 					result = await config.execute(head.name, {
 						...args,
-						_sync: { key: head.id, issuedAt: head.createdAt, clientKey: head.clientKey },
+						_sync: {
+							key: head.id,
+							issuedAt: head.createdAt,
+							clientKey: head.clientKey,
+							fingerprint: head.fingerprint,
+						},
 					})
 					if (closed) return
 					await transact((next) => {

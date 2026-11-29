@@ -68,7 +68,7 @@ export function tableMutationMetadata(endpoint: {
 }): Promise<TableMutationMetadata> | undefined {
 	return definitions.get(endpoint)?.()
 }
-type Replay = { _sync: { key: string; issuedAt: number; clientKey?: string } }
+type Replay = { _sync: { key: string; issuedAt: number; clientKey?: string; fingerprint?: string } }
 type MutationArgs<
 	F extends KFields,
 	O extends string,
@@ -223,7 +223,12 @@ export function tableMutation<
 	// oxlint-disable-next-line anti-slop/no-known-value-widening -- Operation-dependent native id argument is added below.
 	const args: Record<string, KType> = {
 		...fields,
-		_sync: k.object({ key: k.string(), issuedAt: k.number(), clientKey: k.string().optional() }),
+		_sync: k.object({
+			key: k.string(),
+			issuedAt: k.number(),
+			clientKey: k.string().optional(),
+			fingerprint: k.string().optional(),
+		}),
 	}
 	if (operation !== 'insert') args[idArg] = k.id(table)
 	const endpoint = kCustomMutation(
@@ -235,6 +240,9 @@ export function tableMutation<
 		handler: async (host, input) => {
 			// SAFETY: the owned native argument definition validates this replay envelope.
 			const { _sync, ...valuesInput } = input as Replay & Record<string, Value>
+			const fingerprint = (await describe()).fingerprint
+			if (_sync.fingerprint !== fingerprint)
+				fail('definition', 'Mutation definition fingerprint mismatch')
 			// SAFETY: native registration limits input to Convex values.
 			const raw = valuesInput as Record<string, Value>
 			const writeFields = Object.fromEntries(
@@ -261,7 +269,6 @@ export function tableMutation<
 				now - _sync.issuedAt >= lifetimeMs
 			)
 				fail('expired', 'Write replay lifetime expired or invalid')
-			const fingerprint = (await describe()).fingerprint
 			const canonical = canonicalConvexBytes(
 				{ ...raw, issuedAt: _sync.issuedAt, clientKey: _sync.clientKey ?? null },
 				bounds,

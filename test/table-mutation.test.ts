@@ -10,7 +10,7 @@ import {
 import { k } from '../src/k'
 import { kTable } from '../src/table'
 import { defineRelations } from '../src/relations'
-import { tableMutation, syncReceipts } from '../src/querying'
+import { tableMutation, syncReceipts, tableMutationMetadata } from '../src/querying'
 
 const items = kTable(
 	'items',
@@ -33,9 +33,13 @@ const base = {
 	context,
 	lifetimeMs: 60_000,
 }
-const token = () => {
+const token = async (endpoint: Parameters<typeof tableMutationMetadata>[0]) => {
 	const issuedAt = Date.now()
-	return { key: `${issuedAt}:${crypto.randomUUID()}`, issuedAt }
+	return {
+		key: `${issuedAt}:${crypto.randomUUID()}`,
+		issuedAt,
+		fingerprint: (await tableMutationMetadata(endpoint))!.fingerprint,
+	}
 }
 
 test('tableMutation owns atomic insert and returns the same receipt without applying twice', async () => {
@@ -51,7 +55,7 @@ test('tableMutation owns atomic insert and returns the same receipt without appl
 	})
 	const client = t.withIdentity({ subject: 'alice' })
 	const ref = makeFunctionReference<'mutation'>('items:insert')
-	const args = { name: 'first', score: 2, _sync: token() }
+	const args = { name: 'first', score: 2, _sync: await token(insert) }
 	const id = await client.mutation(ref, args)
 	expect(await client.mutation(ref, args)).toBe(id)
 	expect(await t.run((ctx) => ctx.db.query('items').collect())).toMatchObject([
@@ -75,7 +79,7 @@ test('replay conflicts, expires even after receipt deletion, authorizes hits and
 	const a = t.withIdentity({ subject: 'alice' }),
 		b = t.withIdentity({ subject: 'bob' })
 	const ref = makeFunctionReference<'mutation'>('items:insert')
-	const args = { name: 'first', score: 2, _sync: token() }
+	const args = { name: 'first', score: 2, _sync: await token(insert) }
 	const id = await a.mutation(ref, args)
 	await expect(a.mutation(ref, { ...args, score: 3 })).rejects.toThrow('different input')
 	await expect(t.mutation(ref, args)).rejects.toThrow('Access refused')
@@ -117,16 +121,19 @@ test('patch and remove constrain target rows and only expose declared args to th
 	await a.mutation(makeFunctionReference<'mutation'>('items:patch'), {
 		id: own,
 		score: 4,
-		_sync: token(),
+		_sync: await token(patch),
 	})
 	await expect(
 		a.mutation(makeFunctionReference<'mutation'>('items:patch'), {
 			id: foreign,
 			score: 4,
-			_sync: token(),
+			_sync: await token(patch),
 		}),
 	).rejects.toThrow('Access refused')
-	await a.mutation(makeFunctionReference<'mutation'>('items:remove'), { id: own, _sync: token() })
+	await a.mutation(makeFunctionReference<'mutation'>('items:remove'), {
+		id: own,
+		_sync: await token(remove),
+	})
 	expect(await t.run((ctx) => ctx.db.query('items').collect())).toMatchObject([
 		{ owner: 'bob', score: 0 },
 	])
@@ -165,7 +172,11 @@ test('an expired key cannot acquire a new lifetime after receipts are collected'
 		t.mutation(makeFunctionReference<'mutation'>('items:insert'), {
 			name: 'first',
 			score: 2,
-			_sync: { key, issuedAt: Date.now() },
+			_sync: {
+				key,
+				issuedAt: Date.now(),
+				fingerprint: (await tableMutationMetadata(insert))!.fingerprint,
+			},
 		}),
 	).rejects.toThrow('expired')
 })
@@ -192,4 +203,77 @@ test('write discovery includes native validators and their top-level optionality
 	expect(await tableMutationMetadata(endpoint)).toMatchObject({
 		validators: { name: { json: { type: 'string' }, optional: false } },
 	})
+})
+
+test('review12 stale client manifest cannot replay old patch as newly deployed remove', async () => {
+	const { createSync } = await import('../src/sync')
+	const { unsafeTrustGeneratedSyncManifest } = await import('../src/filters')
+	const { tableMutationMetadata } = await import('../src/querying')
+	const old = tableMutation({
+		...base,
+		operation: 'patch',
+		fields: {},
+		server: { score: () => 1 },
+		version: '1',
+	})
+	const replacement = tableMutation({ ...base, operation: 'remove', fields: {}, version: '2' })
+	const t = convexTest(schema, {
+		'./items.ts': async () => ({ write: replacement }),
+		'./_generated/server.ts': async () => ({}),
+	})
+	const id = await t.run((c) => c.db.insert('items', { name: 'keep', score: 0, owner: 'alice' }))
+	const a = t.withIdentity({ subject: 'alice' })
+	let online = false
+	const sync = createSync({
+		scope: 'alice',
+		manifest: unsafeTrustGeneratedSyncManifest({
+			'items:write': (await tableMutationMetadata(old))!,
+		}),
+		client: {
+			mutation: a.mutation,
+			query: a.query,
+			connectionState: () => ({ isWebSocketConnected: online }),
+		} as any,
+	})
+	const result = sync
+		.mutation(makeFunctionReference<'mutation'>('items:write'), { id })
+		.catch((e) => e)
+	await sync.flushWrites()
+	online = true
+	await sync.flushWrites()
+	expect(await result).toBeInstanceOf(Error)
+	expect(sync.getWriteState().failed[0]?.originalArgs).toEqual({ id })
+	const row = await t.run((c) => c.db.get(id))
+	await sync.close()
+	expect(row).not.toBeNull()
+})
+
+test('missing or mismatched fingerprint rejects before trusted adapter and hook side effects', async () => {
+	let calls = 0
+	const write = tableMutation({
+		...base,
+		operation: 'patch',
+		fields: {},
+		context: async (host) => {
+			calls++
+			return context(host)
+		},
+		before: () => {
+			calls++
+		},
+	})
+	const t = convexTest(schema, {
+		'./items.ts': async () => ({ write }),
+		'./_generated/server.ts': async () => ({}),
+	})
+	const id = await t.run((c) => c.db.insert('items', { name: 'keep', score: 0, owner: 'alice' }))
+	for (const fingerprint of [undefined, 'old'])
+		await expect(
+			t.mutation(makeFunctionReference<'mutation'>('items:write'), {
+				id,
+				_sync: { ...(await token(write)), fingerprint },
+			}),
+		).rejects.toThrow('fingerprint mismatch')
+	expect(calls).toBe(0)
+	expect(await t.run((c) => c.db.query('syncReceipts').collect())).toEqual([])
 })

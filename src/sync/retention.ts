@@ -1,3 +1,4 @@
+import { ownedMarkers } from './ownership'
 import { isRefusalMarker, refusalForStorage } from './refusal'
 import type { RetentionPolicy, SyncPersistence } from './persistence'
 
@@ -22,6 +23,7 @@ export function retainedStore(
 		if (!Number.isSafeInteger(value) || value < 0)
 			throw new Error(name + ' must be a nonnegative safe integer')
 	}
+	const markers = ownedMarkers(driver, scope)
 	const pending = new Set<string | null>()
 	const refusals = new Set<string>()
 	function mark(keys: (string | null)[], publish = true) {
@@ -30,7 +32,7 @@ export function retainedStore(
 			if (isRefusalMarker(key)) refusals.add(key)
 			if (publish) notify(key)
 		}
-		const marking = (async () => driver.mark(scope, ...keys))()
+		const marking = (async () => markers.mark(...keys))()
 		void marking.catch(() => {})
 		return marking
 	}
@@ -40,14 +42,14 @@ export function retainedStore(
 			if (key === null) {
 				await driver.purge(scope)
 				// Keep the scope marker until every covered invalidation is acknowledged.
-				for (const covered of new Set([...pending, ...(await driver.pending(scope))])) {
+				for (const covered of new Set([...pending, ...(await markers.pending())])) {
 					if (covered === null) continue
-					await driver.unmark(scope, covered)
+					await markers.unmark(covered)
 					pending.delete(covered)
 					refusals.delete(covered)
 				}
 			} else await driver.remove(scope, key)
-			await driver.unmark(scope, key)
+			await markers.unmark(key)
 			pending.delete(key)
 		}
 	}
@@ -61,13 +63,13 @@ export function retainedStore(
 		refusals.delete(key)
 	}
 	async function recover() {
-		for (const key of await driver.pending(scope)) {
+		for (const key of await markers.pending()) {
 			pending.add(key)
 			if (isRefusalMarker(key)) refusals.add(key)
 		}
 		// Purge supersedes individual invalidations, but each marker needs acknowledgement.
 		if (pending.has(null)) await erase(null)
-		for (const key of [...refusals]) await finishRefusal(key)
+		for (const key of new Set(refusals)) await finishRefusal(key)
 		for (const key of pending)
 			if (!isRefusalMarker(key)) {
 				if (key !== null) notify(key, 'evict')
@@ -99,7 +101,7 @@ export function retainedStore(
 			if (refusals.has(key)) await finishRefusal(key)
 		},
 		async grant(key: string) {
-			await driver.unmark(scope, key)
+			await markers.unmark(key)
 			pending.delete(key)
 		},
 		removeMany: eraseMany,

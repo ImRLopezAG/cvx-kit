@@ -1,6 +1,11 @@
 import { refusalForStorage } from './refusal'
 import { DatabaseSync } from 'node:sqlite'
-import { admission, type SnapshotEntry, type SyncPersistence } from './persistence'
+import {
+	admission,
+	type MarkerVersion,
+	type SnapshotEntry,
+	type SyncPersistence,
+} from './persistence'
 
 /** File-backed snapshots for Node. The caller closes the driver after sync.close(). */
 export function createNodeSQLitePersistence(
@@ -20,6 +25,27 @@ export function createNodeSQLitePersistence(
 	database.exec(
 		'CREATE TABLE IF NOT EXISTS cvx_sync_pending (scope TEXT NOT NULL, identity TEXT NOT NULL, PRIMARY KEY(scope, identity))',
 	)
+	if (
+		!database
+			.prepare('PRAGMA table_info(cvx_sync_pending)')
+			.all()
+			.some((c) => c.name === 'generation')
+	)
+		database.exec("ALTER TABLE cvx_sync_pending ADD COLUMN generation TEXT NOT NULL DEFAULT ''")
+	database.exec(
+		'CREATE TABLE IF NOT EXISTS cvx_sync_clock (scope TEXT PRIMARY KEY, now REAL NOT NULL)',
+	)
+	function clock(scope: string, now: number) {
+		const previous = database.prepare('SELECT now FROM cvx_sync_clock WHERE scope=?').get(scope)
+		const current = Math.max(now, Number(previous?.now ?? now))
+		database
+			.prepare(
+				'INSERT INTO cvx_sync_clock(scope,now) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET now=excluded.now',
+			)
+			.run(scope, current)
+		return current
+	}
+
 	const read = database.prepare('SELECT snapshot, usedAt FROM cvx_sync WHERE scope = ? AND key = ?')
 	const list = database.prepare(
 		'SELECT key, length(CAST(snapshot AS BLOB)) AS bytes, usedAt FROM cvx_sync WHERE scope = ?',
@@ -40,6 +66,7 @@ export function createNodeSQLitePersistence(
 		async read(scope, key, policy) {
 			if (policy) database.exec('BEGIN IMMEDIATE')
 			try {
+				if (policy) policy = { ...policy, now: clock(scope, policy.now) }
 				let row = read.get(scope, key)
 				const refusal = refusalForStorage(key)
 				if (
@@ -89,6 +116,7 @@ export function createNodeSQLitePersistence(
 					database.exec('COMMIT')
 					return { admitted: false, evicted: [] }
 				}
+				if (policy) policy = { ...policy, now: clock(scope, policy.now) }
 				const plan = admission(
 					entries(scope),
 					key,
@@ -118,10 +146,12 @@ export function createNodeSQLitePersistence(
 			database.exec('BEGIN IMMEDIATE')
 			try {
 				const mark = database.prepare(
-					'INSERT OR IGNORE INTO cvx_sync_pending (scope,identity) VALUES (?,?)',
+					'INSERT INTO cvx_sync_pending (scope,identity,generation) VALUES (?,?,?) ON CONFLICT(scope,identity) DO UPDATE SET generation=excluded.generation',
 				)
-				for (const key of keys) mark.run(scope, JSON.stringify(key))
+				const receipt = keys.map((key) => ({ key, generation: crypto.randomUUID() }))
+				for (const { key, generation } of receipt) mark.run(scope, JSON.stringify(key), generation)
 				database.exec('COMMIT')
+				return receipt
 			} catch (error) {
 				database.exec('ROLLBACK')
 				throw error
@@ -136,7 +166,38 @@ export function createNodeSQLitePersistence(
 					return JSON.parse(row.identity as string) as string | null
 				})
 		},
-		async unmark(scope, key) {
+		async markerVersions(scope) {
+			// SAFETY: the private marker table contains JSON string/null identities and generated text tokens.
+			return database
+				.prepare('SELECT identity,generation FROM cvx_sync_pending WHERE scope=?')
+				.all(scope)
+				.map((row) => ({
+					key: JSON.parse(String(row.identity)),
+					generation: String(row.generation),
+				})) as MarkerVersion[]
+		},
+		async unmark(scope, key, expected) {
+			if (expected !== undefined) {
+				database.exec('BEGIN IMMEDIATE')
+				try {
+					const row = database
+						.prepare('SELECT generation FROM cvx_sync_pending WHERE scope=? AND identity=?')
+						.get(scope, JSON.stringify(key))
+					if ((row?.generation ?? null) !== expected) {
+						database.exec('COMMIT')
+						return
+					}
+					database
+						.prepare('DELETE FROM cvx_sync_pending WHERE scope=? AND identity=?')
+						.run(scope, JSON.stringify(key))
+					database.exec('COMMIT')
+					return
+				} catch (error) {
+					database.exec('ROLLBACK')
+					throw error
+				}
+			}
+
 			database
 				.prepare('DELETE FROM cvx_sync_pending WHERE scope = ? AND identity = ?')
 				.run(scope, JSON.stringify(key))

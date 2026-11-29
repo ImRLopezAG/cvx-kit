@@ -1,3 +1,4 @@
+import type { SyncInvalidationChannel } from './channel'
 import { refusalForStorage, refusalIdentity } from './refusal'
 /** Atomic scope storage. Writes, eviction and metadata changes commit together.
  * Markers survive remove/purge until explicitly acknowledged with unmark.
@@ -15,15 +16,18 @@ import { refusalForStorage, refusalIdentity } from './refusal'
  * acknowledges them. Session recovery must not acknowledge them as completed deletions.
  */
 export interface SyncPersistence {
+	readonly channel?: SyncInvalidationChannel
 	read(scope: string, key: string, policy?: RestorePolicy): Promise<string | undefined>
 	write(scope: string, key: string, snapshot: string, policy?: RetentionPolicy): Promise<Admission>
 	remove(scope: string, key: string): Promise<void>
 	purge(scope: string): Promise<void>
 	entries(scope: string): Promise<SnapshotEntry[]>
-	mark(scope: string, ...keys: (string | null)[]): Promise<void>
+	mark(scope: string, ...keys: (string | null)[]): Promise<void | MarkerVersion[]>
+	markerVersions?(scope: string): Promise<MarkerVersion[]>
 	pending(scope: string): Promise<(string | null)[]>
-	unmark(scope: string, key: string | null): Promise<void>
+	unmark(scope: string, key: string | null, expected?: string | null): Promise<void>
 }
+export type MarkerVersion = { key: string | null; generation: string }
 export type RestorePolicy = { now: number; ttlMs: number }
 export type SnapshotEntry = { key: string; bytes: number; usedAt: number }
 export type RetentionPolicy = {
@@ -65,10 +69,17 @@ export function admission(
 /** Memory-only storage. Reuse the instance to restore across sessions. */
 export function createMemoryPersistence(): SyncPersistence {
 	const scopes = new Map<string, Map<string, SnapshotEntry & { snapshot: string }>>()
-	const markers = new Map<string, Set<string | null>>()
+	const markers = new Map<string, Map<string | null, string>>()
+	const clocks = new Map<string, number>()
+	function clock(scope: string, now: number) {
+		const current = Math.max(now, clocks.get(scope) ?? now)
+		clocks.set(scope, current)
+		return current
+	}
 	return {
 		async read(scope, key, policy) {
 			if (markers.get(scope)?.has(refusalForStorage(key)!)) return
+			if (policy) policy = { ...policy, now: clock(scope, policy.now) }
 			const entry = scopes.get(scope)?.get(key)
 			if (entry && policy) {
 				if (markers.get(scope)?.has(null) || markers.get(scope)?.has(key)) return
@@ -89,6 +100,7 @@ export function createMemoryPersistence(): SyncPersistence {
 				markers.get(scope)?.has(refusalForStorage(key)!)
 			)
 				return { admitted: false, evicted: [] }
+			if (policy) policy = { ...policy, now: clock(scope, policy.now) }
 			const entries = new Map(scopes.get(scope))
 			const bytes = new TextEncoder().encode(snapshot).byteLength
 			const plan = admission([...entries.values()], key, bytes, policy)
@@ -118,16 +130,22 @@ export function createMemoryPersistence(): SyncPersistence {
 		async mark(scope, ...keys) {
 			let pending = markers.get(scope)
 			if (!pending) {
-				pending = new Set()
+				pending = new Map()
 				markers.set(scope, pending)
 			}
-			for (const key of keys) pending.add(key)
+			const result = keys.map((key) => ({ key, generation: crypto.randomUUID() }))
+			for (const { key, generation } of result) pending.set(key, generation)
+			return result
 		},
 		async pending(scope) {
-			return [...(markers.get(scope) ?? [])]
+			return [...(markers.get(scope)?.keys() ?? [])]
 		},
-		async unmark(scope, key) {
+		async markerVersions(scope) {
+			return [...(markers.get(scope) ?? [])].map(([key, generation]) => ({ key, generation }))
+		},
+		async unmark(scope, key, expected) {
 			const pending = markers.get(scope)
+			if (expected !== undefined && (pending?.get(key) ?? null) !== expected) return
 			pending?.delete(key)
 			if (pending?.size === 0) markers.delete(scope)
 		},
@@ -227,8 +245,8 @@ export async function checkPersistence(driver: SyncPersistence): Promise<void> {
 			throw new Error('Persistence grouped marker contract failed')
 		await driver.unmark(scope, 'one')
 		await driver.unmark(scope, 'two')
-		await driver.write(scope, 'expired', 'old', policy)
-		equal(await driver.read(scope, 'expired', { now: 11, ttlMs: 10 }), undefined)
+		await driver.write(scope, 'expired', 'old', { ...policy, now: 20 })
+		equal(await driver.read(scope, 'expired', { now: 30, ttlMs: 10 }), undefined)
 		if ((await driver.entries(scope)).length !== 0)
 			throw new Error('Persistence expiry contract failed')
 		const bytes = { ...policy, maxEntries: 10, maxBytes: 6, maxEntryBytes: 4 }
@@ -249,6 +267,22 @@ export async function checkPersistence(driver: SyncPersistence): Promise<void> {
 		equal(await driver.read(scope, 'bytes-new'), '5678')
 		if ((await driver.entries(scope)).length !== 1)
 			throw new Error('Persistence byte metadata contract failed')
+		await driver.purge(scope)
+		await driver.write(scope, 'clock', 'clock', { ...policy, now: 100 })
+		await driver.read(scope, 'clock', { now: 90, ttlMs: 10 })
+		if ((await driver.entries(scope))[0]?.usedAt !== 100)
+			throw new Error('Persistence monotonic clock contract failed')
+		await driver.write(scope, 'new-clock', 'row', { ...policy, maxEntries: 2, now: 80 })
+		if ((await driver.entries(scope)).find((e) => e.key === 'new-clock')?.usedAt !== 100)
+			throw new Error('Persistence monotonic admission contract failed')
+		if (driver.markerVersions) {
+			const older = await driver.mark(scope, 'owned')
+			await driver.mark(scope, 'owned')
+			if (!older?.[0]) throw new Error('Persistence marker receipt contract failed')
+			await driver.unmark(scope, 'owned', older[0].generation)
+			if (!(await driver.pending(scope)).includes('owned'))
+				throw new Error('Persistence marker ownership contract failed')
+		}
 	} finally {
 		for (const marker of await driver.pending(scope)) await driver.unmark(scope, marker)
 		await driver.unmark(scope, 'new')

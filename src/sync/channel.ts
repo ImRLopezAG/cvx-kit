@@ -1,3 +1,4 @@
+/* oxlint-disable anti-slop/no-runtime-typeof -- Validate primitive fields received from another tab. */
 export type SyncInvalidation = Readonly<{
 	scope: string
 	identity: string | null
@@ -28,4 +29,25 @@ export function createMemoryInvalidationChannel(): SyncInvalidationChannel {
 			}
 		},
 	}
+}
+
+/** Validate peer input before it reaches session state. */
+// oxlint-disable-next-line anti-slop/no-unknown-parameters -- BroadcastChannel delivers untrusted structured-clone values.
+export function validInvalidation(message: unknown, scope: string): message is SyncInvalidation {
+	if (!(message instanceof Object)) return false
+	if (!('scope' in message) || message.scope !== scope) return false
+	if (
+		!('origin' in message) ||
+		typeof message.origin !== 'string' ||
+		!message.origin ||
+		message.origin.length > 128
+	)
+		return false
+	if (!('kind' in message) || !['invalidate', 'evict'].includes(String(message.kind))) return false
+	if (!('identity' in message)) return false
+	return message.identity === null
+		? message.kind === 'invalidate'
+		: typeof message.identity === 'string' &&
+				message.identity.length > 0 &&
+				message.identity.length <= 65536
 }

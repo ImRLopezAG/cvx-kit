@@ -19,7 +19,7 @@ import { createMemoryPersistence, type SyncPersistence } from './persistence'
 import { gridFamily } from './grid'
 import { durabilityLedger } from './ledger'
 import { retainedStore, type SyncRetention } from './retention'
-import type { SyncInvalidationChannel } from './channel'
+import { validInvalidation, type SyncInvalidationChannel } from './channel'
 import { idleLease } from './lease'
 import {
 	refusalIdentity,
@@ -105,7 +105,7 @@ export function createSync({
 	persist = true,
 	retention = {},
 	now = Date.now,
-	channel,
+	channel = persistence.channel,
 	idleMs = 15_000,
 }: SyncOptions) {
 	if (!Number.isSafeInteger(idleMs) || idleMs < 0)
@@ -248,7 +248,7 @@ export function createSync({
 		return pending
 	}
 	const unsubscribeChannel = channel?.subscribe((message) => {
-		if (message.origin === origin || message.scope !== scope || closed) return
+		if (!validInvalidation(message, scope) || message.origin === origin || closed) return
 		if (message.kind === 'evict') {
 			invalidatePreviews()
 			if (message.identity !== null) evictLocal(message.identity)

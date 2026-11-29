@@ -1,0 +1,27 @@
+import { defineSchema } from 'convex/server'
+import { k } from '../lib-v2/k'
+import { kTable } from '../lib-v2/table'
+import { defineRelations } from '../lib-v2/relations'
+
+const parents = kTable('parents', {
+ ordinal: k.number(), bucket: k.number(), marker: k.number(), ownerId: k.id('owners'), title: k.string(),
+}, { publicFields: ['ordinal', 'title'] })
+const untouched = kTable('untouched', { ordinal: k.number(), bucket: k.number(), marker: k.number(), ownerId: k.id('owners'), title: k.string() }, { publicFields: ['ordinal', 'title'] })
+untouched.table.index('by_bucket', ['bucket'])
+const owners = kTable('owners', { name: k.string() }, { publicFields: ['name'] })
+const children = kTable('children', {
+ parentId: k.id('parents'), ordinal: k.number(), text: k.string(),
+}, { publicFields: ['ordinal', 'text'] })
+const tags = kTable('tags', { name: k.string() }, { publicFields: ['name'] })
+const edges = kTable('edges', { parentId: k.id('parents'), tagId: k.id('tags') })
+parents.table.index('by_bucket', ['bucket'])
+children.table.index('by_parent', ['parentId'])
+edges.table.index('by_parent', ['parentId'])
+export const relations = defineRelations({ parents, owners, children, tags, edges, untouched }, r => ({
+ parents: {
+  owner: r.one.owners({ from: r.parents.ownerId, to: r.owners._id }),
+  children: r.many.children({ from: r.parents._id, to: r.children.parentId }),
+  tags: r.many.tags({ from: r.parents._id.through(r.edges.parentId), to: r.tags._id.through(r.edges.tagId) }),
+ },
+}))
+export default defineSchema({ untouched: untouched.table, parents: parents.table, owners: owners.table, children: children.table, tags: tags.table, edges: edges.table })

@@ -88,9 +88,9 @@ const privateMasks: SelectionMask | RootMask | undefined = undefined
 void privateMasks
 
 // U6 public consumer contract: opening proves integrity, never row authorization.
-function cursorTypes(ctx: QueryCtx) {
+async function cursorTypes(ctx: QueryCtx) {
  const codec = querying.cursorCodec(ctx, { domain: 'custom-native', bind: { sort: 'asc' }, schema: k.object({ native: k.string().nullable(), seen: k.int64() }) })
- const opened: { native: string | null; seen: bigint } = codec.open(codec.seal({ native: null, seen: 2n }))
+ const opened: { native: string | null; seen: bigint } = await codec.open(await codec.seal({ native: null, seen: 2n }))
  // @ts-expect-error input bigint cannot be a string
  codec.seal({ native: null, seen: '2' })
  // @ts-expect-error no reader escapes through the codec

@@ -616,15 +616,15 @@ export function createQueryEngine<
 					let legacy = false
 					const opener: typeof codec = Object.freeze({
 						...codec,
-						open(token: string, cursorBinding: CursorBinding) {
+						async open(token: string, cursorBinding: CursorBinding) {
 							try {
-								return codec.open(token, cursorBinding)
+								return await codec.open(token, cursorBinding)
 							} catch (error) {
 								if (legacyDigest === undefined) {
 									legacy = true
 									throw error
 								}
-								return codec.open(token, { ...cursorBinding, registryVersion: legacyDigest })
+								return await codec.open(token, { ...cursorBinding, registryVersion: legacyDigest })
 							}
 						},
 					})

@@ -177,16 +177,18 @@ test('child pages preserve per-parent cursors, native reads and policy isolation
 			expect(run.policyCalls).toEqual(rows.labels.map(({ _id }) => _id))
 			expect(run.counts).toEqual({ next: 13, returned: 11, ranges: 3, gets: 0, closes: 3 })
 		}
-		expect(first.result.page.map(({ direct }) => direct.continueCursor)).toEqual([
-			'pc.v1.test.57228d3912cd4c973cf76a4cce21c5963d3b876de120c5f67ef9d58bf8155e2366475b7b00550d8202fa7e7e5cb749dafbcf22e9674b',
-			'pc.v1.test.228c771c43c9ea33165c3337de5288da2a6503c24723fdc4a185e2a48b657da726222fb0f5f6b70181da50309ef938b0c3d263c38fc7',
-		])
-		await expect(
-			f
-				.querying(managed(db, {}, 'allow', { ...scope, principal: 'two', tenant: 'two' }))
-				.tasks.relation(rows.tasks[1]._id, 'direct')
-				.paginate({ numItems: 2, cursor: first.result.page[0].direct.continueCursor }),
-		).rejects.toThrow('Invalid cursor')
+		expect(first.result.page.map(({ direct }) => direct.continueCursor)).toEqual(['', ''])
+
+		const rejected = observed(db)
+		for (const slots of [{ cursor: '' }, { cursor: null, endCursor: '' }]) {
+			await expect(
+				f
+					.querying(managed(rejected.raw))
+					.tasks.relation(rows.tasks[1]._id, 'direct')
+					.paginate({ numItems: 2, ...slots }),
+			).rejects.toThrow('Invalid cursor')
+		}
+		expect(rejected.counts).toEqual({ next: 0, returned: 0, ranges: 0, gets: 0, closes: 0 })
 	})
 })
 
@@ -243,7 +245,7 @@ test('U6 protected direct/junction continuations retain full ordered duplicate s
 							.paginate({ numItems: page % 2 ? size + 1 : size, cursor, order }),
 					)
 					actual.push(...result.page.map((r) => r._id))
-					expect(result.continueCursor).toMatch(/^pc\./)
+					expect(result.continueCursor).toMatch(result.isDone ? /^$/ : /^pc\./)
 					if (result.isDone) break
 					expect(result.continueCursor).not.toBe(cursor)
 					cursor = result.continueCursor

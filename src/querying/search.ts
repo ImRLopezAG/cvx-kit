@@ -109,22 +109,22 @@ export async function executeSearch(
 	}
 	if (search.plan.args.cursor !== null) {
 		try {
-			start = searchCursor().parse(JSON.parse(codec.open(search.plan.args.cursor, binding)))
+			start = searchCursor().parse(JSON.parse(await codec.open(search.plan.args.cursor, binding)))
 		} catch {
 			throw new CursorError()
 		}
 	}
 	const cap = search.scanLimit
 	const terminal = cap !== undefined && start.seen >= cap
-	const finish = (
+	const finish = async (
 		page: Record<string, Value>[],
 		nativeCursor: string | null,
 		seen: number,
 		isDone: boolean,
-	): SearchPaginationResult<Record<string, Value>> => ({
+	): Promise<SearchPaginationResult<Record<string, Value>>> => ({
 		page,
 		isDone,
-		continueCursor: codec.seal(
+		continueCursor: await codec.seal(
 			JSON.stringify({ v: 1, mode: 'search', nativeCursor, seen }),
 			binding,
 		),

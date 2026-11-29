@@ -258,15 +258,19 @@ export const querying = createQueryEngine({ schema, relations })
 ```
 
 One engine serves every registered table. Cursor keys load internally on first
-pagination from server environment variables `CVX_QUERY_CURSOR_KEYS_JSON`
-(key IDs mapped to 128-character hex secrets) and `CVX_QUERY_CURSOR_CURRENT_KEY_ID`.
+pagination from `CVX_QUERY_CURSOR_SECRET`, a random 64-character hexadecimal secret
+(32 bytes). For rotation, set `CVX_QUERY_CURSOR_KEYS_JSON` (key IDs mapped to
+128-character hex secrets) and `CVX_QUERY_CURSOR_CURRENT_KEY_ID`; this pair takes precedence.
 Keep key material out of arguments, client code, and logs. Optional overrides
 belong in a separate second argument; see [querying](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/querying.md). The default codec
-uses authenticated AES-SIV encryption without a plaintext fallback; identical
+uses native Web Crypto HMAC-SHA-256 and AES-256-CTR with a synthetic IV,
+without a plaintext fallback; identical
 payloads under the same binding reveal equality. Tokens bind filters, selected
 output, index, order, relation ancestry, principal/tenant/security scope, and
 registry/policy/engine versions. Page-size changes alone remain valid. Retain
 old keys during rotation when existing cursors should continue working.
+The rc.5 token format rejects older tokens. Finished child pages return an empty
+`continueCursor`; sending it back fails before row reads. Root cursors stay sealed.
 
 Private DTO schemas are built on a table's first projection, and helper schemas
 are memoised. See [registry capture](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/querying.md#registry-capture-and-private-dtos).

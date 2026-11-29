@@ -9,7 +9,6 @@ import { createCursorCodec } from '../src/querying/cursors'
 import { createTenantRules, wrapDatabaseReader, wrapDatabaseWriter } from '../src/tenancy'
 import { createTriggers, tenantOwnership, timestamps } from '../src/triggers'
 import { cursor, managed } from './fixture-querying/scalar'
-
 function fixture() {
 	const Inventory_Items = tenantTable(
 		'Inventory_Items',
@@ -49,7 +48,6 @@ function fixture() {
 	}
 }
 type DM = DataModelFromSchemaDefinition<ReturnType<typeof fixture>['schema']>
-
 test('schema composition and zid retain uppercase and underscore table names', async () => {
 	const f = fixture()
 	expect(Object.keys(f.schema.tables)).toEqual(['Inventory_Items', 'Sales_PaymentJournals'])
@@ -67,7 +65,6 @@ test('schema composition and zid retain uppercase and underscore table names', a
 		expect((await db.get(payment))?.item).toBe(item)
 	})
 })
-
 test('filtered indexed pages and materialized relations preserve table names', async () => {
 	const f = fixture()
 	await f.t.run(async ({ db }) => {
@@ -105,8 +102,7 @@ test('filtered indexed pages and materialized relations preserve table names', a
 		).toEqual(payments)
 	})
 })
-
-test('cursor codec binds the exact case-sensitive table name', () => {
+test('cursor codec binds the exact case-sensitive table name', async () => {
 	const codec = createCursorCodec(cursor)
 	const binding = {
 		table: 'Inventory_Items',
@@ -120,18 +116,19 @@ test('cursor codec binds the exact case-sensitive table name', () => {
 		engineVersion: '1',
 		registryVersion: '1',
 	}
-	const token = codec.seal('native continuation', binding)
-	expect(codec.open(token, binding)).toBe('native continuation')
+	const token = await codec.seal('native continuation', binding)
+	expect(await codec.open(token, binding)).toBe('native continuation')
 	for (const table of [
 		'inventory_Items',
 		'Inventory_items',
 		'InventoryItems',
 		'Sales_PaymentJournals',
 	]) {
-		expect(() => codec.open(token, { ...binding, table })).toThrow('Invalid cursor')
+		await expect(async () => await codec.open(token, { ...binding, table })).rejects.toThrow(
+			'Invalid cursor',
+		)
 	}
 })
-
 test('tenant rules scope native and managed readers and reject foreign writes', async () => {
 	const f = fixture()
 	await f.t.run(async ({ db }) => {
@@ -157,7 +154,6 @@ test('tenant rules scope native and managed readers and reject foreign writes', 
 		await expect(writer.patch(foreign, { name: 'bad' })).rejects.toThrow()
 	})
 })
-
 test('timestamp and tenant ownership triggers dispatch by the exact table name', async () => {
 	const f = fixture()
 	const triggers = createTriggers<DM>()

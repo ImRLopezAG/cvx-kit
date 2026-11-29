@@ -28,12 +28,12 @@ import { k } from '../src/k'
 import { KObject } from '../src/k/object'
 import type { DM } from './fixture-querying/scalar'
 import type { DataModelFromSchemaDefinition, DocumentByName } from 'convex/server'
-
-function sorted<Row extends { _id: string; _creationTime: number }>(
-	rows: Row[],
-	fields: (keyof Row)[],
-	order: 'asc' | 'desc',
-) {
+function sorted<
+	Row extends {
+		_id: string
+		_creationTime: number
+	},
+>(rows: Row[], fields: (keyof Row)[], order: 'asc' | 'desc') {
 	return [...rows].sort((a, b) => {
 		// SAFETY: system keys are guaranteed by Row and supplied native field keys are keyof Row.
 		for (const field of [...fields, '_creationTime', '_id'] as (keyof Row)[]) {
@@ -49,7 +49,6 @@ function sorted<Row extends { _id: string; _creationTime: number }>(
 		return 0
 	})
 }
-
 describe('U5 actual helper scalar engine', () => {
 	test('private output validation runs once per row and still rejects invalid public values', async () => {
 		let validations = 0
@@ -354,7 +353,7 @@ describe('U5 actual helper scalar engine', () => {
 				raw: string | null = null
 			const ids: string[] = []
 			for (let page = 0; page < 10; page++) {
-				if (raw !== null && page === 1) token = codec.seal(raw, legacy)
+				if (raw !== null && page === 1) token = await codec.seal(raw, legacy)
 				const result = await f.t.run(async (ctx) => {
 					const native = observed(ctx.db),
 						actual = observed(ctx.db)
@@ -372,7 +371,7 @@ describe('U5 actual helper scalar engine', () => {
 						.tasks.when(true, 'by_department_count')
 						.paginate({ numItems, cursor: token, filters, order })
 					expect(got.page.map((row) => row._id)).toEqual(expected.page.map((row) => row._id))
-					expect(codec.open(got.continueCursor, binding)).toBe(expected.continueCursor)
+					expect(await codec.open(got.continueCursor, binding)).toBe(expected.continueCursor)
 					expect(got.isDone).toBe(expected.isDone)
 					expect(actual.counts.next).toBe(native.counts.next)
 					expect(actual.counts.returned).toBe(native.counts.returned)
@@ -693,7 +692,11 @@ describe('U5 actual helper scalar engine', () => {
 			value: FilterScalar | undefined
 			index: string
 			field: 'active' | 'count' | 'code'
-			filter: { active?: boolean; count?: number; code?: string }
+			filter: {
+				active?: boolean
+				count?: number
+				code?: string
+			}
 		}[] = [
 			{ value: false, index: 'by_active', field: 'active', filter: { active: false, count: 1 } },
 			{ value: 0, index: 'by_count', field: 'count', filter: { count: 0, code: '' } },
@@ -1006,7 +1009,6 @@ describe('U5 actual helper scalar engine', () => {
 		})
 	})
 })
-
 test('unqueried native mutation has no effect after awaited policy with or without restoration', async () => {
 	for (const restoreBeforeReturn of [false, true]) {
 		const f = harness()
@@ -1040,7 +1042,6 @@ test('unqueried native mutation has no effect after awaited policy with or witho
 		})
 	}
 })
-
 describe('phase A indexed ordering and ranges', () => {
 	test('orderBy is immutable, replaces selection, and binds both cursor slots before reads', async () => {
 		const f = harness(),

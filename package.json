@@ -204,7 +204,6 @@
 	},
 	"dependencies": {
 		"@convex-dev/workflow": "0.5.0",
-		"@noble/ciphers": "2.4.0",
 		"@oxlint/plugins": "1.95.0",
 		"@standard-schema/spec": "^1.1.0",
 		"convex-audit-log": "^0.2.0",

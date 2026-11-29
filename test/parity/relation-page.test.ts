@@ -1,7 +1,4 @@
-// A relation page of 25 rows, its continuation, a root page with a nested relation page and a
-// filtered page return the same rows and the same sealed cursors as v1 did for the same data.
-// The snapshot was recorded from the v1 (Zod) engine at the commit before U13, with the same
-// scenario declared through zodTable; equal cursors also prove equal registry identity bytes.
+// Relation data and metadata retain the historical wire shape. rc.5 changes cursor bytes.
 import { readFileSync } from 'node:fs'
 import { defineSchema } from 'convex/server'
 import { defineTestApp } from 'convex-test'
@@ -12,7 +9,7 @@ import { defineRelations } from '../../src/relations'
 import { kTable } from '../../src/table'
 import { cursor, managed } from '../fixture-querying/scalar'
 
-test('v2 relation pages match the v1 rows and cursors', async () => {
+test('relation pages preserve historical rows and metadata with new cursor bytes', async () => {
 	const parents = kTable('parents', { name: k.string() }, { publicFields: ['name'] })
 	const children = kTable(
 		'children',
@@ -57,7 +54,16 @@ test('v2 relation pages match the v1 rows and cursors', async () => {
 		const recorded = JSON.parse(
 			readFileSync(new URL('./v1-relation-page.snapshot.json', import.meta.url), 'utf8'),
 		)
-		expect(JSON.parse(JSON.stringify(result))).toEqual(recorded)
+		expect(result.first.continueCursor).toMatch(/^pc\.2\./)
+		expect(result.second.continueCursor).toBe('')
+		expect(result.nested.continueCursor).toMatch(/^pc\.2\./)
+		expect(result.nested.page[0].children.continueCursor).toMatch(/^pc\.2\./)
+		// oxlint-disable-next-line anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns -- JSON.stringify supplies arbitrary JSON values to its replacer.
+		const omitCursorBytes = (_key: string, value: unknown) =>
+			_key === 'continueCursor' ? '<cursor>' : value
+		expect(JSON.parse(JSON.stringify(result, omitCursorBytes))).toEqual(
+			JSON.parse(JSON.stringify(recorded, omitCursorBytes)),
+		)
 	} finally {
 		Date.now = original
 	}

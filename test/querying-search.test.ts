@@ -6,7 +6,6 @@ import { queryFailureContract } from '../src/querying'
 import { SearchError, planSearch } from '../src/querying/search'
 import { createPlanner } from '../src/querying/planner'
 import { searchDeclarations } from './fixture-querying/search'
-
 describe('U11.2 search contract', () => {
 	it('captures active and staged native search metadata immutably', () => {
 		const f = searchDeclarations()
@@ -135,7 +134,6 @@ describe('U11.2 search contract', () => {
 		).toBe('native-search')
 	})
 })
-
 import { executeSearch } from '../src/querying/search'
 import { createCursorCodec, type CursorBinding } from '../src/querying/cursors'
 import { cursor } from './fixture-querying/scalar'
@@ -181,8 +179,8 @@ it('U11.3 full-window overshoot preserves every row and immutable branch seen on
 	const f = searchDeclarations(),
 		planner = createPlanner(f.schema, f.relations),
 		codec = createCursorCodec(cursor)
-	const token = (seen: number, nativeCursor = 'before') =>
-		codec.seal(JSON.stringify({ v: 1, mode: 'search', seen, nativeCursor }), binding)
+	const token = async (seen: number, nativeCursor = 'before') =>
+		await codec.seal(JSON.stringify({ v: 1, mode: 'search', seen, nativeCursor }), binding)
 	const run = async (seen: number, rows: number) => {
 		const r = arithmeticRequest(rows)
 		const p = planSearch(
@@ -190,7 +188,7 @@ it('U11.3 full-window overshoot preserves every row and immutable branch seen on
 			'docs',
 			'search_text',
 			'hello',
-			{ numItems: 3, cursor: token(seen), scanLimit: 9 },
+			{ numItems: 3, cursor: await token(seen), scanLimit: 9 },
 			[],
 		)
 		const page = await executeSearch(
@@ -204,7 +202,7 @@ it('U11.3 full-window overshoot preserves every row and immutable branch seen on
 		)
 		return {
 			...page,
-			seen: JSON.parse(codec.open(page.continueCursor, binding)).seen,
+			seen: JSON.parse(await codec.open(page.continueCursor, binding)).seen,
 			calls: r.calls,
 		}
 	}
@@ -224,8 +222,11 @@ it('U11.3 rejects malformed/overflow seen, unchanged native boundaries, splits a
 	const f = searchDeclarations(),
 		planner = createPlanner(f.schema, f.relations),
 		codec = createCursorCodec(cursor)
-	const token = (data: { seen: number }) =>
-		codec.seal(JSON.stringify({ v: 1, mode: 'search', nativeCursor: 'before', ...data }), binding)
+	const token = async (data: { seen: number }) =>
+		await codec.seal(
+			JSON.stringify({ v: 1, mode: 'search', nativeCursor: 'before', ...data }),
+			binding,
+		)
 	for (const seen of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
 		const r = arithmeticRequest(1),
 			p = planSearch(
@@ -233,7 +234,7 @@ it('U11.3 rejects malformed/overflow seen, unchanged native boundaries, splits a
 				'docs',
 				'search_text',
 				'hello',
-				{ numItems: 3, cursor: token({ seen }) },
+				{ numItems: 3, cursor: await token({ seen }) },
 				[],
 			)
 		await expect(
@@ -253,7 +254,7 @@ it('U11.3 rejects malformed/overflow seen, unchanged native boundaries, splits a
 				'docs',
 				'search_text',
 				'hello',
-				{ numItems: 3, cursor: token({ seen }) },
+				{ numItems: 3, cursor: await token({ seen }) },
 				[],
 			)
 		await expect(

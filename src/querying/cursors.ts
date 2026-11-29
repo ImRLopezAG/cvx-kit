@@ -1,6 +1,4 @@
 /* oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters -- Cursor transport and canonical values are explicit validation boundaries. */
-import { aessiv } from '@noble/ciphers/aes.js'
-import { bytesToHex, hexToBytes } from '@noble/ciphers/utils.js'
 import { jsonToConvex, type Value, type JSONValue } from 'convex/values'
 import type { KSchema, KType } from '../k'
 
@@ -57,21 +55,29 @@ const bounds = Object.freeze({
 const maxPlaintextBytes = 8192
 // JSON string encoding preserves even lone UTF-16 surrogates without lossy UTF-8 replacement.
 const maxPayloadBytes = maxPlaintextBytes * 6 + 2
-const maxCiphertextBytes = maxPayloadBytes + 16
+const maxCiphertextBytes = maxPayloadBytes + 32
 const maxTokenLength = maxCiphertextBytes * 2 + 70
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true })
 const identifier = /^[A-Za-z0-9_-]{1,32}$/
 
 // Only the fresh, engine-owned binding for a single operation can reuse AAD.
-let operationBindings: WeakMap<CursorBinding, Map<string, Uint8Array>> | undefined
+const operationBindings = new WeakMap<CursorBinding, { common: Uint8Array; parent: Uint8Array }>()
 
 /** Internal pagination boundary. The binding and its nested values are engine-owned for this operation. */
-export function prepareCursorBinding(binding: CursorBinding): CursorBinding {
-	operationBindings ??= new WeakMap()
-	if (operationBindings.has(binding)) return binding
-	const prepared = Object.freeze({ ...binding })
-	operationBindings.set(prepared, new Map())
+export function prepareCursorBinding(
+	binding: CursorBinding,
+	parent = binding.parent,
+): CursorBinding {
+	const previous = operationBindings.get(binding)
+	if (previous && parent === binding.parent) return binding
+	const common = previous?.common ?? aad('', '', binding, 'pc')
+	if (parent != null && (typeof parent !== 'string' || parent.length > bounds.maxBytes))
+		throw new CursorError()
+	const encodedParent = encoder.encode(JSON.stringify(parent ?? null))
+	if (common.length + encodedParent.length > bounds.maxBytes) throw new CursorError()
+	const prepared = Object.freeze({ ...binding, parent })
+	operationBindings.set(prepared, { common, parent: encodedParent })
 	return prepared
 }
 
@@ -80,6 +86,15 @@ export function createEnvironmentCursorCodec() {
 	try {
 		const encoded = process.env.CVX_QUERY_CURSOR_KEYS_JSON
 		const currentKeyId = process.env.CVX_QUERY_CURSOR_CURRENT_KEY_ID
+		if (encoded === undefined && currentKeyId === undefined) {
+			const secret = process.env.CVX_QUERY_CURSOR_SECRET
+			if (!secret || !/^[0-9a-fA-F]{64}$/.test(secret)) throw new CursorConfigurationError()
+			return createCursorCodec({
+				version: '1',
+				currentKeyId: 'default',
+				keys: { default: hexToBytes(secret) },
+			})
+		}
 		if (!encoded || !currentKeyId) throw new CursorConfigurationError()
 		const parsed: unknown = JSON.parse(encoded)
 		if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))
@@ -99,7 +114,7 @@ export function createEnvironmentCursorCodec() {
 }
 
 /**
- * Deterministic RFC 5297 AES-SIV: equal plaintext and binding leak equality.
+ * Deterministic HMAC-SHA-256 synthetic IV with AES-256-CTR. Equal inputs leak equality.
  * One navigation-boundary family permits native split/continue tokens in start/end
  * slots. Relation identity remains in the binding. No nonce/randomness or plaintext fallback. Opening is not authorization: the engine
  * must recheck current policy on every future request, including nested continuations.
@@ -120,7 +135,11 @@ export function createCursorCodec(config: CursorCodecConfig) {
 		const entries = Object.entries(config.keys)
 		if (!entries.length) throw new CursorConfigurationError()
 		for (const [id, key] of entries) {
-			if (!identifier.test(id) || !(key instanceof Uint8Array) || key.byteLength !== 64)
+			if (
+				!identifier.test(id) ||
+				!(key instanceof Uint8Array) ||
+				(key.byteLength !== 64 && key.byteLength !== 32)
+			)
 				throw new CursorConfigurationError()
 			keys.set(id, Uint8Array.from(key))
 		}
@@ -128,9 +147,61 @@ export function createCursorCodec(config: CursorCodecConfig) {
 	} catch {
 		throw new CursorConfigurationError()
 	}
+	// Lazy promises import each key once, including concurrent first calls. No secret is retained by callers.
+	const imported = new Map<string, Promise<{ mac: CryptoKey; encryption: CryptoKey }>>()
+	function workingKeys(id: string) {
+		let pending = imported.get(id)
+		if (!pending) {
+			pending = (async () => {
+				const source = await crypto.subtle.importKey(
+					'raw',
+					Uint8Array.from(keys.get(id)!),
+					'HKDF',
+					false,
+					['deriveBits'],
+				)
+				async function derive(purpose: string) {
+					return crypto.subtle.deriveBits(
+						{
+							name: 'HKDF',
+							hash: 'SHA-256',
+							salt: encoder.encode('cvx-kit/cursor/2'),
+							info: encoder.encode(purpose),
+						},
+						source,
+						256,
+					)
+				}
+				const mac = await crypto.subtle.importKey(
+					'raw',
+					await derive('cvx-kit/cursor/2/mac'),
+					{ name: 'HMAC', hash: 'SHA-256' },
+					false,
+					['sign'],
+				)
+				const encryption = await crypto.subtle.importKey(
+					'raw',
+					await derive('cvx-kit/cursor/2/encryption'),
+					'AES-CTR',
+					false,
+					['encrypt', 'decrypt'],
+				)
+				return { mac, encryption }
+			})()
+			imported.set(id, pending)
+		}
+		return pending
+	}
+	function counter(tag: Uint8Array) {
+		const iv = Uint8Array.from(tag.slice(0, 16))
+		// RFC 5297's counter mask leaves ample room for this bounded message.
+		iv[8] = iv[8]! & 0x7f
+		iv[12] = iv[12]! & 0x7f
+		return iv
+	}
 	function transport(namespace: 'pc' | 'cc') {
 		return Object.freeze({
-			seal(raw: string, binding: CursorBinding): string {
+			async seal(raw: string, binding: CursorBinding): Promise<string> {
 				try {
 					if (
 						typeof raw !== 'string' ||
@@ -139,23 +210,31 @@ export function createCursorCodec(config: CursorCodecConfig) {
 					)
 						throw new CursorError()
 					const payload = encoder.encode(JSON.stringify(raw))
-					const cipher = aessiv(
-						keys.get(currentKeyId)!,
-						associatedData(version, currentKeyId, binding, namespace),
+					const data = associatedData(version, currentKeyId, binding, namespace)
+					const key = await workingKeys(currentKeyId)
+					const tag = new Uint8Array(
+						await crypto.subtle.sign('HMAC', key.mac, frame(data, payload)),
 					)
-					return `${namespace}.${version}.${currentKeyId}.${bytesToHex(cipher.encrypt(payload))}`
+					const ciphertext = new Uint8Array(
+						await crypto.subtle.encrypt(
+							{ name: 'AES-CTR', counter: counter(tag), length: 128 },
+							key.encryption,
+							payload,
+						),
+					)
+					return `${namespace}.2.${currentKeyId}.${bytesToHex(concat(tag, ciphertext))}`
 				} catch {
 					throw new CursorError()
 				}
 			},
-			open(token: string, binding: CursorBinding): string {
+			async open(token: string, binding: CursorBinding): Promise<string> {
 				try {
 					if (typeof token !== 'string' || token.length > maxTokenLength) throw new CursorError()
 					const parts = token.split('.')
 					if (
 						parts.length !== 4 ||
 						parts[0] !== namespace ||
-						parts[1] !== version ||
+						parts[1] !== '2' ||
 						!identifier.test(parts[2]!)
 					)
 						throw new CursorError()
@@ -164,14 +243,29 @@ export function createCursorCodec(config: CursorCodecConfig) {
 						key = keys.get(keyId)
 					if (
 						!key ||
-						encoded.length < 36 ||
+						encoded.length < 68 ||
 						encoded.length > maxCiphertextBytes * 2 ||
 						encoded.length % 2 ||
 						!/^[0-9a-f]+$/.test(encoded)
 					)
 						throw new CursorError()
-					const cipher = aessiv(key, associatedData(version, keyId, binding, namespace))
-					const plaintext = cipher.decrypt(hexToBytes(encoded))
+					const data = associatedData(version, keyId, binding, namespace)
+					const working = await workingKeys(keyId)
+					const bytes = hexToBytes(encoded),
+						tag = bytes.slice(0, 32)
+					const plaintext = new Uint8Array(
+						await crypto.subtle.decrypt(
+							{ name: 'AES-CTR', counter: counter(tag), length: 128 },
+							working.encryption,
+							bytes.slice(32),
+						),
+					)
+					const expected = new Uint8Array(
+						await crypto.subtle.sign('HMAC', working.mac, frame(data, plaintext)),
+					)
+					let difference = 0
+					for (let i = 0; i < 32; i++) difference |= tag[i]! ^ expected[i]!
+					if (difference !== 0) throw new CursorError()
 					if (plaintext.length > maxPayloadBytes) throw new CursorError()
 					const json = decoder.decode(plaintext)
 					const raw: unknown = JSON.parse(json)
@@ -201,8 +295,8 @@ export interface ScopedCursorOptions<S extends KCursorSchema> {
 }
 /** Integrity only: consumers must recheck current authorization on every request. */
 export interface ScopedCursorCodec<S extends KCursorSchema> {
-	seal(payload: S['validator']['type']): string
-	open(token: string): S['_output']
+	seal(payload: S['validator']['type']): Promise<string>
+	open(token: string): Promise<S['_output']>
 }
 
 /** Internal construction uses the configured engine's already captured key ring. */
@@ -231,13 +325,13 @@ export function scopedCursorCodec<Input, Output>(
 	transport: ReturnType<typeof createCursorCodec>['custom'],
 	scope: ManagedScope & { readonly policyVersion: string },
 	options: ScopedCursorParser<Output>,
-): { seal(payload: Input): string; open(token: string): Output } {
+): { seal(payload: Input): Promise<string>; open(token: string): Promise<Output> } {
 	try {
 		checkDescriptors(options.bind)
 		if (typeof options.domain !== 'string' || !options.domain.length || options.domain.length > 256)
 			throw new CursorError()
 		// Snapshot bind bytes before returning: later caller mutation cannot change identity.
-		const binding: CursorBinding = {
+		const binding = prepareCursorBinding({
 			table: options.domain,
 			order: 'asc',
 			principal: 'custom',
@@ -247,9 +341,9 @@ export function scopedCursorCodec<Input, Output>(
 			relationPath: [],
 			clientFilters: jsonToValue(JSON.parse(canonicalConvexBytes(options.bind, bounds))),
 			serverFilters: { ...scope },
-		}
+		})
 		// Validate the combined identity even before any seal/open call.
-		aad('1', 'validation', binding, 'cc')
+		associatedData('1', 'validation', binding, 'cc')
 		const parse = options.parse
 		function encode(value: unknown): string {
 			checkDescriptors(value)
@@ -262,18 +356,18 @@ export function scopedCursorCodec<Input, Output>(
 			return parsed
 		}
 		return Object.freeze({
-			seal(payload: Input): string {
+			async seal(payload: Input): Promise<string> {
 				try {
 					// Validate output too, but retain input bytes so open applies transforms once.
 					validate(payload)
-					return transport.seal(encode(payload), binding)
+					return await transport.seal(encode(payload), binding)
 				} catch {
 					throw new CursorError()
 				}
 			},
-			open(token: string): Output {
+			async open(token: string): Promise<Output> {
 				try {
-					const raw = transport.open(token, binding)
+					const raw = await transport.open(token, binding)
 					const value = jsonToValue(JSON.parse(raw))
 					if (encode(value) !== raw) throw new CursorError()
 					return validate(value)
@@ -409,7 +503,7 @@ function aad(
 				clientFilters: binding.clientFilters,
 				serverFilters: binding.serverFilters,
 				relationPath: binding.relationPath,
-				parent: binding.parent ?? null,
+				parent: null,
 				principal,
 				tenant: binding.tenant ?? null,
 				policyVersion,
@@ -427,13 +521,36 @@ function associatedData(
 	binding: CursorBinding,
 	namespace: 'pc' | 'cc',
 ) {
-	const prepared = operationBindings?.get(binding)
-	if (!prepared) return aad(version, keyId, binding, namespace)
-	const key = `${namespace}:${version}:${keyId}`
-	let data = prepared.get(key)
-	if (!data) {
-		data = aad(version, keyId, binding, namespace)
-		prepared.set(key, data)
+	const prepared =
+		operationBindings.get(binding) ?? operationBindings.get(prepareCursorBinding(binding))!
+	return frame(
+		encoder.encode(JSON.stringify([namespace, '2', version, keyId])),
+		prepared.common,
+		prepared.parent,
+	)
+}
+
+/** Fixed-width lengths separate each authenticated field, including payload. */
+function frame(...parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
+	const output = new Uint8Array(parts.reduce((size, part) => size + 4 + part.length, 0))
+	const view = new DataView(output.buffer)
+	let offset = 0
+	for (const part of parts) {
+		view.setUint32(offset, part.length, false)
+		output.set(part, offset + 4)
+		offset += 4 + part.length
 	}
-	return data
+	return output
+}
+function concat(first: Uint8Array, second: Uint8Array): Uint8Array<ArrayBuffer> {
+	const output = new Uint8Array(first.length + second.length)
+	output.set(first)
+	output.set(second, first.length)
+	return output
+}
+function bytesToHex(bytes: Uint8Array): string {
+	return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
+	return Uint8Array.from(hex.match(/../g) ?? [], (byte) => parseInt(byte, 16))
 }

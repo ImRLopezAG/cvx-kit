@@ -853,3 +853,17 @@ No data migration is expected: the stored shape and indexes are unchanged. If `n
 ## Measured results
 
 The benchmark record is `docs/benchmarks/validators.md` in the repository. On one consumer app's finance-contract schema graph (350 schemas), declaring the schemas on import fell from 23.44 ms with classic Zod to 4.78 ms with `k` (79.6% lower), and retained heap from 10.56 MB to 1.61 MB. On the representative benchmark app a function module's bundle fell from 815.8 KB to 220.6 KB and its load time from 28.34 ms to 7.97 ms.
+
+## rc.5 cursor changes
+
+Set `CVX_QUERY_CURSOR_SECRET` to 64 hex characters from 32 random bytes for a
+single-key setup. The rotation pair `CVX_QUERY_CURSOR_KEYS_JSON` and
+`CVX_QUERY_CURSOR_CURRENT_KEY_ID` takes precedence and still accepts existing
+128-character hex keys. A partial rotation configuration fails closed.
+
+Await `querying.cursorCodec(ctx, options).seal(payload)` and `.open(token)`.
+They now return `Promise<string>` and `Promise<SchemaOutput>`. Schema callbacks
+must still be synchronous. Native Web Crypto replaces the former AES-SIV codec.
+Format 2 rejects previous tokens, so restart pagination after upgrading.
+Finished child pages return `continueCursor: ""`; sending it back rejects before
+row reads. Root pages still return sealed cursors, including finished pages.

@@ -327,9 +327,14 @@ Table fields, indexes, DTOs, and relationship metadata come from the schema and
 relation registry. No per-table engine declaration is needed.
 
 The engine loads cursor keys internally when pagination first runs. Set
-`CVX_QUERY_CURSOR_KEYS_JSON` to a JSON object mapping key IDs to 128 hexadecimal
+`CVX_QUERY_CURSOR_SECRET` to exactly 64 hexadecimal characters generated from
+32 random bytes. Short, non-hex or other lengths fail with `CursorConfigurationError`.
+Length checks cannot establish entropy, so use a cryptographic random generator.
+For rotation, set `CVX_QUERY_CURSOR_KEYS_JSON` to a JSON object mapping key IDs to 128 hexadecimal
 characters (64 secret bytes), and `CVX_QUERY_CURSOR_CURRENT_KEY_ID` to the ID
-used for new tokens. These are server environment variables, shared by all
+used for new tokens. If either rotation variable is present, both must be valid;
+they take precedence over the single secret. Existing 128-character keys remain valid.
+These are server environment variables, shared by all
 tables. Generate real secrets outside query execution and configure them through
 Convex environment settings; never put them in client arguments, source, or logs.
 Keep prior keys during rotation to preserve existing cursors. Changing environment
@@ -337,8 +342,12 @@ configuration requires the engine to reload with the new deployment configuratio
 
 Engine declaration and auth registration do not read these variables. Missing or
 invalid configuration fails pagination before database reads. The codec's format
-version is internal. It uses authenticated AES-SIV encryption with no plaintext
-fallback; identical bound payloads reveal equality.
+version is internal. Format 2 uses native Web Crypto HMAC-SHA-256 and AES-256-CTR
+with a synthetic IV and separate HKDF-SHA-256 keys. There is no plaintext
+fallback; identical bound payloads reveal equality. Previous formats fail closed.
+Finished child pages return `continueCursor: ""`. Sending that sentinel in either
+navigation slot rejects with `CursorError` before row reads. Do not request another
+page when `isDone` is true. Root page cursors remain sealed.
 
 ## Define input and result contracts
 
@@ -778,9 +787,9 @@ const codec = querying.cursorCodec(ctx, {
 	bind: { filters, sort, departments: serverDerivedDepartments },
 	schema: k.object({ native: k.string().nullable(), seen: k.int64() }),
 })
-const position = args.cursor ? codec.open(args.cursor) : { native: null, seen: 0n }
+const position = args.cursor ? await codec.open(args.cursor) : { native: null, seen: 0n }
 // Recheck current permissions and authorize every native row before returning it.
-const nextCursor = codec.seal({ native: nativeResult.continueCursor, seen: position.seen + 1n })
+const nextCursor = await codec.seal({ native: nativeResult.continueCursor, seen: position.seen + 1n })
 ```
 
 The facade uses the engine's captured key ring (or its lazy environment configuration),
@@ -794,7 +803,8 @@ Recheck current authorization on every request. Bind server-derived permissions,
 departments and other dynamic claims not represented by managed scope explicitly.
 Treat client filters and sort as binding data, never as authority.
 
-`seal` and `open` synchronously validate the payload schema. Schema transforms must be
+`seal` returns `Promise<string>` and `open` returns `Promise<SchemaOutput>`.
+Await both operations. They validate the payload schema synchronously before crypto. Schema transforms must be
 synchronous and produce supported Convex values; both input and output are bounded.
 `seal` retains canonical input bytes after validation; `open` returns the parsed output,
 so input-to-output transforms run once per operation.
@@ -805,7 +815,7 @@ and malformed, tampered or mismatched tokens throw the exported `CursorError` wi
 `code: 'invalid-cursor'` and the fixed message `Invalid cursor`, without validation details.
 Key configuration failures retain the engine's separate configuration error.
 
-AES-SIV is deterministic: equal payloads with equal bindings reveal equality. Public
+The synthetic-IV codec is deterministic: equal payloads with equal bindings reveal equality. Public
 codec tokens and engine pagination tokens are isolated in both directions. A changed
 domain, caller binding, managed scope or central policy version invalidates the token.
 Retain old keys during rotation to accept their tokens; removing a key rejects them.

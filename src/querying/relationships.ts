@@ -514,6 +514,7 @@ export function relationshipExecutor(
 		// Each child path binds the registry scope it reads. A relation route from
 		// the same root computes the same scope, so it can open this path's cursors.
 		let version: Promise<string> | undefined
+		let sharedBinding: CursorBinding | undefined
 		async function bind(rootId: string): Promise<CursorBinding> {
 			version ??= planner.registryVersion({
 				root: rootBinding.table,
@@ -522,7 +523,8 @@ export function relationshipExecutor(
 				groups: resolved ?? emptyGroups,
 				filters: [plan.residual],
 			})
-			return { ...binding, parent: rootId, registryVersion: await version }
+			sharedBinding ??= prepareCursorBinding({ ...binding, registryVersion: await version })
+			return prepareCursorBinding(sharedBinding, rootId)
 		}
 		return {
 			declared,
@@ -701,7 +703,7 @@ export function relationshipExecutor(
 				))
 		async function open(token: string) {
 			try {
-				return navigation().parse(JSON.parse(codec.open(token, await bind())))
+				return navigation().parse(JSON.parse(await codec.open(token, await bind())))
 			} catch {
 				throw new CursorError()
 			}

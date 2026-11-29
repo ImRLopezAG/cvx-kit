@@ -80,11 +80,11 @@ export async function executeQuery(
 			: binding
 	const args = {
 		...plan.args,
-		cursor: plan.args.cursor === null ? null : codec.open(plan.args.cursor, operationBinding),
+		cursor: plan.args.cursor === null ? null : await codec.open(plan.args.cursor, operationBinding),
 		endCursor:
 			plan.args.endCursor == null
 				? plan.args.endCursor
-				: codec.open(plan.args.endCursor, operationBinding),
+				: await codec.open(plan.args.endCursor, operationBinding),
 	}
 	return executeStream(
 		schema,
@@ -112,7 +112,7 @@ export async function executeStream(
 		document: Record<string, Value>,
 		permitted: boolean,
 	) => Promise<Record<string, Value> | null>,
-	seal?: (raw: string, binding: CursorBinding) => string,
+	seal?: (raw: string, binding: CursorBinding) => Promise<string>,
 	transform?: (
 		source: QueryStream<Record<string, Value>>,
 		db: GenericDatabaseReader<any>,
@@ -170,9 +170,13 @@ export async function executeStream(
 		const protectedResult = {
 			...result,
 			completeness: result.completeness ?? 'complete',
-			continueCursor: sealBoundary(result.continueCursor),
+			continueCursor:
+				seal && result.isDone && (result.completeness ?? 'complete') === 'complete'
+					? ''
+					: await sealBoundary(result.continueCursor),
 		}
-		if (result.splitCursor != null) protectedResult.splitCursor = sealBoundary(result.splitCursor)
+		if (result.splitCursor != null)
+			protectedResult.splitCursor = await sealBoundary(result.splitCursor)
 		return protectedResult
 	} catch (error) {
 		rethrowQueryError(error)

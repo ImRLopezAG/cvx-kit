@@ -18,11 +18,11 @@ const auth = createAuthFunctions<DM, 'reader'>({ ...builders, getAuthUser: async
 }, mapRole: () => 'reader', adminRoles: [] })
 const querying = createQueryEngine({ schema, relations }, { cursor: { version: 'native', currentKeyId: 'one', keys: { one: new Uint8Array(64).fill(9) } } })
 const options = { domain: 'custom-native', bind: { sort: 'asc' }, schema: k.object({ native: k.string().nullable(), seen: k.int64() }) }
-const endpoint = auth.authQuery({ args: { token: k.string().optional(), domain: k.string().optional() }, handler: (ctx, args) => {
+const endpoint = auth.authQuery({ args: { token: k.string().optional(), domain: k.string().optional() }, handler: async (ctx, args) => {
  // v1 also round-tripped a recursive z.lazy tree; k has no recursive (lazy) kind.
  const asyncOptions = { domain: 'reject-async', bind: null }
  const asyncPayload = { native: 'position' }
- const asyncToken = querying.cursorCodec(ctx, { ...asyncOptions, schema: k.any() }).seal(asyncPayload)
+ const asyncToken = await querying.cursorCodec(ctx, { ...asyncOptions, schema: k.any() }).seal(asyncPayload)
  // k forms of v1's cases; preprocess, promise, lazy, catch, prefault and callback defaults have no k counterpart.
  for (const schema of [
   k.any().transform(async () => { throw new Error('private-async-transform') }),
@@ -35,14 +35,14 @@ const endpoint = auth.authQuery({ args: { token: k.string().optional(), domain: 
  ]) {
   const rejecting = querying.cursorCodec(ctx, { ...asyncOptions, schema: schema as never })
   for (const run of [() => rejecting.seal(asyncPayload), () => rejecting.open(asyncToken)]) {
-   assert.throws(run, (error: unknown) => error instanceof CursorError && error.message === 'Invalid cursor')
+   await assert.rejects(async () => await run(), (error: unknown) => error instanceof CursorError && error.message === 'Invalid cursor')
   }
  }
  const codec = querying.cursorCodec(ctx, { ...options, domain: args.domain ?? options.domain })
  const defaulted = querying.cursorCodec(ctx, { domain: 'defaulted', bind: null, schema: k.object({ native: k.string().default('default') }) })
- assert.deepEqual(defaulted.open(defaulted.seal({})), { native: 'default' })
+ assert.deepEqual(await defaulted.open(await defaulted.seal({})), { native: 'default' })
  const transformed = querying.cursorCodec(ctx, { domain: 'transformed', bind: null, schema: k.string().transform((value) => value.length) })
- assert.equal(transformed.open(transformed.seal('native')), 6)
+ assert.equal(await transformed.open(await transformed.seal('native')), 6)
  return args.token ? codec.open(args.token) : codec.seal({ native: 'opaque-position', seen: 23n })
 } })
 const t = convexTest(schema, { './_generated/server.ts': async () => builders, './codec.ts': async () => ({ endpoint }) })

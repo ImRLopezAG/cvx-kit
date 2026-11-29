@@ -12,6 +12,19 @@ export function consumer(
 	const rows: FunctionReturnType<typeof api.projects.list> = list.toArray
 	const page = sync.paginated(api.projects.page, { pageSize: 25 }).page({ status: 'active' })
 	const result: FunctionReturnType<typeof api.projects.page> | undefined = page.toArray[0]
+	const grid = sync.paginated(api.projects.page).grid({ status: 'active' })
+	const gridBudget: number | undefined = grid.getFrame()?.page[0]?.budget
+	grid.setAnchor(id)
+	// @ts-expect-error Grid arguments are required directly.
+	sync.paginated(api.projects.page).grid()
+	// @ts-expect-error The native status union is preserved.
+	sync.paginated(api.projects.page).grid({ status: 'invalid' })
+	sync.paginated(api.projects.page).grid({
+		status: 'active',
+		// @ts-expect-error The grid owns paginationOpts.
+		paginationOpts: { cursor: null, numItems: 3 },
+	})
+	void gridBudget
 	sync.list(api.projects.names, { getKey: (row) => row.ref })({})
 	sync.one(api.projects.summary)({})
 	// @ts-expect-error The actual query requires its argument.

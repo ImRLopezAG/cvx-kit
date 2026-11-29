@@ -48,28 +48,65 @@ export function gridFamily<R extends object>(
 		getError(): unknown
 	},
 	keyOf: (row: R) => Key = defaultKey,
+	isCursorError: (error: unknown) => boolean = () => false,
 ) {
-	const root: Boundary = { token: null }
-	const head = mounted<R>(
-		{ start: root },
-		(range, receive, fail) =>
-			watch(
-				range,
-				(raw) => {
-					if (range.endCursor === undefined) storage.exact(raw)
-					receive(raw)
-				},
-				fail,
-			),
-		{ keyOf, head: true },
-	)
+	let root: Boundary = { token: null }
+	let navigationId = 0
+	let familyError: unknown
+	let ended = false
+	const events = new Set<() => void>()
 	const views = new Set<GridView<R>>()
-	head.listeners.add(() => {
-		if (head.error !== undefined) storage.invalidate()
-		else if (head.frame && !head.frame.historical) storage.write(head.frame.result)
-	})
+	const guardedWatch: Watch<R> = (range, receive, fail) => {
+		const identity = navigationId
+		return watch(
+			range,
+			(raw) => {
+				if (!ended && identity === navigationId) receive(raw)
+			},
+			(cause) => {
+				if (ended || identity !== navigationId) return
+				if (isCursorError(cause) && navigationId === 0) {
+					++navigationId
+					storage.invalidate()
+					head.stop()
+					root = { token: null }
+					queueMicrotask(() => {
+						if (ended) return
+						head = makeHead()
+						for (const event of events) event()
+					})
+					return
+				}
+				familyError = cause
+				storage.invalidate()
+				fail(cause)
+				for (const event of events) event()
+			},
+		)
+	}
+	function makeHead() {
+		const source = mounted<R>(
+			{ start: root },
+			(range, receive, fail) =>
+				guardedWatch(
+					range,
+					(raw) => {
+						if (range.endCursor === undefined) storage.exact(raw)
+						receive(raw)
+					},
+					fail,
+				),
+			{ keyOf, head: true },
+		)
+		source.listeners.add(() => {
+			if (source.frame && !source.frame.historical) storage.write(source.frame.result)
+		})
+		return source
+	}
+	let head = makeHead()
+	const restoring = head
 	void storage.read().then((result) => {
-		if (result) head.restore(result)
+		if (result && head === restoring) head.restore(result)
 	})
 	function view(): GridView<R> {
 		let current = head
@@ -83,8 +120,8 @@ export function gridFamily<R extends object>(
 		let unsubscribe = () => {}
 		function publish() {
 			if (disposed || !params) return
-			if (current.error !== undefined) {
-				state = { ...state, status: 'error', error: current.error, empty: undefined }
+			if (familyError !== undefined || current.error !== undefined) {
+				state = { ...state, status: 'error', error: familyError ?? current.error, empty: undefined }
 				frame = undefined
 				params.begin()
 				params.truncate({ markReady: false })
@@ -102,12 +139,13 @@ export function gridFamily<R extends object>(
 				...visible.result,
 				startCursor: visible.range.start.token,
 				revision: visible.revision,
-				navigationId: 0,
+				navigationId,
 			}
 			state = {
 				...state,
 				status: visible.historical ? 'historical' : 'live',
 				empty: frame.page.length === 0,
+				restarted: navigationId > 0,
 				persistenceError: storage.getError(),
 			}
 			params.begin({ snapshot: true })
@@ -137,11 +175,27 @@ export function gridFamily<R extends object>(
 			},
 		})
 		async function awaitSync() {
-			if (disposed || sessionClosed()) throw new Error('Grid has been disposed')
-			void collection.preload().catch(() => {})
-			await current.awaitSync()
-			await storage.flush()
-			publish()
+			for (;;) {
+				if (disposed || sessionClosed()) throw new Error('Grid has been disposed')
+				if (familyError !== undefined) {
+					await storage.flush()
+					throw familyError
+				}
+				void collection.preload().catch(() => {})
+				const identity = navigationId
+				const source = current
+				try {
+					await source.awaitSync()
+				} catch (cause) {
+					if (identity !== navigationId || source !== current) continue
+					await storage.flush()
+					throw cause
+				}
+				if (source !== current) continue
+				await storage.flush()
+				publish()
+				return
+			}
 		}
 		let operation = 0
 		async function navigate(back: boolean) {
@@ -154,10 +208,14 @@ export function gridFamily<R extends object>(
 				const origin = current.frame!
 				if (back ? origin.range.start === root : origin.result.isDone) return false
 				const start = back ? (history.at(-1) ?? root) : origin.upper
-				const candidate = mounted({ start, end: back ? origin.range.start : undefined }, watch, {
-					keyOf,
-					reverse: back,
-				})
+				const candidate = mounted(
+					{ start, end: back ? origin.range.start : undefined },
+					guardedWatch,
+					{
+						keyOf,
+						reverse: back,
+					},
+				)
 				scratch = candidate
 				try {
 					await candidate.awaitSync()
@@ -197,10 +255,35 @@ export function gridFamily<R extends object>(
 				}
 			}
 		}
+		function reset() {
+			if (disposed) return
+			unsubscribe()
+			scratch?.stop()
+			if (current !== head) current.stop()
+			current = head
+			history = []
+			observedStart = root
+			frame = undefined
+			state = {
+				...state,
+				status: familyError === undefined ? 'loading' : 'error',
+				empty: undefined,
+				restarted: navigationId > 0,
+				error: familyError,
+			}
+			if (params) {
+				params.begin()
+				params.truncate({ markReady: false })
+				params.commit()
+			}
+			listen()
+		}
+		events.add(reset)
+
 		const result: GridView<R> = {
 			collection,
 			getFrame: () => frame,
-			getState: () => state,
+			getState: () => ({ ...state, persistenceError: storage.getError() }),
 			preload: async () => {
 				await collection.preload()
 			},
@@ -213,6 +296,7 @@ export function gridFamily<R extends object>(
 			async dispose() {
 				if (disposed) return
 				disposed = true
+				events.delete(reset)
 				unsubscribe()
 				scratch?.stop()
 				if (current !== head) current.stop()
@@ -229,6 +313,7 @@ export function gridFamily<R extends object>(
 	return {
 		view,
 		async close() {
+			ended = true
 			head.stop()
 			await Promise.all([...views].map((view) => view.dispose()))
 		},
@@ -359,7 +444,9 @@ function mounted<R extends object>(
 		if (!active || epoch !== generation) release()
 		else stop = release
 	}
-	open(initial, epoch)
+	queueMicrotask(() => {
+		if (active) open(initial, epoch)
+	})
 	return {
 		get frame() {
 			return frame

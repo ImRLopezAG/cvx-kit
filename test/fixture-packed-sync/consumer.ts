@@ -32,7 +32,13 @@ export const list = query({
 			.collect(),
 })
 export const page = query({
-	args: { paginationOpts: k.object({ cursor: k.string().nullable(), numItems: k.number() }) },
+	args: {
+		paginationOpts: k.object({
+			cursor: k.string().nullable(),
+			numItems: k.number(),
+			endCursor: k.string().nullable().optional(),
+		}),
+	},
 	handler: (ctx, { paginationOpts }) => {
 		const querying = createQueryEngine({
 			schema,
@@ -68,6 +74,13 @@ export function consumer(client: Parameters<typeof createSync>[0]['client']) {
 	const title: string | undefined = rows.toArray[0]?.title
 	const first = sync.paginated(api.tasks.page, { pageSize: 2 }).page({})
 	const pageTitle: string | undefined = first.toArray[0]?.page[0]?.title
+	const grid = sync.paginated(api.tasks.page, { pageSize: 2 }).grid({})
+	const gridTitle: string | undefined = grid.getFrame()?.page[0]?.title
+	grid.setAnchor('fixture-id')
+	void grid.nextPage()
+	// @ts-expect-error Grid args are required directly.
+	sync.paginated(api.tasks.page).grid()
+	void gridTitle
 	// @ts-expect-error Native validator unions remain in inferred args.
 	sync.list(api.tasks.list)({ status: 'invalid' })
 	// @ts-expect-error The module owns paginationOpts.

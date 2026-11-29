@@ -19,8 +19,22 @@ const projects = kTable(
 	{ name: k.string(), budget: k.number(), status: k.enum(['active', 'archived']) },
 	{ publicFields: ['name', 'budget', 'status'] },
 )
-export const schema = defineSchema({ projects: projects.table.index('by_budget', ['budget']) })
-const relations = defineRelations({ projects }, () => ({}))
+const children = kTable(
+	'children',
+	{ projectId: k.id('projects'), ordinal: k.number() },
+	{ publicFields: ['ordinal'] },
+)
+const access = kTable('access', { allowed: k.boolean(), generation: k.number().optional() })
+export const schema = defineSchema({
+	projects: projects.table
+		.index('by_budget', ['budget'])
+		.searchIndex('search_name', { searchField: 'name' }),
+	children: children.table.index('by_project', ['projectId']),
+	access: access.table,
+})
+const relations = defineRelations({ projects, access, children }, (r) => ({
+	projects: { children: r.many.children({ from: r.projects._id, to: r.children.projectId }) },
+}))
 const querying = createQueryEngine({
 	schema,
 	relations,
@@ -76,7 +90,8 @@ export const page = query({
 	},
 	handler: async (ctx, { paginationOpts, status, readLimit }) => {
 		const identity = await ctx.auth.getUserIdentity()
-		if (!identity) throw new Error('Access refused')
+		const grant = await ctx.db.query('access').first()
+		if (!identity || grant?.allowed === false) throw new Error('Access refused')
 		const db = registerQueryReader(ctx.db, ctx.db, {
 			scope: {
 				mode: 'authenticated',
@@ -89,30 +104,77 @@ export const page = query({
 			defaultPolicy: 'allow',
 		})
 		const engine =
-			readLimit === undefined
+			readLimit === undefined && !grant?.generation
 				? querying
 				: createQueryEngine({
 						schema,
 						relations,
 						cursor: {
-							version: '1',
+							version: String(grant?.generation ?? 1),
 							currentKeyId: 'test',
 							keys: { test: new Uint8Array(64).fill(7) },
 						},
-						budgets: { readOperations: readLimit },
+						budgets: readLimit === undefined ? {} : { readOperations: readLimit },
 					})
 		return engine({ db }).projects.where({ status }).orderBy('by_budget').paginate(paginationOpts)
 	},
 })
+export const childPage = query({
+	args: {
+		id: k.id('projects'),
+		paginationOpts: k.object({
+			cursor: k.string().nullable(),
+			numItems: k.number(),
+			endCursor: k.string().nullable().optional(),
+		}),
+	},
+	handler: (ctx, { id, paginationOpts }) => {
+		const db = registerQueryReader(ctx.db, ctx.db, {
+			scope: {
+				mode: 'trusted',
+				principal: 'fixture',
+				tenant: null,
+				organization: null,
+				role: null,
+			},
+			rules: {},
+			defaultPolicy: 'allow',
+		})
+		return querying({ db }).projects.relation(id, 'children').paginate(paginationOpts)
+	},
+})
+export const searchPage = query({
+	args: {
+		text: k.string(),
+		paginationOpts: k.object({ cursor: k.string().nullable(), numItems: k.number() }),
+	},
+	handler: (ctx, { text, paginationOpts }) => {
+		const db = registerQueryReader(ctx.db, ctx.db, {
+			scope: {
+				mode: 'trusted',
+				principal: 'fixture',
+				tenant: null,
+				organization: null,
+				role: null,
+			},
+			rules: {},
+			defaultPolicy: 'allow',
+		})
+		return querying({ db }).projects.search('search_name', text).paginate(paginationOpts)
+	},
+})
+
 type Api = ApiFromModules<{
 	projects: Pick<
 		typeof import('./functions'),
-		'byId' | 'list' | 'names' | 'summary' | 'page' | 'nested'
+		'byId' | 'list' | 'names' | 'summary' | 'page' | 'nested' | 'childPage' | 'searchPage'
 	>
 }>
 export const api: Api = {
 	projects: {
 		byId: makeFunctionReference('projects:byId'),
+		childPage: makeFunctionReference('projects:childPage'),
+		searchPage: makeFunctionReference('projects:searchPage'),
 		list: makeFunctionReference('projects:list'),
 		names: makeFunctionReference('projects:names'),
 		summary: makeFunctionReference('projects:summary'),

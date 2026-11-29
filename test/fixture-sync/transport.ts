@@ -9,13 +9,14 @@ export function transport(db: Pick<ReturnType<typeof convexTest>, 'query'>, paus
 	const watches = new Set<() => Promise<void>>()
 	const emptyEmissions = new Set<() => void>()
 	let queries = 0
+	const retired = new Set<() => Promise<void>>()
 	const client: Pick<ConvexClient, 'onUpdate'> = {
 		onUpdate(ref, args, receive, onError) {
 			// SAFETY: simulate the transport's unanswered initial notification, not a server result.
 			const emitEmpty = () => receive(undefined as FunctionReturnType<typeof ref>)
 			emptyEmissions.add(emitEmpty)
 			let current: FunctionReturnType<typeof ref> | undefined
-			const refresh = async () => {
+			const refresh = async (late = false) => {
 				try {
 					queries++
 					// SAFETY: this transport executes only the actual query references supplied by the fixture.
@@ -23,12 +24,12 @@ export function transport(db: Pick<ReturnType<typeof convexTest>, 'query'>, paus
 						ref as FunctionReference<'query'>,
 						args,
 					)
-					if (watches.has(refresh)) {
+					if (late || watches.has(refresh)) {
 						current = result
 						receive(result)
 					}
 				} catch (error) {
-					if (watches.has(refresh))
+					if (late || watches.has(refresh))
 						onError?.(error instanceof Error ? error : new Error(String(error)))
 				}
 			}
@@ -36,11 +37,13 @@ export function transport(db: Pick<ReturnType<typeof convexTest>, 'query'>, paus
 			if (!paused) void refresh()
 			return Object.assign(
 				() => {
+					retired.add(() => refresh(true))
 					watches.delete(refresh)
 					emptyEmissions.delete(emitEmpty)
 				},
 				{
 					unsubscribe: () => {
+						retired.add(() => refresh(true))
 						watches.delete(refresh)
 						emptyEmissions.delete(emitEmpty)
 					},
@@ -83,6 +86,9 @@ export function transport(db: Pick<ReturnType<typeof convexTest>, 'query'>, paus
 		watchClient,
 		emitInitialEmpty() {
 			for (const emit of emptyEmissions) emit()
+		},
+		async deliverLate() {
+			await Promise.all([...retired].map((refresh) => refresh()))
 		},
 		active: () => watches.size,
 		queries: () => queries,

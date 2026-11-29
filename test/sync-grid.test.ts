@@ -27,7 +27,7 @@ const args = { status: 'active' } as const
 
 test('adjacent grid round trip keeps every id in order and releases deep watches at the top', async () => {
 	const { sync, ids, net } = await setup()
-	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid()(args)
+	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid(args)
 	await view.awaitSync()
 	const down = [...view.getFrame()!.page.map((row) => row._id)]
 	while (await view.nextPage()) down.push(...view.getFrame()!.page.map((row) => row._id))
@@ -56,7 +56,7 @@ test('grid restores the exact first page and writes only exact and adaptive head
 	await sync.close()
 	const net = transport(db.withIdentity({ subject: 'Alice' }), true)
 	const warm = createSync({ client: net.client, scope: 'grid', persistence })
-	const view = warm.paginated(api.projects.page, { pageSize: 3 }).grid()(args)
+	const view = warm.paginated(api.projects.page, { pageSize: 3 }).grid(args)
 	await view.preload()
 	expect(view.getState().status).toBe('historical')
 	expect(view.getFrame()!.page.map((row) => row.budget)).toEqual([1, 2, 3])
@@ -70,7 +70,7 @@ test('grid restores the exact first page and writes only exact and adaptive head
 
 test('Back drains required split children in reverse across inserts and a deleted boundary', async () => {
 	const { db, sync, net, ids } = await setup(12)
-	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid()({ ...args, readLimit: 20 })
+	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid({ ...args, readLimit: 20 })
 	await view.awaitSync()
 	await view.nextPage()
 	await view.nextPage()
@@ -101,7 +101,7 @@ test('Back drains required split children in reverse across inserts and a delete
 
 test('stationary repair holds the complete frame during two bursts and retains the selected anchor', async () => {
 	const { db, sync, net, ids } = await setup(12)
-	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid()({ ...args, readLimit: 20 })
+	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid({ ...args, readLimit: 20 })
 	await view.awaitSync()
 	await view.nextPage()
 	await view.nextPage()
@@ -128,7 +128,7 @@ test('stationary repair holds the complete frame during two bursts and retains t
 
 test('deleted anchor falls back to a surviving child', async () => {
 	const { db, sync, net, ids } = await setup(12)
-	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid()({ ...args, readLimit: 20 })
+	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid({ ...args, readLimit: 20 })
 	await view.awaitSync()
 	await view.nextPage()
 	await view.nextPage()
@@ -148,7 +148,7 @@ test('deleted anchor falls back to a surviving child', async () => {
 
 test('Back retries when stationary repair moves its origin during acquisition', async () => {
 	const { db, sync, net, ids } = await setup(12)
-	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid()({ ...args, readLimit: 20 })
+	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid({ ...args, readLimit: 20 })
 	await view.awaitSync()
 	await view.nextPage()
 	await view.nextPage()
@@ -166,5 +166,99 @@ test('Back retries when stationary repair moves its origin during acquisition', 
 	// A new child starts before anchor 8. Back must end there, rather than at the obsolete boundary 6.
 	expect(view.getFrame()!.page.some((row) => row.budget > 6)).toBe(true)
 	expect(view.getFrame()!.page.every((row) => row.budget < 8)).toBe(true)
+	await sync.close()
+})
+
+test('refusal during a delayed repair clears the old parent and rejects readiness', async () => {
+	const { db, sync, net } = await setup(12)
+	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid({ ...args, readLimit: 20 })
+	await view.awaitSync()
+	await view.nextPage()
+	await view.nextPage()
+	await db.run(async (ctx) => {
+		for (let n = 1; n <= 32; n++)
+			await ctx.db.insert('projects', { name: String(n), budget: 7 + n / 40, status: 'active' })
+	})
+	await net.deliver(true)
+	expect(view.getFrame()!.page.map((row) => row.budget)).toEqual([7, 8, 9])
+	await db.run((ctx) => ctx.db.insert('access', { allowed: false }))
+	await net.deliver()
+	await expect(view.awaitSync()).rejects.toThrow('Access refused')
+	expect(view.getFrame()).toBeUndefined()
+	expect(view.collection.toArray).toEqual([])
+	await sync.close()
+})
+
+test('disposing during repair fences late callbacks while another consumer keeps its own range', async () => {
+	const { db, sync, net } = await setup(12)
+	const factory = sync.paginated(api.projects.page, { pageSize: 3 })
+	const left = factory.grid({ ...args, readLimit: 20 })
+	const right = factory.grid({ ...args, readLimit: 20 })
+	await left.awaitSync()
+	await right.awaitSync()
+	await left.nextPage()
+	await left.nextPage()
+	await db.run(async (ctx) => {
+		for (let n = 1; n <= 32; n++)
+			await ctx.db.insert('projects', { name: String(n), budget: 7 + n / 40, status: 'active' })
+	})
+	await net.deliver(true)
+	await left.dispose()
+	await net.deliverLate()
+	expect(left.getFrame()).toBeUndefined()
+	expect(left.collection.toArray).toEqual([])
+	await net.deliver()
+	await right.awaitSync()
+	expect(right.getFrame()!.page.map((row) => row.budget)).toEqual([1, 2, 3])
+	expect(net.active()).toBe(1)
+	await sync.close()
+	expect(net.active()).toBe(0)
+})
+
+test('middle-grid CursorError resets navigation identity and publishes only a recovered head', async () => {
+	const { db, sync, net } = await setup(12)
+	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid(args)
+	await view.awaitSync()
+	await view.nextPage()
+	await view.nextPage()
+	const oldIdentity = view.getFrame()!.navigationId
+	await db.run((ctx) => ctx.db.insert('access', { allowed: true, generation: 2 }))
+	await net.deliver()
+	await view.awaitSync()
+	expect(view.getFrame()!.page.map((row) => row.budget)).toEqual([1, 2, 3])
+	expect(view.getFrame()!.navigationId).toBeGreaterThan(oldIdentity)
+	expect(view.getState().restarted).toBe(true)
+	expect(await view.previousPage()).toBe(false)
+	await view.nextPage()
+	expect(view.getFrame()!.page.map((row) => row.budget)).toEqual([4, 5, 6])
+	await sync.close()
+})
+
+test('relation grid treats the empty terminal continuation as exhausted and round trips', async () => {
+	const { db, sync, ids } = await setup(1)
+	const expected = await db.run(async (ctx) => {
+		const result = []
+		for (let ordinal = 1; ordinal <= 7; ordinal++)
+			result.push(await ctx.db.insert('children', { projectId: ids[0]!, ordinal }))
+		return result
+	})
+	const view = sync.paginated(api.projects.childPage, { pageSize: 3 }).grid({ id: ids[0]! })
+	await view.awaitSync()
+	const down = view.getFrame()!.page.map((row) => row._id)
+	while (await view.nextPage()) down.push(...view.getFrame()!.page.map((row) => row._id))
+	expect(down).toEqual(expected)
+	expect(view.getFrame()!.continueCursor).toBe('')
+	expect(view.getFrame()!.isDone).toBe(true)
+	const up = view.getFrame()!.page.map((row) => row._id)
+	while (await view.previousPage()) up.unshift(...view.getFrame()!.page.map((row) => row._id))
+	expect(up).toEqual(expected)
+	await sync.close()
+})
+
+test('native search fails clearly on its first response rather than publishing a grid', async () => {
+	const { sync } = await setup(2)
+	const view = sync.paginated(api.projects.searchPage).grid({ text: '1' })
+	await expect(view.awaitSync()).rejects.toThrow('Grid requires a bounded-range browse endpoint')
+	expect(view.getFrame()).toBeUndefined()
 	await sync.close()
 })

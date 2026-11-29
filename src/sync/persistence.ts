@@ -1,5 +1,8 @@
 /** Atomic scope storage. Writes, eviction and metadata changes commit together.
  * Markers survive remove/purge until explicitly acknowledged with unmark.
+ * mark must run independently of caller payload queues. Each write rechecks markers
+ * atomically at admission/commit, including writes invoked before the marker.
+ * Callers retain markers until preceding writes drain and deletion completes.
  */
 export interface SyncPersistence {
 	read(scope: string, key: string, policy?: RestorePolicy): Promise<string | undefined>
@@ -154,6 +157,9 @@ export async function checkPersistence(driver: SyncPersistence): Promise<void> {
 		if ((await driver.entries(scope))[0]?.usedAt !== 5)
 			throw new Error('Persistence LRU contract failed')
 		await driver.mark(scope, 'new')
+		const blockedWrite = await driver.write(scope, 'new', 'forbidden', policy)
+		if (blockedWrite.admitted) throw new Error('Persistence marked admission contract failed')
+		equal(await driver.read(scope, 'new'), 'new')
 		equal(await driver.read(scope, 'new', { now: 6, ttlMs: 10 }), undefined)
 		await driver.purge(scope)
 		if (!(await driver.pending(scope)).includes('new'))
@@ -173,6 +179,24 @@ export async function checkPersistence(driver: SyncPersistence): Promise<void> {
 		equal(await driver.read(scope, 'expired', { now: 11, ttlMs: 10 }), undefined)
 		if ((await driver.entries(scope)).length !== 0)
 			throw new Error('Persistence expiry contract failed')
+		const bytes = { ...policy, maxEntries: 10, maxBytes: 6, maxEntryBytes: 4 }
+		const oversized = await driver.write(scope, 'huge', '12345', bytes)
+		if (oversized.admitted) throw new Error('Persistence per-entry byte contract failed')
+		equal(await driver.read(scope, 'huge'), undefined)
+		await driver.write(scope, 'replace', '1234', bytes)
+		if ((await driver.write(scope, 'replace', '12345', bytes)).admitted)
+			throw new Error('Persistence oversized replacement contract failed')
+		equal(await driver.read(scope, 'replace'), undefined)
+		if ((await driver.entries(scope)).length !== 0)
+			throw new Error('Persistence oversized metadata contract failed')
+		await driver.write(scope, 'bytes-old', '1234', bytes)
+		const byteEviction = await driver.write(scope, 'bytes-new', '5678', { ...bytes, now: 2 })
+		if (!byteEviction.admitted || !byteEviction.evicted.includes('bytes-old'))
+			throw new Error('Persistence aggregate byte contract failed')
+		equal(await driver.read(scope, 'bytes-old'), undefined)
+		equal(await driver.read(scope, 'bytes-new'), '5678')
+		if ((await driver.entries(scope)).length !== 1)
+			throw new Error('Persistence byte metadata contract failed')
 	} finally {
 		await driver.unmark(scope, 'new')
 		await driver.unmark(scope, 'one')

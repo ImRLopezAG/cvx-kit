@@ -22,12 +22,17 @@ export function retainedStore(
 			throw new Error(name + ' must be a nonnegative safe integer')
 	}
 	const pending = new Set<string | null>()
-	async function eraseMany(keys: (string | null)[], publish = true) {
+	function mark(keys: (string | null)[], publish = true) {
 		for (const key of keys) {
 			pending.add(key)
 			if (publish) notify(key)
 		}
-		await driver.mark(scope, ...keys)
+		const marking = driver.mark(scope, ...keys)
+		void marking.catch(() => {})
+		return marking
+	}
+	async function eraseMany(keys: (string | null)[], publish = true) {
+		await mark(keys, publish)
 		for (const key of keys) {
 			if (key === null) {
 				await driver.purge(scope)
@@ -67,6 +72,7 @@ export function retainedStore(
 				? new Error('Snapshot exceeds the retention budget')
 				: undefined
 		},
+		mark,
 		removeMany: eraseMany,
 		remove: (key: string, publish = true) => erase(key, publish),
 		purge: (publish = true) => erase(null, publish),

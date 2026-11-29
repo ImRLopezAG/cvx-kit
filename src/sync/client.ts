@@ -124,11 +124,17 @@ export function createSync({
 			// Stop the session synchronously so no queued callback can recreate a purged scope.
 			closed = true
 			unsubscribeChannel?.()
-			void enqueue(() => store.purge(false)).catch((error) => invalidationErrors.set('*', error))
+			const marking = store.mark([null], false)
+			void enqueue(async () => {
+				await marking
+				await store.purge(false)
+			}).catch((error) => invalidationErrors.set('*', error))
 		} else {
 			const key = message.identity
 			blocked.add(key)
+			const marking = store.mark([key], false)
 			void enqueue(async () => {
+				await marking
 				await store.remove(key, false)
 				blocked.delete(key)
 				invalidationErrors.delete(key)
@@ -183,8 +189,10 @@ export function createSync({
 				const generation = run
 				blocked.add(key)
 				broadcast(key)
+				const marking = store.mark([key], false)
 				generation.pending = enqueue(async () => {
 					try {
+						await marking
 						await store.remove(key, false)
 						blocked.delete(key)
 						invalidationErrors.delete(key)
@@ -446,8 +454,10 @@ export function createSync({
 						blocked.add(key)
 						broadcast(key)
 					}
+					const marking = store.mark(keys, false)
 					pending = enqueue(async () => {
 						try {
+							await marking
 							await store.removeMany(keys, false)
 							for (const key of keys) {
 								blocked.delete(key)
@@ -635,8 +645,10 @@ export function createSync({
 		/** Close this scope before deleting it. No late callback can recreate its snapshots. */
 		async purge() {
 			broadcast(null)
+			const marking = store.mark([null], false)
 			// Purging is the recovery path when exact invalidation failed during close.
 			await this.close().catch(() => {})
+			await marking
 			await store.purge(false)
 			blocked.clear()
 			invalidationErrors.clear()

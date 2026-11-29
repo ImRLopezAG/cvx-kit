@@ -100,6 +100,9 @@ including after close or purge failed. A successful retry lets a subsequent `clo
 A failed identity stays blocked from restoration while deletion is pending. A collection restart
 also retries removal. Storage errors do not make historical rows authorised.
 
+Refusal and purge start marker recording immediately, ahead of the session payload queue.
+The marker stays held until earlier accepted writes drain and deletion completes. Drivers must
+check markers atomically at write admission, including writes invoked before marking.
 Before deletion, drivers atomically record durable markers for every affected identity, or a
 scope marker for purge. Both grid head identities are marked before either delete starts.
 Markers prevent admission and restore until deletion succeeds and they are acknowledged.

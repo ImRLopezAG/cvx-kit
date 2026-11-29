@@ -12,6 +12,7 @@ type Work = {
 /** Session durability status. Ordering queues and retry intents do not own error state. */
 export function durabilityLedger() {
 	let sequence = 0
+	let recoveredThrough = 0
 	const latest = new Map<string, Work>()
 	const pending = new Set<Work>()
 	const matches = (work: Work, keys?: readonly string[]) =>
@@ -31,16 +32,20 @@ export function durabilityLedger() {
 			action: () => Promise<T>,
 			barrier = true,
 		): Promise<T> {
-			const previous = latest.get(id)
 			const work: Work = {
 				sequence: ++sequence,
 				kind,
 				keys,
 				barrier,
-				error: previous?.error,
-				fatal: previous?.fatal ?? false,
+				fatal: false,
 			}
-			latest.set(id, work)
+			function complete() {
+				if (
+					(kind === 'cleanup' || work.sequence > recoveredThrough) &&
+					work.sequence >= (latest.get(id)?.sequence ?? 0)
+				)
+					latest.set(id, work)
+			}
 			pending.add(work)
 			const promise = (async () => {
 				try {
@@ -49,12 +54,14 @@ export function durabilityLedger() {
 					if (result !== false) {
 						work.error = result instanceof Error ? result : undefined
 						work.fatal = false
+						complete()
 					}
 					return result
 				} catch (cause) {
-					work.error = cause
+					work.error = cause ?? new Error('Persistence operation failed without an error')
 					work.fatal = barrier
-					throw cause
+					complete()
+					throw work.error
 				} finally {
 					pending.delete(work)
 				}
@@ -74,6 +81,7 @@ export function durabilityLedger() {
 			})
 		},
 		recovered(through: number) {
+			recoveredThrough = Math.max(recoveredThrough, through)
 			for (const [id, work] of latest)
 				if (work.sequence <= through && !pending.has(work) && work.kind !== 'cleanup')
 					latest.delete(id)

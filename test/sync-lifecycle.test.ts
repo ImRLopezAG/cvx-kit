@@ -2,7 +2,12 @@
 import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import type { ConvexCollectionClient } from '@tanstack/convex-db-collection'
-import { createSync, createMemoryPersistence, type SyncPersistence } from '../src/sync'
+import {
+	createSync,
+	createMemoryPersistence,
+	createMemoryInvalidationChannel,
+	type SyncPersistence,
+} from '../src/sync'
 type Row = { _id: string }
 const ref = makeFunctionReference<'query', {}, Row[]>('failure:list')
 const turn = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
@@ -192,4 +197,45 @@ test('purge after close drains a recovery already queued on that session', async
 	await purging
 	await sync.close()
 	expect(observed).toBe('pending')
+})
+
+test('a queued write skipped after eviction cannot erase the preceding write failure', async () => {
+	const base = createMemoryPersistence(),
+		channel = createMemoryInvalidationChannel(),
+		entered = deferred(),
+		held = deferred()
+	let failing = false
+	const persistence = {
+		...base,
+		async write(...input: Parameters<typeof base.write>) {
+			if (failing) {
+				failing = false
+				entered.resolve()
+				await held.promise
+				throw new Error('write unavailable')
+			}
+			return base.write(...input)
+		},
+	}
+	const net = network(),
+		sync = createSync({ client: net.client, scope: 'A', persistence, channel })
+	const source = sync.list(ref)
+	source.utils.retain()
+	void source.preload().catch(() => {})
+	await turn()
+	net.slots.at(-1)!.send()
+	await source.utils.awaitSync()
+	failing = true
+	net.slots.at(-1)!.send()
+	await entered.promise
+	net.slots.at(-1)!.send()
+	await turn()
+	channel.publish({ scope: 'A', identity: source.id, origin: 'peer', kind: 'evict' })
+	held.resolve()
+	const observed = await status(source.utils.awaitSync())
+	const error = source.utils.getState().persistenceError
+	await sync.retryInvalidations()
+	await sync.close()
+	expect(observed).toBe('failure')
+	expect(error).toMatchObject({ message: 'write unavailable' })
 })

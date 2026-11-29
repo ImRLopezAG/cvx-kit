@@ -89,8 +89,8 @@ export function transport(db: Pick<ReturnType<typeof convexTest>, 'query'>, paus
 		pause() {
 			paused = true
 		},
-		async deliver() {
-			paused = false
+		async deliver(keepPaused = false) {
+			paused = keepPaused
 			await Promise.all([...watches].map((refresh) => refresh()))
 		},
 	}

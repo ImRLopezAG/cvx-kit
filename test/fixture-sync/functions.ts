@@ -72,8 +72,9 @@ export const page = query({
 			endCursor: k.string().nullable().optional(),
 		}),
 		status: k.enum(['active', 'archived']),
+		readLimit: k.number().optional(),
 	},
-	handler: async (ctx, { paginationOpts, status }) => {
+	handler: async (ctx, { paginationOpts, status, readLimit }) => {
 		const identity = await ctx.auth.getUserIdentity()
 		if (!identity) throw new Error('Access refused')
 		const db = registerQueryReader(ctx.db, ctx.db, {
@@ -87,7 +88,20 @@ export const page = query({
 			rules: {},
 			defaultPolicy: 'allow',
 		})
-		return querying({ db }).projects.where({ status }).orderBy('by_budget').paginate(paginationOpts)
+		const engine =
+			readLimit === undefined
+				? querying
+				: createQueryEngine({
+						schema,
+						relations,
+						cursor: {
+							version: '1',
+							currentKeyId: 'test',
+							keys: { test: new Uint8Array(64).fill(7) },
+						},
+						budgets: { readOperations: readLimit },
+					})
+		return engine({ db }).projects.where({ status }).orderBy('by_budget').paginate(paginationOpts)
 	},
 })
 type Api = ApiFromModules<{

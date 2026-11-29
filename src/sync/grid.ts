@@ -47,17 +47,21 @@ export function gridFamily<R extends object>(
 		flush(): Promise<void>
 		getError(): unknown
 	},
+	keyOf: (row: R) => Key = defaultKey,
 ) {
 	const root: Boundary = { token: null }
-	const head = mounted<R>({ start: root }, (range, receive, fail) =>
-		watch(
-			range,
-			(raw) => {
-				storage.exact(raw)
-				receive(raw)
-			},
-			fail,
-		),
+	const head = mounted<R>(
+		{ start: root },
+		(range, receive, fail) =>
+			watch(
+				range,
+				(raw) => {
+					if (range.endCursor === undefined) storage.exact(raw)
+					receive(raw)
+				},
+				fail,
+			),
+		{ keyOf, head: true },
 	)
 	const views = new Set<GridView<R>>()
 	head.listeners.add(() => {
@@ -71,6 +75,7 @@ export function gridFamily<R extends object>(
 		let current = head
 		let scratch: ReturnType<typeof mounted<R>> | undefined
 		let history: Boundary[] = []
+		let observedStart = root
 		let disposed = false
 		let frame: GridFrame<R> | undefined
 		let params: Parameters<SyncConfig<GridFrame<R>, string>['sync']>[0] | undefined
@@ -88,6 +93,11 @@ export function gridFamily<R extends object>(
 			}
 			const visible = current.frame
 			if (!visible) return
+			if (visible.range.start !== observedStart) {
+				if (current !== head) history.push(observedStart)
+				observedStart = visible.range.start
+				if (history.length > 32) history.splice(1, 1)
+			}
 			frame = {
 				...visible.result,
 				startCursor: visible.range.start.token,
@@ -133,30 +143,58 @@ export function gridFamily<R extends object>(
 			await storage.flush()
 			publish()
 		}
+		let operation = 0
 		async function navigate(back: boolean) {
-			await awaitSync()
-			const origin = current.frame!
-			if (back ? origin.range.start === root : origin.result.isDone) return false
-			const start = back ? (history.pop() ?? root) : origin.upper
+			const id = ++operation
 			scratch?.stop()
-			const candidate = mounted({ start, end: back ? origin.range.start : undefined }, watch)
-			scratch = candidate
-			try {
-				await candidate.awaitSync()
-				if (disposed || sessionClosed()) throw new Error('Grid has been disposed')
-				if (!back) history.push(origin.range.start)
-				if (history.length > 32) history.splice(1, 1)
-				const previous = current
-				unsubscribe()
-				current = back && start === root ? head : candidate
-				if (current !== candidate) candidate.stop()
-				scratch = undefined
-				listen()
-				if (previous !== head) previous.stop()
-				return true
-			} catch (error) {
-				candidate.stop()
-				throw error
+			for (;;) {
+				await awaitSync()
+				if (id !== operation) throw new Error('Grid navigation superseded')
+				const originPage = current
+				const origin = current.frame!
+				if (back ? origin.range.start === root : origin.result.isDone) return false
+				const start = back ? (history.at(-1) ?? root) : origin.upper
+				const candidate = mounted({ start, end: back ? origin.range.start : undefined }, watch, {
+					keyOf,
+					reverse: back,
+				})
+				scratch = candidate
+				try {
+					await candidate.awaitSync()
+					await originPage.awaitSync()
+					if (disposed || sessionClosed()) throw new Error('Grid has been disposed')
+					if (id !== operation) throw new Error('Grid navigation superseded')
+					// A completed repair changes the request lineage. Acquire again from that displayed frame.
+					if (current !== originPage || current.frame !== origin) {
+						candidate.stop()
+						continue
+					}
+					if (back) {
+						if (candidate.frame!.range.start === start) history.pop()
+					} else history.push(origin.range.start)
+					if (history.length > 32) history.splice(1, 1)
+					const previous = current
+					unsubscribe()
+					const sameHead =
+						back &&
+						candidate.frame?.range.start === root &&
+						head.frame &&
+						candidate.frame.result.page.length > 0 &&
+						candidate.frame.result.page.length === head.frame.result.page.length &&
+						candidate.frame.result.page.every(
+							(row, index) => keyOf(row) === keyOf(head.frame!.result.page[index]!),
+						)
+					current = sameHead ? head : candidate
+					observedStart = current.frame!.range.start
+					if (current !== candidate) candidate.stop()
+					scratch = undefined
+					listen()
+					if (previous !== head) previous.stop()
+					return true
+				} catch (error) {
+					candidate.stop()
+					throw error
+				}
 			}
 		}
 		const result: GridView<R> = {
@@ -169,7 +207,9 @@ export function gridFamily<R extends object>(
 			awaitSync,
 			nextPage: () => navigate(false),
 			previousPage: () => navigate(true),
-			setAnchor() {},
+			setAnchor(key) {
+				current.anchor(key)
+			},
 			async dispose() {
 				if (disposed) return
 				disposed = true
@@ -206,39 +246,120 @@ function deferred() {
 	return { promise, resolve, reject }
 }
 
-function mounted<R extends object>(initial: Range, watch: Watch<R>) {
+function mounted<R extends object>(
+	initial: Range,
+	watch: Watch<R>,
+	settings: {
+		keyOf: (row: R) => Key
+		head?: boolean
+		reverse?: boolean
+	} = { keyOf: defaultKey },
+) {
 	let frame: Frame<R> | undefined
 	let revision = 0
 	let error: unknown
 	let active = true
 	let received = false
+	let epoch = 0
 	let stop = () => {}
-	const ready = deferred()
+	let ready = deferred()
+	let preferred: Key | undefined
 	const listeners = new Set<() => void>()
+	let search: { todo: Range[]; key?: Key; fallback?: Range; steps: number } | undefined
+	function notify() {
+		for (const listener of listeners) listener()
+	}
 	function fail(cause: unknown) {
 		if (!active) return
 		received = true
 		error = cause
 		frame = undefined
+		++epoch
+		stop()
 		ready.reject(cause)
-		for (const listener of listeners) listener()
+		notify()
 	}
-	stop = watch(
-		{ cursor: initial.start.token, endCursor: initial.end?.token ?? undefined },
-		(raw) => {
-			if (!active || raw === undefined) return
-			received = true
-			frame = {
-				result: initial.end ? { ...raw, continueCursor: initial.end.token!, isDone: false } : raw,
-				range: initial,
-				upper: initial.end ?? { token: raw.continueCursor },
-				revision: ++revision,
-			}
-			ready.resolve()
-			for (const listener of listeners) listener()
-		},
-		fail,
-	)
+	function replace(range: Range) {
+		const generation = ++epoch
+		stop()
+		queueMicrotask(() => {
+			if (active && epoch === generation) open(range, generation)
+		})
+	}
+	function open(range: Range, generation: number) {
+		const release = watch(
+			{ cursor: range.start.token, endCursor: range.end?.token ?? undefined },
+			(raw) => {
+				if (!active || epoch !== generation || raw === undefined) return
+				received = true
+				const hint = raw.pageStatus === 'SplitRequired' || raw.pageStatus === 'SplitRecommended'
+				if (hint) {
+					if (!search) {
+						ready.resolve()
+						ready = deferred()
+						const anchor =
+							frame?.result.page.find((row) => settings.keyOf(row) === preferred) ??
+							frame?.result.page[0]
+						search = {
+							todo: [],
+							key:
+								!settings.head && !settings.reverse && anchor ? settings.keyOf(anchor) : undefined,
+							steps: 0,
+						}
+					}
+					if (++search.steps > 256 || !raw.splitCursor) {
+						fail(new Error('Grid split did not produce a complete child within 256 reads'))
+						return
+					}
+					const end = range.end ?? frame?.upper ?? { token: raw.continueCursor }
+					const cut: Boundary = { token: raw.splitCursor }
+					const left: Range = { start: range.start, end: cut }
+					const right: Range = { start: cut, end }
+					search.todo.push(settings.reverse ? left : right)
+					replace(settings.reverse ? right : left)
+					return
+				}
+				if (search) {
+					const contains =
+						search.key !== undefined && raw.page.some((row) => settings.keyOf(row) === search!.key)
+					if (raw.page.length) search.fallback ??= range
+					if (!contains && (search.key !== undefined || !raw.page.length)) {
+						const next = search.todo.pop()
+						if (next) {
+							replace(next)
+							return
+						}
+						const fallback = search.fallback
+						search.key = undefined
+						if (fallback && fallback !== range) {
+							replace(fallback)
+							return
+						}
+					}
+				}
+				search = undefined
+				frame = {
+					result: range.end ? { ...raw, continueCursor: range.end.token!, isDone: false } : raw,
+					range,
+					upper: range.end ?? { token: raw.continueCursor },
+					revision: ++revision,
+				}
+				notify()
+				// Freeze the displayed upper boundary so live inserts cannot silently shorten its coverage.
+				if (!range.end && !raw.isDone) {
+					replace({ start: range.start, end: frame.upper })
+					return
+				}
+				ready.resolve()
+			},
+			(cause) => {
+				if (epoch === generation) fail(cause)
+			},
+		)
+		if (!active || epoch !== generation) release()
+		else stop = release
+	}
+	open(initial, epoch)
 	return {
 		get frame() {
 			return frame
@@ -247,6 +368,9 @@ function mounted<R extends object>(initial: Range, watch: Watch<R>) {
 			return error
 		},
 		listeners,
+		anchor(key: Key | undefined) {
+			preferred = key
+		},
 		restore(result: PaginationResult<R>) {
 			if (!active || received) return
 			frame = {
@@ -256,17 +380,28 @@ function mounted<R extends object>(initial: Range, watch: Watch<R>) {
 				revision: ++revision,
 				historical: true,
 			}
-			for (const listener of listeners) listener()
+			notify()
 		},
 		async awaitSync() {
-			await ready.promise
-			if (error !== undefined) throw error
+			for (;;) {
+				const pending = ready
+				await pending.promise
+				if (error !== undefined) throw error
+				if (pending === ready) return
+			}
 		},
 		stop() {
 			active = false
+			++epoch
 			stop()
 			frame = undefined
 			ready.reject(new Error('Grid has been disposed'))
 		},
 	}
+}
+
+function defaultKey<R extends object>(row: R): Key {
+	// oxlint-disable-next-line anti-slop/no-runtime-typeof -- Validate the default external document key.
+	if ('_id' in row && typeof row._id === 'string') return row._id
+	throw new Error('Supply getKey for grid projections')
 }

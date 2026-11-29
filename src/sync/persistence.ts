@@ -334,19 +334,13 @@ export async function persistenceCheck(
 		cleanup.status = cleanup.failures.length ? 'failed' : 'passed'
 		observe(cleanup)
 	}
-	if (cleanup.failures.length) {
-		throw new AggregateError(
-			[
-				...(failed ? [original] : []),
-				...cleanup.failures.map((failure) => new Error(failure.operation + ': ' + failure.message)),
-			],
-			[
-				...(failed ? [original instanceof Error ? original.message : String(original)] : []),
-				...cleanup.failures.map((failure) => failure.operation + ': ' + failure.message),
-			].join('; '),
-		)
-	}
+	// Preserve the original rejection object; structured reports retain every cleanup failure.
 	if (failed) throw original
+	if (cleanup.failures.length)
+		throw new AggregateError(
+			cleanup.failures.map((failure) => new Error(failure.operation + ': ' + failure.message)),
+			cleanup.failures.map((failure) => failure.operation + ': ' + failure.message).join('; '),
+		)
 }
 
 function equal(actual: string | undefined, expected: string | undefined) {

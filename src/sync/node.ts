@@ -89,11 +89,7 @@ export function createNodeSQLitePersistence(
 		async entries(scope) {
 			return entries(scope)
 		},
-		async touch(scope, key, now) {
-			database
-				.prepare('UPDATE cvx_sync SET usedAt = ? WHERE scope = ? AND key = ?')
-				.run(now, scope, key)
-		},
+
 		async mark(scope, ...keys) {
 			database.exec('BEGIN IMMEDIATE')
 			try {

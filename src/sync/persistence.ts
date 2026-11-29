@@ -3,16 +3,10 @@
  */
 export interface SyncPersistence {
 	read(scope: string, key: string, policy?: RestorePolicy): Promise<string | undefined>
-	write(
-		scope: string,
-		key: string,
-		snapshot: string,
-		policy?: RetentionPolicy,
-	): Promise<Admission | void>
+	write(scope: string, key: string, snapshot: string, policy?: RetentionPolicy): Promise<Admission>
 	remove(scope: string, key: string): Promise<void>
 	purge(scope: string): Promise<void>
 	entries(scope: string): Promise<SnapshotEntry[]>
-	touch(scope: string, key: string, now: number): Promise<void>
 	mark(scope: string, ...keys: (string | null)[]): Promise<void>
 	pending(scope: string): Promise<(string | null)[]>
 	unmark(scope: string, key: string | null): Promise<void>
@@ -65,7 +59,9 @@ export function createMemoryPersistence(): SyncPersistence {
 			if (entry && policy) {
 				if (markers.get(scope)?.has(null) || markers.get(scope)?.has(key)) return
 				if (policy.now - entry.usedAt >= policy.ttlMs) {
-					scopes.get(scope)?.delete(key)
+					const entries = scopes.get(scope)
+					entries?.delete(key)
+					if (entries?.size === 0) scopes.delete(scope)
 					return
 				}
 				entry.usedAt = policy.now
@@ -81,11 +77,14 @@ export function createMemoryPersistence(): SyncPersistence {
 			for (const victim of plan.evicted) entries.delete(victim)
 			if (plan.admitted)
 				entries.set(key, { key, snapshot, bytes, usedAt: policy?.now ?? Date.now() })
-			scopes.set(scope, entries)
+			if (entries.size) scopes.set(scope, entries)
+			else scopes.delete(scope)
 			return plan
 		},
 		async remove(scope, key) {
-			scopes.get(scope)?.delete(key)
+			const entries = scopes.get(scope)
+			entries?.delete(key)
+			if (entries?.size === 0) scopes.delete(scope)
 		},
 		async purge(scope) {
 			scopes.delete(scope)
@@ -97,10 +96,7 @@ export function createMemoryPersistence(): SyncPersistence {
 				usedAt,
 			}))
 		},
-		async touch(scope, key, now) {
-			const entry = scopes.get(scope)?.get(key)
-			if (entry) entry.usedAt = now
-		},
+
 		async mark(scope, ...keys) {
 			let pending = markers.get(scope)
 			if (!pending) {
@@ -113,7 +109,9 @@ export function createMemoryPersistence(): SyncPersistence {
 			return [...(markers.get(scope) ?? [])]
 		},
 		async unmark(scope, key) {
-			markers.get(scope)?.delete(key)
+			const pending = markers.get(scope)
+			pending?.delete(key)
+			if (pending?.size === 0) markers.delete(scope)
 		},
 	}
 }
@@ -146,7 +144,9 @@ export async function checkPersistence(driver: SyncPersistence): Promise<void> {
 		equal(await driver.read(other, 'page'), 'other')
 		const policy = { now: 1, maxEntries: 1, maxBytes: 10, maxEntryBytes: 10, ttlMs: 10 }
 		await driver.write(scope, 'old', 'old', policy)
-		await driver.write(scope, 'new', 'new', { ...policy, now: 2 })
+		const admitted = await driver.write(scope, 'new', 'new', { ...policy, now: 2 })
+		if (!admitted?.admitted || !admitted.evicted.includes('old'))
+			throw new Error('Persistence admission contract failed')
 		equal(await driver.read(scope, 'old'), undefined)
 		if ((await driver.entries(scope)).length !== 1)
 			throw new Error('Persistence metadata contract failed')
@@ -163,12 +163,20 @@ export async function checkPersistence(driver: SyncPersistence): Promise<void> {
 		await driver.write(scope, 'blocked', 'blocked', policy)
 		equal(await driver.read(scope, 'blocked'), undefined)
 		await driver.unmark(scope, null)
+		await driver.mark(scope, 'one', 'two')
+		const markers = await driver.pending(scope)
+		if (!markers.includes('one') || !markers.includes('two'))
+			throw new Error('Persistence grouped marker contract failed')
+		await driver.unmark(scope, 'one')
+		await driver.unmark(scope, 'two')
 		await driver.write(scope, 'expired', 'old', policy)
 		equal(await driver.read(scope, 'expired', { now: 11, ttlMs: 10 }), undefined)
 		if ((await driver.entries(scope)).length !== 0)
 			throw new Error('Persistence expiry contract failed')
 	} finally {
 		await driver.unmark(scope, 'new')
+		await driver.unmark(scope, 'one')
+		await driver.unmark(scope, 'two')
 		await driver.unmark(scope, null)
 		await driver.purge(scope)
 		await driver.purge(other)

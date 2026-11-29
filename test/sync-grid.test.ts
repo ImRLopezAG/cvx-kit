@@ -49,9 +49,9 @@ test('grid restores the exact first page and writes only exact and adaptive head
 	const memory = createMemoryPersistence()
 	const persistence: SyncPersistence = {
 		...memory,
-		async write(scope, key, value) {
+		async write(scope, key, value, policy) {
 			snapshots.set(key, value)
-			await memory.write(scope, key, value)
+			return memory.write(scope, key, value, policy)
 		},
 	}
 	const { db, sync } = await setup(18, persistence)
@@ -430,9 +430,9 @@ test('a late corrupt grid read cannot invalidate a newer saved head', async () =
 			await gate
 			return '42'
 		},
-		async write(scope, key, bytes) {
+		async write(scope, key, bytes, policy) {
 			keys.push(key)
-			await memory.write(scope, key, bytes)
+			return memory.write(scope, key, bytes, policy)
 		},
 	}
 	const net = transport(db.withIdentity({ subject: 'Alice' }), true)
@@ -473,9 +473,9 @@ test('shared grid head follows query start and saves shortened ranges separately
 	const snapshots = new Map<string, string>()
 	const persistence: SyncPersistence = {
 		...memory,
-		async write(scope, key, bytes) {
+		async write(scope, key, bytes, policy) {
 			snapshots.set(JSON.parse(key)[2], bytes)
-			await memory.write(scope, key, bytes)
+			return memory.write(scope, key, bytes, policy)
 		},
 	}
 	const { db, sync, net } = await setup(12, persistence)
@@ -575,9 +575,9 @@ test('a terminal deep refusal retires the head and cannot recreate snapshots in 
 	const keys = new Set<string>()
 	const persistence: SyncPersistence = {
 		...memory,
-		async write(scope, key, bytes) {
+		async write(scope, key, bytes, policy) {
 			keys.add(key)
-			await memory.write(scope, key, bytes)
+			return memory.write(scope, key, bytes, policy)
 		},
 	}
 	const { db, sync, net } = await setup(12, persistence)
@@ -620,9 +620,9 @@ test('obsolete unbounded head success cannot rewrite exact or adaptive snapshots
 	const saved = new Map<string, string>()
 	const persistence: SyncPersistence = {
 		...memory,
-		async write(scope, key, bytes) {
+		async write(scope, key, bytes, policy) {
 			saved.set(key, bytes)
-			await memory.write(scope, key, bytes)
+			return memory.write(scope, key, bytes, policy)
 		},
 	}
 	const { db, sync, net, ids } = await setup(12, persistence)
@@ -643,9 +643,9 @@ test('obsolete unbounded head error cannot fail a healthy family or delete its s
 	const saved = new Map<string, string>()
 	const persistence: SyncPersistence = {
 		...memory,
-		async write(scope, key, bytes) {
+		async write(scope, key, bytes, policy) {
 			saved.set(key, bytes)
-			await memory.write(scope, key, bytes)
+			return memory.write(scope, key, bytes, policy)
 		},
 	}
 	const { db, sync, net } = await setup(12, persistence)

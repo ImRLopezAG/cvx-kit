@@ -340,9 +340,9 @@ test('purge waits for an already running close before deleting queued snapshots'
 	let purged = false
 	const persistence: SyncPersistence = {
 		...base,
-		async write(scope, key, value) {
+		async write(scope, key, value, policy) {
 			await gate
-			await base.write(scope, key, value)
+			return base.write(scope, key, value, policy)
 		},
 		async purge(scope) {
 			purged = true

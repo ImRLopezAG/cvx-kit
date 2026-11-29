@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vite-plus/test'
-import { createMemoryPersistence, checkPersistence, type SyncPersistence } from '../src/sync'
+import { createMemoryPersistence, checkPersistence } from '../src/sync'
 import { createNodeSQLitePersistence } from '../src/sync/node'
 
 test('memory driver satisfies the snapshot contract', async () => {
@@ -50,8 +50,8 @@ test('driver conformance rejects a driver that silently rewrites malformed snaps
 	await expect(
 		checkPersistence({
 			...memory,
-			async write(scope, key, snapshot) {
-				await memory.write(scope, key, snapshot === '42' ? '{}' : snapshot)
+			async write(scope, key, snapshot, policy) {
+				return memory.write(scope, key, snapshot === '42' ? '{}' : snapshot, policy)
 			},
 		}),
 	).rejects.toThrow('Persistence contract failed')
@@ -61,15 +61,14 @@ test.each(['memory', 'sqlite'])(
 	'%s retention atomically admits, expires and evicts by LRU',
 	async (kind) => {
 		const directory = mkdtempSync(join(tmpdir(), 'cvx-retention-'))
-		const driver =
-			kind === 'memory'
-				? createMemoryPersistence()
-				: createNodeSQLitePersistence(join(directory, 'cache.sqlite'))
+		const sqlite =
+			kind === 'sqlite' ? createNodeSQLitePersistence(join(directory, 'cache.sqlite')) : undefined
+		const driver = sqlite ?? createMemoryPersistence()
 		const policy = { now: 1, maxEntries: 2, maxBytes: 6, maxEntryBytes: 4, ttlMs: 10 }
 		try {
 			await driver.write('A', 'a', 'aa', policy)
 			await driver.write('A', 'b', 'bb', { ...policy, now: 2 })
-			await driver.touch('A', 'a', 3)
+			await driver.read('A', 'a', { now: 3, ttlMs: 10 })
 			expect(await driver.write('A', 'c', 'ccc', { ...policy, now: 4 })).toEqual({
 				admitted: true,
 				evicted: ['b'],
@@ -96,7 +95,7 @@ test.each(['memory', 'sqlite'])(
 			await driver.unmark('A', 'e')
 			expect(await driver.pending('A')).toEqual([])
 		} finally {
-			if ('close' in driver) await (driver as SyncPersistence & { close(): Promise<void> }).close()
+			await sqlite?.close()
 			rmSync(directory, { recursive: true, force: true })
 		}
 	},
@@ -162,3 +161,44 @@ test.each(['memory', 'sqlite'])(
 		}
 	},
 )
+
+test('driver conformance requires admission information for policy writes', async () => {
+	const base = createMemoryPersistence()
+	await expect(
+		checkPersistence({
+			...base,
+			// @ts-expect-error Deliberately violate the driver admission contract.
+			async write(...input: Parameters<typeof base.write>) {
+				await base.write(...input)
+			},
+		}),
+	).rejects.toThrow('Persistence admission contract failed')
+})
+
+test('SQLite deletion markers survive reopening and grouped marker writes roll back atomically', async () => {
+	const directory = mkdtempSync(join(tmpdir(), 'cvx-markers-'))
+	try {
+		const path = join(directory, 'cache.sqlite')
+		const first = createNodeSQLitePersistence(path)
+		await first.write('A', 'saved', 'saved')
+		await first.mark('A', 'saved', null)
+		await first.close()
+		const second = createNodeSQLitePersistence(path)
+		expect(new Set(await second.pending('A'))).toEqual(new Set(['saved', null]))
+		expect(await second.read('A', 'saved', { now: Date.now(), ttlMs: 100000 })).toBeUndefined()
+		await second.purge('A')
+		expect(await second.entries('A')).toEqual([])
+		expect(new Set(await second.pending('A'))).toEqual(new Set(['saved', null]))
+		const { DatabaseSync } = await import('node:sqlite')
+		const fault = new DatabaseSync(path)
+		fault.exec(
+			`CREATE TRIGGER fail_marker BEFORE INSERT ON cvx_sync_pending WHEN NEW.identity = '"second"' BEGIN SELECT RAISE(ABORT, 'marker fault'); END`,
+		)
+		await expect(second.mark('B', 'first', 'second')).rejects.toThrow('marker fault')
+		expect(await second.pending('B')).toEqual([])
+		await second.close()
+		fault.close()
+	} finally {
+		rmSync(directory, { recursive: true, force: true })
+	}
+})

@@ -1,0 +1,31 @@
+import { v } from 'convex/values'
+import { query } from './_generated/server'
+import { observed } from './observed'
+import { createQueryEngine } from '../lib-v2/querying'
+import schema, { relations } from './schema'
+
+const scope = { mode: 'trusted' as const, principal: null, organization: null, tenant: null, role: null }
+const options = {
+ cursor: { version: 'bench', currentKeyId: 'fixture', keys: { fixture: new Uint8Array(64).fill(7) } },
+ budgets: { rawCandidates: 256 },
+ trustedAdapter: ctx => ({ reader: ctx.db, scope, rules: {}, defaultPolicy: 'allow' as const }),
+}
+const engine = // ENGINE_FACTORY
+
+export const run = query({
+ args: { scenario: v.number(), cursor: v.union(v.string(), v.null()), nonce: v.number() },
+ returns: v.any(),
+ handler: async (ctx, { scenario, cursor }) => {
+  const o = observed(ctx.db)
+  let result
+   const selected = scenario === 1 ? {} : scenario === 3 ? { owner: true, children: true, tags: true } : { owner: true, children: true }
+   const filters = scenario === 4 ? { bucket: 0 } : scenario === 5 ? { marker: -1 } : {}
+   result = await engine({ db: o.db }).parents.with(selected).paginate({ numItems: 25, cursor, filters })
+  const page = result.page.map(row => {
+   const doc = { ...row }
+   for (const key of ['children', 'tags']) if (doc[key]) doc[key] = doc[key].page
+   return doc
+  })
+  return { page, cursor: result.continueCursor, isDone: result.isDone, completeness: result.completeness ?? null, counts: o.counts }
+ },
+})

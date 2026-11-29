@@ -1,0 +1,25 @@
+import { v } from 'convex/values'
+import { mutation } from './_generated/server'
+
+export const seed = mutation({
+ args: { start: v.number(), count: v.number() }, returns: v.null(),
+ handler: async (ctx, { start, count }) => {
+  if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(count) || count < 1 || count > 100) throw new Error('Invalid seed batch')
+  let owners = await ctx.db.query('owners').take(10)
+  let tags = await ctx.db.query('tags').take(10)
+  if (!owners.length) {
+   for (let i = 0; i < 10; i++) {
+    await ctx.db.insert('owners', { name: `owner-${i}` })
+    await ctx.db.insert('tags', { name: `tag-${i}` })
+   }
+   owners = await ctx.db.query('owners').take(10)
+   tags = await ctx.db.query('tags').take(10)
+  }
+  for (let ordinal = start; ordinal < start + count; ordinal++) {
+   const parentId = await ctx.db.insert('parents', { ordinal, bucket: ordinal % 100, marker: ordinal, ownerId: owners[ordinal % 10]._id, title: `Parent ${ordinal} ${'x'.repeat(96)}` })
+   for (let j = 0; j < 3; j++) await ctx.db.insert('children', { parentId, ordinal: j, text: `Child ${j} ${'y'.repeat(64)}` })
+   for (let j = 0; j < 2; j++) await ctx.db.insert('edges', { parentId, tagId: tags[(ordinal + j) % 10]._id })
+  }
+  return null
+ },
+})

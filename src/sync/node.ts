@@ -1,3 +1,4 @@
+import { emptyOutbox, type SyncOutboxState } from './outbox-state'
 import { refusalForStorage } from './refusal'
 import { DatabaseSync } from 'node:sqlite'
 import {
@@ -46,6 +47,9 @@ export function createNodeSQLitePersistence(
 		return current
 	}
 
+	database.exec(
+		'CREATE TABLE IF NOT EXISTS cvx_sync_outbox (scope TEXT PRIMARY KEY NOT NULL, state TEXT NOT NULL)',
+	)
 	const read = database.prepare('SELECT snapshot, usedAt FROM cvx_sync WHERE scope = ? AND key = ?')
 	const list = database.prepare(
 		'SELECT key, length(CAST(snapshot AS BLOB)) AS bytes, usedAt FROM cvx_sync WHERE scope = ?',
@@ -63,6 +67,25 @@ export function createNodeSQLitePersistence(
 		return list.all(scope) as SnapshotEntry[]
 	}
 	return {
+		async outbox(scope, change) {
+			database.exec('BEGIN IMMEDIATE')
+			try {
+				const row = database.prepare('SELECT state FROM cvx_sync_outbox WHERE scope=?').get(scope)
+				// SAFETY: the private outbox table stores only the owned queue state envelope.
+				const state = row ? (JSON.parse(String(row.state)) as SyncOutboxState) : emptyOutbox()
+				const result = structuredClone(change(state))
+				database
+					.prepare(
+						'INSERT INTO cvx_sync_outbox(scope,state) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET state=excluded.state',
+					)
+					.run(scope, JSON.stringify(state))
+				database.exec('COMMIT')
+				return result
+			} catch (error) {
+				database.exec('ROLLBACK')
+				throw error
+			}
+		},
 		async read(scope, key, policy) {
 			if (policy) database.exec('BEGIN IMMEDIATE')
 			try {

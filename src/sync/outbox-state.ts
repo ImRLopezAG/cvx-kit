@@ -1,0 +1,28 @@
+export type SyncQueuedWrite = {
+	id: string
+	name: string
+	args: string
+	fingerprint: string
+	createdAt: number
+	clientKey?: string
+	dependsOn?: string
+	owner?: string
+	leaseUntil?: number
+	/** Persist the wire result before removing the entry, so refresh never sends the mutation again. */
+	result?: string
+}
+export type SyncFailedWrite = {
+	id: string
+	name: string
+	args: string
+	message: string
+	createdAt: number
+}
+export type SyncOutboxState = {
+	entries: SyncQueuedWrite[]
+	failed: SyncFailedWrite[]
+	held: boolean
+}
+export function emptyOutbox(): SyncOutboxState {
+	return { entries: [], failed: [], held: false }
+}

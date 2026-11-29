@@ -1,3 +1,4 @@
+import { emptyOutbox, type SyncOutboxState } from './outbox-state'
 import {
 	admission,
 	type MarkerVersion,
@@ -9,6 +10,7 @@ import { refusalForStorage } from './refusal'
 export type SnapshotState = {
 	rows: (SnapshotEntry & { snapshot: string })[]
 	markers: MarkerVersion[]
+	outbox?: SyncOutboxState
 	now: number | null
 }
 export function emptySnapshotState(): SnapshotState {
@@ -29,6 +31,13 @@ export function transactionalPersistence(backend: SnapshotTransactions): SyncPer
 		return state.markers.some((m) => m.key === null || m.key === key || m.key === refusal)
 	}
 	return {
+		outbox: (scope, change) =>
+			backend.run(scope, (state) => {
+				const next = structuredClone(state.outbox ?? emptyOutbox())
+				const result = structuredClone(change(next))
+				state.outbox = structuredClone(next)
+				return result
+			}),
 		read: (scope, key, policy) =>
 			backend.run(scope, (state) => {
 				const index = state.rows.findIndex((e) => e.key === key)

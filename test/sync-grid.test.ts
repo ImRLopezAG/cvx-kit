@@ -229,7 +229,10 @@ test('middle-grid CursorError resets navigation identity and publishes only a re
 	await view.nextPage()
 	const oldIdentity = view.getFrame()!.navigationId
 	await db.run((ctx) => ctx.db.insert('access', { allowed: true, generation: 2 }))
-	await net.deliverOnly((args) => args.paginationOpts.cursor !== null)
+	await net.deliverOnly((args) => {
+		const options = args.paginationOpts
+		return options instanceof Object && 'cursor' in options && options.cursor !== null
+	})
 	await view.awaitSync()
 	expect(view.getFrame()!.page.map((row) => row.budget)).toEqual([1, 2, 3])
 	expect(view.getFrame()!.navigationId).toBeGreaterThan(oldIdentity)
@@ -444,4 +447,58 @@ test('a late corrupt grid read cannot invalidate a newer saved head', async () =
 	await new Promise(setImmediate)
 	await resumed.close()
 	for (const key of keys) expect(await memory.read('grid', key)).toBeDefined()
+})
+
+test('Forward retries when stationary repair shortens its displayed upper boundary', async () => {
+	const { db, sync, net } = await setup(12)
+	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid({ ...args, readLimit: 20 })
+	await view.awaitSync()
+	await view.nextPage()
+	await view.nextPage()
+	net.pause()
+	const forward = view.nextPage()
+	await expect.poll(() => net.active()).toBe(3)
+	await db.run(async (ctx) => {
+		for (let n = 1; n <= 32; n++)
+			await ctx.db.insert('projects', { name: String(n), budget: 7 + n / 40, status: 'active' })
+	})
+	await net.deliver(true)
+	await net.deliver()
+	await forward
+	expect(view.getFrame()!.page[0]!.budget).toBeLessThan(8)
+	expect(view.getFrame()!.page[0]!.budget).toBeGreaterThan(7)
+	await sync.close()
+})
+
+test('shared grid head follows query start and saves shortened ranges separately from exact pages', async () => {
+	const memory = createMemoryPersistence()
+	const snapshots = new Map<string, string>()
+	const persistence: SyncPersistence = {
+		...memory,
+		async write(scope, key, bytes) {
+			snapshots.set(JSON.parse(key)[2], bytes)
+			await memory.write(scope, key, bytes)
+		},
+	}
+	const { db, sync, net } = await setup(12, persistence)
+	const one = sync.paginated(api.projects.page, { pageSize: 3 }).grid({ ...args, readLimit: 20 })
+	const two = sync.paginated(api.projects.page, { pageSize: 3 }).grid({ readLimit: 20, ...args })
+	await one.awaitSync()
+	await two.awaitSync()
+	await db.run(async (ctx) => {
+		for (let n = 1; n <= 32; n++)
+			await ctx.db.insert('projects', { name: String(n), budget: n / 40, status: 'active' })
+	})
+	await net.deliver()
+	await one.awaitSync()
+	await two.awaitSync()
+	expect(one.getFrame()!.startCursor).toBeNull()
+	expect(one.getFrame()!.page[0]!.budget).toBe(1 / 40)
+	expect(two.getFrame()!.page).toEqual(one.getFrame()!.page)
+	expect(
+		JSON.parse(snapshots.get('page')!).page.map((row: { budget: number }) => row.budget),
+	).toEqual([1, 2, 3])
+	expect(JSON.parse(snapshots.get('grid-head')!).page[0].budget).toBe(1 / 40)
+	expect(net.active()).toBe(1)
+	await sync.close()
 })

@@ -38,7 +38,7 @@ yields a single-result collection containing the whole pagination result. The de
 `null`. The result retains row order, continuation, exhaustion and split metadata together.
 Only use continuations for the same query and arguments. Treat every cursor as opaque.
 An empty continuation can be terminal. Inspect `isDone` before asking for another page.
-Split handoff and infinite grids are not implemented.
+For a live grid, use `browse.grid(args, options?)` as described below.
 
 `utils.getState()` distinguishes `loading`, `historical`, `live`, `error` and `closed`.
 `empty` is undefined before an answer, and otherwise describes whether that result has rows.
@@ -83,6 +83,82 @@ that purge fails. A new session cannot know that deletion failed in a prior sess
 invalidation fails, stop rendering that scope and do not reopen its store until deletion or scope
 purge succeeds. If storage is unavailable, use a fresh memory-only store after establishing the
 current authenticated scope. Never treat a failed deletion as durable revocation.
+
+## Infinite grid
+
+```ts
+const browse = sync.paginated(api.projects.page, { pageSize: 25 })
+const view = browse.grid({ status: 'active' })
+await view.preload() // historical rows can paint before the server answers
+await view.awaitSync() // current authoritative frame and queued storage work
+const frame = view.getFrame()
+// Observe view.collection with any TanStack DB renderer. Each row is a whole frame.
+view.setAnchor(frame?.page[0]?._id)
+await view.nextPage() // false when the displayed response establishes exhaustion
+await view.previousPage() // false at query start
+await view.dispose() // release this viewport; other viewports continue
+```
+
+Grid arguments are passed directly, like `.page(args, cursor?)`. For projections without `_id`,
+pass `{ getKey: row => row.stableKey }` as the second argument. The inferred row and argument types
+come from the Convex function reference. `GridView<Row>` and `GridFrame<Row>` are exported types.
+Canonical arguments share one adaptive head within a session. Each viewport owns its deep live
+range. Exact `.page()` and grid heads have separate live subscriptions when both are mounted.
+They share the persisted exact first page. A grid can restore that page if it has no adaptive head
+snapshot. Historical grid rows do not establish current authorisation.
+
+The adaptive head follows query start and has a separate storage identity because splitting can
+shorten its range. A shortened head never overwrites the exact first-page identity. Deeper ranges,
+repair candidates and cursor bookmarks are memory-only. Heads stay available until session close;
+eviction across inactive filters is not implemented. Disposing the final viewport keeps its shared
+head available for another mount in that session.
+
+Each frame contains ordered `page` rows, `startCursor`, `continueCursor`, `isDone`, split metadata,
+`revision` and `navigationId`. Observe the frame as one value, so rows and navigation boundaries
+change together. Use row keys and `setAnchor(key)` to retain a visible row. The renderer owns pixel
+offsets and scroll positioning. This package does not implement a virtualizer or React hook.
+
+The last complete frame remains visible during navigation and split repair. Both `SplitRecommended`
+and `SplitRequired` trigger sequential child reads. A private range selects the complete child
+containing the chosen anchor, defaulting to its previous first row. If the anchor was deleted, it
+uses the first surviving child it found. Shared heads always choose the first surviving child.
+Backward acquisition chooses the rightmost child first and drains the earlier children on later
+Back calls. Back bounds its request at the start of the screen just seen; Forward starts at the
+displayed upper boundary. A handoff retries if its origin changes while loading. A newer navigation
+supersedes an older pending operation, whose promise rejects. Dispose fences late callbacks.
+
+There are at most 32 recent and 32 sparse cursor bookmarks per viewport. Forgotten interior cuts
+are rediscovered by bounded reads. Tokens are never compared for order or equality. Boundary
+objects track request lineage, frame revisions detect moving origins, and row keys establish
+whether a bounded top range can rejoin the shared head. A temporary bounded top watch remains
+when the shared head has different rows. Repair stops with an error after 256 splits rather than
+looping forever on a broken endpoint. Page row counts can grow within a range; `pageSize` is a
+request target, not a hard memory limit. Configure the kit read budget on the endpoint to limit
+individual responses. Split hints may contain partial rows; those are not published as replacement
+frames. A terminal response can be empty, and relation terminal continuations can be `""`.
+
+A structured `CursorError` anywhere in a grid family retires its watches and bookmarks, clears the
+old visible frames, and increments `navigationId`. All its views restart from a fresh query head.
+`restarted` remains true. Await `view.awaitSync()` before navigating again; an operation interrupted
+by recovery can reject. This is a new navigation chain, not a continuation of the old deep range.
+Only one cursor restart is attempted per family; a second cursor error fails it. Recovered head
+rows are saved only under first-page and adaptive-head identities, never a deep-page identity.
+The endpoint must transport cursor errors using the structured contract described above.
+
+An endpoint refusal fails the grid family, clears its views and attempts to invalidate both saved
+head identities. Storage errors appear in `view.getState().persistenceError`; failed removals make
+`awaitSync()` and session `close()` reject and block restoration for those identities. The same host
+recovery rules above apply when durable invalidation fails. `preload()` alone does not establish
+current authorisation or durable persistence.
+
+Grids require an endpoint that honours `(cursor, endCursor]` and supplies usable split boundaries.
+Kit native-search results identify themselves with `paginationMode: 'native-search'`; grids reject
+them on their first response, before publishing any rows. Function references do not generally
+carry a bounded-range capability type, so this check is at runtime. Other endpoints must implement
+the browse contract themselves. There is no search emulation or token-order inference.
+The guarantee covers adjacent navigation with stable row keys and sort keys. Arbitrary ordinal
+jumps, rows moving between sort positions, numeric windows and filter coverage reuse are excluded.
+Live WebSocket delivery and real browser scroll positioning still need integration verification.
 
 ## Storage drivers
 

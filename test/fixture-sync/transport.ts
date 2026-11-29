@@ -54,11 +54,7 @@ export function transport(db: Pick<ReturnType<typeof convexTest>, 'query'>, paus
 			}
 			watches.add(refresh)
 			argumentsByWatch.set(refresh, args)
-			slots.set(refresh, () =>
-				current instanceof Object && 'page' in current && Array.isArray(current.page)
-					? current.page.length
-					: 0,
-			)
+			slots.set(refresh, () => pageSlots(current))
 			sample()
 			if (!paused) void refresh()
 			const release = () => {
@@ -139,4 +135,10 @@ export function transport(db: Pick<ReturnType<typeof convexTest>, 'query'>, paus
 			await Promise.all([...watches].map((refresh) => refresh()))
 		},
 	}
+}
+
+function pageSlots(value: unknown) {
+	return value instanceof Object && 'page' in value && Array.isArray(value.page)
+		? value.page.length
+		: 0
 }

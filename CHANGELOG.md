@@ -10,6 +10,32 @@ export-name API audit) — until then, the six 0.1.0 helper surfaces may still
 be renamed in a minor. Every release tag gets a GitHub Release whose notes
 are this file's matching section.
 
+## [2.0.0-rc.5]
+
+Cursors are cheaper to issue. Cursors issued by an earlier version stop opening, so clients restart pagination once after the upgrade.
+
+### Changed
+
+- Pagination cursors are sealed with Web Crypto: HKDF-SHA-256 derived keys, an HMAC-SHA-256 tag over the bound request and the payload, and AES-256-CTR keyed off the tag. `@noble/ciphers` is no longer a dependency. Tokens carry wire version `2`. A token in an earlier format is rejected with `CursorError`.
+- `querying.cursorCodec(ctx, options)`: `seal` and `open` return promises. Await them.
+- A child page that is complete returns `continueCursor: ""`. It returned a sealed token. An empty string sent back as a cursor is rejected with `CursorError` before anything is read. Root pages, and child pages that are not complete, still return sealed cursors.
+
+### Added
+
+- `CVX_QUERY_CURSOR_SECRET`: one variable configures cursors. It is exactly 64 hexadecimal characters (32 random bytes). Anything else throws `CursorConfigurationError`.
+- `CVX_QUERY_CURSOR_KEYS_JSON` and `CVX_QUERY_CURSOR_CURRENT_KEY_ID` remain for rotation and win when present. Key values may be 64 or 128 hexadecimal characters, so existing keys stay valid. To rotate away from a single secret, list it under the key ID `default`.
+
+### Performance
+
+- A page of 25 rows with their relations issues 1 seal instead of 26, and the request part of what a cursor is bound to is encoded once per request.
+- Measured on a local Convex backend with 10,000 rows, 1,000 requests per case, p50: 25 rows with relations 12.1 to 8.8 ms (hand-written Convex: 4.9 ms); 10 rows 8.2 to 6.1 ms; 1 row 5.2 to 4.3 ms; a request that reads nothing 2.3 to 1.8 ms. p99 at 25 rows: 16.5 to 12.2 ms.
+- Checking the size of a value made only of ASCII strings no longer allocates a buffer per string.
+- Code that imports querying bundles about 14 KB smaller.
+
+### Docs
+
+- `verifyRelations(relations)` in the schema module is the documented default for catching a relation mistake at push.
+
 ## [2.0.0-rc.4]
 
 ### Changed

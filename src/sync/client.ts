@@ -192,6 +192,7 @@ export function createSync({
 	async function acknowledge(permit: RefusalPermit) {
 		if (permit.allows()) {
 			await store.flush()
+			await store.prepareGrant(permit.key)
 			if (permit.allows()) await store.grant(permit.key)
 		}
 		if (acknowledgements.get(permit.key) === permit) acknowledgements.delete(permit.key)

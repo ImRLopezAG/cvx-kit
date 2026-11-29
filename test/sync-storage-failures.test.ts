@@ -183,3 +183,55 @@ for (const operation of ['mark', 'purge', 'unmark'] as const)
 		expect(await base.entries('A')).toEqual([])
 		expect(await base.pending('A')).toEqual([])
 	})
+
+test('a grant awaiting failed-refusal cleanup cannot acknowledge a newer refusal', async () => {
+	const base = createMemoryPersistence()
+	let broken = false,
+		hold = false
+	let entered!: () => void, release!: () => void
+	const started = new Promise<void>((resolve) => {
+		entered = resolve
+	})
+	const held = new Promise<void>((resolve) => {
+		release = resolve
+	})
+	const persistence = {
+		...base,
+		async mark(...input: Parameters<typeof base.mark>) {
+			if (broken) throw new Error('mark unavailable')
+			return base.mark(...input)
+		},
+		async entries(scope: string) {
+			if (hold) {
+				hold = false
+				entered()
+				await held
+			}
+			return base.entries(scope)
+		},
+	}
+	const net = network(),
+		sync = createSync({ client: net.client, scope: 'A', persistence })
+	const first = sync.list(ref)
+	void first.preload().catch(() => {})
+	await turn()
+	broken = true
+	net.slots.at(-1)!.fail()
+	await first.utils.awaitSync().catch(() => {})
+	broken = false
+	const granted = sync.list(ref)
+	void granted.preload().catch(() => {})
+	await turn()
+	hold = true
+	net.slots.at(-1)!.send()
+	await started
+	const newer = sync.list(ref, {}, { version: 'newer', persist: false })
+	void newer.preload().catch(() => {})
+	await turn()
+	net.slots.at(-1)!.fail()
+	release()
+	await newer.utils.awaitSync().catch(() => {})
+	expect((await base.pending('A')).some((key) => key?.startsWith('refusal:'))).toBe(true)
+	await sync.retryInvalidations()
+	await sync.close()
+})

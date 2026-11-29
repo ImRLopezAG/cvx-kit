@@ -94,8 +94,10 @@ export function retainedStore(
 		},
 		mark,
 		finishRefusal,
-		async grant(key: string) {
+		async prepareGrant(key: string) {
 			if (refusals.has(key)) await finishRefusal(key)
+		},
+		async grant(key: string) {
 			await driver.unmark(scope, key)
 			pending.delete(key)
 		},

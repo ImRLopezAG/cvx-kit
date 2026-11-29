@@ -77,3 +77,55 @@ test('cursor invalidation failures reject awaitSync and close even after head re
 	await expect(sync.close()).rejects.toBe(locked)
 	await sync.purge()
 })
+
+test('awaitSync waits for a new authoritative answer after cleanup and historical restore', async () => {
+	const { reader } = await setup()
+	const net = transport(reader)
+	const sync = createSync({ client: net.client, scope: 'A' })
+	const source = sync.list(api.projects.list)(status)
+	await source.utils.awaitSync()
+	await source.cleanup()
+	net.pause()
+	await source.preload()
+	expect(source.utils.getState().status).toBe('historical')
+	let settled = false
+	const ready = source.utils.awaitSync().then(() => {
+		settled = true
+	})
+	await turn()
+	expect(settled).toBe(false)
+	await net.deliver()
+	await ready
+	expect(source.utils.getState().status).toBe('live')
+	await sync.close()
+})
+
+test('cleanup before an answer does not poison the next subscription readiness', async () => {
+	const { reader } = await setup()
+	const net = transport(reader, true)
+	const sync = createSync({ client: net.client, scope: 'A' })
+	const source = sync.list(api.projects.list)(status)
+	void source.preload().catch(() => {})
+	await source.cleanup()
+	const ready = source.preload()
+	await net.deliver()
+	await ready
+	await expect(source.utils.awaitSync()).resolves.toBeUndefined()
+	expect(source.utils.getState()).toMatchObject({ status: 'live', restarted: false })
+	await sync.close()
+})
+
+test('cursor restart allowance is reset for each collection subscription', async () => {
+	const { reader } = await setup()
+	const net = transport(reader)
+	const sync = createSync({ client: net.client, scope: 'A' })
+	const source = sync.paginated(api.projects.page).page(status, 'pre-rc5')
+	await source.utils.awaitSync()
+	expect(source.utils.getState().restarted).toBe(true)
+	await source.cleanup()
+	await source.preload()
+	await expect(source.utils.awaitSync()).resolves.toBeUndefined()
+	expect(source.utils.getState()).toMatchObject({ status: 'live', restarted: true })
+	expect(net.queries()).toBe(4)
+	await sync.close()
+})

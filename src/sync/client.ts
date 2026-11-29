@@ -89,17 +89,11 @@ export function createSync({
 			])
 			const cached = sources.get(key)
 			let state: SyncState = { status: 'loading', empty: undefined, restarted: false }
-			let resolveLive!: () => void
-			let rejectLive!: (error: unknown) => void
-			const live = new Promise<void>((resolve, reject) => {
-				resolveLive = resolve
-				rejectLive = reject
-			})
-			void live.catch(() => {})
-			let pending = Promise.resolve()
+			let run = readiness()
 			function invalidate() {
+				const generation = run
 				blocked.add(key)
-				pending = enqueue(async () => {
+				generation.pending = enqueue(async () => {
 					try {
 						await persistence.remove(scope, key)
 						blocked.delete(key)
@@ -110,24 +104,26 @@ export function createSync({
 						throw error
 					}
 				})
-				void pending.catch(() => {})
+				void generation.pending.catch(() => {})
 			}
 			let stop = () => {
 				state = { ...state, status: 'closed', empty: undefined }
-				rejectLive(new Error('Sync session is closed'))
+				run.reject(new Error('Sync session is closed'))
 			}
 			const utils: SyncUtils = {
 				getState: () => state,
 				getSyncError: () => state.error,
 				async awaitSync() {
 					if (collection.status === 'idle') void collection.preload().catch(() => {})
+					const generation = run
 					try {
-						await live
+						await generation.live
 					} catch (error) {
-						await pending
+						await generation.pending
 						throw error
 					}
-					await pending
+					await generation.pending
+					if (generation !== run) throw new Error('Sync subscription was stopped')
 					if (invalidationErrors.has(key)) throw invalidationErrors.get(key)
 					if (state.error !== undefined) throw state.error
 					if (state.status === 'closed') throw new Error('Sync session is closed')
@@ -136,6 +132,14 @@ export function createSync({
 			const sync: SyncConfig<Row, Key> = {
 				rowUpdateMode: 'full',
 				sync(params) {
+					const generation = readiness()
+					run = generation
+					state = {
+						status: 'loading',
+						empty: undefined,
+						restarted: false,
+						persistenceError: invalidationErrors.get(key),
+					}
 					let active = true
 					let received = false
 					let epoch = 0
@@ -169,8 +173,8 @@ export function createSync({
 						params.truncate({ markReady: false })
 						params.commit()
 					}
-					function failed(error: unknown, args: A, generation: number) {
-						if (!valid() || generation !== epoch) return
+					function failed(error: unknown, args: A, epochId: number) {
+						if (!valid() || epochId !== epoch) return
 						if (restart && !state.restarted && invalidCursor(error)) {
 							received = true
 							state = { ...state, status: 'loading', empty: undefined, restarted: true }
@@ -188,37 +192,37 @@ export function createSync({
 						state = { ...state, status: 'error', empty: undefined, error }
 						clear()
 						params.fail(error)
-						rejectLive(error)
+						generation.reject(error)
 						++epoch
 						unsubscribe()
 						invalidate()
 					}
 					function open(args: A) {
-						const generation = ++epoch
+						const epochId = ++epoch
 						const receive = (result: R) => {
-							if (!valid() || generation !== epoch || result === undefined) return
+							if (!valid() || epochId !== epoch || result === undefined) return
 							try {
 								received = true
 								publish(result, 'live')
 								const snapshot = encode(result)
 								// A recovered head is not a snapshot of the original cursor page.
 								if (!state.restarted) {
-									pending = enqueue(async () => {
+									generation.pending = enqueue(async () => {
 										if (!blocked.has(key)) await persistence.write(scope, key, snapshot)
 									})
-									void pending.catch((error) => {
+									void generation.pending.catch((error) => {
 										if (valid()) state = { ...state, persistenceError: error }
 									})
 								}
-								resolveLive()
+								generation.resolve()
 							} catch (error) {
-								failed(error, args, generation)
+								failed(error, args, epochId)
 							}
 						}
-						const fail = (error: unknown) => failed(error, args, generation)
+						const fail = (error: unknown) => failed(error, args, epochId)
 						try {
 							const release = subscribe(client, ref, args, receive, fail)
-							if (!valid() || generation !== epoch) release()
+							if (!valid() || epochId !== epoch) release()
 							else unsubscribe = release
 						} catch (error) {
 							fail(error)
@@ -231,7 +235,7 @@ export function createSync({
 						unsubscribe()
 						state = { ...state, status: 'closed', empty: undefined }
 						clear()
-						rejectLive(new Error('Sync session is closed'))
+						generation.reject(new Error('Sync subscription was stopped'))
 					}
 					// Local I/O and the authoritative subscription race; the first server result wins forever.
 					if (blocked.has(key)) invalidate()
@@ -251,9 +255,7 @@ export function createSync({
 							},
 						)
 					open(args)
-					return () => {
-						stop()
-					}
+					return stop
 				},
 			}
 			const config = { id: key, getKey: (row: Row) => getKey(row, options.getKey), sync, utils }
@@ -350,6 +352,17 @@ export function createSync({
 			invalidationErrors.clear()
 		},
 	}
+}
+
+function readiness() {
+	let resolve!: () => void
+	let reject!: (error: unknown) => void
+	const live = new Promise<void>((yes, no) => {
+		resolve = yes
+		reject = no
+	})
+	void live.catch(() => {})
+	return { live, resolve, reject, pending: Promise.resolve() }
 }
 
 function getKey<R extends object>(row: R, custom?: (row: R) => Key): Key {

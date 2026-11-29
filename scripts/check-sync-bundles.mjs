@@ -75,3 +75,46 @@ for (const input of Object.keys(portable.metafile.inputs))
 		/convex\/dist\/esm\/server\/|src\/sync\/|@tanstack|src\/(?:table|relations|registration)(?:\/|\.)/,
 	)
 console.log('Portable filters and manifest: no Convex server or sync runtime imports')
+
+for (const [condition, platform, excluded] of [
+	['browser', 'browser', /node:|expo-sqlite|auto-node|auto-native|sync\/node/],
+	['react-native', 'neutral', /node:|sync\/browser|auto-browser|sync\/node/],
+	['node', 'node', /expo-sqlite|sync\/browser|auto-browser|auto-native/],
+	[
+		'default',
+		'neutral',
+		/node:|expo-sqlite|sync\/browser|sync\/node|auto-browser|auto-native|auto-node/,
+	],
+]) {
+	const result = await build({
+		absWorkingDir: root,
+		stdin: {
+			contents:
+				"import {createPersistence} from 'cvx-kit/sync/auto'; console.log(createPersistence)",
+			resolveDir: root,
+		},
+		bundle: true,
+		write: false,
+		format: 'esm',
+		platform,
+		conditions: condition === 'default' ? [] : [condition],
+		external: ['expo-sqlite'],
+		metafile: true,
+		minify: true,
+	})
+	for (const input of Object.keys(result.metafile.inputs)) assert.doesNotMatch(input, excluded)
+	for (const output of result.outputFiles)
+		assert.doesNotMatch(
+			output.text,
+			condition === 'react-native'
+				? /node:sqlite|indexedDB/
+				: condition === 'node'
+					? /expo-sqlite|indexedDB/
+					: condition === 'browser'
+						? /node:sqlite|expo-sqlite/
+						: /node:sqlite|expo-sqlite|indexedDB/,
+		)
+	console.log(
+		`sync/auto ${condition}: isolated platform bundle, ${result.outputFiles[0].contents.length} bytes minified`,
+	)
+}

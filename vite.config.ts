@@ -53,6 +53,11 @@ export default defineConfig({
 						{
 							entryPoints: [
 								'src/index.ts',
+								'src/sync/browser.ts',
+								'src/sync/auto-browser.ts',
+								'src/sync/auto-node.ts',
+								'src/sync/auto-native.ts',
+								'src/sync/auto-default.ts',
 								// Separate facade keeps the optional Effect peer out of legacy declarations.
 								'src/modules/effect/client.ts',
 								'src/modules/effect/agent-tools.ts',

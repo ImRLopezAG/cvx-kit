@@ -1,0 +1,45 @@
+import { emptySnapshotState, transactionalPersistence, type SnapshotState } from './transactional'
+import type { SyncPersistence } from './persistence'
+
+/** Minimal async SQLite surface; a host adapter may wrap op-sqlite or an already keyed database. */
+export interface SQLiteTransaction {
+	execAsync(sql: string): Promise<void>
+	runAsync(sql: string, ...params: (string | number | null)[]): Promise<void | { changes: number }>
+	getFirstAsync<T>(sql: string, ...params: (string | number | null)[]): Promise<T | null>
+}
+export interface SQLiteHandle extends SQLiteTransaction {
+	withExclusiveTransactionAsync(
+		work: (transaction: SQLiteTransaction) => Promise<void>,
+	): Promise<void>
+}
+/** Uses the supplied connection only. The host owns encryption, deadlines and closing. */
+export async function createSQLitePersistence(database: SQLiteHandle): Promise<SyncPersistence> {
+	await database.execAsync(
+		'CREATE TABLE IF NOT EXISTS cvx_sync_scopes (scope TEXT PRIMARY KEY NOT NULL, state TEXT NOT NULL)',
+	)
+	return transactionalPersistence({
+		async run<T>(scope: string, change: (state: SnapshotState) => T) {
+			let result!: T
+			await database.withExclusiveTransactionAsync(async (tx) => {
+				const row = await tx.getFirstAsync<{ state: string }>(
+					'SELECT state FROM cvx_sync_scopes WHERE scope=?',
+					scope,
+				)
+				// SAFETY: private driver table stores only SnapshotState JSON envelopes.
+				const state: SnapshotState = row
+					? (JSON.parse(row.state) as SnapshotState)
+					: emptySnapshotState()
+				const before = JSON.stringify(state)
+				result = change(state)
+				const after = JSON.stringify(state)
+				if (after !== before)
+					await tx.runAsync(
+						'INSERT INTO cvx_sync_scopes(scope,state) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET state=excluded.state',
+						scope,
+						after,
+					)
+			})
+			return result
+		},
+	})
+}

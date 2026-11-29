@@ -1,0 +1,40 @@
+import { checkPersistence, type SyncPersistence } from './persistence'
+export type PersistenceCheckReport = {
+	ok: boolean
+	status: 'passed' | 'failed' | 'timeout'
+	elapsedMs: number
+	error?: { name: string; message: string }
+}
+/** Development probe on a disposable scope. A deadline bounds the report, not driver effects. */
+export async function checkPersistenceReport(
+	driver: SyncPersistence,
+	options: { timeoutMs?: number } = {},
+): Promise<PersistenceCheckReport> {
+	const timeoutMs = options.timeoutMs ?? 5000
+	if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1)
+		throw new Error('timeoutMs must be a positive safe integer')
+	const start = performance.now()
+	let timer: ReturnType<typeof setTimeout> | undefined
+	const run = checkPersistence(driver).then(
+		() => ({ status: 'passed' as const }),
+		(cause) => ({
+			status: 'failed' as const,
+			error: {
+				name: cause instanceof Error ? cause.name : 'Error',
+				message: cause instanceof Error ? cause.message : String(cause),
+			},
+		}),
+	)
+	try {
+		const result = await Promise.race([
+			run,
+			new Promise<{ status: 'timeout' }>((resolve) => {
+				timer = setTimeout(() => resolve({ status: 'timeout' }), timeoutMs)
+				timer.unref?.()
+			}),
+		])
+		return { ...result, ok: result.status === 'passed', elapsedMs: performance.now() - start }
+	} finally {
+		clearTimeout(timer)
+	}
+}

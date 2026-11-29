@@ -66,3 +66,40 @@ writeFileSync(
 )
 run('node', ['smoke.mjs'], directory)
 console.log(`Packed sync consumer and both driver entry points passed. Evidence: ${directory}`)
+
+for (const condition of ['node', 'browser', 'react-native']) {
+	writeFileSync(
+		join(directory, 'auto.mjs'),
+		`import {createPersistence} from 'cvx-kit/sync/auto'; const d=await createPersistence({path:':memory:',fallback:'memory'}); if(d.backend!==${JSON.stringify(condition === 'node' ? 'node-sqlite' : 'memory')})throw Error('Wrong platform selection: '+d.backend); await d.close?.();`,
+	)
+	run('node', [`--conditions=${condition}`, 'auto.mjs'], directory)
+}
+const { createRequire } = await import('node:module')
+const { build } = createRequire(import.meta.url)('esbuild')
+for (const condition of ['browser', 'react-native', 'node', 'default']) {
+	const result = await build({
+		stdin: {
+			contents:
+				"import {createPersistence} from 'cvx-kit/sync/auto'; console.log(createPersistence)",
+			resolveDir: directory,
+		},
+		bundle: true,
+		write: false,
+		platform: condition === 'node' ? 'node' : 'neutral',
+		conditions: condition === 'default' ? [] : [condition],
+		external: ['expo-sqlite'],
+		format: 'esm',
+		metafile: true,
+	})
+	assert.ok(
+		Object.keys(result.metafile.inputs).some((name) =>
+			name.includes(
+				'auto-' +
+					{ browser: 'browser', 'react-native': 'native', node: 'node', default: 'default' }[
+						condition
+					],
+			),
+		),
+	)
+}
+console.log('Packed auto consumers resolved browser, react-native, node and default conditions.')

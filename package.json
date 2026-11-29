@@ -184,6 +184,36 @@
 		"./sync/node": {
 			"types": "./dist/sync/node.d.mts",
 			"import": "./dist/sync/node.mjs"
+		},
+		"./sync/browser": {
+			"types": "./dist/sync/browser.d.mts",
+			"import": "./dist/sync/browser.mjs"
+		},
+		"./sync/sqlite": {
+			"types": "./dist/sync/sqlite.d.mts",
+			"import": "./dist/sync/sqlite.mjs"
+		},
+		"./sync/expo": {
+			"types": "./dist/sync/expo.d.mts",
+			"import": "./dist/sync/expo.mjs"
+		},
+		"./sync/auto": {
+			"react-native": {
+				"types": "./dist/sync/auto-native.d.mts",
+				"default": "./dist/sync/auto-native.mjs"
+			},
+			"browser": {
+				"types": "./dist/sync/auto-browser.d.mts",
+				"default": "./dist/sync/auto-browser.mjs"
+			},
+			"node": {
+				"types": "./dist/sync/auto-node.d.mts",
+				"default": "./dist/sync/auto-node.mjs"
+			},
+			"default": {
+				"types": "./dist/sync/auto-default.d.mts",
+				"default": "./dist/sync/auto-default.mjs"
+			}
 		}
 	},
 	"scripts": {
@@ -222,6 +252,7 @@
 	},
 	"devDependencies": {
 		"@edge-runtime/vm": "^5.0.0",
+		"@playwright/test": "^1.65.1",
 		"@tanstack/convex-db-collection": "1.0.0-rc.1.5",
 		"@tanstack/db": "1.0.0-rc.1.5",
 		"@types/node": "^26.6.11",
@@ -231,6 +262,8 @@
 		"convex-helpers": "0.1.137",
 		"convex-test": "^0.0.75",
 		"effect": "4.1.6",
+		"expo-sqlite": "^58.0.18",
+		"fake-indexeddb": "^6.2.8",
 		"jsdom": "31.0.1",
 		"oxlint": "1.95.0",
 		"publint": "^0.3.25",
@@ -247,6 +280,7 @@
 		"convex": "^1.46.0",
 		"convex-helpers": ">=0.1.130 <0.2.0",
 		"effect": ">=4.0.1 <5",
+		"expo-sqlite": ">=15 <59",
 		"react": "^18.0.0 || ^19.0.0",
 		"zod": "^4.6.7"
 	},
@@ -264,6 +298,9 @@
 			"optional": true
 		},
 		"@tanstack/convex-db-collection": {
+			"optional": true
+		},
+		"expo-sqlite": {
 			"optional": true
 		}
 	},

@@ -7,6 +7,7 @@ export type {
 	RetentionPolicy,
 	RestorePolicy,
 	Admission,
+	MarkerVersion,
 } from './sync/persistence'
 export { createSync } from './sync/client'
 export type { SyncOptions, SyncState, SyncUtils, SyncPageFrame } from './sync/client'
@@ -24,3 +25,6 @@ export type {
 
 /** Driver helper: the durable refusal marker covering a snapshot storage key. */
 export { refusalForStorage as snapshotRefusalIdentity } from './sync/refusal'
+
+export { checkPersistenceReport } from './sync/self-check'
+export type { PersistenceCheckReport } from './sync/self-check'

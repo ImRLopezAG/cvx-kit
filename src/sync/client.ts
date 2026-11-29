@@ -85,7 +85,10 @@ export function createSync({
 	if (!Number.isSafeInteger(idleMs) || idleMs < 0)
 		throw new Error('idleMs must be a nonnegative safe integer')
 	const origin = crypto.randomUUID()
-	const broadcast = (identity: string | null) => channel?.publish({ scope, identity, origin })
+	const broadcast = (identity: string | null, kind: 'invalidate' | 'evict' = 'invalidate') => {
+		if (kind === 'evict' && identity !== null) evictLocal(identity)
+		channel?.publish({ scope, identity, origin, kind })
+	}
 	const store = retainedStore(persistence, scope, retention, now, broadcast)
 	let closed = false
 	let closing: Promise<void> | undefined
@@ -94,17 +97,28 @@ export function createSync({
 	const invalidationErrors = new Map<string, unknown>()
 	const sources = new Map<
 		string,
-		{ collection: object; touch(): void; stop(): void; cleanup(): Promise<void> }
+		{ collection: object; touch(): void; evict(): void; stop(): void; cleanup(): Promise<void> }
 	>()
-	const grids = new Map<string, { family: object; keys: string[]; close(): Promise<void> }>()
+	const grids = new Map<
+		string,
+		{ family: object; keys: string[]; evict(key: string): void; close(): Promise<void> }
+	>()
 	function enqueue(work: () => Promise<void>) {
 		const next = writes.then(work)
 		writes = next.catch(() => {})
 		return next
 	}
 	const retiring = new Set<Promise<void>>()
+	function evictLocal(key: string) {
+		sources.get(key)?.evict()
+		for (const grid of grids.values()) if (grid.keys.includes(key)) grid.evict(key)
+	}
 	const unsubscribeChannel = channel?.subscribe((message) => {
 		if (message.origin === origin || message.scope !== scope || closed) return
+		if (message.kind === 'evict') {
+			if (message.identity !== null) evictLocal(message.identity)
+			return
+		}
 		const affected = message.identity === null ? [...sources.keys()] : [message.identity]
 		for (const key of affected) {
 			const source = sources.get(key)
@@ -184,6 +198,8 @@ export function createSync({
 			let lifetime: ReturnType<typeof idleLease>
 			let state: SyncState = { status: 'loading', empty: undefined, restarted: false }
 			let run = readiness()
+			const saved = snapshotLease()
+			let discardHistorical = () => {}
 			function invalidate() {
 				if (!eligible) return
 				const generation = run
@@ -269,6 +285,11 @@ export function createSync({
 								if (valid()) params.markReady()
 							})
 					}
+					discardHistorical = () => {
+						if (state.status !== 'historical') return
+						state = { ...state, status: 'loading', empty: undefined }
+						clear()
+					}
 					function clear() {
 						params.begin()
 						params.truncate({ markReady: false })
@@ -306,10 +327,11 @@ export function createSync({
 								received = true
 								publish(result, 'live')
 								const snapshot = encode(result)
+								const admitted = saved.accept(snapshot)
 								// A recovered head is not a snapshot of the original cursor page.
 								if (!state.restarted && eligible) {
 									generation.pending = enqueue(async () => {
-										if (!blocked.has(key)) {
+										if (!blocked.has(key) && admitted()) {
 											const error = await store.write(key, snapshot)
 											if (error) state = { ...state, persistenceError: error }
 										}
@@ -341,6 +363,7 @@ export function createSync({
 						clear()
 						generation.reject(new Error('Sync subscription was stopped'))
 					}
+					const restoreEpoch = saved.epoch
 					// Local I/O and the authoritative subscription race; the first server result wins forever.
 					if (!eligible) {
 						/* Memory-only reads never consult storage. */
@@ -348,7 +371,14 @@ export function createSync({
 					else
 						void store.read(key).then(
 							(snapshot) => {
-								if (!valid() || received || blocked.has(key) || snapshot === undefined) return
+								if (
+									!valid() ||
+									received ||
+									blocked.has(key) ||
+									saved.epoch !== restoreEpoch ||
+									snapshot === undefined
+								)
+									return
 								try {
 									// SAFETY: each identity is written from this query's encoded result and versioned by the host.
 									publish(jsonToConvex(JSON.parse(snapshot)) as R, 'historical')
@@ -397,6 +427,10 @@ export function createSync({
 			sources.set(key, {
 				collection,
 				touch: lifetime.touch,
+				evict: () => {
+					saved.evict()
+					discardHistorical()
+				},
 				stop: () => {
 					lifetime.stop()
 					unlisten()
@@ -448,6 +482,10 @@ export function createSync({
 				let persistenceError: unknown
 				let received = false
 				let pending = Promise.resolve()
+				const saved = new Map([
+					[headKey, snapshotLease()],
+					[exactKey, snapshotLease()],
+				])
 				function remove(keys: string[]) {
 					if (!eligible) return
 					for (const key of keys) {
@@ -473,8 +511,10 @@ export function createSync({
 				}
 				function save(key: string, result: PaginationResult<R>) {
 					if (!eligible) return
+					const snapshot = encode(result),
+						admitted = saved.get(key)!.accept(snapshot)
 					pending = enqueue(async () => {
-						if (!blocked.has(key)) persistenceError = await store.write(key, encode(result))
+						if (!blocked.has(key) && admitted()) persistenceError = await store.write(key, snapshot)
 					})
 					void pending.catch((error) => {
 						persistenceError = error
@@ -524,8 +564,9 @@ export function createSync({
 									continue
 								}
 								try {
+									const restoreEpoch = saved.get(key)!.epoch
 									const bytes = await store.read(key)
-									if (closed) return
+									if (closed || saved.get(key)!.epoch !== restoreEpoch) return
 									if (bytes === undefined || blocked.has(key)) continue
 									const value: unknown = jsonToConvex(JSON.parse(bytes))
 									if (!validResult('page', value)) throw new Error('Invalid grid snapshot shape')
@@ -562,6 +603,10 @@ export function createSync({
 				grids.set(key, {
 					family,
 					keys: [headKey, exactKey],
+					evict: (key) => {
+						saved.get(key)!.evict()
+						family.evictHistorical()
+					},
 					close: () => {
 						lifetime.stop()
 						return family.close()
@@ -741,4 +786,26 @@ function subscribe<A extends DefaultFunctionArgs, R>(
 	const release = watch.onUpdate(notify)
 	notify()
 	return release
+}
+
+/** An eviction fences accepted writes and restore; only a changed live result admits again. */
+function snapshotLease() {
+	let epoch = 0
+	let last: string | undefined
+	let evicted = false
+	return {
+		get epoch() {
+			return epoch
+		},
+		evict() {
+			++epoch
+			evicted = true
+		},
+		accept(snapshot: string) {
+			if (snapshot !== last) evicted = false
+			last = snapshot
+			const acceptedEpoch = epoch
+			return () => acceptedEpoch === epoch && !evicted
+		},
+	}
 }

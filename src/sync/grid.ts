@@ -175,7 +175,16 @@ export function gridFamily<R extends object>(
 				return
 			}
 			const visible = current.frame
-			if (!visible) return
+			if (!visible) {
+				if (frame) {
+					frame = undefined
+					state = { ...state, status: 'loading', empty: undefined }
+					params.begin()
+					params.truncate({ markReady: false })
+					params.commit()
+				}
+				return
+			}
 			if (visible.range.start !== observedStart) {
 				if (current !== head) remember(observedStart)
 				observedStart = visible.range.start
@@ -377,6 +386,7 @@ export function gridFamily<R extends object>(
 	}
 	return {
 		view,
+		evictHistorical: () => head.evictHistorical(),
 		async close() {
 			ended = true
 			head.stop()
@@ -536,6 +546,12 @@ function mounted<R extends object>(
 		listeners,
 		anchor(key: Key | undefined) {
 			preferred = key
+		},
+		evictHistorical() {
+			if (frame?.historical) {
+				frame = undefined
+				notify()
+			}
 		},
 		restore(result: PaginationResult<R>) {
 			if (!active || received) return

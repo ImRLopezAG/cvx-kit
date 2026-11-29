@@ -1,4 +1,9 @@
-export type SyncInvalidation = Readonly<{ scope: string; identity: string | null; origin: string }>
+export type SyncInvalidation = Readonly<{
+	scope: string
+	identity: string | null
+	origin: string
+	kind: 'invalidate' | 'evict'
+}>
 /** Delivery must preserve publication order. Null identity invalidates the whole scope. */
 export interface SyncInvalidationChannel {
 	publish(message: SyncInvalidation): void

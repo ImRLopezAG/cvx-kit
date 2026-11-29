@@ -15,9 +15,8 @@ function network(initial = true) {
 			receive = r
 			fail = f ?? (() => {})
 			if (initial) queueMicrotask(() => r([{ _id: 'old' }]))
-			return () => {
-				active--
-			}
+			const release = () => { active-- }
+			return Object.assign(release, {unsubscribe:release,getCurrentValue:()=>[{_id:'old'}]})
 		},
 	}
 	return {
@@ -105,4 +104,49 @@ test('driver conformance rejects policy writes that bypass identity markers', as
 		},
 	}
 	await expect(checkPersistence(broken)).rejects.toThrow()
+})
+
+test('disk eviction preserves a retained peer live source and does not rewrite until a new server change', async () => {
+	const { createMemoryInvalidationChannel } = await import('../src/sync')
+	const persistence = createMemoryPersistence(),
+		channel = createMemoryInvalidationChannel()
+	const a = network(),
+		b = network()
+	const first = createSync({
+		client: a.client,
+		scope: 'A',
+		persistence,
+		channel,
+		retention: { maxEntries: 1 },
+	})
+	const live = first.list(ref),
+		release = live.utils.retain()
+	await live.utils.awaitSync()
+	const second = createSync({
+		client: b.client,
+		scope: 'A',
+		persistence,
+		channel,
+		retention: { maxEntries: 1 },
+	})
+	const other = second.list(makeFunctionReference<'query', {}, { _id: string }[]>('test:other'))
+	await other.utils.awaitSync()
+	await turn()
+	expect(a.active()).toBe(1)
+	expect(first.getStats().sources).toBe(1)
+	expect(live.utils.getState().status).toBe('live')
+	expect(live.toArray.map(row=>row._id)).toEqual(['old'])
+	expect(await persistence.read('A', live.id)).toBeUndefined()
+	await turn()
+	expect((await persistence.entries('A')).map((e) => e.key)).toEqual([other.id])
+	a.send('old')
+ await live.utils.awaitSync()
+ expect(await persistence.read('A', live.id)).toBeUndefined()
+ a.send('changed')
+	await live.utils.awaitSync()
+	expect(await persistence.read('A', live.id)).toBeDefined()
+	expect(b.active()).toBe(1)
+	release()
+	await first.close()
+	await second.close()
 })

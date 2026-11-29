@@ -14,7 +14,7 @@ export function retainedStore(
 	scope: string,
 	retention: Partial<SyncRetention>,
 	now: () => number,
-	notify: (key: string | null) => void,
+	notify: (key: string | null, kind?: 'invalidate' | 'evict') => void,
 ) {
 	const policy = { ...defaultRetention, ...retention }
 	for (const [name, value] of Object.entries(policy)) {
@@ -67,7 +67,7 @@ export function retainedStore(
 			await ready
 			if (pending.has(null) || pending.has(key)) return
 			const result = await driver.write(scope, key, snapshot, { ...policy, now: now() })
-			for (const victim of result?.evicted ?? []) notify(victim)
+			for (const victim of result?.evicted ?? []) notify(victim, 'evict')
 			return result?.admitted === false
 				? new Error('Snapshot exceeds the retention budget')
 				: undefined

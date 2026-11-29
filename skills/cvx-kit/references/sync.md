@@ -179,14 +179,15 @@ const b = createSync({ client: clientB, scope, persistence, channel })
 ```
 
 An injected `SyncInvalidationChannel` supplies `publish(message)` and
-`subscribe(receive): unsubscribe`. Messages contain `{ scope, identity, origin }`. A null identity
+`subscribe(receive): unsubscribe`. Messages contain `{ scope, identity, origin, kind }`. A null identity
 invalidates the whole scope; `origin` is the opaque session identifier used to ignore echoes.
 Delivery must preserve publication order. Refusal and purge publish before waiting for storage.
-Admission eviction also publishes the removed identity. Peers retire affected sources, clear their
-rows and fence queued writes with deletion. A scope message closes the receiving session. Other
+Admission eviction publishes `kind: "evict"`; refusal/purge use `kind: "invalidate"`.
+Authorisation invalidations retire affected sources, clear rows and fence queued writes with deletion. A scope message closes the receiving session. Other
 scopes stay live. Reacquire an identity after its invalidation, or open a new trusted session after
-scope purge. Eviction messages also retire a peer's affected live source, so applications should
-expect to reacquire it under disk pressure.
+scope purge. Eviction preserves live subscriptions, leases and rows. It clears obsolete historical frames and
+fences pending restores and queued writes. The evicted snapshot stays unpersisted until a different
+server result arrives; identical emissions do not re-admit it or churn the disk budget.
 
 The in-process channel delivers synchronously. Hosts sharing a store must share a channel for
 prompt invalidation; durable markers alone cannot synchronously clear another session's RAM.

@@ -1,5 +1,5 @@
 /* oxlint-disable anti-slop/no-unknown-parameters -- The controlled transport receives opaque Convex results and errors. */
-import type { FunctionReference, FunctionReturnType } from 'convex/server'
+import type { DefaultFunctionArgs, FunctionReference, FunctionReturnType } from 'convex/server'
 import type { ConvexClient } from 'convex/browser'
 import type { ConvexReactClient } from 'convex/react'
 import type { convexTest } from 'convex-test'
@@ -7,9 +7,23 @@ import type { convexTest } from 'convex-test'
 /** Only delivery is controlled. Every result runs the actual validated Convex query. */
 export function transport(db: Pick<ReturnType<typeof convexTest>, 'query'>, paused = false) {
 	const watches = new Set<() => Promise<void>>()
+	const slots = new Map<() => Promise<void>, () => number>()
+	const argumentsByWatch = new Map<() => Promise<void>, DefaultFunctionArgs>()
+	let peakWatches = 0
+	let peakRowSlots = 0
+	function rowSlots() {
+		return [...slots.values()].reduce((sum, size) => sum + size(), 0)
+	}
+	function sample() {
+		peakWatches = Math.max(peakWatches, watches.size)
+		peakRowSlots = Math.max(peakRowSlots, rowSlots())
+	}
 	const emptyEmissions = new Set<() => void>()
 	let queries = 0
+	let required = 0
+	let recommended = 0
 	const retired = new Set<() => Promise<void>>()
+	const unboundedRetired = new Set<() => Promise<void>>()
 	const client: Pick<ConvexClient, 'onUpdate'> = {
 		onUpdate(ref, args, receive, onError) {
 			// SAFETY: simulate the transport's unanswered initial notification, not a server result.
@@ -26,6 +40,11 @@ export function transport(db: Pick<ReturnType<typeof convexTest>, 'query'>, paus
 					)
 					if (late || watches.has(refresh)) {
 						current = result
+						if (result instanceof Object && 'pageStatus' in result) {
+							if (result.pageStatus === 'SplitRequired') required++
+							if (result.pageStatus === 'SplitRecommended') recommended++
+						}
+						sample()
 						receive(result)
 					}
 				} catch (error) {
@@ -34,22 +53,29 @@ export function transport(db: Pick<ReturnType<typeof convexTest>, 'query'>, paus
 				}
 			}
 			watches.add(refresh)
-			if (!paused) void refresh()
-			return Object.assign(
-				() => {
-					retired.add(() => refresh(true))
-					watches.delete(refresh)
-					emptyEmissions.delete(emitEmpty)
-				},
-				{
-					unsubscribe: () => {
-						retired.add(() => refresh(true))
-						watches.delete(refresh)
-						emptyEmissions.delete(emitEmpty)
-					},
-					getCurrentValue: () => current,
-				},
+			argumentsByWatch.set(refresh, args)
+			slots.set(refresh, () =>
+				current instanceof Object && 'page' in current && Array.isArray(current.page)
+					? current.page.length
+					: 0,
 			)
+			sample()
+			if (!paused) void refresh()
+			const release = () => {
+				const late = () => refresh(true)
+				retired.add(late)
+				if (retired.size > 4) retired.delete(retired.values().next().value!)
+				if (args.paginationOpts instanceof Object && !('endCursor' in args.paginationOpts)) {
+					unboundedRetired.add(late)
+					if (unboundedRetired.size > 4)
+						unboundedRetired.delete(unboundedRetired.values().next().value!)
+				}
+				slots.delete(refresh)
+				argumentsByWatch.delete(refresh)
+				watches.delete(refresh)
+				emptyEmissions.delete(emitEmpty)
+			}
+			return Object.assign(release, { unsubscribe: release, getCurrentValue: () => current })
 		},
 	}
 	const watchClient: Pick<ConvexReactClient, 'watchQuery'> = {
@@ -87,8 +113,21 @@ export function transport(db: Pick<ReturnType<typeof convexTest>, 'query'>, paus
 		emitInitialEmpty() {
 			for (const emit of emptyEmissions) emit()
 		},
+		async deliverLateUnbounded() {
+			await Promise.all([...unboundedRetired].map((refresh) => refresh()))
+		},
 		async deliverLate() {
 			await Promise.all([...retired].map((refresh) => refresh()))
+		},
+		responses: () => ({ required, recommended }),
+		metrics: () => ({ peakWatches, peakRowSlots, watches: watches.size, rowSlots: rowSlots() }),
+		async deliverOnly(predicate: (args: DefaultFunctionArgs) => boolean, keepPaused = false) {
+			paused = keepPaused
+			await Promise.all(
+				[...watches]
+					.filter((refresh) => predicate(argumentsByWatch.get(refresh)!))
+					.map((refresh) => refresh()),
+			)
 		},
 		active: () => watches.size,
 		queries: () => queries,

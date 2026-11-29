@@ -352,6 +352,7 @@ export function createSync({
 					const exactKey = identity('page', ref, queryArgs, options)
 					const headKey = identity('grid-head', ref, queryArgs, options)
 					let persistenceError: unknown
+					let received = false
 					let pending = Promise.resolve()
 					function remove(keys: string[]) {
 						for (const key of keys) blocked.add(key)
@@ -389,6 +390,7 @@ export function createSync({
 								{ ...args, paginationOpts } as A,
 								(raw) => {
 									if (raw === undefined) return
+									received = true
 									if ('paginationMode' in raw && raw.paginationMode === 'native-search') {
 										fail(
 											new Error(
@@ -416,6 +418,7 @@ export function createSync({
 									}
 									try {
 										const bytes = await persistence.read(scope, key)
+										if (closed) return
 										if (bytes === undefined || blocked.has(key)) continue
 										const value: unknown = jsonToConvex(JSON.parse(bytes))
 										if (!validResult('page', value)) throw new Error('Invalid grid snapshot shape')
@@ -423,7 +426,7 @@ export function createSync({
 										return value as PaginationResult<R>
 									} catch (error) {
 										persistenceError = error
-										remove([key])
+										if (!received && !closed) remove([key])
 									}
 								}
 							},

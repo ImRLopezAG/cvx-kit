@@ -112,6 +112,19 @@ export function gridFamily<R extends object>(
 		let current = head
 		let scratch: ReturnType<typeof mounted<R>> | undefined
 		let history: Boundary[] = []
+		let sparse: Boundary[] = []
+		let forgotten = 0
+		function remember(boundary: Boundary) {
+			if (history.at(-1) === boundary) return
+			history.push(boundary)
+			if (history.length > 32) {
+				const removed = history.shift()!
+				if (++forgotten % 32 === 0) {
+					sparse.push(removed)
+					if (sparse.length > 32) sparse.shift()
+				}
+			}
+		}
 		let observedStart = root
 		let disposed = false
 		let frame: GridFrame<R> | undefined
@@ -131,9 +144,8 @@ export function gridFamily<R extends object>(
 			const visible = current.frame
 			if (!visible) return
 			if (visible.range.start !== observedStart) {
-				if (current !== head) history.push(observedStart)
+				if (current !== head) remember(observedStart)
 				observedStart = visible.range.start
-				if (history.length > 32) history.splice(1, 1)
 			}
 			frame = {
 				...visible.result,
@@ -207,7 +219,7 @@ export function gridFamily<R extends object>(
 				const originPage = current
 				const origin = current.frame!
 				if (back ? origin.range.start === root : origin.result.isDone) return false
-				const start = back ? (history.at(-1) ?? root) : origin.upper
+				const start = back ? (history.at(-1) ?? sparse.at(-1) ?? root) : origin.upper
 				const candidate = mounted(
 					{ start, end: back ? origin.range.start : undefined },
 					guardedWatch,
@@ -228,9 +240,11 @@ export function gridFamily<R extends object>(
 						continue
 					}
 					if (back) {
-						if (candidate.frame!.range.start === start) history.pop()
-					} else history.push(origin.range.start)
-					if (history.length > 32) history.splice(1, 1)
+						if (candidate.frame!.range.start === start) {
+							if (history.at(-1) === start) history.pop()
+							else sparse.pop()
+						}
+					} else remember(origin.range.start)
 					const previous = current
 					unsubscribe()
 					const sameHead =
@@ -262,6 +276,7 @@ export function gridFamily<R extends object>(
 			if (current !== head) current.stop()
 			current = head
 			history = []
+			sparse = []
 			observedStart = root
 			frame = undefined
 			state = {
@@ -302,6 +317,7 @@ export function gridFamily<R extends object>(
 				if (current !== head) current.stop()
 				frame = undefined
 				history = []
+				sparse = []
 				state = { ...state, status: 'closed', empty: undefined }
 				await collection.cleanup({ dependents: true })
 				views.delete(result)

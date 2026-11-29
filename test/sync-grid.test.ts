@@ -1,3 +1,5 @@
+// @vitest-environment node
+import { writeFileSync } from 'node:fs'
 import { expect, test } from 'vite-plus/test'
 import { convexTest } from 'convex-test'
 import { api, schema } from './fixture-sync/functions'
@@ -29,10 +31,10 @@ test('adjacent grid round trip keeps every id in order and releases deep watches
 	const { sync, ids, net } = await setup()
 	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid(args)
 	await view.awaitSync()
-	const down = [...view.getFrame()!.page.map((row) => row._id)]
+	const down = view.getFrame()!.page.map((row) => row._id)
 	while (await view.nextPage()) down.push(...view.getFrame()!.page.map((row) => row._id))
 	expect(down).toEqual(ids)
-	const up = [...view.getFrame()!.page.map((row) => row._id)]
+	const up = view.getFrame()!.page.map((row) => row._id)
 	while (await view.previousPage()) up.unshift(...view.getFrame()!.page.map((row) => row._id))
 	expect(up).toEqual(ids)
 	expect(net.active()).toBe(1)
@@ -122,7 +124,10 @@ test('stationary repair holds the complete frame during two bursts and retains t
 		await view.awaitSync()
 		expect(view.getFrame()!.page.some((row) => row._id === ids[7])).toBe(true)
 		expect(view.getFrame()!.pageStatus).not.toBe('SplitRequired')
+		await net.deliverLateUnbounded()
+		expect(view.getFrame()!.page.some((row) => row._id === ids[7])).toBe(true)
 	}
+	expect(net.responses().required).toBeGreaterThan(0)
 	await sync.close()
 })
 
@@ -142,6 +147,7 @@ test('deleted anchor falls back to a surviving child', async () => {
 	await view.awaitSync()
 	expect(view.getFrame()!.page.length).toBeGreaterThan(0)
 	expect(view.getFrame()!.page.some((row) => row._id === ids[7])).toBe(false)
+	expect(view.getFrame()!.page[0]!.budget).toBe(7)
 	expect(view.getFrame()!.pageStatus).not.toBe('SplitRequired')
 	await sync.close()
 })
@@ -223,7 +229,7 @@ test('middle-grid CursorError resets navigation identity and publishes only a re
 	await view.nextPage()
 	const oldIdentity = view.getFrame()!.navigationId
 	await db.run((ctx) => ctx.db.insert('access', { allowed: true, generation: 2 }))
-	await net.deliver()
+	await net.deliverOnly((args) => args.paginationOpts.cursor !== null)
 	await view.awaitSync()
 	expect(view.getFrame()!.page.map((row) => row.budget)).toEqual([1, 2, 3])
 	expect(view.getFrame()!.navigationId).toBeGreaterThan(oldIdentity)
@@ -261,4 +267,181 @@ test('native search fails clearly on its first response rather than publishing a
 	await expect(view.awaitSync()).rejects.toThrow('Grid requires a bounded-range browse endpoint')
 	expect(view.getFrame()).toBeUndefined()
 	await sync.close()
+})
+
+test('480-row traversal bounds watches and row slots and retains no deep range at the top', async () => {
+	const { sync, net, ids } = await setup(480)
+	const view = sync.paginated(api.projects.page, { pageSize: 6 }).grid({ ...args, readLimit: 40 })
+	await view.awaitSync()
+	const down = view.getFrame()!.page.map((row) => row._id)
+	while (await view.nextPage()) down.push(...view.getFrame()!.page.map((row) => row._id))
+	expect(down).toEqual(ids)
+	const bottom = net.metrics()
+	const up = view.getFrame()!.page.map((row) => row._id)
+	while (await view.previousPage()) up.unshift(...view.getFrame()!.page.map((row) => row._id))
+	expect(up).toEqual(ids)
+	expect(net.metrics().peakWatches).toBeLessThanOrEqual(3)
+	expect(net.metrics().peakRowSlots).toBeLessThanOrEqual(86)
+	expect(net.metrics().watches).toBe(1)
+	expect(net.metrics().rowSlots).toBe(6)
+	const top = net.metrics()
+	await sync.close()
+	expect(net.metrics().watches).toBe(0)
+	expect(net.metrics().rowSlots).toBe(0)
+	if (process.env.CVX_SYNC_RESOURCE_REPORT)
+		writeFileSync(
+			process.env.CVX_SYNC_RESOURCE_REPORT,
+			JSON.stringify({ rows: 480, pageSize: 6, bottom, top, closed: net.metrics() }, null, 2),
+		)
+}, 20000)
+
+test('canonical grid args share the head and watchQuery transport delivers private ranges', async () => {
+	const { db, sync } = await setup(12)
+	await sync.close()
+	const net = transport(db.withIdentity({ subject: 'Alice' }))
+	const session = createSync({ client: net.watchClient, scope: 'watchQuery-grid' })
+	const one = session
+		.paginated(api.projects.page, { pageSize: 3 })
+		.grid({ status: 'active', readLimit: 20 })
+	const two = session
+		.paginated(api.projects.page, { pageSize: 3 })
+		.grid({ readLimit: 20, status: 'active' })
+	await one.awaitSync()
+	await two.awaitSync()
+	expect(net.active()).toBe(1)
+	await one.nextPage()
+	await two.nextPage()
+	expect(net.active()).toBe(3)
+	await one.dispose()
+	expect(net.active()).toBe(2)
+	expect(two.getFrame()!.page.map((row) => row.budget)).toEqual([4, 5, 6])
+	await session.close()
+	expect(net.active()).toBe(0)
+})
+
+test('stationary native SplitRecommended repairs to a complete anchored child', async () => {
+	const { db, sync, net, ids } = await setup(12)
+	const view = sync.paginated(api.projects.page, { pageSize: 3 }).grid(args)
+	await view.awaitSync()
+	await view.nextPage()
+	await view.nextPage()
+	view.setAnchor(ids[7])
+	await db.run(async (ctx) => {
+		for (let n = 1; n <= 12; n++)
+			await ctx.db.insert('projects', { name: String(n), budget: 7 + n / 20, status: 'active' })
+	})
+	const before = view.getFrame()
+	await net.deliver(true)
+	expect(net.responses().recommended).toBeGreaterThan(0)
+	expect(view.getFrame()).toBe(before)
+	await net.deliver()
+	await view.awaitSync()
+	expect(view.getFrame()!.page.some((row) => row._id === ids[7])).toBe(true)
+	expect(view.getFrame()!.pageStatus).not.toBe('SplitRecommended')
+	await sync.close()
+})
+
+test('a delayed grid restore cannot replace a refusal or recreate the retired frame', async () => {
+	const memory = createMemoryPersistence()
+	let release!: () => void
+	const gate = new Promise<void>((resolve) => {
+		release = resolve
+	})
+	const { db, sync } = await setup(3, memory)
+	const first = sync.paginated(api.projects.page, { pageSize: 3 }).grid(args)
+	await first.awaitSync()
+	await sync.close()
+	const held: SyncPersistence = {
+		...memory,
+		async read(scope, key) {
+			const bytes = await memory.read(scope, key)
+			await gate
+			return bytes
+		},
+	}
+	await db.run((ctx) => ctx.db.insert('access', { allowed: false }))
+	const resumed = createSync({
+		client: transport(db.withIdentity({ subject: 'Alice' })).client,
+		scope: 'grid',
+		persistence: held,
+	})
+	const refused = resumed.paginated(api.projects.page, { pageSize: 3 }).grid(args)
+	await expect(refused.awaitSync()).rejects.toThrow('Access refused')
+	release()
+	await new Promise(setImmediate)
+	expect(refused.getFrame()).toBeUndefined()
+	await resumed.close()
+})
+
+test('a delayed grid restore cannot overwrite a newer live frame', async () => {
+	const memory = createMemoryPersistence()
+	const { db, sync, ids } = await setup(3, memory)
+	await sync.paginated(api.projects.page, { pageSize: 3 }).grid(args).awaitSync()
+	await sync.close()
+	let release!: () => void
+	let entered!: () => void
+	const gate = new Promise<void>((resolve) => {
+		release = resolve
+	})
+	const reading = new Promise<void>((resolve) => {
+		entered = resolve
+	})
+	const held: SyncPersistence = {
+		...memory,
+		async read(scope, key) {
+			const bytes = await memory.read(scope, key)
+			entered()
+			await gate
+			return bytes
+		},
+	}
+	const net = transport(db.withIdentity({ subject: 'Alice' }), true)
+	const resumed = createSync({ client: net.client, scope: 'grid', persistence: held })
+	const view = resumed.paginated(api.projects.page, { pageSize: 3 }).grid(args)
+	await reading
+	await db.run((ctx) => ctx.db.patch('projects', ids[0]!, { name: 'newer' }))
+	await net.deliver()
+	await view.awaitSync()
+	release()
+	await new Promise(setImmediate)
+	expect(view.getFrame()!.page[0]!.name).toBe('newer')
+	expect(view.getState().status).toBe('live')
+	await resumed.close()
+})
+
+test('a late corrupt grid read cannot invalidate a newer saved head', async () => {
+	const memory = createMemoryPersistence()
+	const { db, sync } = await setup(3, memory)
+	await sync.close()
+	let release!: () => void
+	let entered!: () => void
+	const gate = new Promise<void>((resolve) => {
+		release = resolve
+	})
+	const reading = new Promise<void>((resolve) => {
+		entered = resolve
+	})
+	const keys: string[] = []
+	const held: SyncPersistence = {
+		...memory,
+		async read() {
+			entered()
+			await gate
+			return '42'
+		},
+		async write(scope, key, bytes) {
+			keys.push(key)
+			await memory.write(scope, key, bytes)
+		},
+	}
+	const net = transport(db.withIdentity({ subject: 'Alice' }), true)
+	const resumed = createSync({ client: net.client, scope: 'grid', persistence: held })
+	const view = resumed.paginated(api.projects.page, { pageSize: 3 }).grid(args)
+	await reading
+	await net.deliver()
+	await view.awaitSync()
+	release()
+	await new Promise(setImmediate)
+	await resumed.close()
+	for (const key of keys) expect(await memory.read('grid', key)).toBeDefined()
 })

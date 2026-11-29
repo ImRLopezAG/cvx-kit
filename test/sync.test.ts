@@ -113,6 +113,7 @@ test('exact eager pages preserve metadata and are not truncated by an unanswered
 	const second = createSync({ client: net.client, scope: 'A', persistence })
 	const restored = second.paginated(api.projects.page, { pageSize: 2 }).page(status)
 	await restored.preload()
+	net.emitInitialEmpty()
 	expect(restored.toArray).toEqual([saved])
 	expect(restored.utils.getState().status).toBe('historical')
 	await net.deliver()
@@ -120,7 +121,7 @@ test('exact eager pages preserve metadata and are not truncated by an unanswered
 	await second.close()
 })
 
-test('scope isolation, scope change fences a delayed restore, and purge removes active and stored rows', async () => {
+test('scope isolation and purge remove active and stored rows', async () => {
 	const { reader } = await setup()
 	const persistence = createMemoryPersistence()
 	const sync = createSync({ client: transport(reader).client, scope: 'A', persistence })

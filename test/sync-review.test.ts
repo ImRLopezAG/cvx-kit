@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { expect, test } from 'vite-plus/test'
 import { convexTest } from 'convex-test'
+import { createLiveQueryObserver } from '@tanstack/db'
 import { api, schema } from './fixture-sync/functions'
 import { transport } from './fixture-sync/transport'
 import { createSync, createMemoryPersistence, type SyncPersistence } from '../src/sync'
@@ -162,4 +163,93 @@ test.each([
 	expect(state.status).toBe('loading')
 	expect(state.persistenceError).toBeInstanceOf(Error)
 	expect(stored).toBeUndefined()
+})
+
+test('canonical args reorder nested object keys and share one subscription', async () => {
+	const { reader } = await setup()
+	const net = transport(reader)
+	const sync = createSync({ client: net.client, scope: 'A' })
+	const first = sync.list(api.projects.nested)({
+		filter: { status: 'active', bounds: { min: 0, max: 20 } },
+	})
+	const second = sync.list(api.projects.nested)({
+		filter: { bounds: { max: 20, min: 0 }, status: 'active' },
+	})
+	await first.utils.awaitSync()
+	expect(first).toBe(second)
+	expect(net.active()).toBe(1)
+	expect(first.size).toBe(1)
+	await sync.close()
+})
+
+test('late restore after refusal cannot republish the saved preview', async () => {
+	const { db } = await setup()
+	let release!: () => void
+	const gate = new Promise<void>((resolve) => {
+		release = resolve
+	})
+	const persistence: SyncPersistence = {
+		...createMemoryPersistence(),
+		async read() {
+			await gate
+			return '[{"_id":"old","name":"old"}]'
+		},
+	}
+	const sync = createSync({ client: transport(db).client, scope: 'A', persistence })
+	const source = sync.list(api.projects.list)(status)
+	void source.preload().catch(() => {})
+	await expect(source.utils.awaitSync()).rejects.toThrow('Access refused')
+	release()
+	await turn()
+	expect(source.toArray).toEqual([])
+	expect(source.utils.getState().status).toBe('error')
+	await sync.close()
+})
+
+test('disposing one consumer leaves the shared source live for the other', async () => {
+	const { db, id, reader } = await setup()
+	const net = transport(reader)
+	const sync = createSync({ client: net.client, scope: 'A' })
+	const source = sync.list(api.projects.list)(status)
+	const same = sync.list(api.projects.list)(status)
+	expect(same).toBe(source)
+	const first = createLiveQueryObserver(source)
+	const second = createLiveQueryObserver(same)
+	const releaseFirst = first.subscribe(() => {})
+	const releaseSecond = second.subscribe(() => {})
+	await source.utils.awaitSync()
+	first.dispose()
+	expect(net.active()).toBe(1)
+	await db.run((ctx) => ctx.db.patch('projects', id, { name: 'updated' }))
+	await net.deliver()
+	expect(second.getSnapshot().data).toMatchObject([{ name: 'updated' }])
+	releaseFirst()
+	releaseSecond()
+	second.dispose()
+	await sync.close()
+})
+
+test('watchQuery delivery handles unanswered initial state, live updates and refusal', async () => {
+	const { db, reader, id } = await setup()
+	const net = transport(reader, true)
+	const sync = createSync({ client: net.watchClient, scope: 'A' })
+	const source = sync.list(api.projects.list)(status)
+	const ready = source.preload()
+	net.emitInitialEmpty()
+	expect(source.utils.getState().status).toBe('loading')
+	await net.deliver()
+	await ready
+	await source.utils.awaitSync()
+	expect(source.toArray[0]?.name).toBe('first')
+	await db.run((ctx) => ctx.db.delete('projects', id))
+	await net.deliver()
+	expect(source.toArray).toEqual([])
+	await sync.close()
+	expect(net.active()).toBe(0)
+	const refused = transport(db)
+	const next = createSync({ client: refused.watchClient, scope: 'A' })
+	const denied = next.list(api.projects.list)(status)
+	await expect(denied.utils.awaitSync()).rejects.toThrow('Access refused')
+	expect(denied.toArray).toEqual([])
+	await next.close()
 })

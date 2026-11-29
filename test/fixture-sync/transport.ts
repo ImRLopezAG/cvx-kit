@@ -1,14 +1,19 @@
 /* oxlint-disable anti-slop/no-unknown-parameters -- The controlled transport receives opaque Convex results and errors. */
 import type { FunctionReference, FunctionReturnType } from 'convex/server'
 import type { ConvexClient } from 'convex/browser'
+import type { ConvexReactClient } from 'convex/react'
 import type { convexTest } from 'convex-test'
 
 /** Only delivery is controlled. Every result runs the actual validated Convex query. */
 export function transport(db: Pick<ReturnType<typeof convexTest>, 'query'>, paused = false) {
 	const watches = new Set<() => Promise<void>>()
+	const emptyEmissions = new Set<() => void>()
 	let queries = 0
 	const client: Pick<ConvexClient, 'onUpdate'> = {
 		onUpdate(ref, args, receive, onError) {
+			// SAFETY: simulate the transport's unanswered initial notification, not a server result.
+			const emitEmpty = () => receive(undefined as FunctionReturnType<typeof ref>)
+			emptyEmissions.add(emitEmpty)
 			let current: FunctionReturnType<typeof ref> | undefined
 			const refresh = async () => {
 				try {
@@ -32,18 +37,53 @@ export function transport(db: Pick<ReturnType<typeof convexTest>, 'query'>, paus
 			return Object.assign(
 				() => {
 					watches.delete(refresh)
+					emptyEmissions.delete(emitEmpty)
 				},
 				{
 					unsubscribe: () => {
 						watches.delete(refresh)
+						emptyEmissions.delete(emitEmpty)
 					},
 					getCurrentValue: () => current,
 				},
 			)
 		},
 	}
+	const watchClient: Pick<ConvexReactClient, 'watchQuery'> = {
+		watchQuery(ref, ...[args]) {
+			let current: FunctionReturnType<typeof ref> | undefined
+			let failure: Error | undefined
+			return {
+				localQueryResult() {
+					if (failure) throw failure
+					return current
+				},
+				localQueryLogs: () => undefined,
+				journal: () => undefined,
+				onUpdate(notify) {
+					return client.onUpdate(
+						ref,
+						args ?? {},
+						(result) => {
+							current = result
+							failure = undefined
+							notify()
+						},
+						(error) => {
+							failure = error
+							notify()
+						},
+					)
+				},
+			}
+		},
+	}
 	return {
 		client,
+		watchClient,
+		emitInitialEmpty() {
+			for (const emit of emptyEmissions) emit()
+		},
 		active: () => watches.size,
 		queries: () => queries,
 		pause() {

@@ -46,6 +46,8 @@ An empty partial page does not establish an exhausted dataset. A restored empty 
 historical and known empty as of its saved snapshot. A slower restore cannot replace a server
 answer. Historical rows do not establish current authorisation. Convex updates replace rows in
 the same collection. An error clears the visible result and attempts to delete its saved snapshot.
+An unanswered notification (`undefined`) cannot truncate historical rows. A server's empty list
+is an authoritative result and replaces the saved list.
 `utils.awaitSync()` waits for the first server answer and queued
 persistence work; it can remain pending while offline. Storage failures are exposed through
 `persistenceError`. `preload()` alone does not prove a durable write.

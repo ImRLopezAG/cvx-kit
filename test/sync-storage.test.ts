@@ -32,3 +32,27 @@ test('Node SQLite satisfies the same contract and survives reopening', async () 
 		rmSync(directory, { recursive: true, force: true })
 	}
 })
+
+test('driver conformance exposes deletion failures', async () => {
+	const locked = new Error('disk locked')
+	await expect(
+		checkPersistence({
+			...createMemoryPersistence(),
+			async remove() {
+				throw locked
+			},
+		}),
+	).rejects.toBe(locked)
+})
+
+test('driver conformance rejects a driver that silently rewrites malformed snapshot bytes', async () => {
+	const memory = createMemoryPersistence()
+	await expect(
+		checkPersistence({
+			...memory,
+			async write(scope, key, snapshot) {
+				await memory.write(scope, key, snapshot === '42' ? '{}' : snapshot)
+			},
+		}),
+	).rejects.toThrow('Persistence contract failed')
+})

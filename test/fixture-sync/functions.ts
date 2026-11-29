@@ -49,6 +49,21 @@ export const summary = query({
 	args: {},
 	handler: async (ctx) => ({ count: (await ctx.db.query('projects').collect()).length }),
 })
+export const nested = query({
+	args: {
+		filter: k.object({
+			status: k.enum(['active', 'archived']),
+			bounds: k.object({ min: k.number(), max: k.number() }),
+		}),
+	},
+	handler: async (ctx, { filter }) =>
+		(await ctx.db.query('projects').collect()).filter(
+			(row) =>
+				row.status === filter.status &&
+				row.budget >= filter.bounds.min &&
+				row.budget <= filter.bounds.max,
+		),
+})
 export const page = query({
 	args: {
 		paginationOpts: k.object({
@@ -76,7 +91,10 @@ export const page = query({
 	},
 })
 type Api = ApiFromModules<{
-	projects: Pick<typeof import('./functions'), 'byId' | 'list' | 'names' | 'summary' | 'page'>
+	projects: Pick<
+		typeof import('./functions'),
+		'byId' | 'list' | 'names' | 'summary' | 'page' | 'nested'
+	>
 }>
 export const api: Api = {
 	projects: {
@@ -85,5 +103,6 @@ export const api: Api = {
 		names: makeFunctionReference('projects:names'),
 		summary: makeFunctionReference('projects:summary'),
 		page: makeFunctionReference('projects:page'),
+		nested: makeFunctionReference('projects:nested'),
 	},
 }

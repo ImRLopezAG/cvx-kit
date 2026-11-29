@@ -43,6 +43,11 @@ export async function checkPersistence(driver: SyncPersistence): Promise<void> {
 		await driver.write(scope, 'page', envelope)
 		equal(await driver.read(scope, 'page'), envelope)
 		equal(await driver.read(other, 'page'), undefined)
+		// Drivers store opaque bytes; resource validation belongs to the sync client.
+		await driver.write(scope, 'corrupt', '42')
+		equal(await driver.read(scope, 'corrupt'), '42')
+		await driver.remove(scope, 'corrupt')
+		equal(await driver.read(scope, 'corrupt'), undefined)
 		await driver.write(other, 'page', 'other')
 		await driver.write(scope, 'page', 'replacement')
 		equal(await driver.read(scope, 'page'), 'replacement')

@@ -146,7 +146,7 @@ export function createSync({
 					let unsubscribe = () => {}
 					const valid = () => active && !closed
 					function publish(result: R, status: 'live' | 'historical') {
-						if (!validShape(kind, result)) throw new Error('Invalid sync result shape')
+						if (!validResult(kind, result)) throw new Error('Invalid sync result shape')
 						const rows = select(result)
 						const keys = new Set<Key>()
 						for (const row of rows) {
@@ -368,7 +368,7 @@ function readiness() {
 }
 
 // oxlint-disable anti-slop/no-runtime-typeof -- Persisted values are untrusted; validate only the resource envelope, not projection fields.
-function validShape(kind: string, value: unknown): boolean {
+function validResult(kind: string, value: unknown): boolean {
 	if (kind === 'one') return value === null || record(value)
 	if (kind === 'list') return Array.isArray(value) && value.every(record)
 	return (
@@ -386,6 +386,7 @@ function validShape(kind: string, value: unknown): boolean {
 			value.pageStatus === 'SplitRecommended')
 	)
 }
+// oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type -- Untrusted envelope fields stay unknown until validResult checks each required field.
 function record(value: unknown): value is Record<string, unknown> {
 	return (
 		value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype

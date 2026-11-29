@@ -92,3 +92,60 @@ for (const kind of ['memory', 'node', 'indexeddb', 'expo'] as const)
 			}
 			await db?.closeAsync()
 		})
+test.each(['memory', 'node', 'indexeddb', 'expo'] as const)(
+	'a fresh grant after failed generation loading can acknowledge the recovered marker: %s',
+	async (kind) => {
+		const db = kind === 'expo' ? sqliteShim() : undefined
+		const driver =
+				kind === 'memory'
+					? createMemoryPersistence()
+					: kind === 'node'
+						? createNodeSQLitePersistence(':memory:')
+						: kind === 'indexeddb'
+							? await createBrowserPersistence({
+									indexedDB: new IDBFactory(),
+									channel: createMemoryInvalidationChannel(),
+								})
+							: await createExpoSQLitePersistence(db!),
+			key = refusalIdentity('s', 'tasks:list', {})
+		await driver.mark('s', key)
+		let fail = true,
+			send!: (rows: { _id: string }[]) => void
+		const sync = createSync({
+			scope: 's',
+			persistence: {
+				...driver,
+				async markerVersions(scope) {
+					if (fail) throw new Error('generation load unavailable')
+					return driver.markerVersions(scope)
+				},
+			},
+			client: {
+				onUpdate(_r, _a, receive) {
+					send = receive
+					const release = () => {}
+					return Object.assign(release, { unsubscribe: release, getCurrentValue: () => undefined })
+				},
+			},
+		})
+		const rows = sync.list(makeFunctionReference<'query', {}, { _id: string }[]>('tasks:list'), {})
+		void rows.preload().catch(() => {})
+		await new Promise((r) => setTimeout(r, 0))
+		send([{ _id: 'before-recovery' }])
+		await rows.utils.awaitSync().catch(() => {})
+		fail = false
+		await sync.retryInvalidations()
+		expect(await driver.pending('s')).toEqual([key])
+		expect(await driver.entries('s')).toEqual([])
+		send([{ _id: 'fresh-grant' }])
+		await rows.utils.awaitSync()
+		expect(await driver.pending('s')).toEqual([])
+		expect((await driver.entries('s')).length).toBe(1)
+		await sync.close()
+		if ('close' in driver) {
+			// SAFETY: the two closable platform drivers share this lifecycle signature.
+			await (driver.close as () => Promise<void>)()
+		}
+		await db?.closeAsync()
+	},
+)

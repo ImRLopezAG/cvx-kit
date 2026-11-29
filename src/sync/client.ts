@@ -212,7 +212,7 @@ export function createSync({
 		}
 	}
 	function grant(permit: RefusalPermit) {
-		const wasDenied = fence.has(permit.key) || !fence.loaded
+		const wasDenied = fence.has(permit.key) || !fence.loaded || store.needsGrant(permit.key)
 		if (!permit.grant()) return false
 		// Deletion accepted before this answer drains before its tombstone is acknowledged.
 		if (wasDenied) {

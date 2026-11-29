@@ -110,11 +110,15 @@ export function retainedStore(
 		async prepareGrant(key: string) {
 			if (refusals.has(key)) await finishRefusal(key)
 		},
+		needsGrant: (key: string) => pending.has(key),
 		grantAcknowledgement(key: string) {
 			const acknowledge = markers.acknowledgement(key)
 			return async () => {
 				await acknowledge()
-				pending.delete(key)
+				// Conditional unmark may intentionally leave a newer or previously unobserved marker.
+				if ((await driver.markerVersions(scope)).some((marker) => marker.key === key))
+					pending.add(key)
+				else pending.delete(key)
 			}
 		},
 		removeMany: eraseMany,

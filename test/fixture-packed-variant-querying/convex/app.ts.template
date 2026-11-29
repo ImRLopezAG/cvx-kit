@@ -5,7 +5,7 @@ import { kTable, kVariantTable } from 'cvx-kit/table'
 import { query, mutation, action, internalQuery, internalMutation, internalAction } from './_generated/server'
 import type { DataModel } from './_generated/dataModel'
 import { payments, ledger, tasks, leads, contacts, clients, creditors, deals, taskRel, targetTables, taskAudits } from './schema'
-import { defineRelations } from 'cvx-kit/relations'
+import { defineRelations, verifyRelations } from 'cvx-kit/relations'
 import { querying, changedQuerying, changedPolicyQuerying, relations, tables, paymentOptions, paymentPage, clientPage, creditorPage, ledgerPage, taskSelection, taskOptions, taskPage, taskChildPage, taskChildOptions, nativeClientPage, nativeClientOptions } from './relations'
 
 // Count policy entry, an observable native managed-read boundary. This is not physical I/O accounting.
@@ -219,15 +219,15 @@ export const timestampContracts = internalQuery({ args: {}, returns: v.array(v.b
 
 export const declarationContracts = internalQuery({ args: {}, returns: v.array(v.boolean()), handler: () => {
  const results: boolean[] = []
- // v2 checks a declaration when the table or edge is first used, so each probe reads the page DTO.
+ // A registry is built on first use, so every probe uses it: verifyRelations, or a page DTO read for per-table and edge checks.
  const used = (registry: { tables: { tasks: { pageDto(selection: object): unknown } } }, selection: object) => registry.tables.tasks.pageDto(selection)
  function rejected(probe: () => unknown, expected: RegExp) {
   try { probe(); results.push(false) } catch (error) { results.push(error instanceof Error && expected.test(error.message)) }
  }
- defineRelations(tables, foreign => {
-  rejected(() => defineRelations(tables, r => ({ tasks: { bad: r.one.tasks({ from: foreign.tasks.rel.forTable('tasks'), to: r.tasks._id }) } })), /Foreign/)
+ verifyRelations(defineRelations(tables, foreign => {
+  rejected(() => verifyRelations(defineRelations(tables, r => ({ tasks: { bad: r.one.tasks({ from: foreign.tasks.rel.forTable('tasks'), to: r.tasks._id }) } }))), /Foreign/)
   return {}
- })
+ }))
  rejected(() => used(defineRelations(tables, r => {
   // @ts-expect-error deliberate runtime invalid-member declaration
   r.tasks.rel.forTable('attachments')
@@ -238,21 +238,21 @@ export const declarationContracts = internalQuery({ args: {}, returns: v.array(v
   const bad = r.one.tasks({ from: r.tasks.rel.forTable('clients'), to: r.tasks._id })
   return { tasks: { bad } }
  }), { bad: true }), /Incompatible/)
- rejected(() => defineRelations(tables, (r, branch) => {
+ rejected(() => verifyRelations(defineRelations(tables, (r, branch) => {
   // @ts-expect-error deliberate runtime unsupported branch narrowing
   branch('payments', 'creditor_payment').creditorId.forTable('creditors')
   return {}
- }), /branch-scoped/)
- rejected(() => defineRelations(tables, r => {
+ })), /branch-scoped/)
+ rejected(() => verifyRelations(defineRelations(tables, r => {
   // @ts-expect-error deliberate runtime unsupported narrowed junction
   r.tasks.rel.forTable('clients').through(r.clients._id)
   return {}
- }), /through/)
- rejected(() => defineRelations(tables, r => {
+ })), /through/)
+ rejected(() => verifyRelations(defineRelations(tables, r => {
   // @ts-expect-error deliberate runtime narrowed junction leg rejection
   r.clients._id.through(r.tasks.rel.forTable('clients'))
   return {}
- }), /through/)
+ })), /through/)
  rejected(() => kVariantTable('collision', k.discriminatedUnion('type', [k.object({ type: k.literal('one'), createdAt: k.number() })]), { discriminator: 'type', timestamps: true, variants: { one: { publicFields: [] } } }), /Reserved/)
  const probes = kTable('tasks', { mixed: k.union([k.id('tasks'), k.string()]), rel: k.union([k.id('tasks'), k.id('unregistered')]), single: k.id('tasks').nullable().optional(), duplicate: k.union([k.id('tasks'), k.id('tasks')]), scalar: k.union([k.string(), k.number()]) })
  rejected(() => used(defineRelations({ tasks: probes }, r => {
@@ -260,20 +260,20 @@ export const declarationContracts = internalQuery({ args: {}, returns: v.array(v
   r.tasks.mixed.forTable('tasks')
   return {}
  }), {}), /native|union|ID/i)
- rejected(() => defineRelations({ tasks: probes }, r => {
+ rejected(() => verifyRelations(defineRelations({ tasks: probes }, r => {
   // @ts-expect-error deliberate runtime unregistered native member
   r.tasks.rel.forTable('unregistered')
   return {}
- }), /registered/i)
+ })), /registered/i)
  rejected(() => used(defineRelations({ tasks: probes }, r => {
   // @ts-expect-error ordinary scalar union compatibility remains exact
   const bad = r.one.tasks({ from: r.tasks.scalar, to: r.tasks._id })
   return { tasks: { bad } }
  }), { bad: true }), /Incompatible/)
- defineRelations({ tasks: probes }, r => ({ tasks: {
+ verifyRelations(defineRelations({ tasks: probes }, r => ({ tasks: {
   singleReference: r.one.tasks({ from: r.tasks.single.forTable('tasks'), to: r.tasks._id }),
   duplicateReference: r.one.tasks({ from: r.tasks.duplicate.forTable('tasks'), to: r.tasks._id }),
- } }))
+ } })))
  results.push(true)
  return results
 } })

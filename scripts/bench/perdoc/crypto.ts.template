@@ -1,0 +1,66 @@
+import { v } from 'convex/values'
+import { query, mutation } from './_generated/server'
+import { aessiv } from '@noble/ciphers/aes.js'
+
+const key = new Uint8Array(64).fill(7)
+const payload = new Uint8Array(200).fill(65)
+const aad = new Uint8Array(300).fill(66)
+const hex = (bytes) => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+async function attempt(run) {
+ try { return { ok: true, value: await run() } } catch (e) { return { ok: false, error: String(e) } }
+}
+async function support(ctx) {
+ // A dependency lets a mutation invalidate identical query arguments, distinguishing
+ // deterministic runtime behavior from the result cache.
+ const dependency = await ctx.db.query('owners').first()
+ const checks = {}
+ checks.hmac = await attempt(async () => {
+  const k = await crypto.subtle.importKey('raw', key.subarray(0, 32), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  return hex(new Uint8Array(await crypto.subtle.sign('HMAC', k, payload)))
+ })
+ for (const algorithm of ['AES-GCM', 'AES-CTR', 'AES-CBC']) checks[algorithm] = await attempt(async () => {
+  const k = await crypto.subtle.importKey('raw', key.subarray(32), algorithm, false, ['encrypt', 'decrypt'])
+  const parameters = algorithm === 'AES-GCM' ? { name: algorithm, iv: new Uint8Array(12), additionalData: aad } : algorithm === 'AES-CTR' ? { name: algorithm, counter: new Uint8Array(16), length: 128 } : { name: algorithm, iv: new Uint8Array(16) }
+  const encrypted = await crypto.subtle.encrypt(parameters, k, payload)
+  const decrypted = new Uint8Array(await crypto.subtle.decrypt(parameters, k, encrypted))
+  if (hex(decrypted) !== hex(payload)) throw new Error('Roundtrip mismatch')
+  return hex(new Uint8Array(encrypted))
+ })
+ checks.hkdf = await attempt(async () => {
+  const k = await crypto.subtle.importKey('raw', key.subarray(0, 32), 'HKDF', false, ['deriveBits'])
+  return hex(new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(16), info: aad }, k, 256)))
+ })
+ checks.random = await attempt(() => hex(crypto.getRandomValues(new Uint8Array(16))))
+ checks.uuid = await attempt(() => crypto.randomUUID())
+ return { checks, dependency: dependency?._id ?? null }
+}
+export const querySupport = query({ args: {}, returns: v.any(), handler: support })
+export const mutationSupport = mutation({ args: {}, returns: v.any(), handler: support })
+export const invalidate = mutation({ args: {}, returns: v.null(), handler: async (ctx) => { const row = await ctx.db.query('owners').first(); if (row) await ctx.db.patch(row._id, { name: row.name === 'crypto-a' ? 'crypto-b' : 'crypto-a' }); return null } })
+export const bench = query({
+ args: { algorithm: v.string(), iterations: v.number(), nonce: v.number() }, returns: v.any(),
+ handler: async (_, { algorithm, iterations }) => {
+  let checksum = 0
+  if (algorithm === 'siv') {
+   for (let i = 0; i < iterations; i++) checksum += aessiv(key, aad).encrypt(payload)[0]
+   return { checksum }
+  }
+  if (algorithm === 'siv-open') {
+   const ciphertext = aessiv(key, aad).encrypt(payload)
+   for (let i = 0; i < iterations; i++) checksum += aessiv(key, aad).decrypt(ciphertext)[0]
+   return { checksum }
+  }
+  const hmac = await crypto.subtle.importKey('raw', key.subarray(0, 32), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  const aes = algorithm === 'HMAC' ? null : await crypto.subtle.importKey('raw', key.subarray(32), algorithm, false, ['encrypt'])
+  const signed = new Uint8Array(aad.length + payload.length); signed.set(aad); signed.set(payload, aad.length)
+  for (let i = 0; i < iterations; i++) {
+   const tag = new Uint8Array(await crypto.subtle.sign('HMAC', hmac, signed))
+   if (!aes) checksum += tag[0]
+   else {
+    const parameters = algorithm === 'AES-GCM' ? { name: algorithm, iv: tag.subarray(0, 12), additionalData: aad } : algorithm === 'AES-CTR' ? { name: algorithm, counter: tag.subarray(0, 16), length: 128 } : { name: algorithm, iv: tag.subarray(0, 16) }
+    checksum += new Uint8Array(await crypto.subtle.encrypt(parameters, aes, payload))[0]
+   }
+  }
+  return { checksum }
+ },
+})

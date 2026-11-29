@@ -1044,7 +1044,7 @@ export function createSync({
 		async mutation<A extends DefaultFunctionArgs, R>(
 			ref: FunctionReference<'mutation', 'public', A, R>,
 			...input: ReadInput<
-				A extends { _sync: unknown } ? Omit<NoInfer<A>, '_sync'> : NoInfer<A>,
+				A extends { _sync: unknown } ? LocalMutationArgs<Omit<NoInfer<A>, '_sync'>> : NoInfer<A>,
 				SyncMutationOptions
 			>
 		): Promise<R> {
@@ -1237,4 +1237,11 @@ function snapshotLease() {
 			return () => acceptedEpoch === epoch && !evicted
 		},
 	}
+}
+
+/** Only constructor-owned references admit local dependency ids; opaque mutation args remain unchanged. */
+type LocalMutationArgs<A> = {
+	[K in keyof A]: A[K] extends { readonly __tableName: string }
+		? A[K] | import('./optimistic').SyncLocalId
+		: A[K]
 }

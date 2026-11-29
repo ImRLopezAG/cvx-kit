@@ -183,3 +183,65 @@ test('automatic insert uses matching complete browse ranges, leaves server field
 	releases.forEach((release) => release())
 	await sync.close()
 })
+
+test('automatic patches re-evaluate browse membership before the explicit editor adds extra presentation', async () => {
+	const { browse, browseContract } = await import('./fixture-sync/functions')
+	const { browseQueryMetadata } = await import('../src/querying')
+	const t = convexTest(schema, {
+		'./projects.ts': () => import('./fixture-sync/functions'),
+		'./writes.ts': () => import('./fixture-sync/writes'),
+		'./_generated/server.ts': async () => ({}),
+	})
+	const id = await t.run((ctx) =>
+		ctx.db.insert('projects', { name: 'before', budget: 1, status: 'active' }),
+	)
+	const reader = t.withIdentity({ subject: 'Alice' }),
+		net = transport(reader)
+	let release!: () => void
+	const gate = new Promise<void>((yes) => {
+		release = yes
+	})
+	// SAFETY: the reference-only client surface is a subset of these validated convex-test overloads.
+	const query = reader.query as ConvexClient['query']
+	// SAFETY: the reference-only client surface is a subset of these validated convex-test overloads.
+	const execute = reader.mutation as ConvexClient['mutation']
+	const sync = createSync({
+		client: {
+			...net.client,
+			query,
+			mutation: async (ref, args) => {
+				await gate
+				return execute(ref, args)
+			},
+		},
+		scope: 'A',
+		manifest: unsafeTrustGeneratedSyncManifest({
+			'projects:browse': (await browseQueryMetadata(browse))!,
+			'writes:renameOwned': (await tableMutationMetadata(renameOwned))!,
+		}),
+	})
+	const match = sync.paginated(api.projects.browse, {
+			tenant: 'A',
+			filters: { name: { eq: 'before' } },
+		}),
+		list = sync.list(api.projects.list, { status: 'active' })
+	const holds = [match.utils.retain(), list.utils.retain()]
+	await Promise.all([match.utils.awaitSync(), list.utils.awaitSync()])
+	const pending = sync.mutation(
+		renameRef,
+		{ id, name: 'after' },
+		{
+			optimistic: (edit) => {
+				expect(list.toArray[0]?.name).toBe('after')
+				edit.patch(list, id, { budget: 99 })
+			},
+		},
+	)
+	expect(match.toArray[0]?.page).toEqual([])
+	expect(list.toArray[0]?.budget).toBe(99)
+	release()
+	await pending
+	holds.forEach((fn) => fn())
+	await sync.close()
+	void browseContract
+})

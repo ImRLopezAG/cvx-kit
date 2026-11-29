@@ -85,6 +85,9 @@ export const renameOwned = tableMutation({
 export const removeOwned = tableMutation({ ...owned, operation: 'remove', fields: {} })
 export const insertOwned = tableMutation({
 	...owned,
+	before: (args) => {
+		if (args.name === 'reject') throw new Error('Insert rejected')
+	},
 	operation: 'insert',
 	fields: { name: k.string(), budget: k.number(), status: k.enum(['active', 'archived']) },
 })

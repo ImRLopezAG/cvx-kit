@@ -9,6 +9,7 @@ import { tableMutationMetadata } from '../src/querying'
 import { api, schema } from './fixture-sync/functions'
 import { renameOwned } from './fixture-sync/writes'
 import { transport } from './fixture-sync/transport'
+import { storageKinds, testStorage } from './fixture-sync/stores'
 
 const ref = makeFunctionReference<'mutation', { id: string; name: string }, null>(
 	'writes:renameOwned',
@@ -71,36 +72,47 @@ async function setup() {
 	}
 }
 
-test('offline writes save before send and rebuild their effects after restart', async () => {
-	const f = await setup(),
-		persistence = createMemoryPersistence()
-	const first = createSync({ client: f.client, scope: 'A', persistence, manifest: f.manifest })
-	const list = first.list(api.projects.list, { status: 'active' }),
-		hold = list.utils.retain()
-	await list.utils.awaitSync()
-	const pending = first.mutation(ref, { id: f.id, name: 'saved' })
-	const cancelled = pending.catch((error) => error)
-	await first.flushWrites()
-	expect(list.toArray[0]?.name).toBe('saved')
-	expect(first.getWriteState()).toMatchObject({ pendingCount: 1, online: false })
-	expect(f.sends()).toBe(0)
-	hold()
-	await first.close()
-	expect(await cancelled).toBeInstanceOf(Error)
-	const second = createSync({ client: f.client, scope: 'A', persistence, manifest: f.manifest })
-	const restored = second.list(api.projects.list, { status: 'active' }),
-		release = restored.utils.retain()
-	await restored.utils.awaitSync()
-	await second.flushWrites()
-	expect(restored.toArray[0]?.name).toBe('saved')
-	f.online()
-	await second.flushWrites()
-	expect(f.sends()).toBe(1)
-	expect(second.getWriteState().pendingCount).toBe(0)
-	expect(await f.t.run((ctx) => ctx.db.get(f.id))).toMatchObject({ name: 'saved' })
-	release()
-	await second.close()
-})
+test.each(storageKinds)(
+	'%s offline writes save before send and rebuild their effects after restart',
+	async (kind) => {
+		const f = await setup(),
+			storage = await testStorage(kind)
+		const persistence = storage.store
+		const first = createSync({ client: f.client, scope: 'A', persistence, manifest: f.manifest })
+		const list = first.list(api.projects.list, { status: 'active' }),
+			hold = list.utils.retain()
+		await list.utils.awaitSync()
+		const pending = first.mutation(ref, { id: f.id, name: 'saved' })
+		const cancelled = pending.catch((error) => error)
+		await first.flushWrites()
+		expect(list.toArray[0]?.name).toBe('saved')
+		expect(first.getWriteState()).toMatchObject({ pendingCount: 1, online: false })
+		expect(f.sends()).toBe(0)
+		hold()
+		await first.close()
+		expect(await cancelled).toBeInstanceOf(Error)
+		await storage.reopen()
+		const second = createSync({
+			client: f.client,
+			scope: 'A',
+			persistence: storage.store,
+			manifest: f.manifest,
+		})
+		const restored = second.list(api.projects.list, { status: 'active' }),
+			release = restored.utils.retain()
+		await restored.utils.awaitSync()
+		await second.flushWrites()
+		expect(restored.toArray[0]?.name).toBe('saved')
+		f.online()
+		await second.flushWrites()
+		expect(f.sends()).toBe(1)
+		expect(second.getWriteState().pendingCount).toBe(0)
+		expect(await f.t.run((ctx) => ctx.db.get(f.id))).toMatchObject({ name: 'saved' })
+		release()
+		await second.close()
+		await storage.cleanup()
+	},
+)
 
 test('queue loading recovers through retry and no failed load is permanently cached', async () => {
 	const f = await setup(),
@@ -233,12 +245,31 @@ test('unsupported nested local references are rejected before queue admission', 
 })
 
 test('a rejected insert rejects its queued dependents without sending them', async () => {
-	const f = await setup(),
-		sync = createSync({ client: f.client, scope: 'A', manifest: f.manifest })
-	await expect(sync.mutation(ref, { id: 'sync:local:missing', name: 'no' })).rejects.toThrow(
-		'Unsupported queued dependency',
-	)
-	expect(sync.getWriteState().pendingCount).toBe(0)
+	const f = await setup()
+	const { insertOwned } = await import('./fixture-sync/writes')
+	const manifest = unsafeTrustGeneratedSyncManifest({
+		...f.manifest,
+		'writes:insertOwned': (await tableMutationMetadata(insertOwned))!,
+	})
+	const sync = createSync({ client: f.client, scope: 'A', manifest })
+	const clientKey = 'sync:local:rejected'
+	const insert = sync
+		.mutation(
+			makeFunctionReference<'mutation', { name: string; budget: number; status: 'active' }, string>(
+				'writes:insertOwned',
+			),
+			{ name: 'reject', budget: 2, status: 'active' },
+			{ clientKey },
+		)
+		.catch((e) => e)
+	const patch = sync.mutation(ref, { id: clientKey, name: 'dependent' }).catch((e) => e)
+	await sync.flushWrites()
+	f.online()
+	await sync.flushWrites()
+	expect(await insert).toBeInstanceOf(Error)
+	expect(await patch).toBeInstanceOf(Error)
+	expect(f.sends()).toBe(1)
+	expect(sync.getWriteState().failed).toHaveLength(2)
 	await sync.close()
 })
 
@@ -257,3 +288,109 @@ test('queue bounds reject admission without poisoning close and memory storage n
 	await sync.close()
 	expect(await first).toBeInstanceOf(Error)
 })
+
+test.each(['count', 'bytes'] as const)(
+	'queue %s admission includes retained failures and is recoverable',
+	async (kind) => {
+		const f = await setup(),
+			sync = createSync({
+				client: f.client,
+				scope: 'A',
+				manifest: f.manifest,
+				writes: kind === 'count' ? { maxEntries: 1 } : { maxBytes: 1000 },
+			})
+		const a = sync
+			.mutation(ref, { id: f.id, name: kind === 'count' ? 'reject' : 'x'.repeat(2000) })
+			.catch((e) => e)
+		if (kind === 'count') {
+			await sync.flushWrites()
+			f.online()
+			await sync.flushWrites()
+			expect(await a).toBeInstanceOf(Error)
+			await expect(sync.mutation(ref, { id: f.id, name: 'later' })).rejects.toThrow('bounds')
+			await sync.dismissFailedWrite(sync.getWriteState().failed[0]!.id)
+			expect(await sync.mutation(ref, { id: f.id, name: 'later' })).toBe(null)
+		} else expect(await a).toBeInstanceOf(Error)
+		await sync.close()
+	},
+)
+
+test('a changed manifest never reconstructs an obsolete optimistic proposal on startup', async () => {
+	const f = await setup(),
+		persistence = createMemoryPersistence()
+	const first = createSync({ client: f.client, scope: 'A', persistence, manifest: f.manifest })
+	const pending = first.mutation(ref, { id: f.id, name: 'obsolete' }).catch((error) => error)
+	await first.flushWrites()
+	await first.close()
+	await pending
+	const changed = unsafeTrustGeneratedSyncManifest({
+		'writes:renameOwned': { ...f.manifest['writes:renameOwned']!, fingerprint: 'changed' },
+	})
+	const second = createSync({ client: f.client, scope: 'A', persistence, manifest: changed })
+	const list = second.list(api.projects.list, { status: 'active' }),
+		release = list.utils.retain()
+	await list.utils.awaitSync()
+	await second.flushWrites()
+	expect(list.toArray[0]?.name).toBe('before')
+	release()
+	await second.close()
+})
+
+test.each(['load', 'append', 'claim', 'result', 'remove', 'failure', 'purge'] as const)(
+	'queue %s storage failure is observable and recoverable through the session ledger',
+	async (stage) => {
+		const f = await setup(),
+			base = createMemoryPersistence()
+		let armed = stage === 'load',
+			calls = 0
+		const persistence = {
+			...base,
+			outbox: (async (scope, change) => {
+				calls++
+				if (armed) throw new Error('outbox locked')
+				return base.outbox!(scope, change)
+			}) satisfies NonNullable<typeof base.outbox>,
+		}
+		const sync = createSync({
+			client: f.client,
+			scope: 'A',
+			persistence,
+			manifest: f.manifest,
+			writes: { retryMs: 10000 },
+		})
+		if (stage === 'load') {
+			await expect(sync.flushWrites()).rejects.toThrow('outbox locked')
+		} else if (stage === 'purge') {
+			await sync.flushWrites()
+			armed = true
+			await expect(sync.purge()).rejects.toThrow('outbox locked')
+		} else {
+			await sync.flushWrites()
+			const before = calls
+			// Fail the requested storage boundary, leaving all earlier operations intact.
+			persistence.outbox = async (scope, change) => {
+				calls++
+				const offset = stage === 'append' ? 1 : stage === 'claim' ? 2 : stage === 'remove' ? 4 : 3
+				if (armed || calls === before + offset) {
+					armed = true
+					throw new Error('outbox locked')
+				}
+				return base.outbox!(scope, change)
+			}
+			const pending = sync
+				.mutation(ref, { id: f.id, name: stage === 'failure' ? 'reject' : 'queued' })
+				.catch((e) => e)
+			if (stage === 'append') await expect(pending).resolves.toBeInstanceOf(Error)
+			else {
+				await sync.flushWrites()
+				f.online()
+				await expect(sync.flushWrites()).rejects.toThrow('outbox locked')
+			}
+		}
+		await expect(sync.close()).rejects.toThrow('outbox locked')
+		armed = false
+		if (stage === 'purge') await sync.purge()
+		else await sync.retryInvalidations()
+		await sync.close()
+	},
+)

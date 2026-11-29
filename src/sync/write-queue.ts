@@ -155,7 +155,15 @@ export function writeQueue(config: QueueConfiguration) {
 		return config.storage.outbox
 			? transact((next) => next.entries).then((entries) => {
 					if (closed) return
-					for (const entry of entries) activate(entry)
+					for (const entry of entries) {
+						const definition = config.manifest[entry.name]
+						if (
+							isTrustedSyncManifest(config.manifest) &&
+							definition?.eligibility === 'write' &&
+							definition.fingerprint === entry.fingerprint
+						)
+							activate(entry)
+					}
 				})
 			: Promise.resolve()
 	}
@@ -168,7 +176,7 @@ export function writeQueue(config: QueueConfiguration) {
 		.catch(() => {})
 	void ready.catch(() => {})
 	async function reject(entry: SyncQueuedWrite, error: unknown) {
-		const message = error instanceof Error ? error.message : String(error)
+		const message = (error instanceof Error ? error.message : String(error)).slice(0, 512)
 		const removed = await transact((next) => {
 			const doomed = next.entries.filter(
 				(item) => item.id === entry.id || item.dependsOn === entry.id,
@@ -336,8 +344,7 @@ export function writeQueue(config: QueueConfiguration) {
 							throw new Error('Write queue is held after grant loss; resume or purge it explicitly')
 						if (
 							next.entries.length + next.failed.length >= maxEntries ||
-							new TextEncoder().encode(JSON.stringify([...next.entries, entry])).byteLength >
-								maxBytes
+							queueBytes([...next.entries, entry], next.failed) > maxBytes
 						)
 							throw new Error('Write queue bounds exceeded')
 						const target = args[definition.idArg]
@@ -498,4 +505,13 @@ function containsLocalKey(value: unknown): boolean {
 	if (typeof value === 'string') return value.startsWith('sync:local:')
 	if (!value || typeof value !== 'object' || value instanceof ArrayBuffer) return false
 	return Object.values(value).some(containsLocalKey)
+}
+
+/** Reserve room for rewritten original args, a native id result, ownership and a bounded rejection message. */
+function queueBytes(entries: SyncQueuedWrite[], failed: SyncFailedWrite[]): number {
+	const bytes = (text: string) => new TextEncoder().encode(text).byteLength
+	return (
+		bytes(JSON.stringify({ entries, failed, held: false })) +
+		entries.reduce((sum, entry) => sum + bytes(entry.args) + 2048, 0)
+	)
 }

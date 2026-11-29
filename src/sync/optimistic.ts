@@ -18,11 +18,13 @@ export interface SyncOptimisticEditor {
 	patch<R extends object>(source: Target<R>, key: Key, fields: Partial<Item<R>>): void
 	remove<R extends object>(source: Target<R>, key: Key): void
 }
+/** A local row reference, deliberately distinct from a server-issued Convex id. */
+export type SyncLocalId = `sync:local:${string}`
 export type SyncMutationOptions = {
 	/** Synchronous presentation changes against collections from this session. */
 	optimistic?: (edit: SyncOptimisticEditor) => void
 	/** Stable temporary row id for an insert and its queued dependents. */
-	clientKey?: string
+	clientKey?: SyncLocalId
 }
 type Handle = {
 	kind: string

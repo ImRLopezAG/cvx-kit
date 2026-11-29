@@ -36,7 +36,7 @@ export { refusalForStorage as snapshotRefusalIdentity } from './sync/refusal'
 
 export { checkPersistenceReport } from './sync/self-check'
 export type { PersistenceCheckReport } from './sync/self-check'
-export type { SyncMutationOptions, SyncOptimisticEditor } from './sync/optimistic'
+export type { SyncMutationOptions, SyncOptimisticEditor, SyncLocalId } from './sync/optimistic'
 
 export type { SyncQueuedWrite, SyncFailedWrite, SyncOutboxState } from './sync/outbox-state'
 

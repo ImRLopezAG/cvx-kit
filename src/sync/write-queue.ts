@@ -252,12 +252,14 @@ export function writeQueue(config: QueueConfiguration) {
 		while (!closed && config.online() && !state.held && !heldNow) {
 			const head = await transact((next) => {
 				const head = next.entries[0]
+				if (next.held) return
 				if (!head) return
 				if (head.owner && head.owner !== owner && (head.leaseUntil ?? 0) > Date.now()) return
 				head.owner = owner
 				head.leaseUntil = Date.now() + 30_000
 				return head
 			})
+			if (closed || heldNow || state.held) return
 			if (!head) {
 				await reconcileCompleted()
 				if (state.entries.length) schedule(1000)

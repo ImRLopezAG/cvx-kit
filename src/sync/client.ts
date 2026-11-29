@@ -20,6 +20,7 @@ import { gridFamily } from './grid'
 import { retainedStore, type SyncRetention } from './retention'
 import type { SyncInvalidationChannel } from './channel'
 import { idleLease } from './lease'
+import type { SyncManifest } from './manifest'
 
 export type SyncState = Readonly<{
 	status: 'loading' | 'historical' | 'live' | 'error' | 'closed'
@@ -28,8 +29,6 @@ export type SyncState = Readonly<{
 	persistenceError?: unknown
 	restarted: boolean
 }>
-/** Reserved for future filter coverage. Phase 1 uses only the fingerprint in cache identity. */
-export type SyncManifest = Readonly<Record<string, { readonly fingerprint: string }>>
 export interface SyncUtils extends UtilsRecord {
 	getState(): SyncState
 	/** Wait for a server answer and all writes accepted before this call settles. */

@@ -74,3 +74,19 @@ export function consumer(
 	sync.page(api.projects.page, { status: 'active' })
 	return { data, rows, result }
 }
+
+// A structural handwritten map cannot assert coverage eligibility.
+export function manifestBoundary(client: Parameters<typeof createSync>[0]['client']) {
+	const manifest = {
+		unowned: {
+			format: 1,
+			fingerprint: 'x',
+			eligibility: 'coverage',
+			fields: {},
+			projection: [],
+			order: 'asc',
+		},
+	} as const
+	// @ts-expect-error coverage metadata must pass the explicit generated-manifest trust boundary
+	return createSync({ client, scope: 'viewer', manifest })
+}

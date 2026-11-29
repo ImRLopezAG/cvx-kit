@@ -731,6 +731,9 @@ export function createQueryEngine<
 	})
 }
 
+export { browseQuery, browseQueryMetadata } from './querying/browse'
+export type { BrowseDefinition, BrowseMetadata } from './querying/browse'
+
 function hasGroups(groups: ResolvedGroups): boolean {
 	return (
 		Object.keys(groups.fieldGroups).length > 0 || Object.values(groups.relations).some(hasGroups)
@@ -743,6 +746,3 @@ function typedTables<T>(tables: Readonly<Record<string, object>>): T {
 	// SAFETY: the caller builds one table query for every key of the validated registry.
 	return tables as T
 }
-
-export { browseQuery, browseQueryMetadata } from './querying/browse'
-export type { BrowseDefinition, BrowseMetadata } from './querying/browse'

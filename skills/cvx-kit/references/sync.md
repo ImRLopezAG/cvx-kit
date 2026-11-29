@@ -44,12 +44,13 @@ Split handoff and infinite grids are not implemented.
 `empty` is undefined before an answer, and otherwise describes whether that result has rows.
 An empty partial page does not establish an exhausted dataset. A restored empty result is
 historical and known empty as of its saved snapshot. A slower restore cannot replace a server
-answer. Convex updates replace rows in the same collection. An error clears that collection's
-saved and visible result. `utils.awaitSync()` waits for the first server answer and queued
+answer. Historical rows do not establish current authorisation. Convex updates replace rows in
+the same collection. An error clears the visible result and attempts to delete its saved snapshot.
+`utils.awaitSync()` waits for the first server answer and queued
 persistence work; it can remain pending while offline. Storage failures are exposed through
 `persistenceError`. `preload()` alone does not prove a durable write.
 
-An invalid cursor restarts that collection from the head, drops its saved page and sets
+An invalid cursor restarts that collection from the head, attempts to delete its saved page and sets
 `restarted: true`. The recovered head is not saved under the invalid page's identity.
 Direct `CursorError` codes and transported `ConvexError.data.code === 'invalid-cursor'` are
 recognized. Endpoints must project cursor errors with `queryFailureContract` for structured
@@ -58,10 +59,19 @@ recovery across a real Convex transport. Plain server error messages are not par
 Scope is trusted host input. Establish deployment, viewer and effective grants before opening
 it. On account or permission changes, stop rendering the previous session and close or purge it
 before constructing the next one. `await sync.purge()` immediately closes its active sources,
-then deletes this scope's snapshots. `close()` preserves disk snapshots and releases subscriptions
-and collections. Do not reuse a closed session. Refusal clears the failed exact result; hosts
+then attempts to delete this scope's snapshots, even if close reports an invalidation failure.
+`close()` preserves valid disk snapshots and releases subscriptions
+and collections. Do not reuse a closed session. Refusal clears the failed exact visible result; hosts
 must purge the entire scope when they learn of a grant revocation. Cross-tab invalidation is
 not implemented.
+
+Failed snapshot removal sets `persistenceError` and makes `awaitSync()` and `close()` reject.
+The identity stays blocked from historical restore in this session. A collection restart retries
+its removal. `purge()` can retry cleanup for the whole scope after close rejects, and rejects if
+that purge fails. A new session cannot know that deletion failed in a prior session. If durable
+invalidation fails, stop rendering that scope and do not reopen its store until deletion or scope
+purge succeeds. If storage is unavailable, use a fresh memory-only store after establishing the
+current authenticated scope. Never treat a failed deletion as durable revocation.
 
 ## Storage drivers
 

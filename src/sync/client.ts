@@ -57,6 +57,8 @@ export function createSync({
 	let closed = false
 	let closing: Promise<void> | undefined
 	let writes = Promise.resolve()
+	const blocked = new Set<string>()
+	const invalidationErrors = new Map<string, unknown>()
 	const sources = new Map<string, { collection: object; stop(): void; cleanup(): Promise<void> }>()
 	function enqueue(work: () => Promise<void>) {
 		const next = writes.then(work)
@@ -95,6 +97,21 @@ export function createSync({
 			})
 			void live.catch(() => {})
 			let pending = Promise.resolve()
+			function invalidate() {
+				blocked.add(key)
+				pending = enqueue(async () => {
+					try {
+						await persistence.remove(scope, key)
+						blocked.delete(key)
+						invalidationErrors.delete(key)
+					} catch (error) {
+						invalidationErrors.set(key, error)
+						state = { ...state, persistenceError: error }
+						throw error
+					}
+				})
+				void pending.catch(() => {})
+			}
 			let stop = () => {
 				state = { ...state, status: 'closed', empty: undefined }
 				rejectLive(new Error('Sync session is closed'))
@@ -104,8 +121,14 @@ export function createSync({
 				getSyncError: () => state.error,
 				async awaitSync() {
 					if (collection.status === 'idle') void collection.preload().catch(() => {})
-					await live
+					try {
+						await live
+					} catch (error) {
+						await pending
+						throw error
+					}
 					await pending
+					if (invalidationErrors.has(key)) throw invalidationErrors.get(key)
 					if (state.error !== undefined) throw state.error
 					if (state.status === 'closed') throw new Error('Sync session is closed')
 				},
@@ -152,8 +175,7 @@ export function createSync({
 							received = true
 							state = { ...state, status: 'loading', empty: undefined, restarted: true }
 							clear()
-							pending = enqueue(() => persistence.remove(scope, key))
-							void pending.catch(() => {})
+							invalidate()
 							++epoch
 							unsubscribe()
 							// Defer re-opening until a synchronous registration has returned its handle.
@@ -169,8 +191,7 @@ export function createSync({
 						rejectLive(error)
 						++epoch
 						unsubscribe()
-						pending = enqueue(() => persistence.remove(scope, key))
-						void pending.catch(() => {})
+						invalidate()
 					}
 					function open(args: A) {
 						const generation = ++epoch
@@ -182,7 +203,9 @@ export function createSync({
 								const snapshot = encode(result)
 								// A recovered head is not a snapshot of the original cursor page.
 								if (!state.restarted) {
-									pending = enqueue(() => persistence.write(scope, key, snapshot))
+									pending = enqueue(async () => {
+										if (!blocked.has(key)) await persistence.write(scope, key, snapshot)
+									})
 									void pending.catch((error) => {
 										if (valid()) state = { ...state, persistenceError: error }
 									})
@@ -211,20 +234,22 @@ export function createSync({
 						rejectLive(new Error('Sync session is closed'))
 					}
 					// Local I/O and the authoritative subscription race; the first server result wins forever.
-					void persistence.read(scope, key).then(
-						(snapshot) => {
-							if (!valid() || received || snapshot === undefined) return
-							try {
-								// SAFETY: each identity is written from this query's encoded result and versioned by the host.
-								publish(jsonToConvex(JSON.parse(snapshot)) as R, 'historical')
-							} catch (error) {
-								state = { ...state, persistenceError: error }
-							}
-						},
-						(error) => {
-							if (valid()) state = { ...state, persistenceError: error }
-						},
-					)
+					if (blocked.has(key)) invalidate()
+					else
+						void persistence.read(scope, key).then(
+							(snapshot) => {
+								if (!valid() || received || blocked.has(key) || snapshot === undefined) return
+								try {
+									// SAFETY: each identity is written from this query's encoded result and versioned by the host.
+									publish(jsonToConvex(JSON.parse(snapshot)) as R, 'historical')
+								} catch (error) {
+									state = { ...state, persistenceError: error }
+								}
+							},
+							(error) => {
+								if (valid()) state = { ...state, persistenceError: error }
+							},
+						)
 					open(args)
 					return () => {
 						stop()
@@ -312,13 +337,17 @@ export function createSync({
 				await Promise.all(owned.map((source) => source.cleanup()))
 				await writes
 				sources.clear()
+				if (invalidationErrors.size) throw invalidationErrors.values().next().value
 			})()
 			return closing
 		},
 		/** Close this scope before deleting it. No late callback can recreate its snapshots. */
 		async purge() {
-			await this.close()
+			// Purging is the recovery path when exact invalidation failed during close.
+			await this.close().catch(() => {})
 			await persistence.purge(scope)
+			blocked.clear()
+			invalidationErrors.clear()
 		},
 	}
 }

@@ -101,5 +101,23 @@ for (const condition of ['browser', 'react-native', 'node', 'default']) {
 			),
 		),
 	)
+	const handleCheck = await build({
+		stdin: {
+			contents: `import {createPersistence} from 'cvx-kit/sync/auto';
+			const database={async execAsync(){throw Error('locked')},async runAsync(){},async getFirstAsync(){return null},async withExclusiveTransactionAsync(){throw Error('locked')}};
+			let rejected=false;try {const driver=await createPersistence({database,path:':memory:',fallback:'memory'});await driver.close?.()}catch(error){if(error.reason!==${JSON.stringify(condition === 'react-native' ? 'unavailable' : 'unsupported')})throw error;rejected=true}
+			if(!rejected)throw Error('Supplied handle ignored under ${condition}');`,
+			resolveDir: directory,
+		},
+		bundle: true,
+		write: false,
+		platform: condition === 'node' ? 'node' : 'neutral',
+		conditions: condition === 'default' ? [] : [condition],
+		external: ['expo-sqlite'],
+		format: 'esm',
+	})
+	const handlePath = `auto-handle-${condition}.mjs`
+	writeFileSync(join(directory, handlePath), handleCheck.outputFiles[0].text)
+	run('node', [handlePath], directory)
 }
 console.log('Packed auto consumers resolved browser, react-native, node and default conditions.')

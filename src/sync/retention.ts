@@ -26,18 +26,27 @@ export function retainedStore(
 	const markers = ownedMarkers(driver, scope)
 	const pending = new Set<string | null>()
 	const refusals = new Set<string>()
+	const unrecorded = new Set<string | null>()
 	function mark(keys: (string | null)[], publish = true) {
 		for (const key of keys) {
 			pending.add(key)
+			unrecorded.add(key)
 			if (isRefusalMarker(key)) refusals.add(key)
 			if (publish) notify(key)
 		}
-		const marking = (async () => markers.mark(...keys))()
+		const marking = (async () => {
+			await markers.mark(...keys)
+			for (const key of keys) unrecorded.delete(key)
+		})()
 		void marking.catch(() => {})
 		return marking
 	}
-	async function eraseMany(keys: (string | null)[], publish = true) {
-		await mark(keys, publish)
+	async function eraseMany(keys: (string | null)[], publish = true, recovered = false) {
+		if (!recovered) await mark(keys, publish)
+		else {
+			const missing = keys.filter((key) => unrecorded.has(key))
+			if (missing.length) await mark(missing, false)
+		}
 		for (const key of keys) {
 			if (key === null) {
 				await driver.purge(scope)
@@ -54,8 +63,9 @@ export function retainedStore(
 		}
 	}
 	const erase = (key: string | null, publish = true) => eraseMany([key], publish)
-	async function finishRefusal(key: string, marking = mark([key], false)) {
-		await marking
+	async function finishRefusal(key: string, marking?: Promise<void>) {
+		// Recovery keeps its observed receipt; only an unrecorded local intent may mark.
+		await (marking ?? (unrecorded.has(key) ? mark([key], false) : undefined))
 		const keys = (await driver.entries(scope))
 			.filter((entry) => refusalForStorage(entry.key) === key)
 			.map((entry) => entry.key)
@@ -68,12 +78,12 @@ export function retainedStore(
 			if (isRefusalMarker(key)) refusals.add(key)
 		}
 		// Purge supersedes individual invalidations, but each marker needs acknowledgement.
-		if (pending.has(null)) await erase(null)
+		if (pending.has(null)) await eraseMany([null], true, true)
 		for (const key of new Set(refusals)) await finishRefusal(key)
 		for (const key of pending)
 			if (!isRefusalMarker(key)) {
 				if (key !== null) notify(key, 'evict')
-				await erase(key, false)
+				await eraseMany([key], false, true)
 			}
 	}
 	let ready = recover()
@@ -100,9 +110,12 @@ export function retainedStore(
 		async prepareGrant(key: string) {
 			if (refusals.has(key)) await finishRefusal(key)
 		},
-		async grant(key: string) {
-			await markers.unmark(key)
-			pending.delete(key)
+		grantAcknowledgement(key: string) {
+			const acknowledge = markers.acknowledgement(key)
+			return async () => {
+				await acknowledge()
+				pending.delete(key)
+			}
 		},
 		removeMany: eraseMany,
 		remove: (key: string, publish = true) => erase(key, publish),

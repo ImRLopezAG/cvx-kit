@@ -131,7 +131,10 @@ export function createSync({
 		durable.run('fence-load', 'load', undefined, () => persistence.pending(scope)),
 	)
 	const retiredGrids = new Set<() => Promise<void>>()
-	const acknowledgements = new Map<string, RefusalPermit>()
+	const acknowledgements = new Map<
+		string,
+		{ permit: RefusalPermit; complete: () => Promise<void> }
+	>()
 	const sources = new Map<
 		string,
 		{
@@ -213,18 +216,20 @@ export function createSync({
 		if (!permit.grant()) return false
 		// Deletion accepted before this answer drains before its tombstone is acknowledged.
 		if (wasDenied) {
-			acknowledgements.set(permit.key, permit)
-			void enqueue('ack:' + permit.key, 'ack', [permit.key], () => acknowledge(permit))
+			const receipt = { permit, complete: store.grantAcknowledgement(permit.key) }
+			acknowledgements.set(permit.key, receipt)
+			void enqueue('ack:' + permit.key, 'ack', [permit.key], () => acknowledge(receipt))
 		}
 		return true
 	}
-	async function acknowledge(permit: RefusalPermit) {
+	async function acknowledge(receipt: { permit: RefusalPermit; complete: () => Promise<void> }) {
+		const { permit } = receipt
 		if (permit.allows()) {
 			await store.flush()
 			await store.prepareGrant(permit.key)
-			if (permit.allows()) await store.grant(permit.key)
+			if (permit.allows()) await receipt.complete()
 		}
-		if (acknowledgements.get(permit.key) === permit) acknowledgements.delete(permit.key)
+		if (acknowledgements.get(permit.key) === receipt) acknowledgements.delete(permit.key)
 	}
 	function refuse(key: string, error: unknown, publish = true) {
 		fence.deny(key)

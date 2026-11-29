@@ -130,7 +130,8 @@ test.each(cases)(
 				? acquire(sync, false, variant === 'memory')
 				: undefined
 		if (subject) {
-			void subject.start().catch(() => {})
+			const restored = subject.start()
+			void restored.catch(() => {})
 			await turn()
 			if (variant === 'memory') {
 				for (let pass = 0; pass < 2; pass++) {
@@ -139,6 +140,7 @@ test.each(cases)(
 					await turn()
 				}
 			}
+			if (variant !== 'memory') await restored
 			expect(subject.rows().length).toBeGreaterThan(0)
 			if (stage === 'idle') {
 				await subject.release()

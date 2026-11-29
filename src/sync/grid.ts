@@ -134,6 +134,24 @@ export function gridFamily<R extends object>(
 		}
 		let observedStart = root
 		let disposed = false
+		const cancellations = new Set<() => void>()
+		function assertOpen() {
+			if (disposed || sessionClosed()) throw new Error('Grid has been disposed')
+		}
+		async function wait(pending: Promise<void>) {
+			assertOpen()
+			let cancel!: () => void
+			const cancelled = new Promise<never>((_, reject) => {
+				cancel = () => reject(new Error('Grid has been disposed'))
+				cancellations.add(cancel)
+			})
+			try {
+				await Promise.race([pending, cancelled])
+				assertOpen()
+			} finally {
+				cancellations.delete(cancel)
+			}
+		}
 		let frame: GridFrame<R> | undefined
 		let params: Parameters<SyncConfig<GridFrame<R>, string>['sync']>[0] | undefined
 		let state: SyncState = { status: 'loading', empty: undefined, restarted: false }
@@ -195,23 +213,28 @@ export function gridFamily<R extends object>(
 		})
 		async function awaitSync() {
 			for (;;) {
-				if (disposed || sessionClosed()) throw new Error('Grid has been disposed')
+				assertOpen()
 				if (familyError !== undefined) {
-					await storage.flush()
+					await wait(storage.flush())
+					assertOpen()
 					throw familyError
 				}
 				void collection.preload().catch(() => {})
 				const identity = navigationId
 				const source = current
 				try {
-					await source.awaitSync()
+					await wait(source.awaitSync())
+					assertOpen()
 				} catch (cause) {
+					assertOpen()
 					if (identity !== navigationId || source !== current) continue
-					await storage.flush()
+					await wait(storage.flush())
+					assertOpen()
 					throw familyError ?? cause
 				}
 				if (source !== current) continue
-				await storage.flush()
+				await wait(storage.flush())
+				assertOpen()
 				publish()
 				return
 			}
@@ -221,7 +244,8 @@ export function gridFamily<R extends object>(
 			const id = ++operation
 			scratch?.stop()
 			for (;;) {
-				await awaitSync()
+				await wait(awaitSync())
+				assertOpen()
 				if (id !== operation) throw new Error('Grid navigation superseded')
 				const originPage = current
 				const origin = current.frame!
@@ -237,9 +261,10 @@ export function gridFamily<R extends object>(
 				)
 				scratch = candidate
 				try {
-					await candidate.awaitSync()
-					await originPage.awaitSync()
-					if (disposed || sessionClosed()) throw new Error('Grid has been disposed')
+					await wait(candidate.awaitSync())
+					assertOpen()
+					await wait(originPage.awaitSync())
+					assertOpen()
 					if (id !== operation) throw new Error('Grid navigation superseded')
 					// A completed repair changes the request lineage. Acquire again from that displayed frame.
 					if (current !== originPage || current.frame !== origin) {
@@ -307,7 +332,8 @@ export function gridFamily<R extends object>(
 			getFrame: () => frame,
 			getState: () => ({ ...state, persistenceError: storage.getError() }),
 			preload: async () => {
-				await collection.preload()
+				await wait(collection.preload())
+				assertOpen()
 			},
 			awaitSync,
 			nextPage: () => navigate(false),
@@ -318,6 +344,8 @@ export function gridFamily<R extends object>(
 			async dispose() {
 				if (disposed) return
 				disposed = true
+				for (const cancel of cancellations) cancel()
+				cancellations.clear()
 				events.delete(reset)
 				unsubscribe()
 				scratch?.stop()

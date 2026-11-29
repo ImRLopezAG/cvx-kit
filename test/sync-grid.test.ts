@@ -722,3 +722,41 @@ test('a large anchor repair resumes beyond 256 productive splits without droppin
 	await sync.close()
 	expect(net.active()).toBe(0)
 }, 20000)
+
+test('disposing before the first response cancels readiness and navigation without stopping another head consumer', async () => {
+	const { sync, net } = await setup(12)
+	net.pause()
+	const left = sync.grid(api.projects.page, args, { pageSize: 3 })
+	const right = sync.grid(api.projects.page, args, { pageSize: 3 })
+	let ready = 'pending'
+	let navigation = 'pending'
+	const readyResult = left.awaitSync().then(
+		() => {
+			ready = 'resolved'
+		},
+		() => {
+			ready = 'rejected'
+		},
+	)
+	const navigationResult = left.nextPage().then(
+		() => {
+			navigation = 'resolved'
+		},
+		() => {
+			navigation = 'rejected'
+		},
+	)
+	await new Promise(setImmediate)
+	await left.dispose()
+	await new Promise(setImmediate)
+	expect(ready).toBe('rejected')
+	expect(navigation).toBe('rejected')
+	expect(left.getState().status).toBe('closed')
+	await net.deliver()
+	await right.awaitSync()
+	await Promise.all([readyResult, navigationResult])
+	await expect(left.awaitSync()).rejects.toThrow('Grid has been disposed')
+	expect(left.getFrame()).toBeUndefined()
+	expect(right.getFrame()!.page.map((row) => row.budget)).toEqual([1, 2, 3])
+	await sync.close()
+})

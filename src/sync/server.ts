@@ -95,6 +95,11 @@ export async function applySyncEngine<Result>(
 	return result
 }
 
+// Resolve native builders before comparing the optional Effect overload: consumers may omit Effect.
+export function syncEngineMutation<DM extends GenericDataModel, V extends FunctionVisibility>(
+	builder: MutationBuilder<DM, V>,
+	options?: EngineOptions<GenericMutationCtx<DM>>,
+): KCustomBuilder<'mutation', typeof syncEngineArgs, {}, {}, GenericMutationCtx<DM>, V, {}>
 export function syncEngineMutation<
 	CA extends PropertyValidators,
 	CC extends Record<string, any>,
@@ -131,10 +136,6 @@ export function syncEngineMutation<
 	builder: KCustomBuilder<'mutation', CA, CC, MA, IC, V, EA>,
 	options?: EngineOptions<Omit<IC, keyof CC> & CC>,
 ): KCustomBuilder<'mutation', CA & typeof syncEngineArgs, CC, MA, IC, V, EA>
-export function syncEngineMutation<DM extends GenericDataModel, V extends FunctionVisibility>(
-	builder: MutationBuilder<DM, V>,
-	options?: EngineOptions<GenericMutationCtx<DM>>,
-): KCustomBuilder<'mutation', typeof syncEngineArgs, {}, {}, GenericMutationCtx<DM>, V, {}>
 export function syncEngineMutation(builder: Function, options: EngineOptions<any> = {}): Function {
 	// Native builders need the kit argument adapter; existing custom/Effect builders already parse it.
 	const register: Function =

@@ -45,7 +45,6 @@ for (const kind of storageKinds)
 					scope = `model-${seed}`,
 					serverLedger = seed % 2 === 0
 				const violations: string[] = []
-				const allowedLateReplay = new Set<number>()
 				const rows = new Set<number>(),
 					effects = new Map<number, number>(),
 					highWater = new Map<string, number>(),
@@ -124,7 +123,6 @@ for (const kind of storageKinds)
 					online: boolean
 					closed: boolean
 					purging: boolean
-					death?: () => Promise<void>
 					dead: boolean
 					hook?: 'purge' | 'close' | 'discard'
 				}[] = []
@@ -158,22 +156,13 @@ for (const kind of storageKinds)
 						closed: false,
 						purging: false,
 						dead: false,
-						// SAFETY: only model-created records and arguments enter this fixture.
-						death: undefined as (() => Promise<void>) | undefined,
 						// SAFETY: this fixture constructs every record and argument with this shape.
 						hook: undefined as 'purge' | 'close' | 'discard' | undefined,
 						// SAFETY: this fixture constructs every record and argument with this shape.
 						q: undefined! as ReturnType<typeof deliveryQueue>,
 					}
-					const sessionAdapter: SyncPersistence = { ...adapter }
-					if (storage.store.openSession)
-						sessionAdapter.openSession = async (scope, id) => {
-							const capability = await storage.store.openSession!(scope, id)
-							session.death = () => capability.close()
-							return capability
-						}
 					const q = deliveryQueue({
-						storage: sessionAdapter,
+						storage: adapter,
 						scope: s,
 						serverLedger,
 						online: () => session.online,
@@ -181,18 +170,6 @@ for (const kind of storageKinds)
 						retryMs: 100000000,
 						execute: (_ref, args) => {
 							coverage.calls++
-							// SAFETY: only model-created records and arguments enter this fixture.
-							const id = args.id as number
-							// Narrow exception: a previously accepted call can commit after actual
-							// platform death. Only that fallback replay is outside at-most-once.
-							if (
-								!serverLedger &&
-								native.some(
-									(c) =>
-										c.id === id && !c.done && sessions[c.session].dead && sessions[c.session].death,
-								)
-							)
-								allowedLateReplay.add(id)
 							if (session.closed || session.purging) violations.push('handoff after teardown')
 							if (args.scope !== s) violations.push('cross-scope handoff')
 							// SAFETY: this fixture constructs every record and argument with this shape.
@@ -219,18 +196,6 @@ for (const kind of storageKinds)
 								const args = JSON.parse(entry.args) as { id: number }
 								const answer = deferred<boolean | undefined>(),
 									value = !progress && choose(4) === 0 ? undefined : rows.has(args.id)
-								if (
-									!serverLedger &&
-									value === false &&
-									native.some(
-										(c) =>
-											c.id === args.id &&
-											!c.done &&
-											sessions[c.session].dead &&
-											sessions[c.session].death,
-									)
-								)
-									allowedLateReplay.add(args.id)
 								coverage.queries++
 								queries.push({ value, answer })
 								return answer.promise
@@ -407,7 +372,6 @@ for (const kind of storageKinds)
 							session.closed = true
 							session.dead = true
 							spawn(q.close())
-							if (session.death) spawn(session.death())
 							// Remote work is independent of client lifetime and may still commit.
 						} else if (event === 15 && !peer.closed) {
 							const expired = await storage.store.outbox!(scope, (state) => {
@@ -429,8 +393,7 @@ for (const kind of storageKinds)
 						for (let turn = 0; turn < (kind === 'indexeddb' ? 12 : 2); turn++) await pump()
 						expect(violations).toEqual([])
 						for (const item of issued) {
-							if (serverLedger || !allowedLateReplay.has(item.id))
-								expect(effects.get(item.id) ?? 0).toBeLessThanOrEqual(1)
+							expect(effects.get(item.id) ?? 0).toBeLessThanOrEqual(1)
 							if (item.outcome && 'result' in item.outcome) {
 								expect(item.outcome.result).toBe(`result:${item.id}`)
 								expect(rows.has(item.id)).toBe(true)
@@ -513,8 +476,7 @@ for (const kind of storageKinds)
 								expect(durable).toBeDefined()
 							}
 					expect(violations).toEqual([])
-					for (const [id, count] of effects)
-						if (serverLedger || !allowedLateReplay.has(id)) expect(count).toBeLessThanOrEqual(1)
+					for (const count of effects.values()) expect(count).toBeLessThanOrEqual(1)
 				} catch (cause) {
 					throw new Error(`${kind} seed=${seed}: ${String(cause)}`, { cause })
 				} finally {

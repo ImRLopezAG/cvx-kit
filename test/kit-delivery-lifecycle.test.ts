@@ -1,7 +1,7 @@
 // @vitest-environment node
 import {expect,test} from 'vite-plus/test'
 import type {SyncPersistence} from '../src/sync'
-import {deliveryQueue,type DeliveryDefinition} from '../src/sync/delivery'
+import {deliveryQueue} from '../src/sync/delivery'
 import {storageKinds,testStorage} from './fixture-sync/stores'
 function deferred<T>(){let resolve!:(value:T)=>void,reject!:(error:Error)=>void;const promise=new Promise<T>((yes,no)=>{resolve=yes;reject=no});void promise.catch(()=>{});return {promise,resolve,reject}}
 for(const kind of storageKinds) {
@@ -37,21 +37,6 @@ for(const kind of storageKinds) {
  })
 }
 
-for(const kind of storageKinds) test(`${kind}: lifetime ownership acquisition recovers without an unsafe handoff`,async()=>{
- const storage=await testStorage(kind)
- let fail=true,calls=0
- const q=deliveryQueue({storage:{...storage.store,async openSession(){if(fail)throw new Error('lock unavailable');return {proof:'test-lock',isAlive:async()=>true,close:async()=>{}}}},scope:'ownership',online:()=>true,execute:async()=>{calls++;return null},ledger:action=>action()})
- q.register('write',{targets:new Set(['rows']),activate:(_a,_id,answer)=>answer(),landed:async()=>false,confirmed(){}})
- await expect(q.flush()).rejects.toThrow('lock unavailable')
- const outcome=q.enqueue('write','write',{})
- expect(calls).toBe(0)
- fail=false
- await q.retry()
- expect(await outcome).toBe(null)
- expect(calls).toBe(1)
- await q.close();await storage.cleanup()
-})
-
 for(const kind of storageKinds) for(const phase of ['pending','acknowledgement'] as const) test(`${kind}: retry preserves a ${phase} native call`,async()=>{
  const storage=await testStorage(kind),call=deferred<null>()
  let calls=0,failAck=phase==='acknowledgement'
@@ -67,33 +52,6 @@ for(const kind of storageKinds) for(const phase of ['pending','acknowledgement']
  expect(await outcome).toBe(null)
  expect(calls).toBe(1)
  await q.close();await storage.cleanup()
-})
-
-for(const kind of storageKinds.filter(k=>k!=='node')) for(const discard of [false,true]) test(`${kind}: discarded=${discard}: closing the collection retains ownership while its native call can still land`,async()=>{
- const storage=await testStorage(kind),call=deferred<null>()
- let calls=0
- const config={storage:storage.store,scope:'closed-native',online:()=>true,execute:async()=>{calls++;return calls===1?call.promise:null},ledger:<T>(action:()=>Promise<T>)=>action(),retryMs:100000}
- const a=deliveryQueue(config),b=deliveryQueue(config)
- const definition:DeliveryDefinition={targets:new Set(['rows']),activate:(_a,_id,answer)=>answer(),landed:async()=>false,confirmed(){}}
- a.register('write',definition);b.register('write',definition)
- await a.flush();await b.flush();void a.enqueue('write','write',{}).catch(()=>{})
- await expect.poll(()=>calls).toBe(1)
- // SAFETY: the only stored record was admitted by this delivery queue.
- const saved=await storage.store.outbox!('closed-native',state=>structuredClone(state.entries[0])) as import('../src/sync/delivery').DeliveryWrite
- if(discard) await a.discardWrite(saved.id)
- await a.close()
- if(discard) {
-  const probe=await storage.store.openSession!('closed-native','observer')
-  expect(await probe.isAlive(saved.sentBy!)).toBe(true)
-  call.resolve(null)
-  await expect.poll(()=>probe.isAlive(saved.sentBy!)).toBe(false)
-  await probe.close();await b.close();await storage.cleanup();return
- }
- await storage.store.outbox!('closed-native',state=>{for(const row of state.entries)row.leaseUntil=0})
- await b.flush()
- expect(calls).toBe(1)
- expect(b.state().pending.map(w=>w.status)).toEqual(['uncertain'])
- call.resolve(null);await b.close();await storage.cleanup()
 })
 
 for(const kind of storageKinds) test(`${kind}: discard while refusal holds the queue permanently removes the write`,async()=>{

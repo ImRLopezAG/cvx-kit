@@ -182,121 +182,9 @@ for (const kind of storageKinds) {
 		await q.close()
 		await storage.cleanup()
 	})
-	test(`${kind}: absence obtained before owner death cannot authorize replay`, async () => {
-		const storage = await testStorage(kind),
-			native = deferred<null>(),
-			queried = deferred<void>(),
-			fresh = deferred<void>()
-		let calls = 0,
-			effects = 0,
-			alive = true,
-			queries = 0
-		const adapter: SyncPersistence = {
-			...storage.store,
-			openSession: async () => ({
-				proof: 'ordered-test',
-				isAlive: async () => alive,
-				close: async () => {
-					alive = false
-				},
-			}),
-		}
-		const config = {
-			storage: adapter,
-			scope: 'evidence',
-			online: () => true,
-			ledger: <T>(f: () => Promise<T>) => f(),
-			retryMs: 100000,
-		}
-		const a = deliveryQueue({
-				...config,
-				execute: async () => {
-					calls++
-					await native.promise
-					effects++
-					return null
-				},
-			}),
-			b = deliveryQueue({
-				...config,
-				execute: async () => {
-					calls++
-					effects++
-					return null
-				},
-			})
-		a.register('a', definition())
-		b.register(
-			'a',
-			definition(async () => {
-				queries++
-				const value = effects > 0
-				queried.resolve()
-				await fresh.promise
-				return value
-			}),
-		)
-		await a.flush()
-		await b.flush()
-		void a.enqueue('a', 'x:run', {}).catch(() => {})
-		await expect.poll(() => calls).toBe(1)
-		await storage.store.outbox!('evidence', (state) => {
-			state.entries[0].leaseUntil = 0
-		})
-		const recovering = b.retry()
-		await queried.promise
-		await a.close()
-		native.resolve(null)
-		await expect.poll(() => alive).toBe(false)
-		fresh.resolve()
-		await recovering
-		expect(calls).toBe(1)
-		await b.retry()
-		expect(calls).toBe(1)
-		expect(queries).toBeGreaterThanOrEqual(2)
-		expect(b.state().pendingCount).toBe(0)
-		await b.close()
-		await storage.cleanup()
-	})
 }
 
 for (const kind of storageKinds) {
-	test(`${kind}: reentrant native close retains ownership until the registered call settles`, async () => {
-		const storage = await testStorage(kind),
-			native = deferred<null>()
-		let released = false,
-			closing: Promise<void> | undefined
-		let q: ReturnType<typeof deliveryQueue>
-		const adapter: SyncPersistence = {
-			...storage.store,
-			openSession: async () => ({
-				proof: 'registered',
-				isAlive: async () => !released,
-				close: async () => {
-					released = true
-				},
-			}),
-		}
-		q = deliveryQueue({
-			storage: adapter,
-			scope: 'registered',
-			online: () => true,
-			execute: () => {
-				closing = q.close()
-				return native.promise
-			},
-			ledger: (f) => f(),
-		})
-		q.register('a', definition())
-		await q.flush()
-		void q.enqueue('a', 'x:run', {}).catch(() => {})
-		await expect.poll(() => closing !== undefined).toBe(true)
-		await closing
-		expect(released).toBe(false)
-		native.resolve(null)
-		await expect.poll(() => released).toBe(true)
-		await storage.cleanup()
-	})
 	test(`${kind}: discarding an unresolved recovery query releases later delivery`, async () => {
 		const storage = await testStorage(kind),
 			query = deferred<boolean | undefined>(),
@@ -353,11 +241,6 @@ for (const kind of storageKinds) {
 				swapped = false
 			const adapter: SyncPersistence = {
 				...storage.store,
-				openSession: async () => ({
-					proof: 'sender-check',
-					isAlive: async () => false,
-					close: async () => {},
-				}),
 				async outbox(scope, change, selection) {
 					let checked = false
 					const result = await storage.store.outbox!(
@@ -378,7 +261,6 @@ for (const kind of storageKinds) {
 							Object.assign(state.entries[0], {
 								owner: 'new-peer',
 								sentBy: 'new-peer',
-								sentProof: 'new-proof',
 								leaseUntil: Date.now() + 30000,
 							})
 						})
@@ -407,7 +289,6 @@ for (const kind of storageKinds) {
 				Object.assign(state.entries[0], {
 					delivery: 'sent',
 					sentBy: 'gone',
-					sentProof: 'sender-check',
 				})
 			})
 			armed = true

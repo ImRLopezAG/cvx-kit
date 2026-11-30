@@ -32,5 +32,3 @@ export type { KitEditor, KitMutationOptions } from './sync/collection'
 export type { KitWriteState, UncertainWrite } from './sync/delivery'
 
 export type { SyncQueuedWrite, SyncFailedWrite, SyncOutboxState } from './sync/outbox-state'
-
-export type { SessionLiveness } from './sync/liveness'

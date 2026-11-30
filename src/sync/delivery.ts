@@ -3,18 +3,18 @@
  * State           Event -> next              Guard / actor
  * saving          admission -> queued        current admission generation/revision; atomic adapter transaction
  * queued          claim -> claimed queued   active run, unheld, unexpired foreign lease absent; runner transaction
- * claimed queued  preparation -> sent       same claim, run/revision; persist sender/proof and remember no handoff yet
+ * claimed queued  preparation -> sent       same claim, run/revision; persist sender and remember no handoff yet
  * prepared sent   native handoff -> sent     handoff() alone; synchronous generation/revision/online/owner/sender check
  * prepared sent   offline/hold -> prepared   local no-handoff knowledge survives; resume under a new valid claim
  * sent (own call) native result -> known     record local outcome immediately, independently of drain/claim ownership
  * known result    ack/reject -> removed      same durable sender/claim + active run; atomic remove (rejection adds failed)
  * known result    storage failure -> known  retain settled native call; retry persistence, never resend
  * sent (own call) offline rejection -> uncertain retain rejected call; explicit retry may replace only this rejected call
- * sent            lease expiry -> peer claim transfer claim, preserve original sender/proof; original SDK call may remain pending
+ * sent            lease expiry -> peer claim transfer claim, preserve original sender; original SDK call may remain pending
  * sent (ledger)   claim -> sent/handoff     replay same envelope in FIFO order; server high-water mark deduplicates
  * sent (fallback) fresh landed -> removed   even live owner; revalidate sender/claim; recovery runner
- * sent (fallback) fresh absent -> queued    owner proven dead BEFORE query starts; revalidate sender/claim (best effort, see docs)
- * sent (fallback) unknown/live absent -> uncertain host retry/discard or later fresh recheck; positive evidence may still retire
+ * sent (fallback) absent/unknown -> uncertain no local native call; host retry/discard alone authorizes replay
+ * uncertain       fresh landed -> removed   positive fresh evidence; revalidate sender/claim before retiring
  * uncertain       explicit retry -> queued  new revision; rejected calls only are retired; host owns replay decision
  * removed         reconcile -> settled      every authoritative read/commit; own known outcome or explicit retirement error
  * settled success hold -> presentation waits caller already settled; resume presentation only outside refusal/close/purge fence
@@ -26,8 +26,8 @@
  * In ledger mode every unresolved scope predecessor blocks later sequences. Explicit
  * discard leaves a permanent sequence gap (the server accepts gaps); it cannot cancel
  * a native call already sent. Fallback blocks only intersecting targets. Interrupting
- * a wait never cancels the SDK call: nativePending retains lifetime ownership until
- * that call really settles. No host callback or await occurs between the final gate
+ * a wait never cancels the SDK call; a late server commit remains possible.
+ * No host callback or await occurs between the final gate
  * check and native registration/handoff. Async recovery never publishes on old claims.
  */
 import { makeFunctionReference, type DefaultFunctionArgs } from 'convex/server'
@@ -42,7 +42,6 @@ export type DeliveryWrite = SyncQueuedWrite & {
 	delivery: 'queued' | 'sent'
 	/** Session that performed the native handoff, preserved when a peer claims delivery work. */
 	sentBy?: string
-	sentProof?: string
 	engine?: { clientId: string; seq: number }
 }
 export type UncertainWrite = Readonly<{
@@ -183,23 +182,7 @@ export function deliveryQueue(config: {
 		for (const item of items.values()) finish(item, { error: new Error('Writes purged') })
 	}
 	const calls = new Map<string, NativeCall>()
-	const nativePending = new Set<Promise<Value>>()
 	const owner = crypto.randomUUID()
-	let sessionReady:
-		| Promise<Awaited<ReturnType<NonNullable<SyncPersistence['openSession']>>> | undefined>
-		| undefined
-	function openSession() {
-		if (!sessionReady) {
-			const pending = Promise.resolve().then(() =>
-				config.storage.openSession?.(config.scope, owner),
-			)
-			sessionReady = pending
-			void pending.catch(() => {
-				if (sessionReady === pending) sessionReady = undefined
-			})
-		}
-		return sessionReady
-	}
 	function renew(entry: DeliveryWrite, current: ReturnType<typeof token>) {
 		let stopped = false,
 			handle: ReturnType<typeof setTimeout>
@@ -530,20 +513,17 @@ export function deliveryQueue(config: {
 			!isDelivery(row) ||
 			row.delivery !== 'sent' ||
 			row.owner !== owner ||
-			row.sentBy !== owner ||
-			row.sentProof !== entry.sentProof
+			row.sentBy !== owner
 		)
 			return
 		if (existing) return existing
 		const result = deferred<Value>()
 		const call: NativeCall = { promise: result.promise, status: 'pending' }
 		calls.set(entry.id, call)
-		nativePending.add(call.promise)
 		prepared.delete(entry.id)
 		const item = items.get(entry.id)
 		const outcome = (value: NativeOutcome) => {
 			call.status = 'result' in value ? 'fulfilled' : 'rejected'
-			nativePending.delete(call.promise)
 			if (item && items.get(entry.id) === item && calls.get(entry.id) === call) {
 				item.outcome = value
 				reconcile(new Set([entry.id]))
@@ -566,8 +546,7 @@ export function deliveryQueue(config: {
 			isDelivery(row) &&
 			row.owner === owner &&
 			row.delivery === 'sent' &&
-			row.sentBy === entry.sentBy &&
-			row.sentProof === entry.sentProof
+			row.sentBy === entry.sentBy
 		)
 	}
 
@@ -592,8 +571,6 @@ export function deliveryQueue(config: {
 		const epoch = generation
 		const currentRun = () => !closed && !purging && !held && epoch === generation
 		await ready
-		if (!currentRun()) return
-		const liveness = await openSession()
 		if (!currentRun()) return
 		await saving
 		if (!currentRun() || !config.online()) return
@@ -650,15 +627,8 @@ export function deliveryQueue(config: {
 				) {
 					let landed: boolean | undefined
 					try {
-						// A negative observation is usable only when its query starts AFTER death.
-						const alive =
-							entry.sentBy && liveness && entry.sentProof === liveness.proof
-								? await wait(liveness.isAlive(entry.sentBy), entry.id, current)
-								: undefined
-						if (!active(entry.id, current)) return
 						landed = await wait(definition.landed(entry), entry.id, current)
 						if (!active(entry.id, current)) return
-						if (landed === false && alive !== false) landed = undefined
 						const owned = await transact(
 							(state) =>
 								active(entry.id, current) &&
@@ -676,7 +646,7 @@ export function deliveryQueue(config: {
 						throw cause
 					}
 					if (!active(entry.id, current) || cached.held) return
-					if (landed === undefined) {
+					if (landed !== true) {
 						for (const target of entry.targets) blocked.add(target)
 						if (!uncertain.has(entry.id)) {
 							uncertain.add(entry.id)
@@ -703,11 +673,6 @@ export function deliveryQueue(config: {
 
 						continue
 					}
-					uncertain.delete(entry.id)
-					const requeued = await updateOwned(entry, current, (_state, row) => {
-						row.delivery = 'queued'
-					})
-					if (!active(entry.id, current) || !requeued) return
 				}
 				if (uncertain.has(entry.id)) {
 					if (config.serverLedger || entry.engine) break
@@ -731,7 +696,6 @@ export function deliveryQueue(config: {
 						row.delivery = 'sent'
 						if (!calls.has(entry.id)) {
 							row.sentBy = owner
-							row.sentProof = liveness?.proof
 							prepared.set(entry.id, current.revision)
 						}
 						return structuredClone(row)
@@ -744,8 +708,8 @@ export function deliveryQueue(config: {
 				notify()
 				try {
 					// A peer may have changed the durable sender. Reuse our known SDK outcome;
-				// only a new native call needs the sender check at the handoff gate.
-				const call = calls.get(entry.id) ?? handoff(entry, current)
+					// only a new native call needs the sender check at the handoff gate.
+					const call = calls.get(entry.id) ?? handoff(entry, current)
 					if (!call) return
 					await wait(call.promise, entry.id, current)
 				} catch (cause) {
@@ -931,16 +895,8 @@ export function deliveryQueue(config: {
 			for (const stop of presentations) stop()
 			invalidate()
 			if (timer) clearTimeout(timer)
-			const inFlight = [...nativePending]
 			for (const item of items.values()) finish(item, { error: new Error('Collection is closed') })
 			await saving
-			const lifetime = sessionReady
-			if (inFlight.length) {
-				// Closing a viewport/session does not cancel the SDK call. Retain proof until it settles or the platform dies.
-				void Promise.allSettled(inFlight)
-					.then(async () => (await lifetime)?.close())
-					.catch(() => {})
-			} else await (await lifetime)?.close()
 		},
 		state(): KitWriteState {
 			const rows = new Map<string, KitWriteState['pending'][number]>(

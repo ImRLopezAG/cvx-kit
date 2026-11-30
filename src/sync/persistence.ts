@@ -1,4 +1,3 @@
-import { processSessions, type SessionLiveness } from './liveness'
 import { MemoryOutbox, type OutboxSelection } from './outbox-records'
 import { type SyncOutboxState } from './outbox-state'
 import type { SyncInvalidationChannel } from './channel'
@@ -26,8 +25,6 @@ import { refusalForStorage, refusalIdentity } from './refusal'
 export interface SyncPersistence {
 	/** Persistent means committed queue bytes survive reopening this driver; hosts still own encryption/backup. Omitted is conservatively memory-only. */
 	readonly durability?: 'persistent' | 'memory'
-	/** Lifetime ownership, independent of delivery leases. False must prove the session is gone, never merely expired. */
-	openSession?(scope: string, owner: string): Promise<SessionLiveness>
 	/** Optional queue capability. Atomic across connections to this scope; rollback on throw.
 	 * It is independent of snapshot budgets/purge. Return detached values. Callbacks are synchronous.
 	 * Queue calls must settle under the same driver deadline contract as snapshots. */
@@ -100,7 +97,6 @@ export function memoryAdapter(): SyncPersistence {
 	}
 	return {
 		durability: 'memory',
-		openSession: processSessions('memory-process'),
 		async outbox(scope, change, select) {
 			let queue = queues.get(scope)
 			if (!queue) queues.set(scope, (queue = new MemoryOutbox()))

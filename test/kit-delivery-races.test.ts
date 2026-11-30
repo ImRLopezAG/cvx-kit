@@ -39,7 +39,7 @@ for (const stage of ['fresh', 'claim', 'admission', 'sent', 'ack'] as const) {
   const fresh = deferred<void>(), read = deferred<{ _id: string; name: string }[]>()
   let calls = 0
   if (stage === 'fresh') await storage.store.outbox!('Alice', state => {
-   state.entries.push({ id: 'old', name: 'races:write', args: '{}', fingerprint: registration, createdAt: 1, clientKey: 'sync:local:old', collectionId: 'rows', targets: ['rows'], delivery: 'sent', sentBy: 'dead-owner', sentProof: 'test-lock' } as import('../src/sync/delivery').DeliveryWrite)
+   state.entries.push({ id: 'old', name: 'races:write', args: '{}', fingerprint: registration, createdAt: 1, clientKey: 'sync:local:old', collectionId: 'rows', targets: ['rows'], delivery: 'sent', sentBy: 'dead-owner' } as import('../src/sync/delivery').DeliveryWrite)
   })
   const client = {
    onUpdate(_ref: unknown, _args: unknown, deliver: (rows: object[]) => void) { queueMicrotask(() => deliver([])); return () => {} },
@@ -47,7 +47,7 @@ for (const stage of ['fresh', 'claim', 'admission', 'sent', 'ack'] as const) {
    mutation: async () => { calls++; return 'ok' },
   // SAFETY: the controlled transport only handles the native references declared by this fixture.
   } as unknown as KitClient
-  const collection = kitCollection({ id: 'rows', query, client, scope: 'Alice', adapter: { ...gate.adapter, openSession: stage === 'fresh' ? async () => ({proof:'test-lock',isAlive:async()=>false,close:async()=>{}}) : gate.adapter.openSession },
+  const collection = kitCollection({ id: 'rows', query, client, scope: 'Alice', adapter: gate.adapter,
    mutations: { write: { mutation, landed: () => false } }, writes: { retryMs: 100000 } })
   await collection.preload()
   let outcome: Promise<string> | undefined
@@ -87,7 +87,7 @@ for (const kind of storageKinds) for (const landed of [true, false]) for (const 
  test(`${kind}: interrupted ${identity} insert ${landed ? 'landed' : 'lost'} is ${identity === 'temporary' ? 'uncertain' : 'decidable'}`, async () => {
   const storage = await testStorage(kind)
   await storage.store.outbox!('Alice', state => {
-   state.entries.push({id:'old',name:'races:write',args:'{}',fingerprint:registration,createdAt:1,clientKey:'sync:local:old',collectionId:'rows',targets:['rows'],delivery:'sent',sentBy:'dead-owner',sentProof:'test-lock'} as import('../src/sync/delivery').DeliveryWrite)
+   state.entries.push({id:'old',name:'races:write',args:'{}',fingerprint:registration,createdAt:1,clientKey:'sync:local:old',collectionId:'rows',targets:['rows'],delivery:'sent',sentBy:'dead-owner'} as import('../src/sync/delivery').DeliveryWrite)
   })
   const rows = landed ? [{_id:identity === 'temporary' ? 'server-id' : 'client-key',name:'created'}] : []
   let calls = 0
@@ -97,27 +97,25 @@ for (const kind of storageKinds) for (const landed of [true, false]) for (const 
    mutation: async () => { calls++; return 'server-id' },
   // SAFETY: this transport handles only the row fixtures and native refs declared here.
   } as unknown as KitClient
-  const collection = kitCollection({id:'rows',query,client,scope:'Alice',adapter:{...storage.store,openSession:async()=>({proof:'test-lock',isAlive:async()=>false,close:async()=>{}})},
+  const collection = kitCollection({id:'rows',query,client,scope:'Alice',adapter:storage.store,
    mutations:{write:{mutation,optimistic(_args,tx){tx.insert({_id:identity === 'temporary' ? tx.localId() : 'client-key',name:'created'})}}}})
   await collection.preload()
   await collection.utils.flushWrites()
-  expect(calls).toBe(identity === 'temporary' || landed ? 0 : 1)
-  if (identity === 'temporary') expect(collection.utils.getWriteState().pending.map(w => w.status)).toEqual(['uncertain'])
+  expect(calls).toBe(0)
+  if (identity === 'temporary' || !landed) expect(collection.utils.getWriteState().pending.map(w => w.status)).toEqual(['uncertain'])
   else expect(collection.utils.getWriteState().pendingCount).toBe(0)
   await collection.utils.close()
   await storage.cleanup()
  })
 }
 
-for (const kind of storageKinds) for (const ownerState of ['alive', 'dead', 'unknown'] as const)
+for (const kind of storageKinds)
 for (const effect of ['present', 'absent'] as const) {
- test(`${kind}: a peer started before admission treats ${ownerState} sent owner with effect ${effect} conservatively`, async () => {
+ test(`${kind}: a peer started before admission treats foreign sent owner with effect ${effect} conservatively`, async () => {
   const storage = await testStorage(kind)
   const pending = deferred<string>()
   let calls = 0
-  const adapter = { ...storage.store,
-   openSession: ownerState === 'unknown' ? undefined : async () => ({proof:'test-lock',isAlive:async () => ownerState === 'alive',close:async () => {}}),
-  }
+  const adapter = storage.store
   const makeClient = () => ({
    onUpdate(_ref:unknown,_args:unknown,deliver:(rows:object[])=>void){queueMicrotask(()=>deliver([]));return()=>{}},
    query:async()=>[],
@@ -130,29 +128,15 @@ for (const effect of ['present', 'absent'] as const) {
   await Promise.all([a.utils.flushWrites(),b.utils.flushWrites()])
   void a.mutations.write({}).catch(()=>{})
   await expect.poll(()=>calls).toBe(1)
-  // A frozen tab retains its liveness lock but cannot renew its expiring delivery lease.
+  // Expiry transfers the claim but never authorizes replay.
   await storage.store.outbox!('Alice',state=>{for(const entry of state.entries)entry.leaseUntil=0})
   await b.utils.flushWrites()
-  expect(calls).toBe(effect==='absent' && ownerState==='dead' ? 2 : 1)
-  expect(b.utils.getWriteState().pending.map(w=>w.status)).toEqual(effect==='absent' && ownerState!=='dead' ? ['uncertain'] : [])
+  expect(calls).toBe(1)
+  expect(b.utils.getWriteState().pending.map(w=>w.status)).toEqual(effect==='absent' ? ['uncertain'] : [])
   pending.resolve('original')
   await a.utils.close(); await b.utils.close(); await storage.cleanup()
  })
 }
-
-for(const kind of storageKinds) test(`${kind}: an owner without matching liveness proof is never assumed dead`,async()=>{
- const storage=await testStorage(kind)
- await storage.store.outbox!('Alice',state=>state.entries.push({id:'legacy',name:'races:write',args:'{}',fingerprint:registration,createdAt:1,clientKey:'sync:local:legacy',collectionId:'rows',targets:['rows'],delivery:'sent',sentBy:'unlocked-owner'} as import('../src/sync/delivery').DeliveryWrite))
- let calls=0
- const adapter={...storage.store,openSession:async()=>({proof:'test-lock',isAlive:async()=>false,close:async()=>{}})}
- const client={onUpdate(_r:unknown,_a:unknown,deliver:(rows:object[])=>void){queueMicrotask(()=>deliver([]));return()=>{}},query:async()=>[],mutation:async()=>{calls++;return 'bad'}} as unknown as KitClient
- const c=kitCollection({id:'rows',query,scope:'Alice',adapter,client,mutations:{write:{mutation,landed:()=>false}}})
- await c.preload();await c.utils.flushWrites()
- expect(calls).toBe(0)
- expect(c.utils.getWriteState().pending.map(w=>w.status)).toEqual(['uncertain'])
- await c.utils.close();await storage.cleanup()
-})
-
 
 for(const kind of storageKinds) test(`${kind}: an unresolved native call renews its delivery lease`,async()=>{
  const storage=await testStorage(kind),pending=deferred<string>()

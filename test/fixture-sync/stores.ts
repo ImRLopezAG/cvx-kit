@@ -6,12 +6,10 @@ import { memoryAdapter, type SyncPersistence } from '../../src/sync'
 import { nodeAdapter } from '../../src/sync/node'
 import { indexedDbAdapter } from '../../src/sync/browser'
 import { expoAdapter } from '../../src/sync/expo'
-import { testLocks } from './locks'
 import { sqliteShim } from './sqlite-shim'
 export const storageKinds = ['memory', 'node', 'indexeddb', 'expo'] as const
 export async function testStorage(kind: (typeof storageKinds)[number]) {
 	const dir = await mkdtemp(join(tmpdir(), 'sync-outbox-'))
-	const locks = testLocks()
 	const idb = new IDBFactory(),
 		name = crypto.randomUUID()
 	const handle = kind === 'expo' ? sqliteShim(join(dir, 'expo.db')) : undefined
@@ -22,7 +20,7 @@ export async function testStorage(kind: (typeof storageKinds)[number]) {
 		const store =
 			kind === 'node'
 				? nodeAdapter(join(dir, 'queue.db'))
-				: await indexedDbAdapter({ indexedDB: idb, name, locks })
+				: await indexedDbAdapter({ indexedDB: idb, name })
 		close = () => store.close()
 		return store
 	}

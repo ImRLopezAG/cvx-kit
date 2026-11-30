@@ -10,6 +10,7 @@ export type OutboxSelection = {
 }
 export type OutboxMeta = {
 	held: boolean
+	holdCause?: SyncOutboxState['holdCause']
 	next: number
 	count: number
 	bytes: number
@@ -51,6 +52,7 @@ export function planOutbox<T>(
 ) {
 	const state: SyncOutboxState = {
 		held: meta.held,
+		holdCause: meta.holdCause,
 		engine: meta.engine && { ...meta.engine },
 		entries: [],
 		failed: [],
@@ -101,6 +103,7 @@ export function planOutbox<T>(
 		meta.bytes -= old.bytes
 	}
 	meta.held = state.held
+	meta.holdCause = state.holdCause
 	meta.engine = state.engine
 	return { result, meta, writes, removed }
 }

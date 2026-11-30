@@ -231,6 +231,7 @@ export function optimisticWrites() {
 	}
 
 	return {
+		isSuspended: (source: object) => suspended.has(source),
 		register(source: object, handle: Handle) {
 			// Collections and journals belong to this session, even when their storage identities match a peer.
 			collectionOf(source)._setTransactionScope(scope)
@@ -312,6 +313,7 @@ export function optimisticWrites() {
 					throw new Error(
 						'Optimistic writes require a kit collection in the same client, adapter and scope',
 					)
+				if (suspended.has(source)) return
 				if (!work.targets.has(source)) {
 					releases.push(handle.retain())
 					work.targets.add(source)
@@ -371,7 +373,11 @@ export function optimisticWrites() {
 				while (true) {
 					try {
 						await Promise.race([
-							Promise.all([...work.targets].map((source) => handles.get(source)!.refresh())),
+							Promise.all(
+								[...work.targets]
+									.filter((source) => !suspended.has(source))
+									.map((source) => handles.get(source)!.refresh()),
+							),
 							cancelled,
 						])
 						break

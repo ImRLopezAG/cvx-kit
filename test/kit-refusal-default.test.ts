@@ -87,6 +87,7 @@ for (const kind of storageKinds)
 				await expect.poll(() => warm.toArray.length).toBe(0)
 				await warm.utils.close()
 				expect((await storage.store.outbox!(scope, (s) => s.entries)).length).toBe(1)
+				expect(await storage.store.outbox!(scope, (s) => s.held)).toBe(false)
 				const offline = kitCollection({
 					id: 'rows',
 					scope,

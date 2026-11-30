@@ -22,7 +22,7 @@ import {
 	refusalIdentity,
 	refusalForStorage,
 	isRefusalMarker,
-	authorizationRefusal,
+	sessionRefusal,
 	queryRefusal,
 } from './refusal'
 import { validInvalidation, type SyncInvalidationChannel } from './channel'
@@ -106,6 +106,8 @@ export type KitOptions = {
 	scope: string
 	/** Undefined uses fail-closed server-error classification; returning false keeps saved rows. */
 	isRefusal?: (error: unknown) => boolean | undefined
+	/** Mutation session refusal override. Undefined defaults to UNAUTHENTICATED. */
+	isSessionRefusal?: (error: unknown) => boolean | undefined
 	/** All declared mutations use the server wrapper; sent writes can then be safely resent. */
 	serverLedger?: boolean
 	adapter?: SyncPersistence
@@ -204,6 +206,7 @@ export function kitCollection<
 		hasMore = false
 	let received = false,
 		stopped = false,
+		refused = false,
 		evicted = false,
 		lastSnapshot: string | undefined
 	let clear = () => {}
@@ -633,6 +636,7 @@ export function kitCollection<
 			// SAFETY: the editor consumes application rows, excluding TanStack virtual metadata.
 			insert: (row) => edit.insert(source as { id: string; toArray: T[] }, row),
 			update(key, change) {
+				if (runtime.journal.isSuspended(source)) return
 				const before = source.get(key)
 				if (!before) throw new Error('Optimistic row is not in the collection')
 				const draft: T = structuredClone(before)
@@ -719,14 +723,14 @@ export function kitCollection<
 					const sources = [...runtime.sources].filter((source) =>
 						restoredTargets.includes(source.id),
 					)
-					if (!baseReady) collection.startSyncImmediate()
-					const ready = sources.every((source) => source.ready()) && baseReady
+					if (!baseReady && !refused) collection.startSyncImmediate()
+					const ready = sources.every((source) => source.ready()) && (baseReady || refused)
 					const presentation = ready
 						? run()
 						: Promise.all([
 								Promise.race([base.promise, cacheLoaded.promise]),
 								...sources.map((source) => {
-									source.collection.startSyncImmediate()
+									if (!source.ready()) source.collection.startSyncImmediate()
 									return Promise.race([source.base, source.cacheLoaded])
 								}),
 							]).then(run)
@@ -752,7 +756,7 @@ export function kitCollection<
 			return [
 				alias,
 				(input: DefaultFunctionArgs = {}) => {
-					if (stopped || runtime.closed)
+					if ((stopped && !refused) || runtime.closed)
 						return Promise.reject(error ?? new Error('Collection is closed'))
 					if (!client.mutation)
 						return Promise.reject(new Error('This Convex client has no mutation method'))
@@ -825,7 +829,7 @@ export function kitCollection<
 	runtime.sources.add({
 		base: base.promise,
 		cacheLoaded: cacheLoaded.promise,
-		ready: () => baseReady,
+		ready: () => baseReady || refused,
 		id: options.id,
 		collection: eraseCollection(collection),
 		refusal,
@@ -840,9 +844,14 @@ export function kitCollection<
 				state.notify()
 			}
 		},
-		stop(cause) {
-			if (stopped) return
-			runtime.journal.cancel(collection, cause instanceof Error ? cause : new Error(String(cause)))
+		stop(cause, queryDenied = false) {
+			if (stopped && (!refused || queryDenied)) return
+			refused = queryDenied
+			if (!queryDenied)
+				runtime.journal.cancel(
+					collection,
+					cause instanceof Error ? cause : new Error(String(cause)),
+				)
 			stopped = true
 			runtime.collections.delete(options.id)
 			error = cause
@@ -850,7 +859,8 @@ export function kitCollection<
 			stop()
 			// A refusal/purge clears the authoritative collection as well as speculative rows.
 			publish = () => {}
-			void collection.cleanup({ dependents: true })
+			if (queryDenied) runtime.journal.reset(collection, clear)
+			else void collection.cleanup({ dependents: true })
 			state.notify()
 		},
 	})
@@ -905,7 +915,7 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 		key: string
 		id: string
 		collection: Collection<object, Key>
-		stop(error: unknown): void
+		stop(error: unknown, queryDenied?: boolean): void
 		evict(): void
 		connection(): void
 		notify(): void
@@ -947,7 +957,7 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 		},
 		ledger: (action) => ledger.run('queue', 'queue', undefined, action),
 		onRejected: (cause) => {
-			if (authorizationRefusal(cause)) queue.hold()
+			if (options.isSessionRefusal?.(cause) ?? sessionRefusal(cause)) queue.hold('mutation')
 		},
 		canPrepare: (targets) => targets.every((id) => [...sources].some((source) => source.id === id)),
 		onUncertain: options.onUncertain,
@@ -955,12 +965,11 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 	})
 
 	function deny(identity: string, error: unknown, publish = true) {
-		queue.hold()
 		fence.deny(identity)
 		const marking = ledger.run('mark:' + identity, 'invalidation', undefined, () =>
 			store.mark([identity], false),
 		)
-		for (const s of sources) if (s.refusal === identity) s.stop(error)
+		for (const s of sources) if (s.refusal === identity) s.stop(error, true)
 		if (publish) broadcast(identity)
 		void enqueue('refuse:' + identity, 'invalidation', () =>
 			store.finishRefusal(identity, marking),
@@ -968,6 +977,11 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 	}
 	const unpeer = channel?.subscribe((message) => {
 		if (!validInvalidation(message, scope) || message.origin === origin) return
+		if (message.kind === 'retire') {
+			// Close fences admission and publication synchronously; the retiring host owns storage.
+			void close().catch(() => {})
+			return
+		}
 		if (message.kind === 'evict') {
 			for (const s of sources) if (s.key === message.identity) s.evict()
 			return
@@ -1002,6 +1016,17 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 			fence.clear()
 			acks.clear()
 		})
+	}
+	async function close() {
+		if (!closed) {
+			closed = true
+			unpeer?.()
+			unconnection?.()
+			unplatform()
+			for (const s of sources) s.stop(new Error('Collection is closed'))
+		}
+		await queue.close()
+		await ledger.wait()
 	}
 	return {
 		journal,
@@ -1051,17 +1076,7 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 			})
 			ledger.recovered(through)
 		},
-		async close() {
-			if (!closed) {
-				closed = true
-				unpeer?.()
-				unconnection?.()
-				unplatform()
-				for (const s of sources) s.stop(new Error('Collection is closed'))
-			}
-			await queue.close()
-			await ledger.wait()
-		},
+		close,
 	}
 }
 

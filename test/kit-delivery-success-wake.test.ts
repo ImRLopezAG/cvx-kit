@@ -167,8 +167,10 @@ for (const kind of storageKinds)
 				await expect.poll(() => storage.store.outbox!('gate-wake', (s) => s.entries.length)).toBe(1)
 				await a.close()
 				await storage.store.outbox!('gate-wake', (s) => {
-					if (gate === 'peer hold') s.held = true
-					else if (gate === 'missing definition') s.entries[0].fingerprint = 'unknown'
+					if (gate === 'peer hold') {
+						s.held = true
+						s.holdCause = 'manual'
+					} else if (gate === 'missing definition') s.entries[0].fingerprint = 'unknown'
 					else Object.assign(s.entries[0], { delivery: 'sent', sentBy: 'old', sentAttempt: 'old' })
 				})
 				online = true
@@ -205,6 +207,7 @@ for (const kind of storageKinds)
 		const storage = await testStorage(kind)
 		await storage.store.outbox!('idle-held', (s) => {
 			s.held = true
+			s.holdCause = 'manual'
 		})
 		let reads = 0
 		const counted: typeof storage.store = {

@@ -608,6 +608,11 @@ export function deliveryQueue(config: {
 	let loaded = false
 	function load() {
 		return transact((state) => {
+			// Older releases held every query refusal without recording its cause.
+			if (state.held && (!state.holdCause || state.holdCause === 'query')) {
+				state.held = false
+				delete state.holdCause
+			}
 			if (config.serverLedger && !state.engine)
 				state.engine = { clientId: crypto.randomUUID(), next: 1 }
 			return state.entries
@@ -1167,12 +1172,13 @@ export function deliveryQueue(config: {
 			await transact((state) => state.entries)
 			await drain()
 		},
-		hold() {
+		hold(cause: 'mutation' | 'manual' = 'manual') {
 			held = true
 			admissionGeneration++
 			invalidate()
 			void transact((state) => {
 				state.held = true
+				state.holdCause = cause
 			}, {}).catch(() => {})
 			notify()
 		},
@@ -1180,6 +1186,7 @@ export function deliveryQueue(config: {
 			held = false
 			await transact((state) => {
 				state.held = false
+				delete state.holdCause
 			}, {})
 			await drain()
 		},
@@ -1200,6 +1207,7 @@ export function deliveryQueue(config: {
 				state.entries = []
 				state.failed = []
 				state.held = false
+				delete state.holdCause
 			})
 			held = false
 			purging = false

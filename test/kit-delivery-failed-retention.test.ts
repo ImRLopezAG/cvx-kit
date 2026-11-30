@@ -50,6 +50,7 @@ for (const kind of storageKinds) {
 			state.entries.push(pending)
 			state.failed.push(failed('a'), failed('b'))
 			state.held = true
+			state.holdCause = 'manual'
 		})
 		await storage.store.outbox!('other', (state) => state.failed.push(failed('other')))
 		const q = deliveryQueue({

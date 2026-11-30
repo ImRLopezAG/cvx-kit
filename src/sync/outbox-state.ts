@@ -29,6 +29,8 @@ export type SyncOutboxState = {
 	entries: SyncQueuedWrite[]
 	failed: SyncFailedWrite[]
 	held: boolean
+	/** Untagged/query holds are legacy read refusals; explicit holds survive reload. */
+	holdCause?: 'query' | 'mutation' | 'manual' | 'retired'
 	/** Persistent device/scope sequence allocation for the optional server ledger. */
 	engine?: { clientId: string; next: number }
 	/** Incremental accounting across all scope records, including unselected records. */

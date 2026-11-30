@@ -80,22 +80,11 @@ export function refusalFence(load: () => Promise<(string | null)[]>) {
 }
 export type RefusalPermit = ReturnType<ReturnType<typeof refusalFence>['acquire']>
 
-/** Explicit application refusal signals. Ordinary transport/handler errors are not denials. */
-export function authorizationRefusal(error: unknown): boolean {
+/** Only an expired/missing mutation session holds later commands by default. */
+export function sessionRefusal(error: unknown): boolean {
 	if (!(error instanceof Object)) return false
-	if ('data' in error && authorizationRefusal(error.data)) return true
-	if (
-		'code' in error &&
-		[
-			'UNAUTHENTICATED',
-			'FORBIDDEN',
-			'UNAUTHORIZED',
-			'access-denied',
-			'authorization-refused',
-		].includes(String(error.code))
-	)
-		return true
-	return 'message' in error && /\bAccess refused\b|^denied$/.test(String(error.message))
+	if ('data' in error && sessionRefusal(error.data)) return true
+	return 'code' in error && error.code === 'UNAUTHENTICATED'
 }
 
 /** Subscription errors are server answers unless explicitly identified as local transport failures. */

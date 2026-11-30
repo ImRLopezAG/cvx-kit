@@ -55,13 +55,18 @@ export function openedScopeRegistry(options: {
 			// Start the epoch snapshot before any registration await can cross a retirement.
 			pending = registry!
 				.epoch(scope)
+				.catch((error) => {
+					// Never retry a failed lifetime snapshot past an intervening retirement.
+					retired.add(scope)
+					throw error
+				})
 				.then(async (epoch) => {
 					epochs.set(scope, epoch)
 					if ((retirements.get(scope) ?? 0) > epoch) retired.add(scope)
 					await registry!.register(deployment, scope)
 				})
 				.catch((error) => {
-					registrations.delete(scope)
+					if (!retired.has(scope)) registrations.delete(scope)
 					throw error
 				})
 			registrations.set(scope, pending)
@@ -140,36 +145,18 @@ export function openedScopeRegistry(options: {
 		/** Call only after authoritative sign-in, before opening a kit on this fresh wrapper. */
 		async activate(scope: string) {
 			await ready(scope)
-			const held = await raw.outbox?.(scope, (state) => state.holdCause === 'retired')
-			if (!held && !(await raw.pending(scope)).includes(null)) {
-				epochs.set(scope, await registry.advanceEpoch(scope))
-				return
-			}
+			const result = await registry.transition(scope, 'activate')
 			assertActive(scope)
-			const epoch = await registry.advanceEpoch(scope)
-			const receipt = await raw.mark(scope, null)
-			await raw.outbox?.(scope, (state) => {
-				assertActive(scope)
-				if (!state.held) {
-					state.held = true
-					state.holdCause = 'retired'
-				}
-			})
-			channel.publish({ scope, identity: null, kind: 'retire', origin, epoch })
-			await raw.purge(scope)
-			await raw.outbox?.(scope, (state) => {
-				assertActive(scope)
-				state.entries = []
-				state.failed = []
-				if (state.holdCause === 'retired') {
-					state.held = false
-					delete state.holdCause
-				}
-			})
-			assertActive(scope)
-			const generation = receipt?.find((marker) => marker.key === null)?.generation
-			if (generation !== undefined) await raw.unmark(scope, null, generation)
-			epochs.set(scope, await registry.advanceEpoch(scope))
+			if (!result) throw new ScopeRetiredError()
+			epochs.set(scope, result.epoch)
+			if (result.retirementEpoch !== undefined)
+				channel.publish({
+					scope,
+					identity: null,
+					kind: 'retire',
+					origin,
+					epoch: result.retirementEpoch,
+				})
 		},
 		/** Release the channel subscription after closing all kits using this wrapper. */
 		close: unsubscribe,
@@ -186,20 +173,10 @@ export function openedScopeRegistry(options: {
 			for (const scope of await registry.list(deployment)) {
 				if (retained.has(scope)) continue
 				retired.add(scope)
-				const epoch = await registry.advanceEpoch(scope)
-				await raw.mark(scope, null)
-				await raw.outbox?.(scope, (state) => {
-					state.held = true
-					state.holdCause = 'retired'
-				})
-				channel.publish({ scope, identity: null, kind: 'retire', origin, epoch })
-				await raw.purge(scope)
-				await raw.outbox?.(scope, (state) => {
-					state.entries = []
-					state.failed = []
-					state.held = true
-					state.holdCause = 'retired'
-				})
+				const expectedEpoch = await registry.epoch(scope)
+				const result = await registry.transition(scope, 'retire', expectedEpoch)
+				if (result)
+					channel.publish({ scope, identity: null, kind: 'retire', origin, epoch: result.epoch })
 			}
 		},
 	}

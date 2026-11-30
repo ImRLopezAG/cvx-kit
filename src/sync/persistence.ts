@@ -50,11 +50,45 @@ export interface SyncPersistence {
 	unmark(scope: string, key: string | null, expected?: string | null): Promise<void>
 }
 export interface ScopeRegistryPersistence {
+	/** Commit epoch, scope marker, payload purge and queue hold/cleanup together across
+	 * connections. A retirement with a superseded expected epoch has no effects. */
+	transition(
+		scope: string,
+		kind: 'activate' | 'retire',
+		expectedEpoch?: number,
+	): Promise<ScopeTransitionResult | undefined>
 	/** Durable per-scope monotonic epoch; payload purge must never reset it. */
 	epoch(scope: string): Promise<number>
 	advanceEpoch(scope: string): Promise<number>
 	register(deployment: string, scope: string): Promise<void>
 	list(deployment: string): Promise<string[]>
+}
+export type ScopeTransitionResult = { epoch: number; retirementEpoch?: number }
+
+/** Shared transition policy; adapters apply the plan inside their storage transaction. */
+export function planScopeTransition(
+	epoch: number,
+	kind: 'activate' | 'retire',
+	marked: boolean,
+	meta: { held: boolean; holdCause?: SyncOutboxState['holdCause']; count?: number; bytes?: number },
+) {
+	const purge = kind === 'retire' || marked || meta.holdCause === 'retired'
+	if (purge) {
+		meta.count = 0
+		meta.bytes = 0
+		if (kind === 'retire') {
+			meta.held = true
+			meta.holdCause = 'retired'
+		} else if (meta.holdCause === 'retired') {
+			meta.held = false
+			delete meta.holdCause
+		}
+	}
+	return {
+		purge,
+		epoch: epoch + (kind === 'activate' && purge ? 2 : 1),
+		retirementEpoch: purge ? epoch + 1 : undefined,
+	}
 }
 export type MarkerVersion = { key: string | null; generation: string }
 export type RestorePolicy = { now: number; ttlMs: number }
@@ -111,6 +145,33 @@ export function memoryAdapter(): SyncPersistence {
 	return {
 		durability: 'memory',
 		scopeRegistry: {
+			async transition(scope, kind, expectedEpoch) {
+				const epoch = epochs.get(scope) ?? 0
+				if (expectedEpoch !== undefined && epoch !== expectedEpoch) return
+				let queue = queues.get(scope)
+				if (!queue) queues.set(scope, (queue = new MemoryOutbox()))
+				// MemoryOutbox.run and every map change below are synchronous, with no await.
+				return queue.run(undefined, (state) => {
+					const plan = planScopeTransition(
+						epoch,
+						kind,
+						markers.get(scope)?.has(null) ?? false,
+						state,
+					)
+					if (plan.purge) {
+						state.entries = []
+						state.failed = []
+						scopes.delete(scope)
+						if (kind === 'retire') {
+							let pending = markers.get(scope)
+							if (!pending) markers.set(scope, (pending = new Map()))
+							pending.set(null, crypto.randomUUID())
+						} else markers.get(scope)?.delete(null)
+					}
+					epochs.set(scope, plan.epoch)
+					return { epoch: plan.epoch, retirementEpoch: plan.retirementEpoch }
+				})
+			},
 			async epoch(scope) {
 				return epochs.get(scope) ?? 0
 			},

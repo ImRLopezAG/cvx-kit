@@ -9,7 +9,11 @@ import type { SyncOutboxState } from './outbox-state'
 /* oxlint-disable anti-slop/no-runtime-typeof -- Validate untrusted BroadcastChannel fields at the transport boundary. */
 import { transactionalPersistence, emptySnapshotState, type SnapshotState } from './transactional'
 import { validInvalidation, type SyncInvalidationChannel } from './channel'
-import type { SyncPersistence } from './persistence'
+import {
+	planScopeTransition,
+	type ScopeTransitionResult,
+	type SyncPersistence,
+} from './persistence'
 
 export { PersistenceUnavailableError } from './unavailable'
 import { PersistenceUnavailableError } from './unavailable'
@@ -20,6 +24,11 @@ export type BrowserPersistenceOptions = {
 	openTimeoutMs?: number
 	/** Deadline for each transaction, including waiting for another connection. Default 5 s. */
 	operationTimeoutMs?: number
+}
+type ScopeTransitionOperation = {
+	kind: 'activate' | 'retire'
+	expectedEpoch?: number
+	result?: ScopeTransitionResult
 }
 /** IndexedDB snapshots. No fallback occurs after this store is selected. */
 export async function indexedDbAdapter(
@@ -182,6 +191,7 @@ export async function indexedDbAdapter(
 		scope: string,
 		change: (state: SyncOutboxState) => T,
 		select?: OutboxSelection,
+		transition?: ScopeTransitionOperation,
 	): Promise<T> {
 		if (terminal) throw terminal
 		return new Promise<T>((resolve, reject) => {
@@ -244,6 +254,32 @@ export async function indexedDbAdapter(
 			void (async () => {
 				const meta: OutboxMeta =
 					(await request(store.get([scope, 'outbox-meta']))) ?? emptyOutboxMeta()
+				if (transition) {
+					const epochKey = ['scope-epoch', scope]
+					const epochState = (await request(store.get(epochKey))) ?? { epoch: 0 }
+					const epoch = epochState.epoch ?? 0
+					if (transition.expectedEpoch !== undefined && epoch !== transition.expectedEpoch) return
+					const state: SnapshotState = (await request(store.get(scope))) ?? emptySnapshotState()
+					const plan = planScopeTransition(
+						epoch,
+						transition.kind,
+						state.markers.some((m) => m.key === null),
+						meta,
+					)
+					if (plan.purge) {
+						state.rows = []
+						state.markers = state.markers.filter((m) => m.key !== null)
+						if (transition.kind === 'retire')
+							state.markers.push({ key: null, generation: crypto.randomUUID() })
+						store.put(state, scope)
+						for (const key of await request(rows.index('scope').getAllKeys(scope))) rows.delete(key)
+						store.put(meta, [scope, 'outbox-meta'])
+					}
+					epochState.epoch = plan.epoch
+					store.put(epochState, epochKey)
+					transition.result = { epoch: plan.epoch, retirementEpoch: plan.retirementEpoch }
+					return
+				}
 				const records = new Map<string, OutboxRecord>()
 				const add = (row: OutboxRecord | undefined) => {
 					if (row) records.set(row.value.id, row)
@@ -312,6 +348,11 @@ export async function indexedDbAdapter(
 	return {
 		...driver,
 		scopeRegistry: {
+			async transition(scope, kind, expectedEpoch) {
+				const operation: ScopeTransitionOperation = { kind, expectedEpoch }
+				await outbox(scope, () => {}, undefined, operation)
+				return operation.result
+			},
 			epoch: (scope) => run(['scope-epoch', scope], (state) => state.epoch ?? 0),
 			advanceEpoch: (scope) =>
 				run(['scope-epoch', scope], (state) => (state.epoch = (state.epoch ?? 0) + 1)),

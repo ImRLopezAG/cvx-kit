@@ -13,6 +13,7 @@ import { refusalForStorage } from './refusal'
 import { DatabaseSync } from 'node:sqlite'
 import {
 	admission,
+	planScopeTransition,
 	type MarkerVersion,
 	type SnapshotEntry,
 	type SyncPersistence,
@@ -81,6 +82,52 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 	return {
 		durability: path === ':memory:' ? 'memory' : 'persistent',
 		scopeRegistry: {
+			async transition(scope, kind, expectedEpoch) {
+				database.exec('BEGIN IMMEDIATE')
+				try {
+					const epoch = Number(
+						database.prepare('SELECT epoch FROM cvx_sync_epochs WHERE scope=?').get(scope)?.epoch ??
+							0,
+					)
+					if (expectedEpoch !== undefined && epoch !== expectedEpoch) {
+						database.exec('COMMIT')
+						return
+					}
+					const row = database
+						.prepare('SELECT state FROM cvx_sync_queue_meta WHERE scope=?')
+						.get(scope)
+					const meta: OutboxMeta = row ? JSON.parse(String(row.state)) : emptyOutboxMeta()
+					const marked = !!database
+						.prepare('SELECT identity FROM cvx_sync_pending WHERE scope=? AND identity=?')
+						.get(scope, 'null')
+					const plan = planScopeTransition(epoch, kind, marked, meta)
+					if (plan.purge) {
+						purge.run(scope)
+						database.prepare('DELETE FROM cvx_sync_writes WHERE scope=?').run(scope)
+						database.prepare(putOutboxMeta).run(scope, JSON.stringify(meta))
+						if (kind === 'retire')
+							database
+								.prepare(
+									'INSERT INTO cvx_sync_pending(scope,identity,generation) VALUES(?,?,?) ON CONFLICT(scope,identity) DO UPDATE SET generation=excluded.generation',
+								)
+								.run(scope, 'null', crypto.randomUUID())
+						else
+							database
+								.prepare('DELETE FROM cvx_sync_pending WHERE scope=? AND identity=?')
+								.run(scope, 'null')
+					}
+					database
+						.prepare(
+							'INSERT INTO cvx_sync_epochs(scope,epoch) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET epoch=excluded.epoch',
+						)
+						.run(scope, plan.epoch)
+					database.exec('COMMIT')
+					return { epoch: plan.epoch, retirementEpoch: plan.retirementEpoch }
+				} catch (error) {
+					database.exec('ROLLBACK')
+					throw error
+				}
+			},
 			async epoch(scope) {
 				return Number(
 					database.prepare('SELECT epoch FROM cvx_sync_epochs WHERE scope=?').get(scope)?.epoch ??

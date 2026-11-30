@@ -773,6 +773,7 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 		for (const source of sources) source.notify()
 	})
 	async function purge(publish = true) {
+		queue.beginPurge()
 		for (const s of sources) s.stop(new Error('Collection scope purged'))
 		const marking = ledger.run('purge-mark', 'purge', undefined, () => store.mark([null], false))
 		if (publish) broadcast(null)

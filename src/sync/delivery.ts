@@ -73,6 +73,9 @@ export function deliveryQueue(config: {
 		saving = Promise.resolve(),
 		running: Promise<void> | undefined,
 		closed = false,
+		purging = false,
+		generation = 0,
+		admissionGeneration = 0,
 		requested = false,
 		held = false,
 		error: unknown,
@@ -82,6 +85,24 @@ export function deliveryQueue(config: {
 		snapshot: KitWriteState | undefined,
 		snapshotKey = '',
 		snapshotError: unknown
+	const revisions = new Map<string, number>()
+	const token = (id: string) => ({ generation, revision: revisions.get(id) ?? 0 })
+	const active = (id: string, value: ReturnType<typeof token>) =>
+		!closed && !purging && !held && value.generation === generation && value.revision === (revisions.get(id) ?? 0)
+	function invalidate() {
+		generation++
+		running = undefined
+		requested = false
+		if (timer) clearTimeout(timer)
+		timer = undefined
+	}
+	function beginPurge() {
+		if (purging) return
+		purging = true
+		admissionGeneration++
+		invalidate()
+		for (const item of items.values()) finish(item, { error: new Error('Writes purged') })
+	}
 	const calls = new Map<string, Promise<Value>>()
 	const owner = crypto.randomUUID()
 	function notify() {
@@ -226,8 +247,15 @@ export function deliveryQueue(config: {
 		if (item) finish(item, { error: cause })
 	}
 	async function decide(id: string, retry: boolean) {
+		revisions.set(id, (revisions.get(id) ?? 0) + 1)
+		const current = token(id)
+		if (!retry) {
+			const item = items.get(id)
+			if (item) finish(item, { error: new Error('Write discarded; a native call already sent cannot be undone') })
+		}
 		await transact(
 			(state) => {
+				if (!active(id, current)) return
 				const entry = state.entries.find((e) => e.id === id)
 				if (!entry) return
 				if (retry && isDelivery(entry)) {
@@ -238,6 +266,7 @@ export function deliveryQueue(config: {
 			},
 			{ ids: [id] },
 		)
+		if (!active(id, current)) return
 		fresh.delete(id)
 		uncertain.delete(id)
 		const item = items.get(id)
@@ -249,13 +278,18 @@ export function deliveryQueue(config: {
 		void drain().catch(() => {})
 	}
 	async function run() {
+		const epoch = generation
+		const currentRun = () => !closed && !purging && !held && epoch === generation
 		await ready
+		if (!currentRun()) return
 		await saving
-		if (closed || held || !config.online()) return
+		if (!currentRun() || !config.online()) return
 		await transact((state) => state.entries)
+		if (!currentRun()) return
 		const blocked = new Set<string>()
 		for (const raw of cached.entries.slice()) {
 			if (!isDelivery(raw)) continue
+			const current = token(raw.id)
 			const entry = raw,
 				definition = definitions.get(entry.fingerprint)
 			if (!definition || entry.targets.some((target) => blocked.has(target))) {
@@ -263,11 +297,11 @@ export function deliveryQueue(config: {
 				for (const target of entry.targets) blocked.add(target)
 				continue
 			}
-			if (closed || held || cached.held || !config.online()) return
+			if (!currentRun() || !active(entry.id, current) || cached.held || !config.online()) return
 			const claim = await transact(
 				(state) => {
 					const candidate = state.entries.find((e) => e.id === entry.id)
-					if (!candidate || state.held) return false
+					if (!active(entry.id, current) || !candidate || state.held) return false
 					if (
 						candidate.owner &&
 						candidate.owner !== owner &&
@@ -280,7 +314,8 @@ export function deliveryQueue(config: {
 				},
 				{ ids: [entry.id] },
 			)
-			if (!claim || closed || held || cached.held) {
+			if (!currentRun() || !active(entry.id, current)) return
+			if (!claim || cached.held) {
 				if (!closed && !held && !cached.held) schedule()
 				if (config.serverLedger || entry.engine) break
 				for (const target of entry.targets) blocked.add(target)
@@ -290,18 +325,20 @@ export function deliveryQueue(config: {
 				let landed: boolean | undefined
 				try {
 					landed = await definition.landed(entry)
+					if (!active(entry.id, current)) return
 				} catch (cause) {
 					error = cause
 					schedule()
 					throw cause
 				}
-				if (closed || held || cached.held) return
+				if (!active(entry.id, current) || cached.held) return
 				if (landed === undefined) {
 					for (const target of entry.targets) blocked.add(target)
 					if (!uncertain.has(entry.id)) {
 						uncertain.add(entry.id)
 						notify()
 						const decision = await config.onUncertain?.(publicWrite(entry))
+						if (!active(entry.id, current)) return
 						if (decision === 'retry' || decision === 'discard')
 							await decide(entry.id, decision === 'retry')
 						if (decision === 'retry') schedule()
@@ -311,10 +348,11 @@ export function deliveryQueue(config: {
 				if (landed) {
 					await transact(
 						(state) => {
-							state.entries = state.entries.filter((e) => e.id !== entry.id)
+							if (active(entry.id, current)) state.entries = state.entries.filter((e) => e.id !== entry.id)
 						},
 						{ ids: [entry.id] },
 					)
+					if (!active(entry.id, current)) return
 					fresh.delete(entry.id)
 					const item = items.get(entry.id)
 					if (item) {
@@ -326,10 +364,11 @@ export function deliveryQueue(config: {
 				await transact(
 					(state) => {
 						const row = state.entries.find((e) => e.id === entry.id)
-						if (row && isDelivery(row)) row.delivery = 'queued'
+						if (active(entry.id, current) && row && isDelivery(row) && row.owner === owner) row.delivery = 'queued'
 					},
 					{ ids: [entry.id] },
 				)
+				if (!active(entry.id, current)) return
 				fresh.delete(entry.id)
 			}
 			if (uncertain.has(entry.id)) {
@@ -339,14 +378,16 @@ export function deliveryQueue(config: {
 			const item = activate(entry)
 			if (!item) continue
 			// Persist intent before handing the native call to Convex. A crash in this gap is conservatively ambiguous.
-			await transact(
+			const sent = await transact(
 				(state) => {
 					const row = state.entries.find((e) => e.id === entry.id)
-					if (row && isDelivery(row)) row.delivery = 'sent'
+					if (!active(entry.id, current) || state.held || !row || !isDelivery(row) || row.owner !== owner) return false
+					row.delivery = 'sent'
+					return true
 				},
 				{ ids: [entry.id] },
 			)
-			if (closed || held || cached.held) return
+			if (!sent || !active(entry.id, current) || cached.held || !config.online()) return
 			item.owner = 'send'
 			notify()
 			let result: Value
@@ -358,7 +399,7 @@ export function deliveryQueue(config: {
 				}
 				result = await call
 			} catch (cause) {
-				if (closed) return
+				if (!active(entry.id, current)) return
 				if (!config.online()) {
 					error = cause
 					uncertain.add(entry.id)
@@ -368,9 +409,10 @@ export function deliveryQueue(config: {
 				await reject(entry, cause)
 				continue
 			}
-			if (closed) return
+			if (!active(entry.id, current)) return
 			// Retry storage independently from the already settled native call. Never resend on ack failure.
-			await transact(state => { state.entries = state.entries.filter(e => e.id !== entry.id) }, {ids:[entry.id]})
+			await transact(state => { if (active(entry.id, current)) state.entries = state.entries.filter(e => e.id !== entry.id) }, {ids:[entry.id]})
+			if (!active(entry.id, current)) return
 			definition.confirmed(entry, result)
 			item.owner = 'confirmation'
 			item.answer.resolve(result)
@@ -385,19 +427,23 @@ export function deliveryQueue(config: {
 			requested = true
 			return running
 		}
-		if (closed) return Promise.resolve()
+		if (closed || purging) return Promise.resolve()
 		requested = false
-		running = run()
+		const runGeneration = generation
+		const task = run()
 			.catch((cause) => {
+				if (runGeneration !== generation) return
 				error = cause
 				schedule()
 				throw cause
 			})
 			.finally(() => {
+				if (running !== task) return
 				running = undefined
 				notify()
 				if (requested && !closed && !held && config.online()) void drain().catch(() => {})
 			})
+		running = task
 		void running.catch(() => {})
 		return running
 	}
@@ -407,7 +453,7 @@ export function deliveryQueue(config: {
 			void ready.then(() => drain()).catch(() => {})
 		},
 		enqueue(key: string, name: string, args: DefaultFunctionArgs) {
-			if (closed) return Promise.reject(new Error('Collection is closed'))
+			if (closed || purging) return Promise.reject(new Error('Collection is closed or purging'))
 			const definition = definitions.get(key)
 			if (!definition) return Promise.reject(new Error('Mutation is not registered'))
 			const id = crypto.randomUUID()
@@ -422,6 +468,7 @@ export function deliveryQueue(config: {
 				createdAt: Date.now(),
 				clientKey: 'sync:local:' + id,
 			}
+			const current = token(id), admittedIn = admissionGeneration
 			const item = activate(entry)!
 			item.owner = 'saving'
 			// Prediction may declare explicit cross-collection targets synchronously during activation.
@@ -430,6 +477,7 @@ export function deliveryQueue(config: {
 				.then(() =>
 					transact(
 						(state) => {
+							if (purging || admittedIn !== admissionGeneration || current.revision !== (revisions.get(id) ?? 0)) return
 							if (config.serverLedger) {
 								if (!state.engine || !Number.isSafeInteger(state.engine.next)) throw new Error('Server ledger sequence exhausted')
 								entry.engine = { clientId: state.engine.clientId, seq: state.engine.next++ }
@@ -447,6 +495,7 @@ export function deliveryQueue(config: {
 				)
 				.then(
 					() => {
+						if (!active(id, current)) return
 						item.owner = 'queue'
 						void drain().catch(() => {})
 					},
@@ -484,6 +533,8 @@ export function deliveryQueue(config: {
 		},
 		hold() {
 			held = true
+			admissionGeneration++
+			invalidate()
 			void transact((state) => {
 				state.held = true
 			}, {}).catch(() => {})
@@ -498,18 +549,22 @@ export function deliveryQueue(config: {
 		},
 		retryWrite: (id: string) => decide(id, true),
 		discardWrite: (id: string) => decide(id, false),
+		beginPurge,
 		async purge() {
+			beginPurge()
 			await transact((state) => {
 				state.entries = []
 				state.failed = []
 				state.held = false
 			})
 			held = false
+			purging = false
 			uncertain.clear()
 			for (const item of items.values()) finish(item, { error: new Error('Writes purged') })
 		},
 		async close() {
 			closed = true
+			invalidate()
 			if (timer) clearTimeout(timer)
 			for (const item of items.values()) finish(item, { error: new Error('Collection is closed') })
 			await saving

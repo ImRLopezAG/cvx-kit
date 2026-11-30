@@ -19,6 +19,62 @@ const rows = [
 	{ _id: 'b', title: 'Second' },
 ]
 
+test('loading fixtures withhold results until setQuery resolves real collection loading', async () => {
+	const f = testKit({ queries: { list }, results: { list: testKit.loading } })
+	const tasks = f.collection({ id: 'loading', query: list, args: { team: 'one' } })
+	try {
+		const synced = tasks.utils.awaitSync()
+		await f.setQuery('list', testKit.loading)
+		expect(tasks.utils.getState().status).toBe('loading')
+		expect(tasks.toArray).toEqual([])
+		await f.setQuery('list', rows)
+		await synced
+		expect(tasks.utils.getState().status).toBe('live')
+		expect(tasks.toArray).toMatchObject(rows)
+	} finally {
+		await f.close()
+	}
+})
+
+test('initial query errors and setQuery errors use the real collection error lifecycle', async () => {
+	for (const initially of [true, false]) {
+		const error = new Error('Query failure')
+		const f = testKit({
+			queries: { list },
+			results: { list: initially ? testKit.error(error) : rows },
+		})
+		const tasks = f.collection({ id: 'errors', query: list, args: { team: 'one' } })
+		try {
+			if (initially) await expect(tasks.utils.awaitSync()).rejects.toThrow(error)
+			else {
+				await tasks.utils.awaitSync()
+				await f.setQuery('list', testKit.error(error))
+			}
+			expect(tasks.utils.getState()).toMatchObject({ status: 'error', error })
+			await expect(f.client.query(list, { team: 'one' })).rejects.toThrow(error)
+		} finally {
+			await f.close()
+		}
+	}
+})
+
+test('one-off reads wait through loading and reject when the test kit closes', async () => {
+	const f = testKit({ queries: { list }, results: { list: testKit.loading } })
+	try {
+		const read = f.client.query(list, { team: 'one' })
+		await f.setQuery('list', rows)
+		expect(await read).toEqual(rows)
+		await f.setQuery('list', testKit.loading)
+		const pending = expect(f.client.query(list, { team: 'one' })).rejects.toThrow(
+			'Test kit is closed',
+		)
+		await f.close()
+		await pending
+	} finally {
+		await f.close()
+	}
+})
+
 test('fixtures produce real collections and push query updates without a network client', async () => {
 	const f = testKit({ queries: { list }, results: { list: rows } })
 	const tasks = f.collection({ id: 'tasks', query: list, args: { team: 'one' } })
@@ -178,6 +234,12 @@ function fixtureTypes() {
 	const f = testKit({ queries: { list }, results: { list: rows }, mutations: { rename } })
 	// @ts-expect-error Updated fixtures preserve the query return type.
 	void f.setQuery('list', null)
+	// @ts-expect-error Error-like data must use the explicit fixture constructor.
+	void f.setQuery('list', { cause: new Error('not a fixture') })
+	void f.setQuery('list', ({ team }) => {
+		expectTypeOf(team).toEqualTypeOf<string>()
+		return rows
+	})
 	// @ts-expect-error The mutation alias must be registered.
 	f.mutationCalls('missing')
 	// @ts-expect-error Function arguments are inferred from the ref.

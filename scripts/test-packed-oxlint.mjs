@@ -53,7 +53,7 @@ try {
 			join(fixture, 'convex/components/example/client.ts'),
 			'export function run() { return 1 }\n',
 		)
-		for (const directory of ['api', 'components/example']) {
+		for (const directory of ['api', 'components/example', 'domain/sync']) {
 			mkdirSync(join(fixture, 'convex', directory, '__tests__'), { recursive: true })
 			writeFileSync(
 				join(fixture, 'convex', directory, '__tests__/behavior.test.ts'),

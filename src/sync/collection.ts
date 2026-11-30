@@ -582,6 +582,8 @@ export function kitCollection<
 			return {
 				insert(row) {
 					const key = target.getKeyFromItem(row)
+					// Temporary display identity cannot correlate an interrupted insert with a server id.
+					if (key === localId) unknown = true
 					if (encode(rows!.get(key)) !== encode(row)) changed = true
 					rows!.set(key, row)
 				},

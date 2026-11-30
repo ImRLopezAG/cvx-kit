@@ -81,3 +81,29 @@ for (const stage of ['fresh', 'claim', 'admission', 'sent', 'ack'] as const) {
   await storage.cleanup()
  })
 }
+
+for (const kind of storageKinds) for (const landed of [true, false]) for (const identity of ['temporary', 'app-key'] as const) {
+ test(`${kind}: interrupted ${identity} insert ${landed ? 'landed' : 'lost'} is ${identity === 'temporary' ? 'uncertain' : 'decidable'}`, async () => {
+  const storage = await testStorage(kind)
+  await storage.store.outbox!('Alice', state => {
+   state.entries.push({id:'old',name:'races:write',args:'{}',fingerprint:registration,createdAt:1,clientKey:'sync:local:old',collectionId:'rows',targets:['rows'],delivery:'sent'} as import('../src/sync/delivery').DeliveryWrite)
+  })
+  const rows = landed ? [{_id:identity === 'temporary' ? 'server-id' : 'client-key',name:'created'}] : []
+  let calls = 0
+  const client = {
+   onUpdate(_ref: unknown, _args: unknown, deliver: (rows: object[]) => void) {queueMicrotask(() => deliver(rows));return () => {}},
+   query: async () => rows,
+   mutation: async () => { calls++; return 'server-id' },
+  // SAFETY: this transport handles only the row fixtures and native refs declared here.
+  } as unknown as KitClient
+  const collection = kitCollection({id:'rows',query,client,scope:'Alice',adapter:storage.store,
+   mutations:{write:{mutation,optimistic(_args,tx){tx.insert({_id:identity === 'temporary' ? tx.localId() : 'client-key',name:'created'})}}}})
+  await collection.preload()
+  await collection.utils.flushWrites()
+  expect(calls).toBe(identity === 'temporary' || landed ? 0 : 1)
+  if (identity === 'temporary') expect(collection.utils.getWriteState().pending.map(w => w.status)).toEqual(['uncertain'])
+  else expect(collection.utils.getWriteState().pendingCount).toBe(0)
+  await collection.utils.close()
+  await storage.cleanup()
+ })
+}

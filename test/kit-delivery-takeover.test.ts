@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { expect, test } from 'vite-plus/test'
 import type { Value } from 'convex/values'
+import type { SyncPersistence } from '../src/sync'
 import { deliveryQueue, type DeliveryDefinition } from '../src/sync/delivery'
 import { storageKinds, testStorage } from './fixture-sync/stores'
 function deferred<T>() {
@@ -353,15 +354,15 @@ for (const kind of storageKinds)
 			release = deferred<void>()
 		let pause = false,
 			calls = 0
-		const adapter = {
+		const adapter: SyncPersistence = {
 			...storage.store,
-			async outbox(...args: Parameters<NonNullable<typeof storage.store.outbox>>) {
+			async outbox(scope, change, select) {
 				if (pause) {
 					pause = false
 					entered.resolve()
 					await release.promise
 				}
-				return storage.store.outbox!(...args)
+				return storage.store.outbox!(scope, change, select)
 			},
 		}
 		const q = deliveryQueue({

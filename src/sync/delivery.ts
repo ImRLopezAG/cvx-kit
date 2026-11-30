@@ -104,6 +104,9 @@ export function deliveryQueue(config: {
 	const cancelled = Symbol('delivery interrupted')
 	function interrupt() { for (const wake of interruptions) wake() }
 	async function wait<T>(promise: Promise<T>, id: string, current: ReturnType<typeof token>): Promise<T> {
+		// Host callbacks can invalidate the run synchronously before returning a rejected promise.
+		// Observe that promise even when cancellation means we must not await its result.
+		void promise.catch(() => {})
 		if (!active(id, current)) throw cancelled
 		let wake!: () => void
 		const stopped = new Promise<never>((_resolve, reject) => { wake = () => { if (!active(id, current)) reject(cancelled) }; interruptions.add(wake) })

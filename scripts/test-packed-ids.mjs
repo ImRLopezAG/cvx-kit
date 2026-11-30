@@ -56,6 +56,7 @@ const needsPeer = {
 	'./react': ['react'],
 	// The sync client rests on TanStack DB; the Expo driver also needs expo-sqlite.
 	'./sync': ['@tanstack/db'],
+	'./sync/testing': ['@tanstack/db'],
 	'./sync/auto': ['@tanstack/db'],
 	'./sync/browser': ['@tanstack/db'],
 	'./sync/expo': ['@tanstack/db', 'expo-sqlite'],

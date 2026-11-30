@@ -75,12 +75,14 @@ export interface KitUtils extends UtilsRecord {
 	retryPersistence: () => Promise<void>
 	purge: () => Promise<void>
 	close: () => Promise<void>
+	release: () => Promise<void>
 	getWriteState: () => KitWriteState
 	subscribeWrites: (listener: () => void) => () => void
 	flushWrites: () => Promise<void>
 	resumeWrites: () => Promise<void>
 	retryWrite: (id: string) => Promise<void>
 	discardWrite: (id: string) => Promise<void>
+	clearFailed: () => Promise<void>
 	getRowKey: (row: { _id: string }) => string
 }
 type Row<Q extends Query> =
@@ -109,7 +111,7 @@ export type KitOptions = {
 	onUncertain?: (
 		write: UncertainWrite,
 	) => void | 'retry' | 'discard' | Promise<void | 'retry' | 'discard'>
-	writes?: { maxEntries?: number; maxBytes?: number; retryMs?: number }
+	writes?: { maxEntries?: number; maxBytes?: number; retryMs?: number; failedMaxAgeMs?: number; failedMaxEntries?: number }
 }
 export type KitCollectionOptions<
 	Q extends Query,
@@ -168,6 +170,17 @@ export function kitCollection<
 		encode(initialArgs),
 		true,
 	])
+	const definition = JSON.stringify([
+		Object.entries(options.mutations ?? {}).map(([alias, raw]) => [alias, getFunctionName('mutation' in raw ? raw.mutation : raw)]).sort(),
+		Object.entries(options.queries ?? {}).map(([alias, ref]) => [alias, getFunctionName(ref)]).sort(),
+	])
+	const existing = runtime.collections.get(options.id)
+	if (existing) {
+		if (existing.key() !== key || existing.definition !== definition) throw new Error(`Collection id ${options.id} has different query arguments; release it before reuse`)
+		// SAFETY: a session id binds its first declaration; repeated callers share that collection.
+		return existing.collection as KitCollection<R, M, P>
+	}
+	const registrations: string[] = []
 	let permit = runtime.fence.acquire(refusal),
 		status: KitState['status'] = 'loading',
 		error: unknown,
@@ -262,12 +275,31 @@ export function kitCollection<
 		retryPersistence: runtime.retry,
 		purge: () => runtime.purge(),
 		close: runtime.close,
+		async release() {
+			await runtime.queue.prepare()
+			if (runtime.queue.state().pendingCount) throw new Error('Finish or discard pending session writes before releasing a collection')
+			if (stopped) return
+			stopped = true
+			status = 'closed'
+			// oxlint-disable-next-line anti-slop/no-known-value-widening -- One state error slot holds either server failures or this local lifecycle failure.
+			error = new Error('Collection was released')
+			stop()
+			publish = () => {}
+			runtime.journal.release(collection)
+			for (const registration of registrations) runtime.queue.unregister(registration)
+			for (const source of runtime.sources) if (source.collection === eraseCollection(collection)) runtime.sources.delete(source)
+			runtime.collections.delete(options.id)
+			freshReaders.delete(collection)
+			state.notify()
+			await collection.cleanup({ dependents: true })
+		},
 		getWriteState: runtime.queue.state,
 		subscribeWrites: runtime.queue.subscribe,
 		flushWrites: runtime.queue.flush,
 		resumeWrites: runtime.queue.resume,
 		retryWrite: runtime.queue.retryWrite,
 		discardWrite: runtime.queue.discardWrite,
+		clearFailed: runtime.queue.clearFailed,
 		getRowKey: (row) => runtime.rowKeys.get(row._id) ?? row._id,
 	}
 	// SAFETY: mutations, queries and loadMore are assigned before this real collection is returned.
@@ -618,6 +650,7 @@ export function kitCollection<
 			const resultKey = (result: FunctionReturnType<Mutation>): Key | undefined =>
 				config.key ? config.key(result) : typeof result === 'string' ? result : undefined
 			const registration = options.id + '\n' + alias + '\n' + getFunctionName(config.mutation)
+			registrations.push(registration)
 			const targets = new Set([options.id])
 			runtime.queue.register(registration, {
 				targets,
@@ -768,6 +801,7 @@ export function kitCollection<
 			if (stopped) return
 			runtime.journal.cancel(collection, cause instanceof Error ? cause : new Error(String(cause)))
 			stopped = true
+			runtime.collections.delete(options.id)
 			error = cause
 			status = runtime.closed ? 'closed' : 'error'
 			stop()
@@ -777,6 +811,7 @@ export function kitCollection<
 			state.notify()
 		},
 	})
+	runtime.collections.set(options.id, { key: () => key, definition, collection })
 	return collection
 }
 export function createKit(options: KitOptions) {
@@ -855,6 +890,7 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 		)
 		return next
 	}
+	const collections = new Map<string, { key(): string; definition: string; collection: object }>()
 	const rowKeys = new Map<string, string>()
 	const queue = deliveryQueue({
 		storage: adapter,
@@ -928,6 +964,7 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 		serverLedger: !!options.serverLedger,
 		queue,
 		rowKeys,
+		collections,
 		get closed() {
 			return closed
 		},

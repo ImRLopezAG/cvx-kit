@@ -1,3 +1,5 @@
+import { ScopeRetiredError } from './opened-scopes'
+
 type Kind = 'load' | 'cache' | 'invalidation' | 'ack' | 'purge' | 'cleanup' | 'retry' | 'queue'
 type Work = {
 	sequence: number
@@ -59,9 +61,18 @@ export function durabilityLedger() {
 				fatal: false,
 			}
 			function complete() {
+				const previous = latest.get(id)
+				// Cancellation neither recovers a failure nor supersedes a successful retry.
+				if (
+					work.error instanceof ScopeRetiredError &&
+					previous &&
+					!(previous.error instanceof ScopeRetiredError)
+				)
+					return
 				if (
 					(kind === 'cleanup' || work.sequence > recoveredThrough) &&
-					work.sequence >= (latest.get(id)?.sequence ?? 0)
+					(work.sequence >= (previous?.sequence ?? 0) ||
+						previous?.error instanceof ScopeRetiredError)
 				)
 					latest.set(id, work)
 			}

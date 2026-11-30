@@ -88,7 +88,7 @@ Only fresh server answers are used for a landed check, never device-restored row
 | Expo | Process-local session registry under the explicit **single app instance** assumption; a restarted app proves the previous owner gone. Multiple simultaneous app processes are unsupported for this inference |
 | Node / generic SQLite | No cross-process death proof is supplied; hold absent sent effects for explicit retry, `landed` positive evidence or server-ledger replay |
 
-The ownership capability is persisted with `sent`, so a peer with Web Locks cannot mistake an active owner that never held a lock for a dead one. `openSession` is the adapter capability: its `isAlive` may return false only as proof, never from elapsed time. Drivers must release lifetime ownership on session close.
+The ownership capability is persisted with `sent`, so a peer with Web Locks cannot mistake an active owner that never held a lock for a dead one. `openSession` is the adapter capability: its `isAlive` may return false only as proof, never from elapsed time. Drivers release lifetime ownership after session close and settlement of any native call that can still land; actual platform death releases its locks.
 
 | Operation | Waits for / outcome | Next action on rejection |
 | --- | --- | --- |

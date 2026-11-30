@@ -99,7 +99,7 @@ for (const kind of storageKinds)
 			}
 		})
 for (const kind of storageKinds)
-	for (const missing of [false, true])
+	for (const missing of [false, true, 'primary'] as const)
 		test(`${kind}: reconstruct cross-collection proposals and isolate scopes (missing target=${missing})`, async () => {
 			const storage = await testStorage(kind),
 				first = net()
@@ -151,7 +151,8 @@ for (const kind of storageKinds)
 			await live.primary.utils.close()
 			if (missing) {
 				for (const entry of await storage.store.entries('cross'))
-					if (entry.key.includes('other')) await storage.store.remove('cross', entry.key)
+					if (entry.key.includes(missing === 'primary' ? 'primary' : 'other'))
+						await storage.store.remove('cross', entry.key)
 			}
 			const offline = net()
 			offline.offline()
@@ -163,11 +164,15 @@ for (const kind of storageKinds)
 			const b = warm.other.subscribeChanges(() => {
 				if (warm.other.size) frames.push(warm.other.toArray[0].name)
 			})
-			if (missing) await warm.primary.preload()
+			if (missing === 'primary') await warm.other.preload()
+			else if (missing) await warm.primary.preload()
 			else await Promise.all([warm.primary.preload(), warm.other.preload()])
-			expect(warm.primary.toArray[0].name).toBe(missing ? 'before' : 'after')
-			if (missing) expect(warm.primary.utils.getWriteState().predictionErrors).toHaveLength(1)
-			else expect(warm.other.toArray[0].name).toBe('after')
+			if (missing !== 'primary')
+				expect(warm.primary.toArray[0].name).toBe(missing ? 'before' : 'after')
+			if (missing) {
+				expect(warm.primary.utils.getWriteState().predictionErrors).toHaveLength(1)
+				if (missing === 'primary') expect(warm.other.toArray[0].name).toBe('before')
+			} else expect(warm.other.toArray[0].name).toBe('after')
 			expect(frames.every((x) => x === (missing ? 'before' : 'after'))).toBe(true)
 			const isolated = make(offline.client, 'different')
 			void isolated.primary.preload()

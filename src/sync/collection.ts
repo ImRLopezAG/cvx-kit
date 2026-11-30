@@ -640,7 +640,7 @@ export function kitCollection<
 					const presentation = ready
 						? run()
 						: Promise.all([
-								base.promise,
+								Promise.race([base.promise, cacheLoaded.promise]),
 								...sources.map((source) => {
 									source.collection.startSyncImmediate()
 									return Promise.race([source.base, source.cacheLoaded])

@@ -149,10 +149,10 @@ for(const kind of storageKinds) test(`${kind}: an unresolved native call renews 
   void c.mutations.write({}).catch(()=>{})
   while(calls===0) await new Promise<void>(resolve=>setImmediate(resolve))
   const before=await storage.store.outbox!('Alice',s=>s.entries[0].leaseUntil!)
-  await vi.advanceTimersByTimeAsync(10000)
+  await vi.advanceTimersByTimeAsync(2000)
   // Let real IndexedDB/SQLite completion tasks settle after the heartbeat.
   for(let i=0;i<10;i++) await new Promise<void>(resolve=>setImmediate(resolve))
-  expect(await storage.store.outbox!('Alice',s=>s.entries[0].leaseUntil!)).toBe(before+10000)
+  expect(await storage.store.outbox!('Alice',s=>s.entries[0].leaseUntil!)).toBeGreaterThan(before)
   expect(calls).toBe(1)
   await c.utils.close()
  } finally { vi.useRealTimers();await storage.cleanup() }

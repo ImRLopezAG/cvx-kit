@@ -3,7 +3,13 @@ import { expect, test } from 'vite-plus/test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { memoryAdapter, createMemoryInvalidationChannel } from '../src/sync'
+import {
+	memoryAdapter,
+	createMemoryInvalidationChannel,
+	createKit,
+	lastKnownScope,
+} from '../src/sync'
+import { makeFunctionReference, type FunctionReturnType } from 'convex/server'
 import { validInvalidation } from '../src/sync/channel'
 import { expoAdapter } from '../src/sync/expo'
 import { sqliteShim } from './fixture-sync/sqlite-shim'
@@ -67,6 +73,86 @@ test.each(storageKinds)(
 			expect(await fixture.store.read('current-viewer', 'private-args')).toBeUndefined()
 			expect(await fixture.store.outbox!('current-viewer', (state) => state.entries.length)).toBe(0)
 		} finally {
+			await fixture.cleanup()
+		}
+	},
+)
+
+test.each(
+	storageKinds.flatMap((kind) => (['missing', 'stale'] as const).map((hint) => ({ kind, hint }))),
+)(
+	'$kind published sign-in recipe reopens an inventoried confirmed scope with a $hint hint',
+	async ({ kind, hint }) => {
+		const { openedScopeRegistry } = await import('../src/sync/opened-scopes')
+		const fixture = await testStorage(kind)
+		const values = new Map<string, string>()
+		const saved = lastKnownScope({
+			deployment: 'test',
+			viewer: 'viewer',
+			storage: {
+				getItem: (key) => values.get(key) ?? null,
+				setItem: (key, value) => {
+					values.set(key, value)
+				},
+				removeItem: (key) => {
+					values.delete(key)
+				},
+			},
+		})
+		const confirmedScope = 'test:viewer:confirmed-grants'
+		const staleScope = 'test:viewer:old-grants'
+		let device = openedScopeRegistry({ adapter: fixture.store, deployment: 'test' })
+		let kit: ReturnType<typeof createKit> | undefined
+		let nativeWrites = 0
+		const client: Parameters<typeof createKit>[0]['client'] = {
+			onUpdate(_q, _args, yes) {
+				queueMicrotask(() => yes([]))
+				const release = () => {}
+				return Object.assign(release, { unsubscribe: release, getCurrentValue: () => undefined })
+			},
+			async mutation(ref) {
+				nativeWrites++
+					// SAFETY: this recipe only invokes the declared null-returning write mutation.
+				return null as FunctionReturnType<typeof ref>
+			},
+		}
+		try {
+			await device.adapter.write(confirmedScope, 'saved', 'old-private-row')
+			await device.adapter.write(staleScope, 'saved', 'old-stale-row')
+			if (hint === 'stale') saved.write(staleScope)
+			// Exact provisional-to-confirmed recipe: an absent hint retires every inventory ID.
+			const scope = saved.read()
+			await device.purgeOtherScopes({ keep: scope ? [scope] : [] })
+			if (scope) {
+				await device.activate(scope)
+				kit = createKit({ client, adapter: device.adapter, scope })
+			}
+			if (scope !== confirmedScope) {
+				if (kit) {
+					await kit.purge()
+					await kit.close()
+				}
+				device.close()
+				device = openedScopeRegistry({ adapter: fixture.store, deployment: 'test' })
+				await device.purgeOtherScopes({ keep: confirmedScope })
+				await device.activate(confirmedScope)
+				kit = createKit({ client, adapter: device.adapter, scope: confirmedScope })
+			}
+			saved.write(confirmedScope)
+			const collection = kit!.collection({
+				id: 'confirmed',
+				query: makeFunctionReference<'query', {}, { _id: string }[]>('scope:rows'),
+				mutations: { write: makeFunctionReference<'mutation', {}, null>('scope:write') },
+			})
+			await collection.preload()
+			await collection.mutations.write({})
+			await collection.utils.awaitSync()
+			expect(nativeWrites).toBe(1)
+			expect(saved.read()).toBe(confirmedScope)
+			expect(await fixture.store.read(confirmedScope, 'saved')).toBeUndefined()
+		} finally {
+			await kit?.close()
+			device.close()
 			await fixture.cleanup()
 		}
 	},

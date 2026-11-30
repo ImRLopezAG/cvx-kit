@@ -1,11 +1,25 @@
 export function driverWorkload(api, driver, count, open) {
+	const pageSize = count === '4pages' ? 25 : undefined
+	count = pageSize ? 100 : count
 	const scope = 'driver-benchmark'
 	const rows = Array.from({ length: count }, (_, i) => ({
 		_id: String(i),
 		name: 'Row ' + i,
 		value: i,
 	}))
-	const bytes = JSON.stringify(rows)
+	const bytes = JSON.stringify(
+		pageSize
+			? {
+					version: 2,
+					pages: Array.from({ length: 4 }, (_, index) => ({
+						cursor: index ? String(index * pageSize) : null,
+						rows: rows.slice(index * pageSize, (index + 1) * pageSize),
+						continueCursor: String((index + 1) * pageSize),
+						isDone: index === 3,
+					})),
+				}
+			: rows,
+	)
 	const policy = () => ({
 		now: Date.now(),
 		maxEntries: 128,
@@ -18,7 +32,17 @@ export function driverWorkload(api, driver, count, open) {
 			return () => {}
 		},
 	}
-	const key = JSON.stringify([1, scope, 'collection', 'bench:list', 'bench', null, '', '{}', true])
+	const key = JSON.stringify([
+		1,
+		scope,
+		'collection',
+		'bench:list',
+		'bench',
+		pageSize ?? null,
+		'',
+		'{}',
+		true,
+	])
 	return {
 		async prepare() {
 			await driver.write(scope, key, bytes, policy())
@@ -40,7 +64,14 @@ export function driverWorkload(api, driver, count, open) {
 			else if (operation === 'remove') await driver.remove(scope, key)
 			else if (operation === 'purge') await driver.purge(scope)
 			else if (operation === 'warmStart') {
-				const source = api.kitCollection({id:'bench',query:'bench:list',client,scope,adapter:driver})
+				const source = api.kitCollection({
+					id: 'bench',
+					query: 'bench:list',
+					pageSize,
+					client,
+					scope,
+					adapter: driver,
+				})
 				await source.preload()
 				const elapsed = performance.now() - start
 				if (source.toArray.length !== count || source.utils.getState().status !== 'historical')

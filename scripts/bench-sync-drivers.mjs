@@ -52,7 +52,7 @@ try {
 	})
 	const percentile = (samples, p) =>
 		[...samples].sort((a, b) => a - b)[Math.ceil(samples.length * p) - 1]
-	for (const count of [25, 2500]) {
+	for (const count of [25, 2500, '4pages']) {
 		const workloads = Object.fromEntries(
 			Object.keys(drivers).map((name) => [
 				name,

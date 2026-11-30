@@ -33,6 +33,10 @@ for (const kind of storageKinds)
 			storagePauses: 0,
 			commits: { sent: 0, ack: 0, reject: 0 },
 			lateCommits: 0,
+			doubleTakeovers: 0,
+			peerRejections: 0,
+			retiredWaits: 0,
+			lateSuccesses: 0,
 			events: Array.from({ length: 18 }, () => 0),
 		}
 		try {
@@ -226,14 +230,14 @@ for (const kind of storageKinds)
 				const primary = open(scope),
 					peer = open(scope),
 					outside = open(scope + '-other')
-				const enqueue = (index: number) => {
+				const enqueue = (index: number, key = choose(2) ? 'a' : 'b') => {
 					const session = sessions[index]
 					if (session.closed || session.purging) return false
 					const item: (typeof issued)[number] = { id: ++nextId, session: index }
 					issued.push(item)
 					spawn(
 						session.q
-							.enqueue(choose(2) ? 'a' : 'b', 'model:write', {
+							.enqueue(key, 'model:write', {
 								id: item.id,
 								scope: index === 2 ? scope + '-other' : scope,
 							})
@@ -304,6 +308,115 @@ for (const kind of storageKinds)
 							}
 						}
 						expect(origin.outcome).toEqual({ result: `result:${origin.id}` })
+					}
+
+					// Review18: deliberately keep transports unresolved across two lease
+					// takeovers. Random events alone rarely reach this ordered prefix.
+					const scenario = seed % 64
+					if (scenario >= 8 && scenario <= 14) {
+						async function until(check: () => boolean) {
+							for (let turn = 0; turn < 320 && !check(); turn++) {
+								for (const query of queries.splice(0)) query.answer.resolve(query.value)
+								await pump()
+							}
+							expect(check(), `review18 scenario=${scenario}`).toBe(true)
+						}
+						const expire = () =>
+							storage.store.outbox!(scope, (state) => {
+								for (const row of state.entries) row.leaseUntil = 0
+							})
+						enqueue(0, 'a')
+						const origin = issued.at(-1)!
+						await until(() => native.some((c) => c.id === origin.id))
+						const originalCall = native.findIndex((c) => c.id === origin.id)
+						const writeId = primary.q.state().pending.find((w) => w.args.id === origin.id)!.id
+						await expire()
+						if (scenario === 14) {
+							spawn(peer.q.retry())
+							await until(() => native.some((c) => c.id === origin.id && c.session === 1))
+							await expire()
+							spawn(primary.q.retry())
+							await until(() => native.filter((c) => c.id === origin.id).length === 3)
+							enqueue(0, 'a')
+							const later = issued.at(-1)!
+							resolveCall(originalCall, true)
+							await until(() => !!origin.outcome && native.some((c) => c.id === later.id))
+							expect(origin.outcome).toEqual({ result: `result:${origin.id}` })
+							resolveCall(
+								native.findIndex((c) => c.id === later.id),
+								true,
+							)
+							await until(() => !!later.outcome)
+							for (let n = 0; n < native.length; n++) resolveCall(n, true)
+							coverage.lateSuccesses++
+						} else if (scenario <= 11) {
+							spawn(peer.q.retry())
+							if (!serverLedger) {
+								await until(() =>
+									peer.q.state().pending.some((w) => w.id === writeId && w.status === 'uncertain'),
+								)
+								spawn(peer.q.retryWrite(writeId))
+							}
+							await until(() => native.some((c) => c.id === origin.id && c.session === 1))
+							const peerCall = native.findIndex((c) => c.id === origin.id && c.session === 1)
+							resolveCall(originalCall, false)
+							for (let turn = 0; turn < 24; turn++) await pump()
+							expect(origin.outcome).toBeUndefined()
+							await expire()
+							spawn(primary.q.retry())
+							if (!serverLedger) {
+								await until(() =>
+									primary.q
+										.state()
+										.pending.some((w) => w.id === writeId && w.status === 'uncertain'),
+								)
+								spawn(primary.q.retryWrite(writeId))
+							}
+							await until(() => native.filter((c) => c.id === origin.id).length === 3)
+							const currentCall = native.findLastIndex((c) => c.id === origin.id)
+							enqueue(0, 'a')
+							const later = issued.at(-1)!
+							// The peer rejection belongs to its older attempt, never A's new claim.
+							resolveCall(peerCall, false)
+							spawn(peer.q.retry())
+							for (let turn = 0; turn < 24; turn++) await pump()
+							expect(origin.outcome).toBeUndefined()
+							expect(native.some((c) => c.id === later.id)).toBe(false)
+							resolveCall(currentCall, true)
+							await until(() => !!origin.outcome)
+							expect(origin.outcome).toEqual({ result: `result:${origin.id}` })
+							await until(() => native.some((c) => c.id === later.id))
+							resolveCall(
+								native.findIndex((c) => c.id === later.id),
+								true,
+							)
+							await until(() => !!later.outcome)
+							coverage.doubleTakeovers++
+							coverage.peerRejections++
+						} else {
+							// A peer terminal decision must interrupt A's wait without settling
+							// A's native transport. Require progress before releasing that transport.
+							await peer.q.discardWrite(writeId)
+							spawn(primary.q.retry())
+							enqueue(0, 'a')
+							const later = issued.at(-1)!
+							await until(() => !!origin.outcome && native.some((c) => c.id === later.id))
+							resolveCall(
+								native.findIndex((c) => c.id === later.id),
+								true,
+							)
+							await until(() => !!later.outcome)
+							let flushed = false
+							spawn(
+								primary.q.flush().then(() => {
+									flushed = true
+								}),
+							)
+							await until(() => flushed)
+							expect(native[originalCall].done).toBe(false)
+							resolveCall(originalCall, false)
+							coverage.retiredWaits++
+						}
 					}
 
 					enqueue(2)

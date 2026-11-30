@@ -167,7 +167,11 @@ export function openedScopeRegistry(options: {
 		/** Release the channel subscription after closing all kits using this wrapper. */
 		close: unsubscribe,
 		scopes: () => registry.list(deployment),
-		/** Keep only authoritatively confirmed scopes. Never pass a convenience hint. */
+		/** Keep only authoritatively confirmed scopes. Never pass a convenience hint.
+		 * Do not open if superseded is nonempty: resolve the competing sign-in instead.
+		 * Purged scopes are fenced on disk and notified through the channel. A tab with
+		 * a reserved send can still deliver it before receiving that notification.
+		 */
 		async purgeOtherScopes(options: {
 			keep: string | readonly [string, ...string[]]
 		}): Promise<ScopeCleanupResult> {

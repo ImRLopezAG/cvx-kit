@@ -65,6 +65,18 @@ try {
 		results.push(name)
 		console.log('PASS ' + name)
 	}
+ await proof('cleanup reports a superseded IndexedDB scope without deleting its newer data', async () => page.evaluate(async () => {
+  const raw=await syncTest.indexedDbAdapter({name:'receipt-'+crypto.randomUUID()})
+  await raw.scopeRegistry.register('prod','old');await raw.write('old','row','private')
+  let armed=true
+  const registry=syncTest.openedScopeRegistry({deployment:'prod',adapter:{...raw,scopeRegistry:{...raw.scopeRegistry,
+   async transition(...args){if(armed){armed=false;await raw.scopeRegistry.transition('old','activate')}return raw.scopeRegistry.transition(...args)}
+  }}})
+  try{
+   const receipt=await registry.purgeOtherScopes({keep:'current'})
+   return receipt.purged.length===0&&receipt.superseded.join(',')==='old'&&await raw.read('old','row')==='private'
+  }finally{registry.close();await raw.close()}
+ }))
  await proof('large saved ranges admit at most sixteen unanswered restore subscriptions', async () => page.evaluate(async () => {
   const active=new Set();let opened=0,published=0,peak=0
   const p=syncTest.cursorPages({size:1,key:r=>r._id,maxBytes:1024*1024,

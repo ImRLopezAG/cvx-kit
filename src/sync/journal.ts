@@ -16,12 +16,14 @@ export interface SyncOptimisticEditor {
 }
 /** A local row reference, deliberately distinct from a server-issued Convex id. */
 export type SyncLocalId = `sync:local:${string}`
-export type SyncMutationOptions = {
+export type SyncMutationOptions<Result = unknown> = {
 	/** Synchronous presentation changes against collections from this session. */
 	optimistic?: (edit: SyncOptimisticEditor) => void
 	/** Stable temporary row id for an insert and its queued dependents. */
 	onPredictionError?: (error: unknown) => void
 	clientKey?: SyncLocalId
+	/** Correlates a temporary insert with its server row during confirmation. */
+	key?: (result: Result) => Key | undefined
 }
 type Handle = {
 	ready?(): boolean
@@ -45,6 +47,10 @@ type Work = {
 	operations: Operation[]
 	tx: Transaction<object>
 	layered: boolean
+	clientKey?: SyncLocalId
+	confirmed: boolean
+	serverKey?: Key
+	insertBases: Map<object, Set<Key>>
 	cancel(error: Error): void
 }
 /** Session-owned operation journals rebase independent speculative layers over server rows. */
@@ -86,7 +92,31 @@ export function optimisticWrites() {
 			if (!work.layered) continue
 			work.tx = transaction()
 			work.tx.mutate(() => {
-				for (const op of work.operations) apply(op, true)
+				// A subscription can beat the result. Until identity is known, defer newly
+				// arriving rows on insert targets rather than expose the same create twice.
+				if (!work.confirmed)
+					for (const [source, baseline] of work.insertBases) {
+						const collection = collectionOf(source)
+						const localKeys = new Set(
+							[...pending].flatMap((item) =>
+								item.operations
+									.filter((op) => op.source === source && op.kind === 'insert')
+									.map((op) => op.key),
+							),
+						)
+						for (const key of collection.keys())
+							if (!baseline.has(key) && !localKeys.has(key)) collection.delete(key)
+					}
+				for (const op of work.operations) {
+					if (
+						op.kind === 'insert' &&
+						op.key === work.clientKey &&
+						work.serverKey !== undefined &&
+						collectionOf(op.source).has(work.serverKey)
+					)
+						continue
+					apply(op, true)
+				}
 			})
 		}
 	}
@@ -163,6 +193,11 @@ export function optimisticWrites() {
 			collectionOf(source)._setTransactionScope(scope)
 			handles.set(source, handle)
 		},
+		release(source: object) {
+			if ([...pending].some((work) => work.targets.has(source)))
+				throw new Error('Cannot release a collection with pending optimistic writes')
+			handles.delete(source)
+		},
 		publish<T>(source: object, action: () => T): T {
 			if (!pending.size) return action()
 			return batch([...targets(), source], () => {
@@ -179,7 +214,7 @@ export function optimisticWrites() {
 		},
 		async run<Result>(
 			invoke: () => Promise<Result>,
-			options: SyncMutationOptions = {},
+			options: SyncMutationOptions<Result> = {},
 
 			retryRefresh?: (error: unknown) => Promise<void>,
 		): Promise<Result> {
@@ -196,6 +231,9 @@ export function optimisticWrites() {
 				operations: [],
 				tx: transaction(),
 				layered: true,
+				clientKey: options.clientKey,
+				confirmed: false,
+				insertBases: new Map(),
 				cancel(error) {
 					if (failure) return
 					failure = error
@@ -227,6 +265,8 @@ export function optimisticWrites() {
 				if (!collection.isReady() && !handle.ready?.())
 					throw new Error('Optimistic writes require a ready local source')
 				const rowKey = kind === 'insert' ? handle.key(value!) : key!
+				if (kind === 'insert' && rowKey === work.clientKey && !work.insertBases.has(source))
+					work.insertBases.set(source, new Set(collection.keys()))
 				const before = collection.get(rowKey)
 				const op: Operation = {
 					source,
@@ -267,6 +307,12 @@ export function optimisticWrites() {
 					options.onPredictionError(error)
 				}
 				const result = await Promise.race([invoke(), cancelled])
+				work.serverKey = options.key?.(result)
+				work.confirmed = true
+				// Other unresolved inserts must not defer a row whose identity is now known.
+				if (work.serverKey !== undefined)
+					for (const item of pending)
+						for (const source of work.targets) item.insertBases.get(source)?.add(work.serverKey)
 				while (true) {
 					try {
 						await Promise.race([

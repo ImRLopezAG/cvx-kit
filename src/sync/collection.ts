@@ -44,6 +44,8 @@ export interface KitEditor<R extends object> {
 }
 export type KitMutationOptions<F extends Mutation, R extends object> = {
 	mutation: F
+	/** Extract the server row key from a mutation result. Bare string ids work without this. */
+	key?: (result: FunctionReturnType<F>) => Key
 	optimistic?: (args: FunctionArgs<F>, tx: KitEditor<R>) => void
 	landed?: (args: FunctionArgs<F>, rows: readonly R[]) => boolean
 }
@@ -613,6 +615,8 @@ export function kitCollection<
 	collection.mutations = Object.fromEntries(
 		Object.entries(options.mutations ?? {}).map(([alias, raw]) => {
 			const config = 'mutation' in raw ? raw : { mutation: raw }
+			const resultKey = (result: FunctionReturnType<Mutation>): Key | undefined =>
+				config.key ? config.key(result) : typeof result === 'string' ? result : undefined
 			const registration = options.id + '\n' + alias + '\n' + getFunctionName(config.mutation)
 			const targets = new Set([options.id])
 			runtime.queue.register(registration, {
@@ -623,6 +627,9 @@ export function kitCollection<
 						const presentation = runtime.journal.run(
 							answer,
 							{
+								// SAFETY: deliveryQueue creates this id with the sync:local prefix.
+								clientKey: localId as `sync:local:${string}`,
+								key: resultKey,
 								onPredictionError: predictionError,
 								optimistic: config.optimistic
 									? (edit) => config.optimistic!(input, editor(collection, edit, localId, targets))
@@ -661,8 +668,9 @@ export function kitCollection<
 					return predictionLanded(collection, input, entry.clientKey!, config.optimistic)
 				},
 				confirmed(entry, result) {
-					if (entry.clientKey && typeof result === 'string')
-						runtime.rowKeys.set(result, entry.clientKey)
+					const key = resultKey(result)
+					if (entry.clientKey && key !== undefined)
+						runtime.rowKeys.set(String(key), entry.clientKey)
 				},
 			})
 			return [

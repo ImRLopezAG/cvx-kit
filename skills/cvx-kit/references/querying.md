@@ -751,10 +751,30 @@ const next = page.isDone ? null : page.continueCursor
 // One explicit user action loads the next window; no automatic empty-page loop.
 ```
 
-For React, use `usePaginatedList` with a public `paginationOpts` endpoint. Preserve
-all already-loaded child inputs while SDK-owned opaque journals track live window
-boundaries. Do not decode journals or replace child input cursors with rerun parent
-output tokens. An earlier window reaching cap retains loaded children; only the
+For stream-backed browse queries, use `usePaginatedList` from `cvx-kit/react`
+or a kit collection. Plain Convex `usePaginatedQuery` is not a compatible live-list
+controller for these endpoints: it does not pin ordinary loaded pages with
+`endCursor`, relying instead on native `.paginate()` server journals. The engine's
+stream executor does not create those native journals. A live insert can therefore
+push an existing row out of an earlier page while the next page still starts after
+its old cursor, leaving a hole. Merely accepting and forwarding `endCursor` on the
+server cannot fix a client that does not send it. Plain `usePaginatedQuery` remains
+appropriate for endpoints that directly use native Convex `.paginate()`.
+
+Declare nested input with `convexPaginationOptions()` from `cvx-kit/table` and
+forward the entire input: `querying(ctx).tasks.paginate({ ...filters,
+...paginationOpts })`. Preserve `endCursor`, `maximumRowsRead`, and
+`maximumBytesRead`; copying only `cursor` and `numItems` loses the range contract.
+`usePaginatedList(query, args, { pageSize: 50 })` pins each earlier interval when
+loading its successor, and replaces split parents only after both bounded children
+answer. A manual controller must do the same: keep the loaded `(cursor,
+endCursor]` range fixed, even if a refresh returns more than `numItems`, and
+preserve `splitCursor`/`pageStatus` in the endpoint result. The unbounded tail
+remains a page-size target until another page is loaded.
+
+For root native search, preserve all already-loaded child inputs while SDK-owned
+opaque journals track live window boundaries. Do not decode journals or replace
+child input cursors with rerun parent output tokens. An earlier window reaching cap retains loaded children; only the
 tail determines further continuation. See [reactive lists](client-list.md).
 
 ## Migration and verification
@@ -791,7 +811,10 @@ const codec = querying.cursorCodec(ctx, {
 })
 const position = args.cursor ? await codec.open(args.cursor) : { native: null, seen: 0n }
 // Recheck current permissions and authorize every native row before returning it.
-const nextCursor = await codec.seal({ native: nativeResult.continueCursor, seen: position.seen + 1n })
+const nextCursor = await codec.seal({
+	native: nativeResult.continueCursor,
+	seen: position.seen + 1n,
+})
 ```
 
 The facade uses the engine's captured key ring (or its lazy environment configuration),

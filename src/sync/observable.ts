@@ -4,6 +4,7 @@ export function observableSnapshot<S extends object>(read: () => S) {
 	const listeners = new Set<() => void>()
 	function get() {
 		const next = read()
+		// SAFETY: Object.keys enumerates only the own fields of this internal state record.
 		if (
 			!snapshot ||
 			Object.keys(next).some((key) => !Object.is(next[key as keyof S], snapshot![key as keyof S]))

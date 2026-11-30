@@ -211,6 +211,7 @@ export function createSync({
 		string,
 		{
 			family: object
+			connectionChanged(): void
 			refusal: string
 			deny(error: unknown): void
 			keys: string[]
@@ -221,8 +222,7 @@ export function createSync({
 	const unsubscribeConnection = client.subscribeToConnectionState?.(() => {
 		outbox.changed()
 		for (const source of sources.values()) source.connectionChanged()
-		for (const grid of grids.values())
-			(grid.family as ReturnType<typeof gridFamily>).connectionChanged()
+		for (const grid of grids.values()) grid.connectionChanged()
 	})
 
 	function enqueue<T>(
@@ -862,7 +862,8 @@ export function createSync({
 						candidate.row,
 					)
 				},
-				ready: () => state.status === 'live' || state.status === 'historical',
+				ready: () =>
+					state.status === 'live' || state.status === 'historical' || state.status === 'stale',
 				matches: (row) => {
 					const definition = manifest[getFunctionName(ref)]
 					if (!isTrustedSyncManifest(manifest) || definition?.eligibility !== 'coverage') return
@@ -1059,6 +1060,7 @@ export function createSync({
 
 				grids.set(key, {
 					family,
+					connectionChanged: family.connectionChanged,
 					refusal: permit.key,
 					deny: (error) => {
 						lifetime.stop()

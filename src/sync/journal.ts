@@ -109,7 +109,7 @@ export function optimisticWrites() {
 					}
 				for (const op of work.operations) {
 					if (
-						op.kind === 'insert' &&
+						// The authoritative row replaces this write's entire temporary-row effect.
 						op.key === work.clientKey &&
 						work.serverKey !== undefined &&
 						collectionOf(op.source).has(work.serverKey)

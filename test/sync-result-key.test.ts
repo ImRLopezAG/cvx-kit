@@ -51,7 +51,7 @@ void typedOptions
 for (const kind of storageKinds)
 	for (const order of ['subscription-first', 'result-first'] as const)
 		for (const bare of [false, true])
-			test(`${kind}: ${order}, ${bare ? 'bare id' : 'object result'} swaps temporary inserts across list and loaded pages`, async () => {
+			test(`${kind}: ${order}, ${bare ? 'bare id' : 'object result'} swaps insert-then-update predictions across list and loaded pages`, async () => {
 				const storage = await testStorage(kind)
 				const db = convexTest(schema, {
 					'./_generated/api.ts': async () => ({}),
@@ -105,6 +105,12 @@ for (const kind of storageKinds)
 								const row = { _id: tx.localId(), name: args.name }
 								tx.insert(row)
 								tx.in(paged).insert(row)
+								tx.update(tx.localId(), (draft) => {
+									draft.name = args.name
+								})
+								tx.in(paged).update(tx.localId(), (draft) => {
+									draft.name = args.name
+								})
 							},
 						},
 					},

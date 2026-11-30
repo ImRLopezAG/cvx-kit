@@ -289,6 +289,7 @@ export const ownershipRules = {
 					(pure || read || declarative) &&
 					!path &&
 					!componentRoot(context, context.filename) &&
+					!(role === 'schema' && source === 'cvx-kit/sync/server') &&
 					![
 						'zod',
 						'zod/v4',
@@ -349,6 +350,12 @@ export const ownershipRules = {
 					)
 						flag(node)
 					const constructor = imported(context, node.callee)
+					if (
+						constructor?.source === 'cvx-kit/sync/server' &&
+						declarative &&
+						constructor.name !== 'syncEngineKTable'
+					)
+						flag(node)
 					if (
 						constructor &&
 						isFunctionsImport(context, constructor.source) &&

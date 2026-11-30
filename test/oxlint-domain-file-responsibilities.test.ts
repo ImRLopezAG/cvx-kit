@@ -27,3 +27,17 @@ tester.run('domain-file-responsibilities accepts Zod Mini', rules['domain-file-r
 		},
 	],
 })
+
+tester.run('sync engine schema declarations', rules['domain-file-responsibilities'], {
+	valid: [
+		"import { syncEngineKTable } from 'cvx-kit/sync/server'; export const syncEngine = syncEngineKTable()",
+		"import * as sync from 'cvx-kit/sync/server'; export const syncEngine = sync.syncEngineKTable()",
+	].map((code) => ({ filename: resolve('convex/domain/sync/schema.ts'), code })),
+	invalid: [
+		{
+			filename: resolve('convex/domain/sync/schema.ts'),
+			code: "import { syncEngine } from 'cvx-kit/sync/server'; export const engine = syncEngine({})",
+			errors: [{ messageId: 'ownership' }],
+		},
+	],
+})

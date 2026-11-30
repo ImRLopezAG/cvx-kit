@@ -34,6 +34,11 @@ const options = [{ convexDir: 'backend' }]
 tester.run('physical-reserved-domain-files', rules['reserved-domain-file-anatomy'], {
 	valid: [
 		...[
+			"import { syncEngineKTable } from 'cvx-kit/sync/server'; export const syncEngine = syncEngineKTable()",
+			"import { syncEngineKTable as define } from 'cvx-kit/sync/server'; const engine = define(); export { engine }",
+			"import * as sync from 'cvx-kit/sync/server'; export const syncEngine = sync.syncEngineKTable()",
+		].map((code) => ({ filename: join(root, 'backend/domain/tasks/schema.ts'), options, code })),
+		...[
 			'{ queries: { get: { input: k.string(), result: k.string() } } }',
 			'() => ({ queries: { get: { input: k.string(), result: k.string() } } })',
 		].map((declaration) => ({
@@ -93,6 +98,16 @@ tester.run('physical-reserved-domain-files', rules['reserved-domain-file-anatomy
 		},
 	],
 	invalid: [
+		...[
+			'function syncEngineKTable() { return {} }; export const syncEngine = syncEngineKTable()',
+			"import { syncEngineKTable } from 'another-package'; export const syncEngine = syncEngineKTable()",
+			"import { syncEngine } from 'cvx-kit/sync/server'; export const engine = syncEngine({})",
+		].map((code) => ({
+			filename: join(root, 'backend/domain/tasks/schema.ts'),
+			options,
+			code,
+			errors: [{ messageId: 'anatomy' }],
+		})),
 		{
 			filename: join(root, 'backend/domain/tasks/table.ts'),
 			options,

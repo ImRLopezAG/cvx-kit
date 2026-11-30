@@ -323,3 +323,52 @@ for (const kind of kinds)
 			await x.close()
 		}
 	})
+
+for (const count of [3, 4])
+	test(`connected ${count}-write rebase preserves issue order`, async () => {
+		const calls: ReturnType<typeof deferred<string>>[] = []
+		const sync = createSync({
+			scope: crypto.randomUUID(),
+			client: {
+				onUpdate(_ref, _args, receive) {
+					queueMicrotask(() => receive([initial]))
+					const release = () => {}
+					return Object.assign(release, { unsubscribe: release, getCurrentValue: () => undefined })
+				},
+				query: (async () => [initial]) as ConvexClient['query'],
+				mutation: (() => {
+					const call = deferred<string>()
+					calls.push(call)
+					return call.promise
+				}) as ConvexClient['mutation'],
+			},
+		})
+		const x = sync.list(list),
+			y = sync.list(makeFunctionReference<'query', {}, Row[]>('overlap:other'))
+		const releases = [x.utils.retain(), y.utils.retain()]
+		await Promise.all([x.utils.awaitSync(), y.utils.awaitSync()])
+		const promises = Array.from({ length: count }, (_, i) =>
+			sync
+				.mutation(
+					mutation,
+					{},
+					{
+						optimistic(edit) {
+							if (i !== 1) edit.patch(x, '1', { a: String(i) })
+							if (i !== 0) edit.patch(y, '1', { a: String(i) })
+						},
+					},
+				)
+				.catch((error) => error),
+		)
+		calls[1].reject(new Error('B failed'))
+		await promises[1]
+		const observed = [x.toArray[0].a, y.toArray[0].a]
+		calls.forEach((call, i) => {
+			if (i !== 1) call.reject(new Error('cleanup'))
+		})
+		await Promise.all(promises)
+		releases.forEach((release) => release())
+		await sync.close()
+		expect(observed).toEqual([String(count - 1), String(count - 1)])
+	})

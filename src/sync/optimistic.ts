@@ -51,6 +51,7 @@ type Operation = {
 	index?: number
 }
 type Work = {
+	sequence: number
 	targets: Set<object>
 	operations: Operation[]
 	tx: Transaction<object>
@@ -64,6 +65,7 @@ export function optimisticWrites() {
 	const scope = new TransactionScope()
 	const handles = new Map<object, Handle>()
 	const pending = new Set<Work>()
+	let sequence = 0
 	// SAFETY: only registered session collections enter this erased operation dispatcher.
 	const collectionOf = (source: object) => source as Collection<object, Key>
 	const transaction = () =>
@@ -114,8 +116,9 @@ export function optimisticWrites() {
 	}
 	function rebase(works: Iterable<Work> = pending, sources?: ReadonlySet<object>) {
 		// Roll back all local layers before replaying in call order; page edits must not retain old arrays.
-		for (const work of works) if (work.layered) rollback(work)
-		for (const work of works) {
+		const ordered = [...works].sort((a, b) => a.sequence - b.sequence)
+		for (const work of ordered) if (work.layered) rollback(work)
+		for (const work of ordered) {
 			if (!work.layered) continue
 			work.tx = transaction()
 			work.tx.mutate(() => {
@@ -228,6 +231,7 @@ export function optimisticWrites() {
 			})
 			void cancelled.catch(() => {})
 			const work: Work = {
+				sequence: sequence++,
 				targets: new Set(),
 				operations: [],
 				tx: transaction(),

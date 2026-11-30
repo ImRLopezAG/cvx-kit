@@ -82,6 +82,7 @@ export function deliveryQueue(config: {
 		snapshot: KitWriteState | undefined,
 		snapshotKey = '',
 		snapshotError: unknown
+	const calls = new Map<string, Promise<Value>>()
 	const owner = crypto.randomUUID()
 	function notify() {
 		for (const listener of listeners) listener()
@@ -146,6 +147,7 @@ export function deliveryQueue(config: {
 	function finish(item: RegistryItem, outcome: { result: Value } | { error: unknown }) {
 		if (items.get(item.entry.id) !== item) return
 		items.delete(item.entry.id)
+		calls.delete(item.entry.id)
 		if ('error' in outcome) {
 			item.answer.reject(outcome.error)
 			item.reply.reject(outcome.error)
@@ -185,12 +187,17 @@ export function deliveryQueue(config: {
 		void item.presentation.catch(() => {})
 		return item
 	}
-	const ready = transact((state) => {
-		if (config.serverLedger && !state.engine) state.engine = { clientId: crypto.randomUUID(), next: 1 }
-		return state.entries
-	}).then((entries) => {
-		for (const raw of entries) if (isDelivery(raw)) fresh.add(raw.id)
-	})
+	let loaded = false
+	function load() {
+		return transact(state => {
+			if (config.serverLedger && !state.engine) state.engine = {clientId:crypto.randomUUID(),next:1}
+			return state.entries
+		}).then(entries => {
+			for (const raw of entries) if (isDelivery(raw)) fresh.add(raw.id)
+			loaded = true
+		})
+	}
+	let ready = load()
 	void ready.catch(() => {})
 	function publicWrite(entry: DeliveryWrite): UncertainWrite {
 		return {
@@ -340,39 +347,35 @@ export function deliveryQueue(config: {
 			if (closed || held || cached.held) return
 			item.owner = 'send'
 			notify()
+			let result: Value
 			try {
-				const result = await config.execute(
-					makeFunctionReference<'mutation'>(entry.name),
-					entry.engine ? { ...decodeArgs(entry.args), _sync: entry.engine } : decodeArgs(entry.args),
-				)
-				if (closed) return
-				// Acknowledgement is durable before the caller is told it committed. Never persist speculative rows.
-				await transact(
-					(state) => {
-						state.entries = state.entries.filter((e) => e.id !== entry.id)
-					},
-					{ ids: [entry.id] },
-				)
-				definition.confirmed(entry, result)
-				item.owner = 'confirmation'
-				item.answer.resolve(result)
-				item.reply.resolve(result)
-				notify()
-				void item.presentation.then(
-					() => finish(item, { result }),
-					(cause) => finish(item, { error: cause }),
-				)
-				attempt = 0
+				let call = calls.get(entry.id)
+				if (!call) {
+					call = config.execute(makeFunctionReference<'mutation'>(entry.name), entry.engine ? {...decodeArgs(entry.args), _sync: entry.engine} : decodeArgs(entry.args))
+					calls.set(entry.id, call)
+				}
+				result = await call
 			} catch (cause) {
 				if (closed) return
 				if (!config.online()) {
 					error = cause
-						uncertain.add(entry.id)
+					uncertain.add(entry.id)
 					notify()
 					throw cause
 				}
 				await reject(entry, cause)
+				continue
 			}
+			if (closed) return
+			// Retry storage independently from the already settled native call. Never resend on ack failure.
+			await transact(state => { state.entries = state.entries.filter(e => e.id !== entry.id) }, {ids:[entry.id]})
+			definition.confirmed(entry, result)
+			item.owner = 'confirmation'
+			item.answer.resolve(result)
+			item.reply.resolve(result)
+			notify()
+			void item.presentation.then(() => finish(item, {result}), cause => finish(item, {error:cause}))
+			attempt = 0
 		}
 	}
 	function drain() {
@@ -472,6 +475,8 @@ export function deliveryQueue(config: {
 			void drain().catch(() => {})
 		},
 		async retry() {
+			if (!loaded) ready = load()
+			await ready
 			await transact((state) => state.entries)
 			await drain()
 		},

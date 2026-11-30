@@ -17,7 +17,7 @@ import { authQuery } from './convex/functions'
 
 // v2 adds withFieldGroups (it replaces assigning `fieldGroups` onto a table boundary).
 assert.deepEqual(Object.keys(relationPublic).sort(), ['defineRelations', 'verifyRelations', 'withFieldGroups'])
-assert.deepEqual(Object.keys(queryingPublic).sort(), ['CursorError', 'FieldGroupError', 'SearchError', 'createQueryEngine', 'queryFailureContract', 'registerQueryReader', 'tableMutationMetadata'].sort())
+assert.deepEqual(Object.keys(queryingPublic).sort(), ['CursorError', 'FieldGroupError', 'SearchError', 'createQueryEngine', 'queryFailureContract', 'registerQueryReader'].sort())
 assert.equal(root.createQueryEngine, queryingPublic.createQueryEngine)
 assert.equal(root.defineRelations, relationPublic.defineRelations)
 for (const path of ['cvx-kit/querying/security', 'cvx-kit/querying/cursors', 'cvx-kit/relations-public', 'cvx-kit/dist/relations.mjs'])

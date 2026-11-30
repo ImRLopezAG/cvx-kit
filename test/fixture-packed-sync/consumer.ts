@@ -29,6 +29,8 @@ export function consumer(client: KitClient) {
 	contacts.queries.detail({})
 	const one = kit.collection({ id: 'one', query: refs.detail, args: { id: 'id' } })
 	const pages = kit.collection({ id: 'pages', query: refs.page, pageSize: 25 })
+	// @ts-expect-error native paginated reads require an explicit pageSize
+	kit.collection({ id: 'missing-size', query: refs.page })
 	const standalone = kitCollection({ id: 'standalone', client, scope: 'viewer', query: refs.list })
 	// @ts-expect-error caller never supplies paginationOpts
 	kit.collection({ id: 'bad-page', query: refs.page, args: { paginationOpts: { numItems: 1, cursor: null } } })

@@ -112,8 +112,7 @@ export type KitCollectionOptions<
 		mutations?: { [K in keyof M]: M[K] | KitMutationOptions<M[K], Extract<Row<Q>, object>> }
 		queries?: P
 		getKey?: (row: Row<Q>) => Key
-		pageSize?: FunctionArgs<Q> extends { paginationOpts: object } ? number : never
-	}
+	} & (FunctionArgs<Q> extends { paginationOpts: object } ? { pageSize: number } : { pageSize?: never })
 export type KitCollection<
 	R extends object,
 	M extends MutationRefs = {},

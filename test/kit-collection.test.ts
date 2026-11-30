@@ -689,3 +689,52 @@ for (const kind of storageKinds) test(`${kind}: uncertain blocks the collection 
  await r.utils.close()
  await storage.cleanup()
 })
+
+
+test('a failed durable acknowledgement retries storage without reissuing the live native call', async () => {
+ const base=memoryAdapter(),db=backend(),reader=db.withIdentity({subject:'Alice'})
+ const id=await db.run(ctx=>ctx.db.insert('contacts',{name:'before'}))
+ let calls=0, failAck=true
+ const adapter: import('../src/sync').SyncPersistence={...base,outbox:(scope,change,selection)=>base.outbox!(scope,state=>{
+  const result=change(state)
+  if(calls>0 && failAck && !state.entries.length && !state.failed.length){failAck=false;throw new Error('ack unavailable')}
+  return result
+ },selection)}
+ const client: KitClient={...transport(reader).client,
+ // SAFETY: convex-test dispatches native mutation references and their inferred arguments.
+ mutation:(async(ref,args)=>{
+ calls++
+ // SAFETY: convex-test preserves native mutation reference and argument dispatch.
+ return (reader.mutation as NonNullable<KitClient['mutation']>)(ref,args)
+ }) as NonNullable<KitClient['mutation']>}
+ const c=kitCollection({id:'ack',query,client,scope:'Alice',adapter,mutations:{rename:renameRef}})
+ await c.preload()
+ const reply=c.mutations.rename({id,name:'after'})
+ void reply.catch(()=>{})
+ await expect.poll(()=>failAck).toBe(false)
+ await c.utils.retryPersistence()
+ await c.utils.flushWrites()
+ await expect(reply).resolves.toBe('after')
+ expect(calls).toBe(1)
+ expect(await db.run(ctx=>ctx.db.query('effects').collect())).toHaveLength(1)
+ await c.utils.close()
+})
+
+test('retryPersistence recovers an initial outbox load failure', async () => {
+ const base=memoryAdapter(),db=backend(),reader=db.withIdentity({subject:'Alice'})
+ const id=await db.run(ctx=>ctx.db.insert('contacts',{name:'before'}))
+ let fail=true
+ const adapter: import('../src/sync').SyncPersistence={...base,outbox:async(...args)=>{
+  if(fail){fail=false;throw new Error('outbox unavailable')}
+  return base.outbox!(...args)
+ }}
+ const client: KitClient={...transport(reader).client,
+ // SAFETY: convex-test dispatches the same generic native mutation reference and args.
+ mutation:reader.mutation as NonNullable<KitClient['mutation']>}
+ const c=kitCollection({id:'load-recovery',query,client,scope:'Alice',adapter,mutations:{rename:renameRef}})
+ await c.preload()
+ await expect(c.utils.awaitSync()).rejects.toThrow('outbox unavailable')
+ await c.utils.retryPersistence()
+ await expect(c.mutations.rename({id,name:'recovered'})).resolves.toBe('recovered')
+ await c.utils.close()
+})

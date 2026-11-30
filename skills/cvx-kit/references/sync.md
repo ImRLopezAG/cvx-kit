@@ -320,7 +320,7 @@ no service worker/native background sending, cross-device queue or CRDT conflict
 | Queue storage failure                            | Error in write state and session ledger; saved entry/receipt retained when already committed        | Fix storage, call `retryInvalidations()` and/or `flushWrites()`; never blindly send a fresh key after an ambiguous send                   |
 | Refresh rejects after server success             | Source follows normal error rules; retained wire result prevents another effect                     | A terminal refresh failure may reject this call although the server committed; inspect state rather than issuing a fresh write            |
 | Query refusal / peer refusal                     | Refusal fence clears proposals and holds the entire scope queue synchronously and durably           | Host explicitly chooses `resumeWrites()` after trusted grant recovery or `purge()`; never reuse this scope for a different viewer         |
-| `flushWrites()`                                  | Waits accepted appends; while online drains ordered send/refresh/removal                            | Rejects storage/load failure; offline resolves after local durability without implying server success                                     |
+| `flushWrites()`                                  | Captures issued callers at entry; while online waits their send/refresh/removal, including peer lease reconciliation and later drain runs                            | Rejects storage/load or retryable transport failure (call again with the same receipts); offline or held resolves after local durability without implying server success                                     |
 | `close()`                                        | Clears local proposals and stops replay; waits durable ledger calls, not an unresolved network call | Local mutation waits reject; saved entries survive for reopening the same trusted scope                                                   |
 | `purge()`                                        | Closes session and deletes snapshots, pending and failed writes                                     | Waits durable deletion, rejects on storage failure; recover storage and retry purge; already transmitted server calls cannot be cancelled |
 
@@ -798,3 +798,14 @@ in a private runtime WeakSet as well as nominally branded in TypeScript. A handw
 object, JSON object or copied manifest is exact-only even if it says `eligibility: 'coverage'`.
 The explicit unsafe hatch is required to trust such a map; generated modules call it once. This
 boundary does not authenticate a manifest's deployment or make arbitrary metadata safe.
+
+Every queued mutation has one session registry record from admission through settlement, with one
+owner: admission, durable queue, send, confirmation, peer receipt reconciliation or recovery.
+Ownership changes never replace its caller promise or receipt. One terminal path settles that promise;
+terminal execution or confirmation errors first archive original args durably. Failed archival retains
+visible recovery work. Closing rejects local waits; explicit purge rejects removed waits. A successful
+online, unheld `flushWrites()` settles all callers issued before it, even when a peer owns a lease or
+a dependent was appended during another confirmation. It waits an active peer lease or its completion;
+it cannot promise a deadline when the peer or a refresh does not settle. Offline/held flush only waits
+local durability. A retryable error rejects flush while retaining its owned proposals and receipt keys.
+Connected optimistic journals always replay surviving operations in original session issue order.

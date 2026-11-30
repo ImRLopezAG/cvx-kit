@@ -335,7 +335,9 @@ for (const count of [3, 4])
 					const release = () => {}
 					return Object.assign(release, { unsubscribe: release, getCurrentValue: () => undefined })
 				},
+				// SAFETY: both controlled query references return exactly these Row arrays.
 				query: (async () => [initial]) as ConvexClient['query'],
+				// SAFETY: the controlled mutation returns this deferred string.
 				mutation: (() => {
 					const call = deferred<string>()
 					calls.push(call)

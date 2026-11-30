@@ -30,7 +30,10 @@ export type SyncWriteQueueOptions = {
 	onFailed?: (write: SyncFailedWrite & { originalArgs: DefaultFunctionArgs }) => void
 }
 type Reply = ReturnType<typeof deferred<Value>>
+type WorkOwner = 'admission' | 'queue' | 'send' | 'confirmation' | 'peer' | 'recovery'
 type Work = {
+	sequence: number
+	owner: WorkOwner
 	entry: SyncQueuedWrite
 	reply: Reply
 	finished: Reply
@@ -74,7 +77,10 @@ export function writeQueue(config: QueueConfiguration) {
 	let running: Promise<void> | undefined
 	let timer: ReturnType<typeof setTimeout> | undefined
 	let attempt = 0
+	// Every issued/reconstructed mutation is registered before activation and remains owned until terminal settlement.
 	const work = new Map<string, Work>()
+	let issued = 0
+	let paused: unknown
 	const completedIds = new Map<string, string>()
 	const listeners = new Set<() => void>()
 	function notify() {
@@ -164,23 +170,51 @@ export function writeQueue(config: QueueConfiguration) {
 		}, delay)
 		timer.unref?.()
 	}
+	function handoff(item: Work, owner: WorkOwner) {
+		if (work.get(item.entry.id) !== item) throw new Error('Mutation ownership was already retired')
+		item.owner = owner
+	}
+	// Only this function may settle a caller or remove it from the registry. Durable terminal
+	// failures go through reject() first; storage failures retain a recovery owner and visible work.
+	function settle(item: Work, outcome: { value: Value } | { error: unknown }) {
+		if (work.get(item.entry.id) !== item) return
+		if ('error' in outcome) {
+			item.reply.reject(outcome.error)
+			item.finished.reject(outcome.error)
+		} else item.finished.resolve(outcome.value)
+		work.delete(item.entry.id)
+		notify()
+	}
 	function activate(entry: SyncQueuedWrite, options?: SyncMutationOptions) {
 		const existing = work.get(entry.id)
 		if (existing) return existing
 		const reply = deferred<Value>(),
 			finished = deferred<Value>()
 		let started = false
-		const proposal = config.activate(
+		const item: Work = {
 			entry,
-			() => {
-				started = true
-				return reply.promise
-			},
-			options,
-		)
-		void proposal.catch(() => {})
-		const item = { entry, reply, finished, proposal, saved: true, started: () => started }
+			reply,
+			finished,
+			sequence: ++issued,
+			owner: 'queue',
+			proposal: Promise.resolve(null),
+			saved: true,
+			started: () => started,
+		}
 		work.set(entry.id, item)
+		try {
+			item.proposal = config.activate(
+				entry,
+				() => {
+					started = true
+					return reply.promise
+				},
+				options,
+			)
+		} catch (error) {
+			item.proposal = Promise.reject(error)
+		}
+		void item.proposal.catch(() => {})
 		return item
 	}
 	function load() {
@@ -233,9 +267,7 @@ export function writeQueue(config: QueueConfiguration) {
 		for (const failed of removed) {
 			const item = work.get(failed.id)
 			const cause = new Error(failed.message)
-			item?.reply.reject(cause)
-			item?.finished.reject(cause)
-			work.delete(failed.id)
+			if (item) settle(item, { error: cause })
 			// Observer errors must not stop replay or change an already durable rejection.
 			try {
 				config.options.onFailed?.({ ...failed, originalArgs: decodeWriteArgs(failed.args) })
@@ -251,17 +283,15 @@ export function writeQueue(config: QueueConfiguration) {
 			const failed = cachedFailed.get(item.entry.id)
 			if (failed) {
 				const error = new Error(failed.message)
-				item.reply.reject(error)
-				item.finished.reject(error)
-				work.delete(failed.id)
+				settle(item, { error })
 				continue
 			}
 			// A peer removed an accepted entry after confirmation. Recover its result with the
 			// same server-owned receipt, never a fresh key or an inferred successful outcome.
 			const entry = item.entry
-			let result: Value
+			handoff(item, 'peer')
 			try {
-				result = await config.execute(entry.name, {
+				const result = await config.execute(entry.name, {
 					...decodeWriteArgs(entry.args),
 					_sync: {
 						key: entry.id,
@@ -270,33 +300,34 @@ export function writeQueue(config: QueueConfiguration) {
 						fingerprint: entry.fingerprint,
 					},
 				})
+				if (closed) return
+				config.confirmed(entry, result)
+				if (entry.clientKey && typeof result === 'string') completedIds.set(entry.clientKey, result)
+				if (entry.clientKey && typeof result === 'string')
+					for (const dependent of work.values())
+						if (dependent.entry.dependsOn === entry.id) {
+							const definition = config.manifest[dependent.entry.name]
+							if (definition?.eligibility === 'write')
+								dependent.entry.args = encodeWriteValue({
+									...decodeWriteArgs(dependent.entry.args),
+									[definition.idArg]: result,
+								})
+						}
+				item.reply.resolve(result)
+				await item.proposal
+				settle(item, { value: result })
 			} catch (error) {
 				if (closed || heldNow || state.held) return
+				handoff(item, 'recovery')
 				if (!config.online() || error instanceof SyncRetryableWriteError) throw error
 				await reject(entry, error)
 				continue
 			}
-			if (closed) return
-			config.confirmed(entry, result)
-			if (entry.clientKey && typeof result === 'string') completedIds.set(entry.clientKey, result)
-			if (entry.clientKey && typeof result === 'string')
-				for (const dependent of work.values())
-					if (dependent.entry.dependsOn === entry.id) {
-						const definition = config.manifest[dependent.entry.name]
-						if (definition?.eligibility === 'write')
-							dependent.entry.args = encodeWriteValue({
-								...decodeWriteArgs(dependent.entry.args),
-								[definition.idArg]: result,
-							})
-					}
-			item.reply.resolve(result)
-			await item.proposal
-			item.finished.resolve(result)
-			work.delete(entry.id)
 		}
 	}
 	async function run() {
 		await ready
+		paused = undefined
 		const completed = new Map<string, { head: SyncQueuedWrite; item: Work; result: Value }>()
 		for (const head of [...cachedEntries.values()]) {
 			if (head.result === undefined) continue
@@ -348,6 +379,7 @@ export function writeQueue(config: QueueConfiguration) {
 					continue
 				}
 				const item = activate(head)
+				handoff(item, 'send')
 				try {
 					let result: Value
 					if (head.result !== undefined) result = decodeWriteValue(head.result)
@@ -385,6 +417,7 @@ export function writeQueue(config: QueueConfiguration) {
 					}
 					if (closed) return
 					if (head.clientKey && typeof result === 'string') completedIds.set(head.clientKey, result)
+					handoff(item, 'confirmation')
 					completed.set(head.id, { head, item, result })
 					attempt = 0
 				} catch (error) {
@@ -395,6 +428,8 @@ export function writeQueue(config: QueueConfiguration) {
 						!config.online() ||
 						error instanceof SyncRetryableWriteError
 					) {
+						handoff(item, 'recovery')
+						paused = error
 						schedule()
 						return
 					}
@@ -430,8 +465,7 @@ export function writeQueue(config: QueueConfiguration) {
 						},
 						{ ids: [head.id] },
 					)
-					work.delete(head.id)
-					item.finished.resolve(result)
+					settle(item, { value: result })
 				}
 				notify()
 			}
@@ -453,6 +487,13 @@ export function writeQueue(config: QueueConfiguration) {
 	}
 	return {
 		ready,
+		ownership() {
+			return [...work.values()].map((item) => ({
+				id: item.entry.id,
+				owner: item.owner,
+				sequence: item.sequence,
+			}))
+		},
 		enqueue(name: string, args: DefaultFunctionArgs, options: SyncMutationOptions = {}) {
 			if (closed) return Promise.reject(new Error('Sync session is closed'))
 			const definition = config.manifest[name]
@@ -471,6 +512,7 @@ export function writeQueue(config: QueueConfiguration) {
 				entry.clientKey = options.clientKey ?? `sync:local:${crypto.randomUUID()}`
 			const item = activate(entry, options)
 			item.saved = false
+			handoff(item, 'admission')
 			void ready
 				.then(async () => {
 					if (!item.started()) await item.proposal
@@ -533,13 +575,12 @@ export function writeQueue(config: QueueConfiguration) {
 				.then(
 					() => {
 						item.saved = true
+						if (work.has(id)) handoff(item, 'queue')
 						notify()
 						void drain().catch(() => {})
 					},
 					(error) => {
-						item.reply.reject(error)
-						item.finished.reject(error)
-						work.delete(id)
+						settle(item, { error })
 					},
 				)
 			notify()
@@ -553,12 +594,23 @@ export function writeQueue(config: QueueConfiguration) {
 			void drain().catch(() => {})
 		},
 		async flush() {
+			// Snapshot the call-time barrier, including append operations not yet durable.
+			const barrier = issued
 			await ready
 			await operations
-			if (failure !== undefined) {
-				await transact((next) => next.entries)
-			}
-			if (config.online() && !state.held && !heldNow) await drain()
+			if (failure !== undefined) await transact((next) => next.entries)
+			do {
+				if (closed) throw new Error('Sync session is closed')
+				if (!config.online() || state.held || heldNow) break
+				await drain()
+				await operations
+				if (failure !== undefined) throw failure
+				if (paused !== undefined) throw paused
+				if (![...work.values()].some((item) => item.sequence <= barrier)) break
+				// A foreign durable lease is owned by the peer. Re-read it on the next turn;
+				// do not steal it or report that the originating callers have completed.
+				await new Promise<void>((resolve) => setTimeout(resolve, 25))
+			} while (true)
 			await operations
 			if (failure !== undefined) throw failure
 		},
@@ -589,6 +641,8 @@ export function writeQueue(config: QueueConfiguration) {
 				next.failed = []
 				next.held = false
 			})
+			for (const item of [...work.values()])
+				settle(item, { error: new Error('Write queue was purged') })
 		},
 		dismiss(id: string) {
 			return transact(
@@ -610,8 +664,11 @@ export function writeQueue(config: QueueConfiguration) {
 								: ('queued' as const),
 				})),
 				...[...work.values()]
-					.filter((item) => !item.saved && !cachedEntries.has(item.entry.id))
-					.map((item) => ({ ...item.entry, status: 'saving' as const })),
+					.filter((item) => !cachedEntries.has(item.entry.id))
+					.map((item) => ({
+						...item.entry,
+						status: item.saved ? ('confirming' as const) : ('saving' as const),
+					})),
 			]
 			return structuredClone({
 				online: config.online(),
@@ -636,10 +693,8 @@ export function writeQueue(config: QueueConfiguration) {
 			listeners.clear()
 			for (const item of work.values()) {
 				const error = new Error('Sync session is closed; saved writes remain queued')
-				item.reply.reject(error)
-				item.finished.reject(error)
+				settle(item, { error })
 			}
-			work.clear()
 		},
 	}
 }

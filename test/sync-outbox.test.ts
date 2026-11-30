@@ -177,7 +177,7 @@ test('a lost acknowledgement retries the same receipt without a second effect', 
 	const pending = sync.mutation(ref, { id: f.id, name: 'once' })
 	await sync.flushWrites()
 	f.online()
-	await sync.flushWrites()
+	await expect(sync.flushWrites()).rejects.toThrow('ack lost')
 	expect(sync.getWriteState().pendingCount).toBe(1)
 	await sync.flushWrites()
 	expect(await pending).toBe(null)

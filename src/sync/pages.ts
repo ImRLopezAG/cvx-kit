@@ -1,0 +1,358 @@
+/* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type -- Native page results and cursor errors are parsed at this boundary. */
+import type { DefaultFunctionArgs } from 'convex/server'
+import { convexToJson, type Value } from 'convex/values'
+export type SavedPages<R> = {
+	version: 2
+	pages: {
+		cursor: string | null
+		endCursor?: string
+		rows: R[]
+		continueCursor: string
+		isDone: boolean
+	}[]
+}
+type Result<R> = {
+	page: R[]
+	continueCursor: string
+	isDone: boolean
+	splitCursor?: string | null
+	pageStatus?: string | null
+	completeness?: string
+}
+type Page<R> = {
+	cursor: string | null
+	endCursor?: string
+	result?: Result<R>
+	release(): void
+	split?: [Page<R>, Page<R>]
+	active: boolean
+	revision: number
+	accept(value: unknown): void
+}
+let paginationId = 0
+/** Cursor subscriptions mirror Convex's split protocol; completed bounded pages retain their boundary. */
+export function cursorPages<R extends object>(config: {
+	size: number
+	key(row: R): string | number
+	subscribe(
+		args: DefaultFunctionArgs,
+		receive: (value: unknown) => void,
+		error: (cause: unknown) => void,
+	): () => void
+	publish(rows: R[], saved: SavedPages<R> | undefined, hasMore: boolean): void
+	fail(cause: unknown): void
+	maxBytes: number
+}) {
+	let id = ++paginationId,
+		pages: Page<R>[] = [],
+		wanted = 1,
+		stopped = false,
+		restoredMore = false,
+		loading: ReturnType<typeof pending> | undefined
+	const input = (page: Page<R>): DefaultFunctionArgs => {
+		const paginationOpts: DefaultFunctionArgs = { numItems: config.size, cursor: page.cursor, id }
+		if (page.endCursor !== undefined) paginationOpts.endCursor = page.endCursor
+		return { paginationOpts }
+	}
+	function snapshot(): SavedPages<R> {
+		return {
+			version: 2,
+			pages: pages
+				.filter((p) => p.result)
+				.map((p) => {
+					const saved: SavedPages<R>['pages'][number] = {
+						cursor: p.cursor,
+						rows: p.result!.page,
+						continueCursor: p.result!.continueCursor,
+						isDone: p.result!.isDone,
+					}
+					if (p.endCursor !== undefined) saved.endCursor = p.endCursor
+					return saved
+				}),
+		}
+	}
+	function stopPage(page: Page<R>) {
+		page.active = false
+		page.revision++
+		page.release()
+		if (page.split) for (const child of page.split) stopPage(child)
+	}
+	function output() {
+		if (stopped) return
+		const visible: Page<R>[] = []
+		for (const p of pages) {
+			if (!p.result || p.result.pageStatus === 'SplitRequired') break
+			visible.push(p)
+		}
+		if (pages.length < wanted && visible.length === pages.length) {
+			if (!pages.at(-1)!.result!.isDone) {
+				append()
+				return
+			}
+			wanted = pages.length
+		}
+		const incomplete = pages.some((page) => page.result?.pageStatus === 'SplitRequired')
+		if (visible.length < pages.length && !incomplete) return
+		if (!visible.length && !incomplete) return
+		const unique = new Map<string | number, R>()
+		for (const p of visible) for (const row of p.result!.page) unique.set(config.key(row), row)
+		const saved = incomplete ? undefined : snapshot()
+		if (
+			saved &&
+			// SAFETY: saved rows originate in Convex query results; cursor metadata is Convex-serializable.
+			new TextEncoder().encode(JSON.stringify(convexToJson(saved as Value))).byteLength >
+				config.maxBytes
+		) {
+			if (pages.length > 1) {
+				const removed = pages.pop()!
+				stopPage(removed)
+				wanted = pages.length
+				loading?.reject(new Error('Paginated collection exceeds retention.maxEntryBytes'))
+				loading = undefined
+				output()
+				return
+			}
+			config.fail(new Error('Paginated collection exceeds retention.maxEntryBytes'))
+			return
+		}
+		config.publish(
+			[...unique.values()],
+			saved,
+			visible.length === pages.length && !visible.at(-1)!.result!.isDone,
+		)
+		if (visible.length === pages.length) {
+			loading?.resolve()
+			loading = undefined
+			if (pages.length < wanted && !pages.at(-1)!.result!.isDone) append()
+		}
+	}
+	function complete(parent: Page<R>) {
+		const children = parent.split
+		if (!children || children.some((p) => !p.result)) return
+		const index = pages.indexOf(parent)
+		if (index < 0) return
+		parent.split = undefined
+		stopPage(parent)
+		pages.splice(index, 1, ...children)
+		for (const child of children) complete(child)
+		output()
+	}
+	function subscribe(page: Page<R>) {
+		const revision = ++page.revision
+		const accept = (value: unknown) => {
+			if (stopped || !page.active || revision !== page.revision || value === undefined) return
+			try {
+				if (
+					!isObject(value) ||
+					!Array.isArray(value.page) ||
+					!value.page.every(isObject) ||
+					typeof value.continueCursor !== 'string' ||
+					typeof value.isDone !== 'boolean'
+				)
+					throw new Error('Invalid paginated query result')
+				// SAFETY: native rows passed structural checks; the query owns their typed projection.
+				page.result = value as Result<R>
+				const result = page.result
+				// A metered kit query can hit its budget exactly at a sealed end. Its
+				// explicit completeness proves that interval fulfilled; splitting it
+				// again would recurse forever when its only row is the split point.
+				if (
+					result.pageStatus === 'SplitRequired' &&
+					result.completeness === 'complete' &&
+					page.endCursor === result.continueCursor
+				) {
+					result.pageStatus = null
+					result.splitCursor = null
+				}
+				if (
+					!page.split &&
+					result.splitCursor &&
+					(result.pageStatus === 'SplitRequired' ||
+						result.pageStatus === 'SplitRecommended' ||
+						result.page.length > config.size * 2)
+				) {
+					const left = make(page.cursor, result.splitCursor),
+						right = make(result.splitCursor, result.continueCursor)
+					page.split = [left, right]
+					subscribe(left)
+					subscribe(right)
+				}
+				for (const parent of pages)
+					if (parent.split?.includes(page)) {
+						complete(parent)
+						return
+					}
+				output()
+			} catch (cause) {
+				config.fail(cause)
+				loading?.reject(cause)
+				loading = undefined
+			}
+		}
+		page.accept = accept
+		const release = config.subscribe(input(page), accept, (cause) => {
+			if (stopped || !page.active || revision !== page.revision) return
+			if (invalidCursor(cause)) {
+				reset()
+				return
+			}
+			config.fail(cause)
+			loading?.reject(cause)
+			loading = undefined
+		})
+		page.release = release
+		if (!page.active) release()
+	}
+	function make(cursor: string | null, endCursor?: string): Page<R> {
+		return { cursor, endCursor, release: () => {}, active: true, revision: 0, accept: () => {} }
+	}
+	function append() {
+		const previous = pages.at(-1)
+		if (!previous?.result || previous.result.isDone) return
+		const cursor = previous.result.continueCursor
+		// ConvexReactClient journals seal these boundaries. Explicit bounds also preserve them
+		// for clients/transports without journals and prevent holes during a boundary insertion.
+		const next = make(cursor)
+		pages.push(next)
+		if (previous.endCursor === undefined) {
+			previous.active = false
+			previous.release()
+			previous.active = true
+			previous.endCursor = cursor
+			subscribe(previous)
+		}
+		subscribe(next)
+	}
+	function reset() {
+		for (const page of pages) stopPage(page)
+		pages = []
+		wanted = 1
+		id = ++paginationId
+		const first = make(null)
+		pages.push(first)
+		subscribe(first)
+	}
+	return {
+		start() {
+			stopped = false
+			if (!pages.length) {
+				const first = make(null)
+				pages.push(first)
+				subscribe(first)
+			}
+		},
+		stop() {
+			stopped = true
+			for (const page of pages) stopPage(page)
+			pages = []
+			loading?.reject(new Error('Collection subscription stopped'))
+			loading = undefined
+		},
+		loadMore() {
+			if (loading) return loading.promise
+			if (!pages.at(-1)?.result || pages.at(-1)!.result!.isDone) return Promise.resolve()
+			wanted = pages.length + 1
+			loading = pending()
+			const result = loading.promise
+			append()
+			return result
+		},
+		hasMore: () => (pages.at(-1)?.result ? !pages.at(-1)!.result!.isDone : restoredMore),
+		restore(value: unknown): R[] | undefined {
+			if (
+				!isObject(value) ||
+				value.version !== 2 ||
+				!Array.isArray(value.pages) ||
+				!value.pages.length
+			)
+				return
+			const rows: R[] = []
+			for (const p of value.pages) {
+				if (
+					!isObject(p) ||
+					!Array.isArray(p.rows) ||
+					!p.rows.every(isObject) ||
+					!(p.cursor === null || typeof p.cursor === 'string') ||
+					typeof p.continueCursor !== 'string' ||
+					typeof p.isDone !== 'boolean' ||
+					!(p.endCursor === undefined || typeof p.endCursor === 'string')
+				)
+					throw new Error('Invalid saved paginated collection')
+				// SAFETY: persisted rows passed the object-array check above; the query owns the projection.
+				rows.push(...(p.rows as R[]))
+			}
+			wanted = value.pages.length
+			// SAFETY: every saved page above passed the isDone boolean check.
+			restoredMore = !(value.pages.at(-1) as Record<string, unknown>).isDone
+			if (
+				!stopped &&
+				pages.length < wanted &&
+				pages.at(-1)?.result &&
+				!pages.at(-1)!.result!.isDone
+			)
+				append()
+			return rows
+		},
+		async refresh(fetch: (args: DefaultFunctionArgs) => Promise<Value>) {
+			try {
+				await Promise.all(
+					pages.map(async (page) => {
+						const accept = page.accept
+						const value = await fetch(input(page))
+						accept(value)
+					}),
+				)
+			} catch (cause) {
+				if (!invalidCursor(cause)) throw cause
+				loading ??= pending()
+				const complete = loading.promise
+				reset()
+				await complete
+			}
+		},
+		async fresh(fetch: (args: DefaultFunctionArgs) => Promise<Value>) {
+			const rows: R[] = []
+			let cursor: string | null = null
+			for (let i = 0; i < Math.max(wanted, pages.length); i++) {
+				const value = await fetch({ paginationOpts: { numItems: config.size, cursor } })
+				if (
+					!isObject(value) ||
+					!Array.isArray(value.page) ||
+					!value.page.every(isObject) ||
+					typeof value.continueCursor !== 'string' ||
+					typeof value.isDone !== 'boolean'
+				)
+					throw new Error('Invalid fresh paginated query result')
+				// SAFETY: fresh native rows passed the object-array check above.
+				rows.push(...(value.page as R[]))
+				if (value.isDone) break
+				cursor = value.continueCursor
+			}
+			return rows
+		},
+	}
+}
+export function invalidCursor(cause: unknown) {
+	return (
+		(cause instanceof Error && cause.message.includes('InvalidCursor')) ||
+		(isObject(cause) && cause.code === 'invalid-cursor') ||
+		(isObject(cause) &&
+			isObject(cause.data) &&
+			((cause.data.paginationError === 'InvalidCursor' &&
+				cause.data.isConvexSystemError === true) ||
+				cause.data.code === 'invalid-cursor'))
+	)
+}
+
+function pending() {
+	let resolve!: () => void, reject!: (cause: unknown) => void
+	const promise = new Promise<void>((yes, no) => {
+		resolve = yes
+		reject = no
+	})
+	void promise.catch(() => {})
+	return { promise, resolve, reject }
+}
+function isObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === 'object' && value !== null
+}

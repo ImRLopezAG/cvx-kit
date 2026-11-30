@@ -654,7 +654,7 @@ test('loaded native prefix has no holes after a live insertion crosses a page bo
  await c.loadMore()
  await db.run(ctx => ctx.db.insert('contacts', {name: 'aa'}))
  await net.deliver()
- expect(c.toArray.map(r => r.name).sort()).toEqual(['a','aa','b','c'])
+ expect(c.toArray.map(r => r.name).sort()).toEqual(['a','aa','b','c','d'])
  
  await c.utils.close()
 })

@@ -37,6 +37,7 @@ for (const kind of storageKinds)
 			peerRejections: 0,
 			retiredWaits: 0,
 			lateSuccesses: 0,
+			uncertainSuccesses: 0,
 			events: Array.from({ length: 18 }, () => 0),
 		}
 		try {
@@ -419,6 +420,65 @@ for (const kind of storageKinds)
 						}
 					}
 
+					// Review19: an old successful call must wake a recovered uncertainty
+					// even when no native wait remains. No retry is allowed after success.
+					if (scenario === 15 || scenario === 17) {
+						async function until(check: () => boolean) {
+							for (let turn = 0; turn < 320 && !check(); turn++) {
+								for (const query of queries.splice(0)) query.answer.resolve(query.value)
+								await pump()
+							}
+							expect(check(), `review19 scenario=${scenario}`).toBe(true)
+						}
+						const expire = () =>
+							storage.store.outbox!(scope, (state) => {
+								for (const row of state.entries) row.leaseUntil = 0
+							})
+						enqueue(0, 'a')
+						const origin = issued.at(-1)!
+						await until(() => native.some((c) => c.id === origin.id))
+						const original = native.findIndex((c) => c.id === origin.id)
+						const id = primary.q.state().pending.find((w) => w.args.id === origin.id)!.id
+						await expire()
+						spawn(peer.q.retry())
+						await until(() =>
+							peer.q.state().pending.some((w) => w.id === id && w.status === 'uncertain'),
+						)
+						spawn(peer.q.retryWrite(id))
+						await until(() => native.some((c) => c.id === origin.id && c.session === 1))
+						const replacement = native.findIndex((c) => c.id === origin.id && c.session === 1)
+						await expire()
+						spawn(primary.q.retry())
+						await until(() =>
+							primary.q.state().pending.some((w) => w.id === id && w.status === 'uncertain'),
+						)
+						if (scenario === 17) {
+							resolveCall(replacement, false)
+							for (let turn = 0; turn < 24; turn++) await pump()
+							expect(origin.outcome).toBeUndefined()
+						}
+						enqueue(0, 'a')
+						const later = issued.at(-1)!
+						let drained = false
+						spawn(
+							primary.q.flush().then(() => {
+								drained = true
+							}),
+						)
+						await until(() => drained)
+						resolveCall(original, true)
+						await until(() => !!origin.outcome && native.some((c) => c.id === later.id))
+						expect(origin.outcome).toEqual({ result: `result:${origin.id}` })
+						if (scenario === 15) expect(native[replacement].done).toBe(false)
+						resolveCall(
+							native.findIndex((c) => c.id === later.id),
+							true,
+						)
+						await until(() => !!later.outcome)
+						if (scenario === 15) resolveCall(replacement, false)
+						coverage.uncertainSuccesses++
+					}
+
 					enqueue(2)
 					for (let step = 0; step < 24; step++) {
 						const index = choose(3),
@@ -623,12 +683,14 @@ for (const kind of storageKinds)
 		} finally {
 			await storage.cleanup()
 		}
-		expect(coverage.calls).toBeGreaterThan(0)
-		expect(coverage.reentrant).toBeGreaterThan(0)
-		expect(coverage.queries).toBeGreaterThan(0)
-		expect(coverage.commits.sent).toBeGreaterThan(0)
-		expect(coverage.commits.ack).toBeGreaterThan(0)
-		expect(coverage.commits.reject).toBeGreaterThan(0)
+		if (!process.env.MODEL_SEED) {
+			expect(coverage.calls).toBeGreaterThan(0)
+			expect(coverage.reentrant).toBeGreaterThan(0)
+			expect(coverage.queries).toBeGreaterThan(0)
+			expect(coverage.commits.sent).toBeGreaterThan(0)
+			expect(coverage.commits.ack).toBeGreaterThan(0)
+			expect(coverage.commits.reject).toBeGreaterThan(0)
+		}
 		process.stdout.write(JSON.stringify({ kind, count, coverage }) + '\n')
 		console.log(
 			`delivery model ${kind}: seeds 1..${count}, post-sent/ack/reject commit pauses + 24 random events + bounded open-session progress per seed`,

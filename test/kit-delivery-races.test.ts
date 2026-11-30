@@ -172,3 +172,34 @@ for(const kind of storageKinds) test(`${kind}: an unresolved native call renews 
   await c.utils.close()
  } finally { vi.useRealTimers();await storage.cleanup() }
 })
+
+for(const kind of storageKinds) for(const serverLedger of [false,true]) test(`${kind}: explicit retry replaces only a settled ambiguous rejection, ledger=${serverLedger}`,async()=>{
+ const storage=await testStorage(kind)
+ let online=true
+ const attempts: Record<string, unknown>[]=[]
+ const client={onUpdate(_r:unknown,_a:unknown,deliver:(rows:object[])=>void){queueMicrotask(()=>deliver([]));return()=>{}},connectionState:()=>({isWebSocketConnected:online}),mutation:async(_r:unknown,args:Record<string,unknown>)=>{attempts.push(args);if(attempts.length===1){online=false;throw new Error('connection lost')}return 'accepted'}} as unknown as KitClient
+ const c=kitCollection({id:'rows',query,scope:'Alice',adapter:storage.store,client,serverLedger,mutations:{write:mutation}})
+ await c.preload()
+ const outcome=c.mutations.write({}).then(result=>({result}),error=>({error}))
+ await expect.poll(()=>c.utils.getWriteState().pending[0]?.status).toBe('uncertain')
+ const id=c.utils.getWriteState().pending[0].id
+ online=true
+ await c.utils.retryWrite(id)
+ await c.utils.flushWrites().catch(()=>{})
+ expect(attempts).toHaveLength(2)
+ if(serverLedger)expect(attempts[1]._sync).toEqual(attempts[0]._sync)
+ expect(await outcome).toEqual({result:'accepted'})
+ expect(c.utils.getWriteState().pendingCount).toBe(0)
+ await c.utils.close();await storage.cleanup()
+})
+for(const kind of storageKinds) test(`${kind}: retry of a terminal failure tells the host to issue a new mutation`,async()=>{
+ const storage=await testStorage(kind)
+ let calls=0
+ const client={onUpdate(_r:unknown,_a:unknown,deliver:(rows:object[])=>void){queueMicrotask(()=>deliver([]));return()=>{}},mutation:async()=>{calls++;throw new Error('business rejection')}} as unknown as KitClient
+ const c=kitCollection({id:'rows',query,scope:'Alice',adapter:storage.store,client,mutations:{write:mutation}})
+ await c.preload();await expect(c.mutations.write({})).rejects.toThrow('business rejection')
+ const failed=c.utils.getWriteState().failed[0]
+ await expect(c.utils.retryWrite(failed.id)).rejects.toThrow('named mutation')
+ expect(calls).toBe(1)
+ await c.utils.close();await storage.cleanup()
+})

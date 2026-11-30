@@ -107,7 +107,7 @@ export function deliveryQueue(config: {
 		invalidate()
 		for (const item of items.values()) finish(item, { error: new Error('Writes purged') })
 	}
-	const calls = new Map<string, Promise<Value>>()
+	const calls = new Map<string, { promise: Promise<Value>; status: 'pending' | 'fulfilled' | 'rejected' }>()
 	const owner = crypto.randomUUID()
 	const sessionReady = Promise.resolve().then(() => config.storage.openSession?.(config.scope, owner))
 	void sessionReady.catch(() => {})
@@ -273,26 +273,36 @@ export function deliveryQueue(config: {
 		if (item) finish(item, { error: cause })
 	}
 	async function decide(id: string, retry: boolean) {
+		const native = calls.get(id)
+		if (retry && native && native.status !== 'rejected') {
+			// A live call or a successful call awaiting durable acknowledgement must never be reissued.
+			void drain().catch(() => {})
+			return
+		}
+		if (retry && native?.status === 'rejected') calls.delete(id)
 		revisions.set(id, (revisions.get(id) ?? 0) + 1)
 		const current = token(id)
 		if (!retry) {
 			const item = items.get(id)
 			if (item) finish(item, { error: new Error('Write discarded; a native call already sent cannot be undone') })
 		}
-		await transact(
+		const decision = await transact(
 			(state) => {
 				if (!active(id, current)) return
 				const entry = state.entries.find((e) => e.id === id)
-				if (!entry) return
+				if (!entry) return state.failed.some(e => e.id === id) ? 'failed' : 'missing'
 				if (retry && isDelivery(entry)) {
 					entry.delivery = 'queued'
 					delete entry.owner
 					delete entry.leaseUntil
 				} else state.entries = state.entries.filter((e) => e.id !== id)
+				return 'applied'
 			},
 			{ ids: [id] },
 		)
 		if (!active(id, current)) return
+		if (retry && decision === 'failed') throw new Error('A terminal failure is settled; invoke the named mutation again to create a new write')
+		if (retry && decision === 'missing') throw new Error('Write is no longer pending')
 		uncertain.delete(id)
 		const item = items.get(id)
 		if (!retry && item) {
@@ -435,10 +445,15 @@ export function deliveryQueue(config: {
 			try {
 				let call = calls.get(entry.id)
 				if (!call) {
-					call = config.execute(makeFunctionReference<'mutation'>(entry.name), entry.engine ? {...decodeArgs(entry.args), _sync: entry.engine} : decodeArgs(entry.args))
-					calls.set(entry.id, call)
+					const started = {
+						promise: Promise.resolve(config.execute(makeFunctionReference<'mutation'>(entry.name), entry.engine ? {...decodeArgs(entry.args), _sync: entry.engine} : decodeArgs(entry.args))),
+						status: 'pending' as 'pending' | 'fulfilled' | 'rejected',
+					}
+					void started.promise.then(() => { started.status = 'fulfilled' }, () => { started.status = 'rejected' })
+					call = started
+					if (active(entry.id, current)) calls.set(entry.id, call)
 				}
-				result = await call
+				result = await call.promise
 			} catch (cause) {
 				if (!active(entry.id, current)) return
 				if (!config.online()) {

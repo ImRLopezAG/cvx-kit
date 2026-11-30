@@ -70,7 +70,7 @@ try {
   const p=syncTest.cursorPages({size:1,key:r=>r._id,maxBytes:1024*1024,
    subscribe(args,yes){const w={args,yes,answered:false};active.add(w);opened++;peak=Math.max(peak,[...active].filter(x=>!x.answered).length);return()=>active.delete(w)},
    publish(){published++},fail(error){throw error}})
-  const saved={version:2,pages:Array.from({length:2000},(_,i)=>({cursor:i===0?null:String(i),...(i<1999?{endCursor:String(i+1)}:{}),continueCursor:String(i+1),isDone:i===1999,rows:[{_id:String(i)}]}))}
+  const saved={version:2,pages:Array.from({length:2000},(_,i)=>{const savedPage={cursor:i===0?null:String(i),continueCursor:String(i+1),isDone:i===1999,rows:[{_id:String(i)}]};if(i<1999)savedPage.endCursor=String(i+1);return savedPage})}
   p.start();p.restore(saved)
   if(active.size!==16||published!==0){const detail={stage:"initial",active:active.size,opened,published};p.stop();return detail}
   for(let answered=0;answered<2000;answered++){

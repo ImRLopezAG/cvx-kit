@@ -157,3 +157,48 @@ for (const cause of ['InvalidCursor', 'Unauthorized'])
 		c.stop()
 		expect(watches.filter((w) => w.active)).toEqual([])
 	})
+
+test('refresh joins bounded restoration and settles after the entire range', async () => {
+	const { c, watches, publications, answer } = controlled(2000)
+	c.restore(saved(2000))
+	let fetches = 0,
+		settled = false
+	const refresh = c
+		.refresh(async () => {
+			fetches++
+			return null
+		})
+		.then(() => {
+			settled = true
+		})
+	try {
+		await Promise.resolve()
+		expect(fetches).toBe(0)
+		expect(settled).toBe(false)
+		for (let i = 0; i < 2000; i++) {
+			answer(watches[i]!)
+			expect(watches.filter((w) => w.active && !w.answered).length).toBeLessThanOrEqual(16)
+		}
+		await refresh
+		expect(publications.at(-1)).toHaveLength(2000)
+		expect(settled).toBe(true)
+	} finally {
+		c.stop()
+		await refresh.catch(() => {})
+	}
+})
+
+test('stop rejects refresh joined to restoration without starting more work', async () => {
+	const { c, watches } = controlled(20)
+	c.restore(saved(20))
+	let fetches = 0
+	const refresh = c.refresh(async () => {
+		fetches++
+		return null
+	})
+	const rejection = expect(refresh).rejects.toThrow('stopped')
+	c.stop()
+	await rejection
+	expect(fetches).toBe(0)
+	expect(watches).toHaveLength(16)
+})

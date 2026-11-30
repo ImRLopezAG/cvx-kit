@@ -372,6 +372,12 @@ export function cursorPages<R extends object>(config: {
 			return rows
 		},
 		async refresh(fetch: (args: DefaultFunctionArgs) => Promise<Value>) {
+			// The admitted restore already obtains fresh answers for every interval.
+			// Share that work rather than opening a second, unbounded query set.
+			if (restoring) {
+				loading ??= pending()
+				return loading.promise
+			}
 			try {
 				await Promise.all(
 					pages.map(async (page) => {

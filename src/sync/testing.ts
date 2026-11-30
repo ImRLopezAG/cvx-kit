@@ -1,0 +1,131 @@
+/* oxlint-disable anti-slop/no-unknown-type-aliases, anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-runtime-typeof -- Fixture results cross the same opaque function-reference boundary as a Convex client. */
+import type { ConvexClient } from 'convex/browser'
+import {
+	getFunctionName,
+	type DefaultFunctionArgs,
+	type FunctionArgs,
+	type FunctionReference,
+	type FunctionReturnType,
+} from 'convex/server'
+import { createKit, memoryAdapter } from './collection'
+
+type Query = FunctionReference<'query'>
+type Mutation = FunctionReference<'mutation'>
+type ClientQuery = Parameters<ConvexClient['query']>[0]
+type Fixture<F extends FunctionReference<'query' | 'mutation'>> =
+	| FunctionReturnType<F>
+	| ((args: FunctionArgs<F>) => FunctionReturnType<F> | Promise<FunctionReturnType<F>>)
+type Resolver = (args: DefaultFunctionArgs) => unknown
+
+/** A real kit backed by isolated memory storage and typed, network-free function fixtures. */
+export function testKit<
+	Q extends Record<string, Query>,
+	M extends Record<string, Mutation> = {},
+>(options: {
+	queries: Q
+	results: { [K in keyof Q]: Fixture<Q[K]> }
+	mutations?: M
+	handlers?: { [K in keyof M]?: Fixture<M[K]> }
+	scope?: string
+}) {
+	const queries = new Map<string, Resolver>()
+	const mutations = new Map<string, Resolver>()
+	const calls = new Map<string, DefaultFunctionArgs[]>()
+	const watches = new Map<string, Set<() => Promise<void>>>()
+	const adapter = memoryAdapter()
+	let closed = false
+	for (const alias of Object.keys(options.queries))
+		queries.set(getFunctionName(options.queries[alias]), resolver(options.results[alias]))
+	for (const alias of Object.keys(options.mutations ?? {})) {
+		const fixture = options.handlers?.[alias]
+		if (fixture !== undefined)
+			mutations.set(getFunctionName(options.mutations![alias]), resolver(fixture))
+	}
+	async function read<F extends ClientQuery>(
+		ref: F,
+		args: FunctionArgs<F>,
+	): Promise<FunctionReturnType<F>> {
+		if (closed) throw new Error('Test kit is closed')
+		const name = getFunctionName(ref)
+		const fixture = queries.get(name)
+		if (!fixture) throw new Error(`No query fixture for ${name}`)
+		// SAFETY: each resolver was registered from this reference's typed query fixture.
+		return structuredClone(await fixture(structuredClone(args))) as FunctionReturnType<F>
+	}
+	const client: Pick<ConvexClient, 'onUpdate' | 'query' | 'mutation'> = {
+		query: (ref, args) => read(ref, args),
+		onUpdate(ref, args, receive, onError) {
+			const name = getFunctionName(ref)
+			let active = true
+			let generation = 0
+			let current: FunctionReturnType<typeof ref> | undefined
+			const emit = async () => {
+				const version = ++generation
+				try {
+					const result = await read(ref, args)
+					if (active && !closed && version === generation) {
+						current = result
+						receive(result)
+					}
+				} catch (cause) {
+					if (active && !closed && version === generation)
+						onError?.(cause instanceof Error ? cause : new Error(String(cause)))
+				}
+			}
+			let subscriptions = watches.get(name)
+			if (!subscriptions) watches.set(name, (subscriptions = new Set()))
+			subscriptions.add(emit)
+			void emit()
+			const release = () => {
+				active = false
+				subscriptions.delete(emit)
+				if (!subscriptions.size) watches.delete(name)
+			}
+			return Object.assign(release, { unsubscribe: release, getCurrentValue: () => current })
+		},
+		async mutation(ref, args) {
+			if (closed) throw new Error('Test kit is closed')
+			const name = getFunctionName(ref)
+			const recorded = calls.get(name) ?? []
+			calls.set(name, recorded)
+			recorded.push(structuredClone(args))
+			const fixture = mutations.get(name)
+			if (!fixture) throw new Error(`No mutation fixture for ${name}`)
+			// SAFETY: each resolver was registered from this reference's typed mutation fixture.
+			return structuredClone(await fixture(structuredClone(args))) as FunctionReturnType<typeof ref>
+		},
+	}
+	const kit = createKit({ client, adapter, scope: options.scope ?? 'cvx-kit/testing' })
+	return {
+		...kit,
+		client,
+		adapter,
+		/** Replace a fixture and deliver it to every active subscription for that query. */
+		async setQuery<K extends keyof Q>(alias: K, result: Fixture<Q[K]>) {
+			if (closed) throw new Error('Test kit is closed')
+			const name = getFunctionName(options.queries[alias])
+			queries.set(name, resolver(result))
+			await Promise.all([...(watches.get(name) ?? [])].map((emit) => emit()))
+		},
+		/** Attempts in invocation order, including rejected fixture handlers; returns a detached copy. */
+		mutationCalls<K extends keyof M>(alias: K): FunctionArgs<M[K]>[] {
+			const name = getFunctionName(options.mutations![alias])
+			// SAFETY: calls are recorded under the exact registered mutation's function name.
+			return structuredClone(calls.get(name) ?? []) as FunctionArgs<M[K]>[]
+		},
+		async close() {
+			closed = true
+			await kit.close()
+			watches.clear()
+		},
+	}
+}
+
+function resolver(value: unknown): Resolver {
+	if (typeof value === 'function') {
+		// SAFETY: the public mapped fixture types bind this callback to its registered function reference.
+		return value as Resolver
+	}
+	const result = structuredClone(value)
+	return () => structuredClone(result)
+}

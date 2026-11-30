@@ -20,6 +20,8 @@ for (const entry of [
 	})
 	for (const input of Object.keys(result.metafile.inputs))
 		assert.doesNotMatch(input, /(?:^|\/)sync(?:\/|\.)|@tanstack/)
+	for (const input of Object.keys(result.metafile.inputs))
+		assert.doesNotMatch(input, /sync\/testing/)
 	console.log(`${entry}: no sync or TanStack modules`)
 }
 const client = await build({
@@ -35,8 +37,25 @@ const client = await build({
 	metafile: true,
 })
 for (const input of Object.keys(client.metafile.inputs))
-	assert.doesNotMatch(input, /node:sqlite|convex\/react|react\//)
+	assert.doesNotMatch(input, /node:sqlite|convex\/react|react\/|sync\/testing/)
 console.log('cvx-kit/sync: browser bundle has no Node SQLite or React runtime')
+
+const testing = await build({
+	absWorkingDir: root,
+	stdin: {
+		contents: "import {testKit} from 'cvx-kit/sync/testing'; console.log(testKit)",
+		resolveDir: root,
+	},
+	bundle: true,
+	write: false,
+	platform: 'browser',
+	format: 'esm',
+	metafile: true,
+})
+assert.ok(Object.keys(testing.metafile.inputs).some((input) => /sync\/testing/.test(input)))
+for (const input of Object.keys(testing.metafile.inputs))
+	assert.doesNotMatch(input, /node:|expo-sqlite|convex\/react|react\/|vitest|vite-plus/)
+console.log('cvx-kit/sync/testing: standalone memory helper, no React or test-runner runtime')
 
 for (const entry of ['src/sync.ts']) {
 	const result = await build({
@@ -54,7 +73,7 @@ for (const entry of ['src/sync.ts']) {
 		if (!contribution.bytesInOutput) continue
 		assert.doesNotMatch(
 			input,
-			/src\/(?:table|relations|registration)(?:\/|\.)|src\/querying\/(?!shared\/)|convex\/dist\/esm\/server\/impl|node:sqlite/,
+			/src\/(?:table|relations|registration)(?:\/|\.)|src\/querying\/(?!shared\/)|src\/sync\/testing|convex\/dist\/esm\/server\/impl|node:sqlite/,
 		)
 	}
 	console.log(`${entry}: no server execution, registry, table or storage runtime`)
@@ -89,8 +108,7 @@ for (const [condition, platform, excluded] of [
 	const result = await build({
 		absWorkingDir: root,
 		stdin: {
-			contents:
-				"import {autoAdapter} from 'cvx-kit/sync/auto'; console.log(autoAdapter)",
+			contents: "import {autoAdapter} from 'cvx-kit/sync/auto'; console.log(autoAdapter)",
 			resolveDir: root,
 		},
 		bundle: true,
@@ -102,7 +120,10 @@ for (const [condition, platform, excluded] of [
 		metafile: true,
 		minify: true,
 	})
-	for (const input of Object.keys(result.metafile.inputs)) assert.doesNotMatch(input, excluded)
+	for (const input of Object.keys(result.metafile.inputs)) {
+		assert.doesNotMatch(input, excluded)
+		assert.doesNotMatch(input, /sync\/testing/)
+	}
 	for (const output of result.outputFiles)
 		assert.doesNotMatch(
 			output.text,

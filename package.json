@@ -179,6 +179,10 @@
 			"types": "./dist/sync.d.mts",
 			"import": "./dist/sync.mjs"
 		},
+		"./sync/testing": {
+			"types": "./dist/sync/testing.d.mts",
+			"import": "./dist/sync/testing.mjs"
+		},
 		"./sync/node": {
 			"types": "./dist/sync/node.d.mts",
 			"import": "./dist/sync/node.mjs"

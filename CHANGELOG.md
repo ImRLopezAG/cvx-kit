@@ -10,6 +10,26 @@ export-name API audit) — until then, the six 0.1.0 helper surfaces may still
 be renamed in a minor. Every release tag gets a GitHub Release whose notes
 are this file's matching section.
 
+## [2.0.0-rc.6]
+
+Adds an experimental local-first client, `cvx-kit/sync`, and two server constructors it builds on. Nothing existing changes behaviour. Server entries do not load any of it.
+
+### Added (experimental)
+
+- `cvx-kit/sync`: screens read local TanStack DB collections. Saved results show first from device storage, and Convex subscriptions keep the same collections current. Reads are `sync.one`, `sync.list`, `sync.paginated` and `sync.grid`, each called as `(ref, args, options?)`. It needs the optional peers `@tanstack/db` and `@tanstack/convex-db-collection`.
+- Storage drivers: `cvx-kit/sync/browser` (IndexedDB), `cvx-kit/sync/node` (Node SQLite), `cvx-kit/sync/expo` and `cvx-kit/sync/sqlite` (any async SQLite handle). `cvx-kit/sync/auto` picks one by platform. Memory is the default.
+- `browseQuery` in `cvx-kit/querying`: a server-owned paginated list over one table with fixed index, order, projection and filter contract. A saved broader result can answer a narrower filter on the client.
+- `tableMutation` and `syncReceipts` in `cvx-kit/querying`: a server-owned insert, patch or remove on one table. The client predicts its effect, so `sync.mutation(ref, args)` updates local collections at once. Each write carries a key and the server stores a receipt in the same transaction, so a retry returns the stored result.
+- Offline queue: `tableMutation` writes made offline are saved on the device and replayed in order on reconnect.
+- `cvx-kit-sync-manifest`: generates the client manifest for `browseQuery` and `tableMutation` definitions, with `--check`.
+
+### Limits
+
+- Experimental. The API may change before it is stable.
+- Proven in headless Chromium and Node. The Expo driver is tested against a stand-in for `expo-sqlite`, not on a device. Firefox and Safari were not run.
+- A refused query clears and deletes its saved result. Saved rows are shown before the server confirms them and do not prove current access.
+- Grids do not show pending writes. No replay while the app is closed.
+
 ## [2.0.0-rc.5]
 
 Cursors are cheaper to issue. Cursors issued by an earlier version stop opening, so clients restart pagination once after the upgrade.

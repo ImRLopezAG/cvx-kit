@@ -35,4 +35,5 @@ export type { SyncQueuedWrite, SyncFailedWrite, SyncOutboxState } from './sync/o
 
 export { lastKnownScope } from './sync/last-scope'
 export { openedScopeRegistry, ScopeRetiredError } from './sync/opened-scopes'
+export type { ScopeCleanupResult } from './sync/opened-scopes'
 export type { ScopeRegistryPersistence } from './sync/persistence'

@@ -54,7 +54,10 @@ test.each(storageKinds)(
 				'forgotten-viewer',
 				'previous-viewer',
 			])
-			await registry.purgeOtherScopes({ keep: 'current-viewer' })
+			expect(await registry.purgeOtherScopes({ keep: 'current-viewer' })).toEqual({
+				purged: ['forgotten-viewer', 'previous-viewer'],
+				superseded: [],
+			})
 			for (const scope of ['forgotten-viewer', 'previous-viewer']) {
 				expect(await fixture.store.read(scope, 'private-args')).toBeUndefined()
 				expect(

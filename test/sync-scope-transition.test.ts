@@ -91,7 +91,7 @@ for (const boundary of ['marker', 'deletion'] as const)
 				},
 			})
 			let current: ReturnType<typeof openedScopeRegistry> | undefined
-			let retiring: Promise<void> | undefined
+			let retiring: ReturnType<typeof sender.purgeOtherScopes> | undefined
 			try {
 				await sender.adapter.write('viewer', 'old', 'old row')
 				retiring = sender.purgeOtherScopes({ keep: 'other' })
@@ -111,7 +111,7 @@ for (const boundary of ['marker', 'deletion'] as const)
 					})
 				})
 				release.resolve()
-				await retiring
+				expect(await retiring).toEqual({ purged: [], superseded: ['viewer'] })
 				expect(await raw.read('viewer', 'fresh')).toBe('new row')
 				expect(
 					await raw.outbox!('viewer', (state) => ({
@@ -204,7 +204,7 @@ for (const boundary of ['marker', 'deletion'] as const)
 		const channel = createMemoryInvalidationChannel()
 		const sender = openedScopeRegistry({ deployment: 'test', channel, adapter: retiringStore })
 		const contender = openedScopeRegistry({ deployment: 'test', channel, adapter: activeStore })
-		let retiring: Promise<void> | undefined
+		let retiring: ReturnType<typeof sender.purgeOtherScopes> | undefined
 		let fresh: ReturnType<typeof openedScopeRegistry> | undefined
 		try {
 			await sender.adapter.write('viewer', 'old', 'private')
@@ -284,7 +284,8 @@ for (const boundary of ['marker', 'deletion'] as const)
 			if (armed && boundary === 'deletion' && this.name === 'outbox') hold(this)
 			return remove.call(this, key)
 		})
-		let retiring: Promise<void> | undefined, activating: Promise<void> | undefined
+		let retiring: ReturnType<typeof sender.purgeOtherScopes> | undefined,
+			activating: Promise<void> | undefined
 		try {
 			await sender.adapter.write('viewer', 'old', 'private')
 			await sender.adapter.outbox!('viewer', (state) => {

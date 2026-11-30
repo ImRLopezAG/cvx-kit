@@ -4,6 +4,12 @@ import { createMemoryInvalidationChannel, validInvalidation } from './channel'
 
 const localChannels = new WeakMap<SyncPersistence, SyncInvalidationChannel>()
 
+/** A superseded scope belongs to a newer sign-in; resolve that sign-in before opening. */
+export interface ScopeCleanupResult {
+	purged: string[]
+	superseded: string[]
+}
+
 /** A lifetime fence; opening a new viewer requires a new registry wrapper. */
 export class ScopeRetiredError extends Error {
 	constructor() {
@@ -162,22 +168,28 @@ export function openedScopeRegistry(options: {
 		close: unsubscribe,
 		scopes: () => registry.list(deployment),
 		/** Keep only authoritatively confirmed scopes. Never pass a convenience hint. */
-		async purgeOtherScopes(options: { keep: string | readonly [string, ...string[]] }) {
+		async purgeOtherScopes(options: {
+			keep: string | readonly [string, ...string[]]
+		}): Promise<ScopeCleanupResult> {
 			const keep = options?.keep
 			// oxlint-disable-next-line anti-slop/no-runtime-typeof -- Normalize the public single-ID or nonempty ID-list option.
 			const ids = typeof keep === 'string' ? [keep] : keep
 			if (!ids?.length || ids.some((id) => !id.trim()))
 				throw new Error('Destructive cleanup requires a nonempty confirmed scope to keep')
 			const retained = new Set(ids)
+			const receipt: ScopeCleanupResult = { purged: [], superseded: [] }
 			await Promise.all(registrations.values())
 			for (const scope of await registry.list(deployment)) {
 				if (retained.has(scope)) continue
 				retired.add(scope)
 				const expectedEpoch = await registry.epoch(scope)
 				const result = await registry.transition(scope, 'retire', expectedEpoch)
-				if (result)
+				if (result) {
+					receipt.purged.push(scope)
 					channel.publish({ scope, identity: null, kind: 'retire', origin, epoch: result.epoch })
+				} else receipt.superseded.push(scope)
 			}
+			return receipt
 		},
 	}
 }

@@ -9,7 +9,12 @@ import {
 import type { ConvexCollectionClient } from '@tanstack/convex-db-collection'
 import type { ConvexClient } from 'convex/browser'
 import { browseInsertion, browseMatches } from './automatic'
-import { writeQueue, decodeWriteArgs, type SyncWriteQueueOptions } from './write-queue'
+import {
+	writeQueue,
+	SyncRetryableWriteError,
+	decodeWriteArgs,
+	type SyncWriteQueueOptions,
+} from './write-queue'
 import { optimisticWrites, type SyncMutationOptions } from './optimistic'
 import {
 	getFunctionName,
@@ -162,17 +167,22 @@ export function createSync({
 		confirmed: (entry, result) => {
 			if (entry.clientKey && typeof result === 'string') rowKeys.set(result, entry.clientKey)
 		},
-		activate: (entry, answer, options) => {
+		activate: (entry, answer, options, retryRefresh) => {
 			const definition = manifest[entry.name]
 			if (!isTrustedSyncManifest(manifest) || definition?.eligibility !== 'write')
 				return Promise.reject(new Error('Queued mutation definition is unavailable'))
-			return optimistic.run(answer, options, {
-				definition,
-				get args() {
-					return decodeWriteArgs(entry.args)
+			return optimistic.run(
+				answer,
+				options,
+				{
+					definition,
+					get args() {
+						return decodeWriteArgs(entry.args)
+					},
+					clientKey: entry.clientKey,
 				},
-				clientKey: entry.clientKey,
-			})
+				retryRefresh,
+			)
 		},
 		ledger: (action) => durable.run('outbox', 'queue', undefined, action),
 	})
@@ -647,7 +657,11 @@ export function createSync({
 								deliver(result)
 								if (state.error !== undefined) throw state.error
 							} catch (error) {
-								fail(error)
+								if (
+									authorizationRefusal(error) ||
+									(online() && !(error instanceof SyncRetryableWriteError))
+								)
+									fail(error)
 								throw error
 							}
 						}

@@ -313,12 +313,12 @@ no service worker/native background sending, cross-device queue or CRDT conflict
 | Event/operation                                  | Local state                                                                                         | Promise / action                                                                                                                          |
 | ------------------------------------------------ | --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | Offline append commits                           | Proposal visible; queued, saved locally when driver is persistent                                   | Mutation pending until replay and authoritative refresh                                                                                   |
-| Server success, refresh pending/offline          | Proposal stays rebased; wire result retained durably                                                | Mutation remains pending; no silent timeout drops a possibly applied proposal                                                             |
+| Server success, refresh pending/offline          | Proposal stays rebased; wire result retained durably                                                | Mutation remains pending until authoritative replacement; retryable refresh keeps the layer and retries the saved result with send backoff, on reconnect, flush, resume or restart; no second server effect                                                             |
 | Success + refresh + queue removal                | Authoritative rows replace proposal without rollback flash                                          | Mutation resolves with its server result                                                                                                  |
 | Server rejection                                 | Only that proposal and insert dependents roll back; durable failed list retains original args       | Mutation rejects; later independent queue entries continue                                                                                |
 | Invalid editor, unsupported dependency or bounds | Proposal rolls back; nothing sent/saved                                                             | Fix input/capacity and call again                                                                                                         |
 | Queue storage failure                            | Error in write state and session ledger; saved entry/receipt retained when already committed        | Fix storage, call `retryInvalidations()` and/or `flushWrites()`; never blindly send a fresh key after an ambiguous send                   |
-| Refresh rejects after server success             | Source follows normal error rules; retained wire result prevents another effect                     | A terminal refresh failure may reject this call although the server committed; inspect state rather than issuing a fresh write            |
+| Refresh rejects after server success             | Source follows normal error rules; retained wire result prevents another effect                     | Terminal refresh failure may reject although the server committed; retryable failures retain the original layer and issue order, reject flush, and schedule confirmation again; inspect state rather than issuing a fresh write            |
 | Query refusal / peer refusal                     | Refusal fence clears proposals and holds the entire scope queue synchronously and durably           | Host explicitly chooses `resumeWrites()` after trusted grant recovery or `purge()`; never reuse this scope for a different viewer         |
 | `flushWrites()`                                  | Captures issued callers at entry; while online waits their send/refresh/removal, including peer lease reconciliation and later drain runs                            | Rejects storage/load or retryable transport failure (call again with the same receipts); offline or held resolves after local durability without implying server success                                     |
 | `close()`                                        | Clears local proposals and stops replay; waits durable ledger calls, not an unresolved network call | Local mutation waits reject; saved entries survive for reopening the same trusted scope                                                   |
@@ -809,3 +809,15 @@ a dependent was appended during another confirmation. It waits an active peer le
 it cannot promise a deadline when the peer or a refresh does not settle. Offline/held flush only waits
 local durability. A retryable error rejects flush while retaining its owned proposals and receipt keys.
 Connected optimistic journals always replay surviving operations in original session issue order.
+
+Confirmation is restartable work, separate from sending. A retryable query refresh does not stop the
+live source, clear its rows, retire its optimistic journal, or resend the mutation. The journal retains
+its original issue sequence until a fresh authoritative answer replaces it. The saved wire result is
+not an early-success signal for the mutation promise: resolving at that point would change the
+existing completion contract while the screen still shows a proposal. The caller therefore waits
+for authoritative replacement and durable queue removal; `flushWrites()` rejects the retryable
+attempt so hosts can recover independently of that pending promise. The same bounded exponential
+backoff as sends schedules another confirmation; reconnect, explicit flush, resume and restart also
+retry it. If refresh never succeeds, pending/confirming remains visible until recovery or close.
+Close rejects the local caller and retires its local layer; the saved confirming entry survives and
+reopens with its saved result, so recovery never needs a fresh mutation key or server effect.

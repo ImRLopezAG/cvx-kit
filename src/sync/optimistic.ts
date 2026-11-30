@@ -222,6 +222,7 @@ export function optimisticWrites() {
 				args: DefaultFunctionArgs
 				clientKey?: string
 			},
+			retryRefresh?: (error: unknown) => Promise<void>,
 		): Promise<Result> {
 			const releases: (() => void)[] = []
 			let failure: Error | undefined
@@ -391,10 +392,19 @@ export function optimisticWrites() {
 					}
 				})
 				const result = await Promise.race([invoke(), cancelled])
-				await Promise.race([
-					Promise.all([...work.targets].map((source) => handles.get(source)!.refresh())),
-					cancelled,
-				])
+				while (true) {
+					try {
+						await Promise.race([
+							Promise.all([...work.targets].map((source) => handles.get(source)!.refresh())),
+							cancelled,
+						])
+						break
+					} catch (error) {
+						if (failure || !retryRefresh) throw error
+						// Keep the journal and its original issue sequence while confirmation is retried.
+						await Promise.race([retryRefresh(error), cancelled])
+					}
+				}
 				if (failure) throw failure
 				// The server refresh is authoritative; retire simultaneous confirmations in one rebase.
 				await retireConfirmed(work)

@@ -462,3 +462,90 @@ test('ordered replay coalesces confirmation refresh without exposing an earlier 
 	release()
 	await sync.close()
 })
+
+for (const kind of storageKinds)
+	for (const recovery of ['flush', 'scheduled', 'resume', 'reconnect', 'retry', 'restart'] as const)
+		test(`${kind} retries confirming refresh through ${recovery} without replay or flicker`, async () => {
+			const f = await setup(),
+				storage = await testStorage(kind)
+			let attempts = 0,
+				remaining = recovery === 'restart' ? Infinity : 3,
+				settled = false
+			// SAFETY: this transport forwards the original typed query arguments/results after retryable fault injection.
+			const query = (async (...args: Parameters<ConvexClient['query']>) => {
+				attempts++
+				if (remaining-- > 0) throw new SyncRetryableWriteError('refresh temporarily unavailable')
+				return f.client.query(...args)
+			}) as ConvexClient['query']
+			const first = createSync({
+				client: { ...f.client, query },
+				scope: 'refresh',
+				persistence: storage.store,
+				manifest: f.manifest,
+				writes: { retryMs: recovery === 'scheduled' ? 1 : 100000 },
+			})
+			const list = first.list(api.projects.list, { status: 'active' }),
+				release = list.utils.retain()
+			await list.utils.awaitSync()
+			const names: string[] = []
+			const subscription = list.subscribeChanges(() => {
+				if (list.toArray[0]) names.push(list.toArray[0].name)
+			})
+			const pending = first
+				.mutation(ref, { id: f.id, name: 'committed' })
+				.finally(() => {
+					settled = true
+				})
+				.catch((error) => error)
+			try {
+				await first.flushWrites()
+				f.online()
+				await first.flushWrites().catch(() => {})
+				expect(list.toArray[0]?.name).toBe('committed')
+				expect(settled).toBe(false)
+				if (recovery === 'restart') {
+					release()
+					await first.close()
+					await pending
+					remaining = 0
+					const next = createSync({
+						client: { ...f.client, query },
+						scope: 'refresh',
+						persistence: storage.store,
+						manifest: f.manifest,
+					})
+					const rows = next.list(api.projects.list, { status: 'active' }),
+						hold = rows.utils.retain()
+					try {
+						await next.flushWrites()
+						await rows.utils.awaitSync()
+						expect(rows.toArray[0]?.name).toBe('committed')
+						expect(next.getWriteState().pendingCount).toBe(0)
+					} finally {
+						hold()
+						await next.close()
+					}
+				} else {
+					for (let i = 0; i < 4 && !settled; i++) {
+						if (recovery === 'resume') await first.resumeWrites()
+						if (recovery === 'reconnect') f.online()
+						if (recovery === 'retry') await first.retryInvalidations().catch(() => {})
+						if (recovery !== 'scheduled') await first.flushWrites().catch(() => {})
+						else await new Promise((resolve) => setTimeout(resolve, 15))
+					}
+					expect(settled).toBe(true)
+					expect(await pending).toBe(null)
+					expect(first.getWriteState().pendingCount).toBe(0)
+					expect(attempts).toBeGreaterThanOrEqual(4)
+					expect(names).not.toContain('before')
+				}
+				expect(f.sends()).toBe(1)
+				expect(await f.t.run((ctx) => ctx.db.query('syncReceipts').collect())).toHaveLength(1)
+			} finally {
+				subscription.unsubscribe()
+				release()
+				await first.close().catch(() => {})
+				await pending
+				await storage.cleanup()
+			}
+		})

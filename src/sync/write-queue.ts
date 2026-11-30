@@ -38,6 +38,8 @@ type Work = {
 	reply: Reply
 	finished: Reply
 	proposal: Promise<Value>
+	refreshFailure: ReturnType<typeof deferred<never>>
+	retryRefresh?: ReturnType<typeof deferred<void>>
 	saved: boolean
 	started(): boolean
 }
@@ -54,6 +56,7 @@ type QueueConfiguration = {
 		entry: SyncQueuedWrite,
 		answer: () => Promise<Value>,
 		options?: SyncMutationOptions,
+		retryRefresh?: (error: unknown) => Promise<void>,
 	): Promise<Value>
 	ledger<T>(action: () => Promise<T>): Promise<T>
 }
@@ -77,6 +80,7 @@ export function writeQueue(config: QueueConfiguration) {
 	let running: Promise<void> | undefined
 	let timer: ReturnType<typeof setTimeout> | undefined
 	let attempt = 0
+	let timerDue = 0
 	// Every issued/reconstructed mutation is registered before activation and remains owned until terminal settlement.
 	const work = new Map<string, Work>()
 	let issued = 0
@@ -162,12 +166,17 @@ export function writeQueue(config: QueueConfiguration) {
 		})
 	}
 
-	function schedule(delay = Math.min(30_000, retryMs * 2 ** Math.min(attempt++, 7))) {
-		if (closed || timer) return
+	function schedule(delay?: number) {
+		const wait = delay ?? Math.min(30_000, retryMs * 2 ** Math.min(attempt, 7))
+		const due = Date.now() + wait
+		if (closed || (timer && timerDue <= due)) return
+		if (timer) clearTimeout(timer)
+		if (delay === undefined) attempt++
+		timerDue = due
 		timer = setTimeout(() => {
 			timer = undefined
 			void drain().catch(() => {})
-		}, delay)
+		}, wait)
 		timer.unref?.()
 	}
 	function handoff(item: Work, owner: WorkOwner) {
@@ -178,6 +187,9 @@ export function writeQueue(config: QueueConfiguration) {
 	// failures go through reject() first; storage failures retain a recovery owner and visible work.
 	function settle(item: Work, outcome: { value: Value } | { error: unknown }) {
 		if (work.get(item.entry.id) !== item) return
+		item.retryRefresh?.reject(
+			'error' in outcome ? outcome.error : new Error('Confirmation retired'),
+		)
 		if ('error' in outcome) {
 			item.reply.reject(outcome.error)
 			item.finished.reject(outcome.error)
@@ -198,22 +210,42 @@ export function writeQueue(config: QueueConfiguration) {
 			sequence: ++issued,
 			owner: 'queue',
 			proposal: Promise.resolve(null),
+			refreshFailure: deferred<never>(),
 			saved: true,
 			started: () => started,
 		}
 		work.set(entry.id, item)
-		try {
-			item.proposal = config.activate(
-				entry,
-				() => {
-					started = true
-					return reply.promise
-				},
-				options,
-			)
-		} catch (error) {
-			item.proposal = Promise.reject(error)
+		const retryRefresh = (error: unknown): Promise<void> => {
+			if (closed || work.get(entry.id) !== item)
+				return Promise.reject(new Error('Sync session is closed'))
+			if (config.online() && !(error instanceof SyncRetryableWriteError))
+				return Promise.reject(error)
+			handoff(item, 'recovery')
+			item.retryRefresh = deferred<void>()
+			item.refreshFailure.reject(error)
+			schedule()
+			notify()
+			return item.retryRefresh.promise
 		}
+		item.proposal = (async () => {
+			while (true) {
+				try {
+					return await config.activate(
+						entry,
+						() => {
+							started = true
+							return reply.promise
+						},
+						options,
+						retryRefresh,
+					)
+				} catch (error) {
+					// Non-presentation adapters may reject instead of retaining an active optimistic
+					// journal. They still restart confirmation with the same saved reply/receipt.
+					await retryRefresh(error)
+				}
+			}
+		})()
 		void item.proposal.catch(() => {})
 		return item
 	}
@@ -276,6 +308,7 @@ export function writeQueue(config: QueueConfiguration) {
 			}
 		}
 	}
+	const confirmation = (item: Work) => Promise.race([item.proposal, item.refreshFailure.promise])
 	async function reconcileCompleted() {
 		for (const item of [...work.values()]) {
 			if (closed || heldNow || state.held) return
@@ -314,7 +347,7 @@ export function writeQueue(config: QueueConfiguration) {
 								})
 						}
 				item.reply.resolve(result)
-				await item.proposal
+				await confirmation(item)
 				settle(item, { value: result })
 			} catch (error) {
 				if (closed || heldNow || state.held) return
@@ -327,6 +360,15 @@ export function writeQueue(config: QueueConfiguration) {
 	}
 	async function run() {
 		await ready
+		if (closed || !config.online() || heldNow || state.held) return
+		for (const item of work.values()) {
+			if (!item.retryRefresh) continue
+			const retry = item.retryRefresh
+			item.retryRefresh = undefined
+			item.refreshFailure = deferred<never>()
+			handoff(item, 'confirmation')
+			retry.resolve()
+		}
 		paused = undefined
 		const completed = new Map<string, { head: SyncQueuedWrite; item: Work; result: Value }>()
 		for (const head of [...cachedEntries.values()]) {
@@ -444,7 +486,7 @@ export function writeQueue(config: QueueConfiguration) {
 					item.reply.resolve(result)
 				}
 				const values = [...completed.values()]
-				const results = await Promise.allSettled(values.map(({ item }) => item.proposal))
+				const results = await Promise.allSettled(values.map(({ item }) => confirmation(item)))
 				for (let index = 0; index < values.length; index++) {
 					if (closed || heldNow || state.held) return
 					const { head, item, result } = values[index],

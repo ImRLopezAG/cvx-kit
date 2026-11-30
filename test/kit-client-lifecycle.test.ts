@@ -21,8 +21,8 @@ class Socket {
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('rows:list')
 for (const kind of storageKinds)
 	for (const sdkKind of ['react', 'simple'] as const)
-		for (const during of [false, true])
-			test(`${kind}: ${sdkKind} closed ${during ? 'during' : 'before'} query keeps saved rows`, async () => {
+		for (const mode of ['before-open', 'before-query', 'during-query'] as const)
+			test(`${kind}: ${sdkKind} closed ${mode} query keeps saved rows`, async () => {
 				const storage = await testStorage(kind)
 				const seed = kitCollection({
 					id: 'rows',
@@ -51,6 +51,7 @@ for (const kind of storageKinds)
 					sdkKind === 'react'
 						? new ConvexReactClient('https://example.convex.cloud', options)
 						: new ConvexClient('https://example.convex.cloud', options)
+				if (mode === 'before-open') await sdk.close()
 				const c = kitCollection({
 					id: 'rows',
 					scope: 'lifecycle',
@@ -61,10 +62,10 @@ for (const kind of storageKinds)
 				try {
 					await c.preload()
 					await expect.poll(() => c.toArray.map((row) => row._id)).toEqual(['saved'])
-					if (!during) await sdk.close()
+					if (mode === 'before-query') await sdk.close()
 					const refresh = c.utils.refresh()
 					void refresh.catch(() => {})
-					if (during) await sdk.close()
+					if (mode === 'during-query') await sdk.close()
 					const outcome = await Promise.race([
 						refresh.then(
 							() => 'resolved',

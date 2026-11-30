@@ -68,18 +68,19 @@ try {
  await proof('closed real SDK queries retain IndexedDB snapshots before and during close', async () => page.evaluate(async () => {
   const {kitCollection,indexedDbAdapter,makeFunctionReference,ConvexClient,ConvexReactClient}=syncTest
   class Socket {constructor(){queueMicrotask(()=>this.onopen?.())} send(){} close(){queueMicrotask(()=>this.onclose?.())}}
-  for(const SDK of [ConvexClient,ConvexReactClient]) for(const during of [false,true]) {
+  for(const SDK of [ConvexClient,ConvexReactClient]) for(const mode of ['before-open','before-query','during-query']) {
    const store=await indexedDbAdapter({name:crypto.randomUUID()})
    const query=makeFunctionReference('review21:list')
    const seed=kitCollection({id:'rows',scope:'review21-close',query,adapter:store,client:{onUpdate(_r,_a,yes){queueMicrotask(()=>yes([{_id:'saved'}]));return()=>{}}}})
    await seed.preload();await seed.utils.awaitSync();await seed.utils.close()
    const sdk=new SDK('https://example.convex.cloud',{webSocketConstructor:Socket,logger:false})
+   if(mode==='before-open') await sdk.close()
    const c=kitCollection({id:'rows',scope:'review21-close',query,adapter:store,client:sdk})
    void c.preload()
    for(let i=0;i<100&&!c.has('saved');i++) await new Promise(r=>setTimeout(r,5))
-   if(!during) await sdk.close()
+   if(mode==='before-query') await sdk.close()
    const refresh=c.utils.refresh();void refresh.catch(()=>{})
-   if(during) await sdk.close()
+   if(mode==='during-query') await sdk.close()
    const outcome=await Promise.race([refresh.then(()=>false,()=>true),new Promise(r=>setTimeout(()=>r(false),300))])
    if(!outcome||!c.has('saved')||c.utils.getState().status!=='stale') return false
    await c.utils.close();await sdk.close()

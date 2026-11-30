@@ -78,7 +78,8 @@ export function clientBoundary(client: KitClient): KitClient {
 			})
 	if (client.mutation) boundary.mutation = client.mutation.bind(client)
 	if (client.subscribeToConnectionState)
-		boundary.subscribeToConnectionState = client.subscribeToConnectionState.bind(client)
+		boundary.subscribeToConnectionState = (listener) =>
+			closed ? () => {} : client.subscribeToConnectionState!(listener)
 	boundaries.set(client, boundary)
 	return boundary
 }

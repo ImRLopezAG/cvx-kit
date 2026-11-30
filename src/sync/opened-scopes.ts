@@ -31,8 +31,10 @@ export function openedScopeRegistry(options: {
 	}
 	const registrations = new Map<string, Promise<void>>()
 	const retired = new Set<string>()
+	const origin = crypto.randomUUID()
 	const unsubscribe = channel.subscribe((message) => {
-		if (message.kind === 'retire' && message.identity === null) retired.add(message.scope)
+		if (message.origin !== origin && message.kind === 'retire' && message.identity === null)
+			retired.add(message.scope)
 	})
 	function assertActive(scope: string) {
 		if (retired.has(scope)) throw new ScopeRetiredError()
@@ -113,6 +115,35 @@ export function openedScopeRegistry(options: {
 	return {
 		adapter,
 		register,
+		/** Call only after authoritative sign-in, before opening a kit on this fresh wrapper. */
+		async activate(scope: string) {
+			await ready(scope)
+			const held = await raw.outbox?.(scope, (state) => state.holdCause === 'retired')
+			if (!held && !(await raw.pending(scope)).includes(null)) return
+			assertActive(scope)
+			const receipt = await raw.mark(scope, null)
+			await raw.outbox?.(scope, (state) => {
+				assertActive(scope)
+				if (!state.held) {
+					state.held = true
+					state.holdCause = 'retired'
+				}
+			})
+			channel.publish({ scope, identity: null, kind: 'retire', origin })
+			await raw.purge(scope)
+			await raw.outbox?.(scope, (state) => {
+				assertActive(scope)
+				state.entries = []
+				state.failed = []
+				if (state.holdCause === 'retired') {
+					state.held = false
+					delete state.holdCause
+				}
+			})
+			assertActive(scope)
+			const generation = receipt?.find((marker) => marker.key === null)?.generation
+			if (generation !== undefined) await raw.unmark(scope, null, generation)
+		},
 		/** Release the channel subscription after closing all kits using this wrapper. */
 		close: unsubscribe,
 		scopes: () => registry.list(deployment),
@@ -128,7 +159,7 @@ export function openedScopeRegistry(options: {
 					state.held = true
 					state.holdCause = 'retired'
 				})
-				channel?.publish({ scope, identity: null, kind: 'retire', origin: crypto.randomUUID() })
+				channel.publish({ scope, identity: null, kind: 'retire', origin })
 				await raw.purge(scope)
 				await raw.outbox?.(scope, (state) => {
 					state.entries = []

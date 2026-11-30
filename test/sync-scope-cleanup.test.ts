@@ -183,3 +183,77 @@ test('retirement channel messages only accept a whole scope identity', () => {
 		validInvalidation({ scope: 'old', identity: 'key', kind: 'retire', origin: 'host' }, 'old'),
 	).toBe(false)
 })
+
+test.each(storageKinds)(
+	'%s fresh authenticated activation clears retirement without reviving leftover writes',
+	async (kind) => {
+		const { openedScopeRegistry } = await import('../src/sync/opened-scopes')
+		const fixture = await testStorage(kind)
+		const old = openedScopeRegistry({ adapter: fixture.store, deployment: 'test' })
+		let fresh: ReturnType<typeof openedScopeRegistry> | undefined
+		try {
+			await old.adapter.write('viewer', 'old', 'private-row')
+			await old.purgeOtherScopes()
+			await expect(old.activate('viewer')).rejects.toThrow('retired')
+			// A failed earlier cleanup may have left queue bytes behind a retirement hold.
+			await fixture.store.outbox!('viewer', (state) => {
+				state.entries.push({
+					id: 'leftover',
+					name: 'private:write',
+					args: 'private-args',
+					fingerprint: 'v1',
+					createdAt: 1,
+				})
+			})
+			fresh = openedScopeRegistry({ adapter: fixture.store, deployment: 'test' })
+			await fresh.activate('viewer')
+			expect(
+				await fixture.store.outbox!('viewer', (state) => [
+					state.entries.length,
+					state.held,
+					state.holdCause,
+				]),
+			).toEqual([0, false, undefined])
+			expect(await fixture.store.pending('viewer')).not.toContain(null)
+			await fresh.adapter.write('viewer', 'new', 'new-row')
+			expect(await fresh.adapter.read('viewer', 'new')).toBe('new-row')
+			await fresh.adapter.outbox!('viewer', (state) => {
+				state.entries.push({
+					id: 'new',
+					name: 'write',
+					args: '{}',
+					fingerprint: 'v1',
+					createdAt: 2,
+				})
+			})
+			expect(
+				await fixture.store.outbox!('viewer', (state) => state.entries.map((item) => item.id)),
+			).toEqual(['new'])
+			await expect(old.adapter.write('viewer', 'late', 'old-row')).rejects.toThrow('retired')
+			await fresh.adapter.outbox!('half-purged', (state) => {
+				state.entries.push({
+					id: 'leftover',
+					name: 'write',
+					args: '{}',
+					fingerprint: 'v1',
+					createdAt: 1,
+				})
+			})
+			await fixture.store.mark('half-purged', null)
+			await fresh.activate('half-purged')
+			expect(
+				await fixture.store.outbox!('half-purged', (state) => [state.entries.length, state.held]),
+			).toEqual([0, false])
+			await fresh.adapter.outbox!('manual', (state) => {
+				state.held = true
+				state.holdCause = 'manual'
+			})
+			await fresh.activate('manual')
+			expect(await fixture.store.outbox!('manual', (state) => state.holdCause)).toBe('manual')
+		} finally {
+			old.close()
+			fresh?.close()
+			await fixture.cleanup()
+		}
+	},
+)

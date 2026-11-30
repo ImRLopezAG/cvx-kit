@@ -346,3 +346,50 @@ for (const kind of storageKinds)
 			await storage.cleanup()
 		}
 	})
+for (const kind of storageKinds)
+	test(`${kind}: close interrupts delivery without cancelling already accepted durable admission`, async () => {
+		const storage = await testStorage(kind),
+			entered = deferred<void>(),
+			release = deferred<void>()
+		let pause = false,
+			calls = 0
+		const adapter = {
+			...storage.store,
+			async outbox(...args: Parameters<NonNullable<typeof storage.store.outbox>>) {
+				if (pause) {
+					pause = false
+					entered.resolve()
+					await release.promise
+				}
+				return storage.store.outbox!(...args)
+			},
+		}
+		const q = deliveryQueue({
+			storage: adapter,
+			scope: 'close-admission',
+			online: () => true,
+			ledger: (f) => f(),
+			execute: async () => {
+				calls++
+				return null
+			},
+		})
+		q.register(
+			'write',
+			definition(async () => false),
+		)
+		await q.flush()
+		pause = true
+		const reply = q.enqueue('write', 'x:write', {})
+		const outcome = reply.catch((e) => e.message)
+		await entered.promise
+		const closing = q.close()
+		release.resolve()
+		await closing
+		expect(await outcome).toBe('Collection is closed')
+		const entries = await storage.store.outbox!('close-admission', (s) => s.entries)
+		expect(entries).toHaveLength(1)
+		expect(entries[0]).toMatchObject({ delivery: 'queued' })
+		expect(calls).toBe(0)
+		await storage.cleanup()
+	})

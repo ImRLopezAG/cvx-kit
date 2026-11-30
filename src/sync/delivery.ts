@@ -204,7 +204,9 @@ export function deliveryQueue(config: {
 		)
 	}
 	function interruptWrite(id: string) {
-		revisions.set(id, (revisions.get(id) ?? 0) + 1)
+		// Close already invalidated every delivery generation. Preserve admission's
+		// revision so a write accepted before close can finish saving for next session.
+		if (!closed) revisions.set(id, (revisions.get(id) ?? 0) + 1)
 		prepared.delete(id)
 		requested = true
 		interrupt()

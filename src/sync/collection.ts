@@ -27,6 +27,7 @@ import {
 import { validInvalidation, type SyncInvalidationChannel } from './channel'
 import { observableSnapshot } from './observable'
 import { cursorPages } from './pages'
+import { platformOnline, subscribePlatformOnline } from './connectivity'
 import { defaultRetention } from './retention'
 
 type Key = string | number
@@ -851,7 +852,7 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 		storage: adapter,
 		serverLedger: options.serverLedger,
 		scope,
-		online: () => client.connectionState?.().isWebSocketConnected ?? true,
+		online: () => platformOnline() && (client.connectionState?.().isWebSocketConnected ?? true),
 		execute: (ref, args) => {
 			if (!client.mutation) return Promise.reject(new Error('Convex client has no mutation method'))
 			return client.mutation(ref, args)
@@ -892,10 +893,12 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 			: refusalForStorage(message.identity)
 		if (identity) deny(identity, new Error('Access refused by a peer'), false)
 	})
-	const unconnection = client.subscribeToConnectionState?.(() => {
+	const connectionChanged = () => {
 		queue.changed()
 		for (const source of sources) source.connection()
-	})
+	}
+	const unconnection = client.subscribeToConnectionState?.(connectionChanged)
+	const unplatform = subscribePlatformOnline(connectionChanged)
 	ledger.subscribe(() => {
 		for (const source of sources) source.notify()
 	})
@@ -926,7 +929,7 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 		fence,
 		deny,
 		enqueue,
-		online: () => client.connectionState?.().isWebSocketConnected ?? true,
+		online: () => platformOnline() && (client.connectionState?.().isWebSocketConnected ?? true),
 		grant(permit: ReturnType<typeof fence.acquire>) {
 			const needed = fence.has(permit.key) || !fence.loaded || store.needsGrant(permit.key)
 			if (!permit.grant()) return false
@@ -964,6 +967,7 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 				closed = true
 				unpeer?.()
 				unconnection?.()
+				unplatform()
 				for (const s of sources) s.stop(new Error('Collection is closed'))
 			}
 			await queue.close()

@@ -760,6 +760,7 @@ push an existing row out of an earlier page while the next page still starts aft
 its old cursor, leaving a hole. Merely accepting and forwarding `endCursor` on the
 server cannot fix a client that does not send it. Plain `usePaginatedQuery` remains
 appropriate for endpoints that directly use native Convex `.paginate()`.
+This compatibility limit also applies to stream-backed 0.1.x endpoints; it is not introduced by the v2 migration.
 
 Declare nested input with `convexPaginationOptions()` from `cvx-kit/table` and
 forward the entire input: `querying(ctx).tasks.paginate({ ...filters,

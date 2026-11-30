@@ -4,6 +4,12 @@ cvx-kit 2 removes Zod from the kit. Apps on cvx-kit 0.1.x (v1) declare schemas w
 
 The steps, in order: [update dependencies](#prerequisites), [run the codemod](#the-codemod), fix what it reports using the [name map](#name-map), the [Zod to `k` map](#zod-to-k-map) and the [behaviour changes](#behaviour-changes), then [verify](#verification-checklist). The `k` API is in [k](k.md) and tables are in [table](table.md).
 
+## Check paginated React screens before migrating
+
+A kit-engine paginated query must be read with `usePaginatedList` from `cvx-kit/react`, or a kit collection. Plain Convex `usePaginatedQuery` can silently lose rows at page boundaries after live inserts because it relies on native pagination journals that the engine's stream executor does not create. This also affects stream-backed 0.1.x endpoints; moving to v2 does not introduce or repair that compatibility gap. Endpoints that directly call native Convex `.paginate()` are unaffected and can keep `usePaginatedQuery`.
+
+Use `convexPaginationOptions()` in the endpoint and forward the complete pagination options, including `endCursor`; preserve `splitCursor` and `pageStatus` in its result. See [reactive paginated lists](client-list.md) for the supported hook and [querying](querying.md) for the range protocol.
+
 ## Prerequisites
 
 | Package          | 2.0 requirement                                      |

@@ -65,6 +65,25 @@ try {
 		results.push(name)
 		console.log('PASS ' + name)
 	}
+ await proof('CDP offline vetoes a still-connected SDK state and reconnect resumes guarded delivery', async () => {
+  await page.evaluate(async () => {
+   globalThis.platformCalls=0
+   const client={onUpdate(_r,_a,receive){queueMicrotask(()=>receive([{_id:'row'}]));return()=>{}},connectionState:()=>({isWebSocketConnected:true}),mutation:async()=>{platformCalls++;return null}}
+   globalThis.platformCollection=syncTest.kitCollection({id:'platform',scope:'Alice-platform',client,query:syncTest.makeFunctionReference('x:list'),mutations:{write:syncTest.makeFunctionReference('x:write')}})
+   await platformCollection.preload();await platformCollection.utils.awaitSync()
+  })
+  await context.setOffline(true)
+  try {
+   await page.waitForFunction(()=>platformCollection.utils.getState().status==='stale')
+   const held=await page.evaluate(async()=>{
+    globalThis.platformWrite=platformCollection.mutations.write({});void platformWrite.catch(()=>{})
+    await platformCollection.utils.flushWrites()
+    return !navigator.onLine&&!platformCollection.utils.getWriteState().online&&platformCalls===0
+   })
+   assert.equal(held,true)
+  } finally { await context.setOffline(false) }
+  return page.evaluate(async()=>{await platformWrite;await platformCollection.utils.flushWrites();const good=platformCalls===1&&platformCollection.utils.getWriteState().online;await platformCollection.utils.close();return good})
+ })
 	await page.exposeBinding('syncServer', (_source, kind, name, args) =>
 		server.call(kind, name, args),
 	)

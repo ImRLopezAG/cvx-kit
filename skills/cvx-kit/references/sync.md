@@ -67,7 +67,23 @@ The exact pagination result retains row order, continuation, exhaustion and spli
 together. Only use continuations for the same query and arguments. Treat every cursor as opaque.
 An empty continuation can be terminal. Inspect `isDone` before asking for another page.
 
-`utils.getState()` distinguishes `loading`, `historical`, `live`, `error` and `closed`.
+`utils.getState()` distinguishes `loading`, `historical`, `live`, `stale`, `error` and `closed`.
+`live` means a server answer received on the connected subscription. With a client exposing
+`connectionState` and `subscribeToConnectionState` (both real Convex clients do), disconnect changes
+server-backed rows to `stale` without clearing them. Reconnection alone keeps them stale until another
+authoritative delivery/refresh; historical rows stay historical. Custom transports omitting those
+methods are treated as connected. A stale result is not proof of current authorization.
+
+| Read event | State | Visible rows |
+| --- | --- | --- |
+| Before any usable result | loading | None |
+| Exact restore or derived preview | historical | Saved rows, optional coverage marker |
+| Connected authoritative answer | live | Current answer plus any pending optimistic layers |
+| Disconnect after server answer, or server answer while disconnected | stale | Last answer plus pending optimistic layers |
+| Reconnect without a new answer | stale | Same rows |
+| Refusal/terminal read failure | error | None |
+| Stop/close | closed | None |
+
 `empty` is undefined before an answer, and otherwise describes whether that result has rows.
 An empty partial page does not establish an exhausted dataset. A restored empty result is
 historical and known empty only for its saved result range. For a grid, an empty head with
@@ -671,18 +687,194 @@ The deadline bounds the report, not a hung driver's effects; do not close/reuse 
 on the assumption that the check cancelled it. `checkPersistence(driver)` remains the throwing,
 unbounded conformance primitive. Neither self-check proves power-loss durability or encryption.
 
-Write replay and React hooks are not included. A fingerprint-only manifest remains exact-args only.
+The kit supplies read collections and write replay; React observes the collections through its optional TanStack peer. A fingerprint-only manifest remains exact-args only.
 Generated manifests can enable the bounded historical previews described below.
+
+## React and authenticated session ownership
+
+React screens use **`useLiveQuery` from `@tanstack/react-db`**, not `cvx-kit` or
+`@tanstack/db`. Install `@tanstack/react-db@1.0.0-rc.1.5` alongside the matching DB
+peers and React. The sync runtime has no React import; these are application dependencies.
+`utils.subscribeState`/`utils.getState`, `grid.subscribeState`/`grid.getState`, and
+`sync.subscribeWrites`/`sync.getWriteState` are external stores for `useSyncExternalStore`.
+Their getters return the same object until its observable fields change. State notifications
+follow collection publication: saved rows are never published with `loading`. Observe rows
+through `useLiveQuery`; `getFrame()` is an imperative stable snapshot, not a separate row store.
+
+This complete client example plugs an existing auth provider into Convex. `host` must come from
+that provider's authenticated session (for example a WorkOS session), with viewer, tenant and grant
+revision established by the server. `getToken` supplies a Convex-accepted JWT, not a user-supplied
+viewer ID. The backend must still authorize every query/mutation with the same policy. Configure
+the Convex JWT issuer/audience for that provider. This example expects existing typed
+`projects.byId`, `projects.list`, `projects.page` and manifest-described `projects.rename` endpoints
+with the shapes used above. `rename` accepts `{ id, name }`; page/list accept `{ status }`.
+Generate the manifest from those server modules before building the client.
+
+```tsx
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
+import { ConvexProviderWithAuth, ConvexReactClient, useConvexAuth } from 'convex/react'
+import { useLiveQuery } from '@tanstack/react-db'
+import { createSync, type GridView } from 'cvx-kit/sync'
+import { createPersistence } from 'cvx-kit/sync/auto'
+import type { FunctionArgs, FunctionReturnType } from 'convex/server'
+import { api } from './convex/_generated/api'
+import { syncManifest } from './sync-manifest.generated'
+
+type HostSession = {
+  // Use server-issued session claims. Change grantsRevision whenever effective policy changes.
+  deployment: string
+  viewer: string
+  tenant: string
+  grantsRevision: string
+  getToken(forceRefresh: boolean): Promise<string | null>
+  logout(): Promise<void>
+}
+type Session = ReturnType<typeof createSync>
+type ProjectId = FunctionArgs<typeof api.projects.byId>['id']
+type View = GridView<FunctionReturnType<typeof api.projects.page>['page'][number]>
+const client = new ConvexReactClient(import.meta.env.VITE_CONVEX_URL)
+
+export function App({ host, projectId }: { host: HostSession | null; projectId: ProjectId }) {
+  function useHostAuth() {
+    const fetchAccessToken = useCallback(
+      ({ forceRefreshToken }: { forceRefreshToken: boolean }) =>
+        host ? host.getToken(forceRefreshToken) : Promise.resolve(null),
+      [host],
+    )
+    return { isLoading: false, isAuthenticated: host !== null, fetchAccessToken }
+  }
+  const scope = host && JSON.stringify([
+    host.deployment, host.viewer, host.tenant, host.grantsRevision,
+  ])
+  return (
+    <ConvexProviderWithAuth client={client} useAuth={useHostAuth}>
+      {host && scope
+        ? <SessionRoot key={scope} host={host} scope={scope} projectId={projectId} />
+        : <p>Sign in with the host auth provider.</p>}
+    </ConvexProviderWithAuth>
+  )
+}
+
+function SessionRoot({ host, scope, projectId }: {
+  host: HostSession; scope: string; projectId: ProjectId
+}) {
+  const { isAuthenticated } = useConvexAuth()
+  const [sync, setSync] = useState<Session | null>(null)
+  const [leaving, setLeaving] = useState(false)
+  const [error, setError] = useState<string>()
+  useEffect(() => {
+    if (!isAuthenticated) return
+    let cancelled = false
+    let release: (() => Promise<void>) | undefined
+    setSync(null)
+    void createPersistence({ name: 'my-app-sync' }).then(async (persistence) => {
+      const opened = createSync({ client, scope, persistence, manifest: syncManifest })
+      release = async () => { try { await opened.close() } finally { await persistence.close?.() } }
+      if (cancelled) await release()
+      else setSync(opened)
+    }).catch((cause) => setError(String(cause)))
+    return () => { cancelled = true; void release?.().catch(console.error) }
+  }, [scope, isAuthenticated])
+  async function logout() {
+    setLeaving(true) // hide old rows before awaiting storage or auth
+    try {
+      await sync?.purge() // clears this viewer's snapshots, queue and failed writes
+      await host.logout()
+    } catch (cause) {
+      setError(`Saved-data cleanup failed: ${String(cause)}. Recover storage and retry logout.`)
+      // Keep the old session hidden. Never reopen its persisted rows after an unrecorded purge.
+    }
+  }
+  if (leaving) return <div>{error ?? 'Signing out…'}<button onClick={() => void logout()}>Retry logout</button></div>
+  if (!sync) return <p>{error ?? 'Opening local storage…'}</p>
+  return <><button onClick={() => void logout()}>Sign out</button><Reads sync={sync} projectId={projectId} /></>
+}
+
+function Reads({ sync, projectId }: { sync: Session; projectId: ProjectId }) {
+  const detail = sync.one(api.projects.byId, { id: projectId })
+  const list = sync.list(api.projects.list, { status: 'active' })
+  const page = sync.paginated(api.projects.page, { status: 'active' }, { pageSize: 25 })
+  const { data: project } = useLiveQuery(detail)
+  const { data: projects } = useLiveQuery(list)
+  const { data: first } = useLiveQuery(page)
+  const state = useSyncExternalStore(list.utils.subscribeState, list.utils.getState)
+  const writes = useSyncExternalStore(sync.subscribeWrites, sync.getWriteState)
+  const [error, setError] = useState<string>()
+  return <>
+    <p>{state.status === 'historical' ? 'Showing saved results' : state.status}</p>
+    <p>{writes.online ? 'Online' : 'Offline'} · {writes.pendingCount} pending · {writes.failed.length} failed</p>
+    <h2>{project?.name ?? 'No project yet'}</h2>
+    <ul>{projects.map(row => <li key={list.utils.getRowKey(row)}>{row.name}</li>)}</ul>
+    <p>First page: {first?.page.length ?? 0} rows {first?.derived ? `(${first.coverage} saved preview)` : ''}</p>
+    <button onClick={() => {
+      void sync.mutation(api.projects.rename, { id: projectId, name: 'Renamed' })
+        .catch(cause => setError(String(cause)))
+    }}>Rename</button>
+    {error && <p role="alert">{error}</p>}
+    <Grid sync={sync} />
+  </>
+}
+
+function Grid({ sync }: { sync: Session }) {
+  // Viewports own private navigation. Create/dispose in an effect, including Strict Mode restarts.
+  const [view, setView] = useState<View | null>(null)
+  useEffect(() => {
+    const opened = sync.grid(api.projects.page, { status: 'active' }, { pageSize: 25 })
+    setView(opened)
+    return () => { void opened.dispose() }
+  }, [sync])
+  return view ? <GridRows view={view} /> : null
+}
+function GridRows({ view }: { view: View }) {
+  const { data: frame } = useLiveQuery(view.collection)
+  const state = useSyncExternalStore(view.subscribeState, view.getState)
+  const [error, setError] = useState<string>()
+  return <section>
+    <p>Grid: {state.status} · {frame?.page.length ?? 0} rows</p>
+    <button onClick={() => void view.previousPage().catch(cause => setError(String(cause)))}>Previous</button>
+    <button onClick={() => void view.nextPage().catch(cause => setError(String(cause)))}>Next</button>
+    {error && <p role="alert">{error}</p>}
+  </section>
+}
+```
+
+For SSR, render an authenticated loading shell and mount this browser session boundary on the
+client; do not share a session between requests. If the auth provider reports revocation or changes
+viewer/tenant/grants, hide the prior boundary immediately and purge the old session before reusing
+its storage scope. A scope string partitions saved data; it never grants server access. The current
+server constructors still require an explicit secured reader/writer adapter; they do not automatically
+reuse `createAuthFunctions` roles, triggers, audit or domain command policies.
 
 ## Server-owned browse definitions
 
 `browseQuery` and `registerQueryReader` are server exports from `cvx-kit/querying`.
 `browseQuery({ schema, relations, table, contract, index, order?, constraints?, args?, context,
-version?, policyVersion?, cursor?, budgets? })` registers a public kit-paginated query. The table
+version?, policyVersion?, cursor?, budgets?, maxPageSize? })` registers a public kit-paginated query. The table
 must belong to the registry. Its full public DTO is the fixed projection; this first version
 requires every public field to be scalar. The shared scalar contract is defined once with
 `defineFilterContract` from `cvx-kit/filters`. Client args are the residual native validators in
 `args`, optional `filters`, and `paginationOpts`. Sync supplies the pagination options.
+
+`maxPageSize` defaults to **100** and accepts an integer from **1 to 1000**. A request above
+that endpoint's cap rejects with a message naming `browseQuery maxPageSize` and the configured
+value. The 1000 ceiling bounds requested result allocation/payload; managed read/byte budgets
+still apply and may split a smaller range. Set a smaller cap for large DTOs. For a 190-row list,
+`maxPageSize: 250` and client `pageSize: 200` can yield an exhausted saved page; requesting only
+100 rows cannot establish exhaustion. Increasing this option changes admission, not projection
+semantics, so it does not change the manifest fingerprint. The general query engine keeps a default
+100 cap and accepts the same ceiling through its server `maxPageSize` option.
+
+Tenant authorization and index selection are separate. The measured two-tenant fixture has 20
+interleaved rows per tenant: `by_score` plus tenant RLS reads **40 documents**, returning only the
+caller's 20; `by_tenant_score: [tenant, score]` plus a **server-fixed tenant equality** reads **20**,
+all from that tenant. These are documents yielded by the raw Convex index before managed policy,
+not physical storage/prefetch bytes. Tenant RLS does not inject an index equality automatically.
+Use a tenant-first index and trusted server constraint to avoid the scan. `browseQuery.constraints`
+is currently definition-time fixed; its context callback cannot inject a per-request tenant bound.
+For dynamic tenancy, an existing secured query can use
+`engine(ctx).items.where({ tenant: trustedTenant }).orderBy('by_tenant_score').paginate(...)`;
+it is exact-only in the manifest until a server-owned dynamic-constraint bridge exists. Never use
+caller filters as the only tenant policy. All paths must still enforce RLS.
 
 The trusted `context(host, residualArgs)` adapter supplies a managed reader, normally an existing
 host auth/tenancy reader or `registerQueryReader(host.db, reader, { scope, rules, defaultPolicy })`.
@@ -711,7 +903,19 @@ bunx cvx-kit-sync-manifest convex --out src/sync-manifest.generated.ts --check
 ```
 
 Discovery imports TS/JS modules recursively, skipping `_generated`, hidden directories, schema,
-Convex config and test files. It never calls query handlers. Definition-module side effects run
+Convex config, `__tests__` directories, and `*.fixture.*`, `*.test.*`, `*.spec.*` files.
+Use repeatable `--ignore '<glob>'` for other import-only helpers; patterns match paths relative to
+the functions root or scan directory. Names are relative to the **Convex functions root**, not
+the scanned subdirectory. The CLI detects an ancestor `convex.json` (`functions`, default `convex`)
+or ancestor `convex` directory; pass `--root apps/convex/src` when detection is ambiguous.
+For example, `... apps/convex/src/api --root apps/convex/src` names `api/sync:customers`.
+When `_generated/api` exists, discovery verifies every discovered name with `getFunctionName`
+and rejects mismatches; keep that API current. Standalone roots without an API need explicit host
+verification of the root (the generator cannot infer deployed names without it).
+Generation imports the app: supply **all environment variables its modules require**, such as the
+same `.env`/Bun `--env-file` configuration used by the backend build. This is local import execution,
+not a deployment call. Import failures identify the module and the missing-environment error;
+helpers that cannot execute under Bun must be excluded. It never calls query handlers. Definition-module side effects run
 with the generator's privileges. `--querying path/to/src/querying.ts` supports source checkouts;
 normal packed consumers omit it. Put output outside the functions directory where practical.
 `--check` compares exact generated bytes and fails if absent or stale.
@@ -741,6 +945,12 @@ Derived rows flow through the same observed collection. `utils.getState().covera
 | Exhausted broader result whose scalar conjunction contains the target               | Complete as of the saved snapshot |
 | Truncated broader result, broadening such as Mine to All, or containment not proved | Partial matches only              |
 | Hidden fields, unsupported predicates/domains, no usable candidate                  | Unknown; no derived rows          |
+
+A preview is complete only if the saved broader result is exhausted (`isDone: true`) and
+containment of the target is proved. A full but non-exhausted first page is partial even when every
+currently matching row happens to fit. A larger cap alone does not prove completeness: the actual
+saved answer must be exhausted, with no budget split. Completeness is historical, never a current
+authorization or freshness claim.
 
 Scalar evaluation supports eq, in, gt/gte/lt/lte for ordered domains, exists on optional fields,
 and bounded and/or/not/fields composition. Completeness inference is deliberately narrower:

@@ -472,3 +472,34 @@ test('connection loss makes server rows stale until another authoritative delive
 	await sync.close()
 	expect(listeners.size).toBe(0)
 })
+
+test('grid state subscriptions publish historical and live frames together and unsubscribe', async () => {
+	const { reader } = await setup()
+	const persistence = createMemoryPersistence()
+	const seed = createSync({ client: transport(reader).client, scope: 'grid-state', persistence })
+	await seed.grid(api.projects.page, status).awaitSync()
+	await seed.close()
+	const net = transport(reader, true)
+	const sync = createSync({ client: net.client, scope: 'grid-state', persistence })
+	const grid = sync.grid(api.projects.page, status)
+	const seen: { status: string; rows: number }[] = []
+	const sample = () =>
+		seen.push({
+			status: grid.getState().status,
+			rows: grid.collection.toArray[0]?.page.length ?? 0,
+		})
+	const release = grid.subscribeState(sample)
+	const changes = grid.collection.subscribeChanges(sample)
+	await grid.preload()
+	expect(seen).toContainEqual({ status: 'historical', rows: 1 })
+	await net.deliver()
+	await grid.awaitSync()
+	expect(seen).toContainEqual({ status: 'live', rows: 1 })
+	expect(seen.some(({ status, rows }) => status === 'loading' && rows > 0)).toBe(false)
+	release()
+	changes.unsubscribe()
+	const count = seen.length
+	await grid.dispose()
+	expect(seen).toHaveLength(count)
+	await sync.close()
+})

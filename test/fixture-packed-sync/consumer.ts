@@ -1,3 +1,4 @@
+import { useLiveQuery } from '@tanstack/react-db'
 import { createSync, createMemoryPersistence, createMemoryInvalidationChannel } from 'cvx-kit/sync'
 import { k } from 'cvx-kit/k'
 import { kTable } from 'cvx-kit/table'
@@ -223,4 +224,15 @@ export function consumer(client: Parameters<typeof createSync>[0]['client']) {
 	// @ts-expect-error Required list args cannot be omitted.
 	sync.list(api.tasks.list)
 	return { title, pageTitle }
+}
+
+// Type-only consumer exercise: React observes all four published collection shapes.
+export function usePackedReads(sync: ReturnType<typeof createSync>) {
+	const one = useLiveQuery(
+		sync.one(makeFunctionReference<'query', {}, { title: string } | null>('tasks:detail')),
+	)
+	const list = useLiveQuery(sync.list(api.tasks.list, { status: 'open' }))
+	const page = useLiveQuery(sync.paginated(api.tasks.page, {}))
+	const grid = useLiveQuery(sync.grid(api.tasks.page, {}).collection)
+	return { one, list, page, grid }
 }

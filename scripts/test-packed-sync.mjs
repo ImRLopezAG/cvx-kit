@@ -21,6 +21,8 @@ writeFileSync(
 			convex: '1.51.0',
 			'convex-helpers': '0.1.137',
 			'@tanstack/db': '1.0.0-rc.1.5',
+			'@tanstack/react-db': '1.0.0-rc.1.5',
+			react: '19.3.1',
 			'@tanstack/convex-db-collection': '1.0.0-rc.1.5',
 			typescript: '7.0.2',
 			'@types/node': '26.6.11',

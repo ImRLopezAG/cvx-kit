@@ -4,6 +4,7 @@ export function platformOnline(): boolean {
 }
 
 export function subscribePlatformOnline(changed: () => void): () => void {
+ // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Feature detection at the browser/Node platform boundary.
  if (typeof globalThis.addEventListener !== 'function') return () => {}
  globalThis.addEventListener('online', changed)
  globalThis.addEventListener('offline', changed)

@@ -12,7 +12,8 @@ test('browser offline signal fences native sends even before the Convex socket r
  const client: KitClient = {
   onUpdate(_ref, _args, receive) { queueMicrotask(() => receive([{ _id: 'one', name: 'saved' }])); return Object.assign(() => {}, { unsubscribe() {}, getCurrentValue: () => undefined }) },
   connectionState: () => ({ isWebSocketConnected: true }),
-  mutation: async () => { calls++; return null },
+  // SAFETY: this fixture declares only the null-result save mutation.
+  mutation: (async () => { calls++; return null }) as NonNullable<KitClient['mutation']>,
  }
  const c = kitCollection({ id: 'rows', scope: 'Alice', client, query: makeFunctionReference<'query', {}, { _id: string; name: string }[]>('x:list'), mutations: { save: makeFunctionReference<'mutation', {}, null>('x:save') } })
  try {

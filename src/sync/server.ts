@@ -8,21 +8,19 @@ import {
 	type MutationBuilder,
 	type FunctionVisibility,
 	type GenericDatabaseWriter,
-	type DataModelFromSchemaDefinition,
-	type SchemaDefinition,
-	type IndexRangeBuilder,
 } from 'convex/server'
-import { ConvexError, convexToJson, v, type PropertyValidators, type Value } from 'convex/values'
+import { convexToJson, v, type PropertyValidators, type Value } from 'convex/values'
 import { NoOp } from 'convex-helpers/server/customFunctions'
-import { Effect } from 'effect'
-import { kCustomMutation, type KCustomBuilder, type KArgField } from '../registration'
+import { kCustomMutation, type KCustomBuilder } from '../registration'
 import type { EffectApiBuilder } from '../modules/effect/api'
 import { KObject } from '../k/object'
 import { k, type KFields } from '../k'
 import { kTable } from '../table'
 
+import { SYNC_ENGINE_TABLE as ENGINE_TABLE, prepare, scopeKeys, type EngineModel } from './server-ledger'
+
 /** Convex reserves every leading-underscore table name, including __sync_engine. */
-export const SYNC_ENGINE_TABLE = 'sync_engine'
+export const SYNC_ENGINE_TABLE = ENGINE_TABLE
 export const syncEngineArgs = {
 	_sync: v.optional(v.object({ clientId: v.string(), seq: v.number() })),
 }
@@ -30,16 +28,6 @@ export type SyncEngineEnvelope = { clientId: string; seq: number }
 export type SyncEngineContext = Pick<GenericMutationCtx<GenericDataModel>, 'db' | 'auth'>
 export type SyncEngineScope = Readonly<Record<string, Value>>
 type EngineOptions<Ctx> = { scope?: (ctx: Ctx) => SyncEngineScope | Promise<SyncEngineScope> }
-const reserved = new Set([
-	'subject',
-	'clientId',
-	'lastSeq',
-	'updatedAt',
-	'createdAt',
-	'archivedAt',
-	'_id',
-	'_creationTime',
-])
 /** Extra ownership columns must also be supplied by the wrapper's trusted scope callback. */
 export function syncEngineTable<F extends PropertyValidators = {}>(options: { fields?: F } = {}) {
 	// SAFETY: omitted extra fields are the empty declaration; supplied fields retain their F.
@@ -104,18 +92,6 @@ export async function applySyncEngine<Result>(
 	const result = await handler()
 	await commit()
 	return result
-}
-
-/** Keep the command's typed failures and services in the caller's Effect runtime and transaction. */
-export function applySyncEngineEffect<Result, Error, Services>(
-	ctx: SyncEngineContext,
-	envelope: SyncEngineEnvelope | undefined,
-	command: Effect.Effect<Result, Error, Services>,
-	options: { scope?: SyncEngineScope } = {},
-): Effect.Effect<Result, Error, Services> {
-	return Effect.promise(() => prepare(ctx, envelope, options.scope ?? {})).pipe(
-		Effect.flatMap((commit) => command.pipe(Effect.tap(() => Effect.promise(commit)))),
-	)
 }
 
 export function syncEngineMutation<
@@ -191,7 +167,13 @@ export function syncEngineMutation(builder: Function, options: EngineOptions<any
 				const commit = await prepare(ctx, _sync, _sync ? ((await options.scope?.(ctx)) ?? {}) : {})
 				const result = await definition.handler(ctx, caller)
 				// Returning the Effect lets the outer Effect builder provide its services and error contract.
-				if (Effect.isEffect(result)) return result.pipe(Effect.tap(() => Effect.promise(commit)))
+				// Effect's public TypeId is a string. Probe it before loading the optional peer;
+				// ordinary Convex handlers must work in applications without Effect installed.
+				// oxlint-disable-next-line anti-slop/no-runtime-typeof -- Probe Effect's public brand before its optional peer is loaded; isEffect validates the value below.
+				if (result && typeof result === 'object' && '~effect/Effect' in result) {
+					const { Effect } = await import('effect')
+					if (Effect.isEffect(result)) return result.pipe(Effect.tap(() => Effect.promise(commit)))
+				}
 				await commit()
 				return result
 			},
@@ -215,66 +197,4 @@ export async function cleanupSyncEngine(
 		.take(limit)
 	for (const row of rows) await db.delete(row._id)
 	return rows.length
-}
-
-type EngineModel = DataModelFromSchemaDefinition<
-	SchemaDefinition<{ [SYNC_ENGINE_TABLE]: ReturnType<typeof syncEngineTable> }, true>
->
-
-function scopeKeys(fields: Readonly<Record<string, KArgField | Value>>) {
-	const keys = Object.keys(fields).sort()
-	for (const key of keys)
-		if (reserved.has(key)) throw new Error(`sync_engine reserves field ${key}`)
-	return keys
-}
-
-async function prepare(
-	ctx: SyncEngineContext,
-	envelope: SyncEngineEnvelope | undefined,
-	scope: SyncEngineScope,
-) {
-	if (!envelope) return async () => {}
-	if (
-		!envelope.clientId ||
-		envelope.clientId.length > 128 ||
-		!Number.isSafeInteger(envelope.seq) ||
-		envelope.seq < 1
-	)
-		throw new Error(
-			'sync_engine requires a clientId of 1..128 characters and a positive safe integer seq',
-		)
-	const keys = scopeKeys(scope)
-	const identity = await ctx.auth.getUserIdentity()
-	if (!identity) throw new Error('sync_engine requires an authenticated subject')
-	// SAFETY: both schema helpers declare the fixed engine indexes; dynamic scope fields are host-owned.
-	const db = ctx.db as GenericDatabaseWriter<EngineModel>
-	const row = await db
-		.query(SYNC_ENGINE_TABLE)
-		.withIndex('by_subject_and_clientId', (q) => {
-			// SAFETY: the declared dynamic index has subject/clientId followed by sorted scope keys.
-			let range = q as IndexRangeBuilder<any, any>
-			// SAFETY: dynamic index terms remain open until every declared scope key is supplied.
-			range = range.eq('subject', identity.subject) as typeof range
-			// SAFETY: clientId is the second term in both schema declarations.
-			range = range.eq('clientId', envelope.clientId) as typeof range
-			for (const key of keys) {
-				// SAFETY: sorted keys exactly match the remaining declared dynamic index fields.
-				range = range.eq(key, scope[key]) as typeof range
-			}
-			return range
-		})
-		.unique()
-	if (row && envelope.seq <= row.lastSeq)
-		throw new ConvexError({ _sync: 'already-applied', ...envelope })
-	return async () => {
-		const fields = { lastSeq: envelope.seq, updatedAt: Date.now() }
-		if (row) await db.patch(row._id, fields)
-		else
-			await db.insert(SYNC_ENGINE_TABLE, {
-				...scope,
-				subject: identity.subject,
-				clientId: envelope.clientId,
-				...fields,
-			})
-	}
 }

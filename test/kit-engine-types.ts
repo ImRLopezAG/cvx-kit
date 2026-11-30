@@ -1,3 +1,4 @@
+import { applySyncEngineEffect } from '../src/effect'
 import { Context, Effect } from 'effect'
 import { v } from 'convex/values'
 import {
@@ -13,7 +14,7 @@ import { k } from '../src/k'
 import { kCustomMutation } from '../src/registration'
 import { effectApiBuilder } from '../src/modules/effect/api'
 import { createEffectAuthFunctions } from '../src/effect'
-import { syncEngineMutation, applySyncEngineEffect } from '../src/sync/server'
+import { syncEngineMutation } from '../src/sync/server'
 class Actor extends Context.Service<Actor, { id: string }>()('LedgerActor') {}
 class Missing extends Context.Service<Missing, string>()('LedgerMissing') {}
 const custom = kCustomMutation(internalMutationGeneric, {

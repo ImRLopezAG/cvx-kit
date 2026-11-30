@@ -1,3 +1,4 @@
+import { applySyncEngineEffect } from '../src/effect'
 // @vitest-environment node
 import { expect, test } from 'vite-plus/test'
 import { convexTest } from 'convex-test'
@@ -7,7 +8,7 @@ import { Context, Effect } from 'effect'
 import { defineErrorContract } from '../src/modules/contracts/errors'
 import { k } from '../src/k'
 import { effectApiBuilder } from '../src/modules/effect/api'
-import { syncEngineMutation, syncEngineTable, applySyncEngineEffect } from '../src/sync/server'
+import { syncEngineMutation, syncEngineTable } from '../src/sync/server'
 
 class Amount extends Context.Service<Amount, { value: number }>()('Amount') {}
 const normal = syncEngineMutation(mutationGeneric)({

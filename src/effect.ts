@@ -72,3 +72,4 @@ export {
 	effectWorkflowStatusBindings,
 	type EffectReceiptProtectedWorkflowMutation,
 } from './modules/effect/client'
+export { applySyncEngineEffect } from './modules/effect/sync'

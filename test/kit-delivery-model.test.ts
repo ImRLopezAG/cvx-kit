@@ -442,6 +442,16 @@ for (const kind of storageKinds)
 								)
 							}
 						for (let turn = 0; turn < (kind === 'indexeddb' ? 20 : 4); turn++) await pump()
+						// Fully terminal schedules need no further progress rounds. Keep the full
+						// bound for uncertain/blocked work, including every starvation assertion.
+						if (
+							!progressing.size &&
+							!queries.length &&
+							native.every((call) => call.done) &&
+							issued.every((item) => item.outcome) &&
+							sessions.every((session) => session.closed || !session.q.state().pendingCount)
+						)
+							break
 					}
 					for (const item of issued) {
 						const durable = await storage.store.outbox!(

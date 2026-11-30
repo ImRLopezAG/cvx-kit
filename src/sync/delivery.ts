@@ -645,6 +645,7 @@ export function deliveryQueue(config: {
 			uncertain.clear()
 			predictionErrors.clear()
 			for (const item of items.values()) finish(item, { error: new Error('Writes purged') })
+			notify()
 		},
 		async close() {
 			closed = true

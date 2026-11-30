@@ -109,3 +109,16 @@ for(const kind of storageKinds) test(`${kind}: discard while refusal holds the q
  expect(calls).toBe(0)
  await q.close();await storage.cleanup()
 })
+
+for(const kind of storageKinds) test(`${kind}: purge notifies subscribers after prediction diagnostics clear`,async()=>{
+ const storage=await testStorage(kind)
+ const q=deliveryQueue({storage:storage.store,scope:'diagnostics',online:()=>true,execute:async()=>null,ledger:action=>action()})
+ q.register('write',{targets:new Set(['rows']),activate:(_a,_id,answer,_retry,report)=>{report(new Error('bad prediction'));return answer()},landed:async()=>false,confirmed(){}})
+ await q.flush();await q.enqueue('write','write',{});await q.flush()
+ let observed=q.state()
+ const unsubscribe=q.subscribe(()=>{observed=q.state()})
+ expect(observed.predictionErrors).toHaveLength(1)
+ await q.purge()
+ expect(observed.predictionErrors).toEqual([])
+ unsubscribe();await q.close();await storage.cleanup()
+})

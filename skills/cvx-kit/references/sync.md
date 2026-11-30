@@ -54,7 +54,7 @@ await kit.close()
 
 `kitCollection({ id, client, query, scope, ... })` is the standalone form. It returns a real TanStack DB collection: use it directly in `useLiveQuery`, joins and `createLiveQueryCollection`. Install optional peers `@tanstack/db` and, for React, `@tanstack/react-db`. No kit React wrapper is needed. Screens read this one local collection; saved rows appear first and Convex keeps it current. App mutations remain ordinary Convex mutations, built with the app's own auth, validation, commands, audit and triggers. No manifest or codegen is involved.
 
-Queries may return an object, null, an array of objects, or a native Convex page. Keys default to `_id`; provide `getKey` otherwise. Args and mutation results are inferred from their function references. Args may be a thunk: call `utils.refresh()` after changing them. A paginated query requires `pageSize`. Each `loadMore()` adds a live page using the preceding page's `continueCursor`, keeping that fixed page size even when the endpoint caps it. The collection concatenates loaded pages; `hasMore` follows the final page's `isDone`. Page subscriptions use Convex's cursor ranges and split signals so boundary inserts/removals do not create holes or duplicate rows. Saved snapshots include every loaded page; restoration re-subscribes from page one. An `InvalidCursor` reset immediately empties the invalid range, sets read state to `loading` with `hasMore: false`, and deletes that source's saved snapshot. `utils.awaitSync()` waits for the replacement first page; pending predictions rebase over that page when it arrives. TanStack's native `isReady()` remains its first-load lifecycle flag; use the kit read state for reset readiness. The loaded range is bounded by the smaller of `retention.maxEntryBytes` and `retention.maxBytes`: `loadMore()` rejects beyond that budget while keeping its previous range; live growth drops trailing pages to fit. A first page that alone exceeds the cap fails explicitly. Aggregate disk-entry/byte/TTL bounds still apply. Collection iteration follows TanStack key insertion order; use a live query's `orderBy` for display order. The engine retains started collections until explicit release or scope close; clean up the authenticated root. See collection identity and release below.
+Queries may return an object, null, an array of objects, or a native Convex page. Source rows publish before readiness, so a dependent live query does not render a ready empty frame before its initial rows. An actual empty server answer is still live and empty. Keys default to `_id`; provide `getKey` otherwise. Args and mutation results are inferred from their function references. Args may be a thunk: call `utils.refresh()` after changing them. A paginated query requires `pageSize`. Each `loadMore()` adds a live page using the preceding page's `continueCursor`, keeping that fixed page size even when the endpoint caps it. The collection concatenates loaded pages; `hasMore` follows the final page's `isDone`. Page subscriptions use Convex's cursor ranges and split signals so boundary inserts/removals do not create holes or duplicate rows. Saved snapshots include every loaded page. Restoration subscribes saved cursor/endCursor intervals in parallel, keeping the saved range historical until every interval has a fresh answer; a rejected cursor resets to page one. An `InvalidCursor` reset immediately empties the invalid range, sets read state to `loading` with `hasMore: false`, and deletes that source's saved snapshot. `utils.awaitSync()` waits for the replacement first page; pending predictions rebase over that page when it arrives. TanStack's native `isReady()` remains its first-load lifecycle flag; use the kit read state for reset readiness. The loaded range is bounded by the smaller of `retention.maxEntryBytes` and `retention.maxBytes`: `loadMore()` rejects beyond that budget while keeping its previous range; live growth drops trailing pages to fit. A first page that alone exceeds the cap fails explicitly. Aggregate disk-entry/byte/TTL bounds still apply. Collection iteration follows TanStack key insertion order; use a live query's `orderBy` for display order. The engine retains started collections until explicit release or scope close; clean up the authenticated root. See collection identity and release below.
 
 ## Adapters and saved rows
 
@@ -159,6 +159,29 @@ export const rename = engineMutation({
 ```
 
 `syncEngineRules(subject, scope)` supplies own-row read/insert/modify policies for deny-default writers; compose them with the app's tenant/role rules instead of opening the table globally. `syncEngineTable({ fields: { organizationId: v.string() } })` supports extra columns in a native schema too. Supply every extra column through the wrapper's trusted `scope(ctx)` callback; all extra field names, sorted, extend the `[subject, clientId]` lookup index. They are not caller args. The engine reserves its identity/high-water/lifecycle fields. Tenant columns are optional for deduplication but supported for hosts whose schema requires explicit ownership on every table.
+
+For tenant-first schema rules, set `scopeFirst: true` on **both** the table helper and the server wrapper (or direct/Effect helper). It produces `[tenant, ...otherScopeFields, subject, clientId]` for lookup and `[tenant, ...otherScopeFields, updatedAt]` for cleanup. `tenant` comes first when declared; remaining scope names sort alphabetically, independent of object insertion order. Without `tenant`, all scope names sort alphabetically. The default order is unchanged. Use `cleanupSyncEngine(ctx, { olderThan, scope: trustedScope, scopeFirst: true })` with every declared scope field, running once for each trusted tenant/scope; it scans only that index range. `syncEngineRules` checks the same values regardless of index order. Schema/runtime order mismatches fail index validation rather than scanning globally.
+
+If the host requires a literal `tenantTable` declaration, it may own the same engine schema contract instead of using `syncEngineKTable`:
+
+```ts
+const ledger = tenantTable(SYNC_ENGINE_TABLE, {
+	organizationId: k.string(),
+	subject: k.string(),
+	clientId: k.string(),
+	lastSeq: k.number(),
+})
+ledger.table
+	.index('by_subject_and_clientId', ['tenant', 'organizationId', 'subject', 'clientId'])
+	.index('by_updatedAt', ['tenant', 'organizationId', 'updatedAt'])
+// tenantTable supplies tenant and updatedAt. Register this boundary in relations.
+const engineMutation = syncEngineMutation(auth.authMutation, {
+	scopeFirst: true,
+	scope: (ctx) => ({ tenant: ctx.tenant, organizationId: ctx.org.organizationId }),
+})
+```
+
+Import `SYNC_ENGINE_TABLE` from `cvx-kit/sync/server` and `tenantTable` from `cvx-kit/table`. Preserve the fixed table name, field types and both index names/orders. The package helper is a kit table boundary; it does not label itself as a host `tenantTable` declaration.
 
 For a command already inside an Effect handler, import `applySyncEngineEffect` from `cvx-kit/effect` (keeping the optional Effect peer out of the plain server entry) and use `applySyncEngineEffect(ctx, args._sync, commandEffect, { scope: trustedFields })`. It returns an Effect with the command's original typed failure and service channels, runs in the same transaction/runtime, and advances the ledger only after command success. `applySyncEngine` accepts the same fourth `scope` option for ordinary callbacks. Compose `syncEngineArgs` into the mutation's arg fields; remove `_sync` before passing the app input to its command. Effect error projection preserves the engine acknowledgement separately from the app's error contract. A command failure rolls back its writes and the ledger together.
 

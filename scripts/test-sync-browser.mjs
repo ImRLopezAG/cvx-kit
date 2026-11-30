@@ -86,6 +86,20 @@ try {
   }
   return true
  }))
+ await proof('saved page intervals restore in parallel without publishing a fresh prefix', async () => page.evaluate(async () => {
+  const {kitCollection,indexedDbAdapter,makeFunctionReference}=syncTest
+  const store=await indexedDbAdapter({name:crypto.randomUUID()}),query=makeFunctionReference('atomic:pages')
+  const server=Array.from({length:12},(_,i)=>({_id:String(i),position:i}));let paused=false;const watches=new Set()
+  const answer=w=>{const o=w.args.paginationOpts,from=o.cursor===null?-1:Number(o.cursor),rows=server.filter(r=>r.position>from&&(o.endCursor===undefined||r.position<=Number(o.endCursor))).slice(0,o.endCursor===undefined?o.numItems:undefined),last=rows.at(-1)?.position??from;w.yes({page:rows,continueCursor:o.endCursor??String(last),isDone:!server.some(r=>r.position>last)})}
+  const client={onUpdate(_r,args,yes){const w={args,yes};watches.add(w);if(!paused)queueMicrotask(()=>{if(watches.has(w))answer(w)});return()=>watches.delete(w)}}
+  const options={id:'parallel',scope:'parallel',adapter:store,query,pageSize:2,client}
+  const seed=kitCollection(options);await seed.preload();await seed.utils.awaitSync();for(let i=0;i<4;i++)await seed.loadMore();await seed.utils.close()
+  paused=true;const c=kitCollection(options);await c.preload();if(watches.size!==5||c.toArray.length!==10||c.utils.getState().status!=='historical')return false
+  const active=[...watches];server.push({_id:'middle',position:4.5})
+  for(const w of active.slice(1).reverse()){answer(w);if(c.toArray.length!==10||c.utils.getState().status!=='historical')return false}
+  answer(active[0]);await c.utils.awaitSync();const ok=c.toArray.length===11&&new Set(c.toArray.map(r=>r._id)).size===11&&c.utils.getState().status==='live'
+  await c.utils.close();await store.close();return ok
+ }))
  await proof('closed real SDK queries retain IndexedDB snapshots before and during close', async () => page.evaluate(async () => {
   const {kitCollection,indexedDbAdapter,makeFunctionReference,ConvexClient,ConvexReactClient}=syncTest
   class Socket {constructor(){queueMicrotask(()=>this.onopen?.())} send(){} close(){queueMicrotask(()=>this.onclose?.())}}

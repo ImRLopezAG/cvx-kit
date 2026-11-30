@@ -10,11 +10,18 @@ export function clientBoundary(client: KitClient): KitClient {
 	if (previous) return previous
 	const listeners = new Set<() => void>()
 	let closed = 'closed' in client && client.closed === true
+	// True once every rejection the SDK settled before close() has been delivered. A query
+	// rejection that was already settled when the host closed the client is a server answer and
+	// keeps its own error; only rejections settled from close() onwards are local.
+	let abandoned = closed
 	const closedError = () => new LocalClientError('The Convex client is closed')
 	if ('close' in client && typeof client.close === 'function') {
 		const close = client.close.bind(client)
 		client.close = (...args: unknown[]) => {
 			closed = true
+			queueMicrotask(() => {
+				abandoned = true
+			})
 			for (const listener of listeners) listener()
 			return close(...args)
 		}
@@ -65,11 +72,12 @@ export function clientBoundary(client: KitClient): KitClient {
 					reject(closedError())
 					return
 				}
-				const onClose = () => reject(closedError())
+				// Queued behind the `abandoned` marker, so an already settled native rejection wins.
+				const onClose = () => queueMicrotask(() => reject(closedError()))
 				listeners.add(onClose)
 				try {
 					Promise.resolve(client.query!(ref, args))
-						.then(resolve, (error) => reject(closed ? closedError() : error))
+						.then(resolve, (error) => reject(abandoned ? closedError() : error))
 						.finally(() => listeners.delete(onClose))
 				} catch (error) {
 					listeners.delete(onClose)

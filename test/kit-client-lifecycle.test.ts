@@ -3,6 +3,7 @@ import { expect, test } from 'vite-plus/test'
 import { ConvexClient } from 'convex/browser'
 import { ConvexReactClient } from 'convex/react'
 import { makeFunctionReference } from 'convex/server'
+import { ConvexError } from 'convex/values'
 import { kitCollection, type KitClient } from '../src/sync'
 import { storageKinds, testStorage } from './fixture-sync/stores'
 
@@ -122,3 +123,46 @@ for (const kind of storageKinds)
 			await storage.cleanup()
 		}
 	})
+for (const kind of storageKinds)
+	for (const refusal of ['convex-error', 'plain-error'] as const)
+		test(`${kind}: a ${refusal} refusal delivered before the client closes still clears saved rows`, async () => {
+			const storage = await testStorage(kind)
+			let reject!: (cause: Error) => void
+			const release = () => {}
+			const client: KitClient & { close(): void } = {
+				onUpdate(_r, _a, yes) {
+					queueMicrotask(() => yes([{ _id: 'secret' }]))
+					return Object.assign(release, { unsubscribe: release, getCurrentValue: () => undefined })
+				},
+				query: () =>
+					new Promise<never>((_yes, no) => {
+						reject = no
+					}),
+				close() {},
+			}
+			const rows = kitCollection({
+				id: 'rows',
+				scope: 'close-race',
+				query,
+				adapter: storage.store,
+				client,
+			})
+			try {
+				await rows.preload()
+				await rows.utils.awaitSync()
+				await expect.poll(() => storage.store.entries('close-race').then((e) => e.length)).toBe(1)
+				const refresh = rows.utils.refresh().catch((cause: unknown) => cause)
+				reject(
+					refusal === 'convex-error'
+						? new ConvexError({ code: 'UNAUTHENTICATED' })
+						: new Error('Uncaught Error: not signed in'),
+				)
+				client.close()
+				await refresh
+				await expect.poll(() => rows.has('secret')).toBe(false)
+				await expect.poll(() => storage.store.entries('close-race').then((e) => e.length)).toBe(0)
+			} finally {
+				await rows.utils.close()
+				await storage.cleanup()
+			}
+		})

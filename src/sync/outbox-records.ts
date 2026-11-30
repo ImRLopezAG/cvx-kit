@@ -15,23 +15,24 @@ export type OutboxRecord = {
 }
 export const emptyOutboxMeta = (): OutboxMeta => ({ held: false, next: 0, count: 0, bytes: 0 })
 export function outboxCharge(value: SyncQueuedWrite | SyncFailedWrite): number {
-	const encodedBytes = (value: unknown) =>
-		new TextEncoder().encode(JSON.stringify(value)).byteLength
-	const actual = encodedBytes(value)
+	const encodedBytes = (json: string) => new TextEncoder().encode(json).byteLength
+	const actual = encodedBytes(JSON.stringify(value))
 	if (!('fingerprint' in value)) return actual
 	// Charge the admitted payload once. Protocol metadata and the rewritten copy consume
 	// this reservation instead of increasing a queue that was admitted at its byte cap.
-	const admitted = {
+	const admitted: SyncQueuedWrite = {
 		id: value.id,
 		name: value.name,
 		args: value.originalArgs ?? value.args,
 		fingerprint: value.fingerprint,
 		createdAt: value.createdAt,
-		...(value.clientKey === undefined ? {} : { clientKey: value.clientKey }),
 	}
+	if (value.clientKey !== undefined) admitted.clientKey = value.clientKey
 	return Math.max(
 		actual,
-		encodedBytes(admitted) + encodedBytes({ originalArgs: admitted.args }) + 2048,
+		encodedBytes(JSON.stringify(admitted)) +
+			encodedBytes(JSON.stringify({ originalArgs: admitted.args })) +
+			2048,
 	)
 }
 /** Callback exceptions escape before any writes, keeping admission/rejection atomic. */

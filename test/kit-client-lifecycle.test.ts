@@ -3,7 +3,7 @@ import { expect, test } from 'vite-plus/test'
 import { ConvexClient } from 'convex/browser'
 import { ConvexReactClient } from 'convex/react'
 import { makeFunctionReference } from 'convex/server'
-import { kitCollection } from '../src/sync'
+import { kitCollection, type KitClient } from '../src/sync'
 import { storageKinds, testStorage } from './fixture-sync/stores'
 
 // Only the wire is inert; subscriptions, queries and close use the installed SDK.
@@ -83,3 +83,41 @@ for (const kind of storageKinds)
 					await storage.cleanup()
 				}
 			})
+for (const kind of storageKinds)
+	test(`${kind}: a late query error cannot classify or mutate a closed kit`, async () => {
+		const storage = await testStorage(kind)
+		let reject!: (error: Error) => void
+		const client: KitClient = {
+			onUpdate(_ref, _args, receive) {
+				queueMicrotask(() => receive([{ _id: 'saved' }]))
+				const release = () => {}
+				return Object.assign(release, { unsubscribe: release, getCurrentValue: () => undefined })
+			},
+			query: () =>
+				new Promise<never>((_yes, no) => {
+					reject = no
+				}),
+		}
+		const c = kitCollection({
+			id: 'rows',
+			scope: 'late-query',
+			query,
+			client,
+			adapter: storage.store,
+		})
+		try {
+			await c.preload()
+			await c.utils.awaitSync()
+			const refresh = c.utils.refresh()
+			void refresh.catch(() => {})
+			await c.utils.close()
+			reject(new Error('late plain handler failure'))
+			await expect(refresh).rejects.toThrow('late plain handler failure')
+			expect(c.utils.getState().status).toBe('closed')
+			await c.utils.close()
+			expect(await storage.store.entries('late-query')).toHaveLength(1)
+		} finally {
+			await c.utils.close()
+			await storage.cleanup()
+		}
+	})

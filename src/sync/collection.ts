@@ -442,6 +442,7 @@ export function kitCollection<
 		},
 	}) as KitCollection<R, M, P>
 	function fail(cause: unknown) {
+		if (stopped || runtime.closed) return
 		if (options.isRefusal?.(cause) ?? queryRefusal(cause)) runtime.deny(refusal, cause)
 		else {
 			error = cause

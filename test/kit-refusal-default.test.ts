@@ -12,7 +12,7 @@ function network() {
 		onUpdate(_ref, _args, yes, no) {
 			receive = yes
 			fail = no!
-			return () => {}
+			return Object.assign(() => {}, { unsubscribe() {}, getCurrentValue: () => undefined })
 		},
 	}
 	return {
@@ -112,7 +112,7 @@ for (const kind of storageKinds)
 						query,
 						client: net.client,
 						adapter: storage.store,
-						...(mode === 'override' ? { isRefusal: () => false } : {}),
+						isRefusal: mode === 'override' ? () => false : undefined,
 					})
 				void c.preload()
 				net.rows()
@@ -168,3 +168,45 @@ for (const kind of storageKinds)
 			await storage.cleanup()
 		}
 	})
+for (const kind of storageKinds)
+	for (const paginated of [false, true])
+		test(`${kind}: explicit refresh refusal clears saved ${paginated ? 'pages' : 'rows'}`, async () => {
+			const storage = await testStorage(kind)
+			let receive!: (
+				value:
+					| { _id: string; name: string }[]
+					| { page: { _id: string; name: string }[]; isDone: boolean; continueCursor: string },
+			) => void
+			const failure = new ConvexError({ code: 'UNAUTHENTICATED' })
+			const client: KitClient = {
+				onUpdate(_r, _a, yes) {
+					receive = yes
+					return Object.assign(() => {}, { unsubscribe() {}, getCurrentValue: () => undefined })
+				},
+				query: async () => {
+					throw failure
+				},
+			}
+			const ref = makeFunctionReference<
+				'query',
+				{ paginationOpts: { numItems: number; cursor: string | null } },
+				{ page: { _id: string; name: string }[]; isDone: boolean; continueCursor: string }
+			>('rows:refresh')
+			const common = { id: 'refresh', scope: 'refresh', adapter: storage.store, client }
+			const c = paginated
+				? kitCollection({ ...common, query: ref, pageSize: 10 })
+				: kitCollection({ ...common, query })
+			try {
+				void c.preload()
+				const rows = [{ _id: 'one', name: 'private' }]
+				receive(paginated ? { page: rows, isDone: true, continueCursor: 'done' } : rows)
+				await c.utils.awaitSync()
+				await expect(c.utils.refresh()).rejects.toBe(failure)
+				expect(c.toArray).toEqual([])
+				await c.utils.close()
+				expect(await storage.store.entries('refresh')).toEqual([])
+			} finally {
+				await c.utils.close()
+				await storage.cleanup()
+			}
+		})

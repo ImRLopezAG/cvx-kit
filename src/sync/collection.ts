@@ -26,6 +26,8 @@ import {
 } from './refusal'
 import { validInvalidation, type SyncInvalidationChannel } from './channel'
 import { observableSnapshot } from './observable'
+import { cursorPages } from './pages'
+import { defaultRetention } from './retention'
 
 type Key = string | number
 type Query = FunctionReference<'query'>
@@ -178,6 +180,9 @@ export function kitCollection<
 		refreshEpoch = 0
 	let accepted = Promise.resolve(),
 		loadingMore: Promise<void> | undefined
+	const base = deferred<void>()
+	const cacheLoaded = deferred<void>()
+	let baseReady = false
 	const pages: {
 		args: DefaultFunctionArgs
 		rows: R[]
@@ -192,10 +197,49 @@ export function kitCollection<
 		hasMore,
 		persistenceError: runtime.ledger.error(),
 	}))
+	let publications = 0
+	const notifyState = () => {
+		if (!publications) state.notify()
+	}
 	const keyOf = (row: R): Key => {
 		if (options.getKey) return options.getKey(row)
 		if ('_id' in row && (typeof row._id === 'string' || typeof row._id === 'number')) return row._id
 		throw new Error('kitCollection requires getKey for rows without _id')
+	}
+	const paginated =
+		pageSize === undefined
+			? undefined
+			: cursorPages<R>({
+					size: pageSize,
+					key: keyOf,
+					maxBytes: Math.min(
+						options.retention?.maxEntryBytes ?? defaultRetention.maxEntryBytes,
+						options.retention?.maxBytes ?? defaultRetention.maxBytes,
+					),
+					subscribe: (input, receive, failed) =>
+						subscribe(client, options.query, { ...initialArgs, ...input }, receive, failed),
+					publish(rows, saved, more) {
+						if (stopped || runtime.closed || !runtime.grant(permit)) return
+						received = true
+						hasMore = more
+						publish(rows)
+						if (saved) {
+							first.resolve()
+							saveSnapshot(saved)
+						}
+					},
+					fail,
+				})
+	function saveSnapshot(value: unknown) {
+		const bytes = encode(value)
+		if (bytes !== lastSnapshot) evicted = false
+		lastSnapshot = bytes
+		if (!evicted)
+			void runtime
+				.enqueue('cache:' + key, 'cache', async () =>
+					permit.allows() && !stopped && !evicted ? runtime.store.write(key, bytes) : false,
+				)
+				.catch(() => {})
 	}
 	const utils: KitUtils = {
 		getState: state.get,
@@ -251,6 +295,8 @@ export function kitCollection<
 						if (keys.has(k)) throw new Error('Duplicate collection row key')
 						keys.add(k)
 					}
+					const publication = collection._deferPublication()
+					publications++
 					params.begin({ snapshot: true })
 					for (const row of rows) params.write({ type: 'insert', value: row })
 					status = historical ? 'historical' : runtime.online() ? 'live' : 'stale'
@@ -258,20 +304,29 @@ export function kitCollection<
 					const result = whenSyncAccepted(
 						runtime.journal.publish(collection, () => params.commit()),
 					)
-					accepted = result === true ? Promise.resolve() : result.then(() => {})
-					if (result === true) {
-						params.markReady()
-						state.notify()
-					} else
-						void result.then(() => {
-							if (valid()) {
-								params.markReady()
-								state.notify()
+					// Commit the base before preparing predictions, but keep row events private
+					// until durable proposals have been rebuilt over it (including offline).
+					accepted = Promise.resolve(result)
+						.then(async () => {
+							if (!valid()) return
+							baseReady = true
+							base.resolve()
+							try {
+								await runtime.queue.prepare()
+							} finally {
+								if (valid() && (!historical || !runtime.ledger.error())) params.markReady()
 							}
 						})
+						.finally(() => {
+							publications--
+							publication.publish()
+							notifyState()
+						})
+					void accepted.catch(() => {})
 				}
 				stop = () => {
 					active = false
+					paginated?.stop()
 					for (const page of pages) page.release()
 					pages.length = 0
 					first.reject(error ?? new Error('Collection subscription stopped'))
@@ -285,10 +340,12 @@ export function kitCollection<
 						async () => {
 							await runtime.fence.ready
 							const bytes = await runtime.store.read(key)
-							if (!bytes || !valid() || received || epoch !== refreshEpoch || !permit.allows())
-								return
+							if (!bytes || !valid() || epoch !== refreshEpoch || !permit.allows()) return
 							try {
-								const rows = decode(bytes)
+								const decoded = decode(bytes)
+								const rows = paginated?.restore(decoded) ?? decoded
+								if (paginated) hasMore = paginated.hasMore()
+								if (received) return
 								if (!Array.isArray(rows) || !rows.every(isRow))
 									throw new Error('Invalid saved collection rows')
 								// SAFETY: saved rows passed array/object checks; full app projection remains the query contract.
@@ -301,6 +358,7 @@ export function kitCollection<
 						false,
 					)
 					.catch(() => {})
+					.finally(() => cacheLoaded.resolve())
 				open(initialArgs, null)
 				return () => {
 					stop()
@@ -319,6 +377,10 @@ export function kitCollection<
 		}
 	}
 	function open(caller: DefaultFunctionArgs, cursor: string | null) {
+		if (paginated) {
+			paginated.start()
+			return
+		}
 		const input =
 			pageSize === undefined
 				? caller
@@ -390,6 +452,7 @@ export function kitCollection<
 		const nextArgs = args()
 		if (encode(nextArgs) !== encode(initialArgs)) {
 			++refreshEpoch
+			paginated?.stop()
 			for (const page of pages) page.release()
 			pages.length = 0
 			runtime.journal.cancel(collection, new Error('Collection arguments changed'))
@@ -423,10 +486,27 @@ export function kitCollection<
 			return
 		}
 
+		if (paginated && client.query) {
+			try {
+				await paginated.refresh((input) =>
+					client.query!(options.query, { ...initialArgs, ...input }),
+				)
+			} catch (cause) {
+				fail(cause)
+				throw cause
+			}
+			await accepted
+			return
+		}
 		if (client.query && pages.length) {
-			await Promise.all(
-				pages.map(async (page) => page.accept(await client.query!(options.query, page.args))),
-			)
+			try {
+				await Promise.all(
+					pages.map(async (page) => page.accept(await client.query!(options.query, page.args))),
+				)
+			} catch (cause) {
+				fail(cause)
+				throw cause
+			}
 			if (stopped) throw error
 			await accepted
 			return
@@ -437,6 +517,7 @@ export function kitCollection<
 		first.reject(new Error('Collection refresh replaced'))
 		first = deferred<void>()
 		received = false
+		paginated?.stop()
 		for (const page of pages) page.release()
 		pages.length = 0
 		permit = runtime.fence.acquire(refusal)
@@ -450,18 +531,16 @@ export function kitCollection<
 			await utils.awaitSync()
 			if (!hasMore) return
 			first = deferred<void>()
-			// Reacquire one complete prefix. Independent moving page boundaries can leave holes.
-			requestedItems = (requestedItems ?? 0) + pageSize!
-			for (const page of pages) page.release()
-			pages.length = 0
-			open(initialArgs, null)
+			await paginated!.loadMore()
 			await first.promise
 			await accepted
+			await runtime.ledger.wait()
 		})().finally(() => {
 			loadingMore = undefined
 		}))
 	}
 	runtime.journal.register(collection, {
+		ready: () => baseReady,
 		// SAFETY: the journal registers only this collection's own rows for this key callback.
 		key: (row) => keyOf(row as R),
 		retain: () => () => {},
@@ -506,6 +585,10 @@ export function kitCollection<
 		if (stopped || runtime.closed) throw error ?? new Error('Collection is closed')
 		if (client.query) {
 			try {
+				if (paginated)
+					return await paginated.fresh((input) =>
+						client.query!(options.query, { ...args(), ...input }),
+					)
 				const result = await client.query(
 					options.query,
 					pageSize === undefined
@@ -533,9 +616,10 @@ export function kitCollection<
 			const targets = new Set([options.id])
 			runtime.queue.register(registration, {
 				targets,
-				activate(input, localId, answer, retry, predictionError) {
-					const run = () =>
-						runtime.journal.run(
+				activate(input, localId, answer, retry, predictionError, restoredTargets) {
+					const prepared = deferred<void>()
+					const run = () => {
+						const presentation = runtime.journal.run(
 							answer,
 							{
 								onPredictionError: predictionError,
@@ -545,7 +629,25 @@ export function kitCollection<
 							},
 							retry,
 						)
-					return collection.isReady() ? run() : collection.preload().then(run)
+						prepared.resolve()
+						return presentation
+					}
+					const sources = [...runtime.sources].filter((source) =>
+						restoredTargets.includes(source.id),
+					)
+					if (!baseReady) collection.startSyncImmediate()
+					const ready = sources.every((source) => source.ready()) && baseReady
+					const presentation = ready
+						? run()
+						: Promise.all([
+								base.promise,
+								...sources.map((source) => {
+									source.collection.startSyncImmediate()
+									return Promise.race([source.base, source.cacheLoaded])
+								}),
+							]).then(run)
+					void presentation.catch((cause) => prepared.reject(cause))
+					return { presentation, prepared: prepared.promise }
 				},
 				async landed(entry) {
 					const rows = await freshReaders.get(collection)!()
@@ -636,11 +738,14 @@ export function kitCollection<
 	) as Functions<P>
 
 	runtime.sources.add({
+		base: base.promise,
+		cacheLoaded: cacheLoaded.promise,
+		ready: () => baseReady,
 		id: options.id,
 		collection: eraseCollection(collection),
 		refusal,
 		key,
-		notify: state.notify,
+		notify: notifyState,
 		evict() {
 			evicted = true
 		},
@@ -705,6 +810,9 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 	let closed = false,
 		writes = Promise.resolve()
 	const sources = new Set<{
+		base: Promise<void>
+		cacheLoaded: Promise<void>
+		ready(): boolean
 		refusal: string
 		key: string
 		id: string
@@ -752,6 +860,7 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 		onRejected: (cause) => {
 			if (authorizationRefusal(cause)) queue.hold()
 		},
+		canPrepare: (targets) => targets.every((id) => [...sources].some((source) => source.id === id)),
 		onUncertain: options.onUncertain,
 		...options.writes,
 	})

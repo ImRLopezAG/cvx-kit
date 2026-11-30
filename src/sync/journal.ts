@@ -24,6 +24,7 @@ export type SyncMutationOptions = {
 	clientKey?: SyncLocalId
 }
 type Handle = {
+	ready?(): boolean
 	key(row: object): Key
 	retain(): () => void
 	refresh(): Promise<void>
@@ -223,7 +224,8 @@ export function optimisticWrites() {
 					work.targets.add(source)
 				}
 				const collection = collectionOf(source)
-				if (!collection.isReady()) throw new Error('Optimistic writes require a ready local source')
+				if (!collection.isReady() && !handle.ready?.())
+					throw new Error('Optimistic writes require a ready local source')
 				const rowKey = kind === 'insert' ? handle.key(value!) : key!
 				const before = collection.get(rowKey)
 				const op: Operation = {
@@ -246,18 +248,18 @@ export function optimisticWrites() {
 
 			try {
 				try {
-				work.tx.mutate(() => {
-					editing = true
-					try {
-						const returned: unknown = options.optimistic?.(editor)
-						if (returned !== undefined) {
-							void Promise.resolve(returned).catch(() => {})
-							throw new Error('Optimistic effects must be synchronous and return no value')
+					work.tx.mutate(() => {
+						editing = true
+						try {
+							const returned: unknown = options.optimistic?.(editor)
+							if (returned !== undefined) {
+								void Promise.resolve(returned).catch(() => {})
+								throw new Error('Optimistic effects must be synchronous and return no value')
+							}
+						} finally {
+							editing = false
 						}
-					} finally {
-						editing = false
-					}
-				})
+					})
 				} catch (error) {
 					retire(work)
 					work.operations = []

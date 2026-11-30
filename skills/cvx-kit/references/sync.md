@@ -10,26 +10,41 @@ import { useSyncExternalStore } from 'react'
 const adapter = await indexedDbAdapter()
 const kit = createKit({ client, adapter, scope: `${user.id}:${tenant.id}:${grantsVersion}` })
 const contacts = kit.collection({
-  id: 'contacts', query: api.contacts.list, args: { active: true },
-  mutations: {
-    archive: api.contacts.archive, // ordinary app mutation; live results update the collection
-    rename: {
-      mutation: api.contacts.rename,
-      optimistic: (args, tx) => tx.update(args.id, d => { d.name = args.name }),
-    },
-    remove: { mutation: api.contacts.remove, optimistic: (args, tx) => tx.delete(args.id) },
-  },
-  queries: { detail: api.contacts.get }, // typed client.query passthrough, no engine cache
+	id: 'contacts',
+	query: api.contacts.list,
+	args: { active: true },
+	mutations: {
+		archive: api.contacts.archive, // ordinary app mutation; live results update the collection
+		rename: {
+			mutation: api.contacts.rename,
+			optimistic: (args, tx) =>
+				tx.update(args.id, (d) => {
+					d.name = args.name
+				}),
+		},
+		remove: { mutation: api.contacts.remove, optimistic: (args, tx) => tx.delete(args.id) },
+	},
+	queries: { detail: api.contacts.get }, // typed client.query passthrough, no engine cache
 })
 function Contacts() {
-  const { data = [] } = useLiveQuery(q => q.from({ c: contacts }))
-  const state = useSyncExternalStore(contacts.utils.subscribeState, contacts.utils.getState)
-  const writes = useSyncExternalStore(contacts.utils.subscribeWrites, contacts.utils.getWriteState)
-  return <div>
-    <span>{state.status} · {writes.pendingCount} pending writes</span>
-    {data.map(c => <button key={contacts.utils.getRowKey(c)}
-      onClick={() => contacts.mutations.rename({ id: c._id, name: 'New name' })}>{c.name}</button>)}
-  </div>
+	const { data = [] } = useLiveQuery((q) => q.from({ c: contacts }))
+	const state = useSyncExternalStore(contacts.utils.subscribeState, contacts.utils.getState)
+	const writes = useSyncExternalStore(contacts.utils.subscribeWrites, contacts.utils.getWriteState)
+	return (
+		<div>
+			<span>
+				{state.status} · {writes.pendingCount} pending writes
+			</span>
+			{data.map((c) => (
+				<button
+					key={contacts.utils.getRowKey(c)}
+					onClick={() => contacts.mutations.rename({ id: c._id, name: 'New name' })}
+				>
+					{c.name}
+				</button>
+			))}
+		</div>
+	)
 }
 // Logout or a change of viewer, tenant or effective grants:
 await kit.purge() // await durable deletion; handle failure before allowing another viewer to use storage
@@ -43,41 +58,41 @@ Queries may return an object, null, an array of objects, or a native Convex page
 
 ## Adapters and saved rows
 
-| Entry | Constructor | Runtime |
-| --- | --- | --- |
-| `cvx-kit/sync` | `memoryAdapter()` (default) | Memory only; neither rows nor queued writes survive reload |
-| `cvx-kit/sync/browser` | `await indexedDbAdapter(options?)` | IndexedDB, bounded operation deadlines, BroadcastChannel invalidation |
-| `cvx-kit/sync/node` | `nodeAdapter(path)` | Node's `node:sqlite`; host filesystem permissions/encryption |
-| `cvx-kit/sync/expo` | `await expoAdapter(database)` | Expo SQLite handle; tested through a multi-connection Node SQLite shim, not a device proof; host owns operation deadlines |
-| `cvx-kit/sync/sqlite` | `await sqliteAdapter(database)` | Host async SQLite protocol; host owns operation deadlines |
-| `cvx-kit/sync/auto` | `await autoAdapter(options?)` | Platform-conditioned selection; a supplied database must be used or rejected |
+| Entry                  | Constructor                        | Runtime                                                                                                                   |
+| ---------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `cvx-kit/sync`         | `memoryAdapter()` (default)        | Memory only; neither rows nor queued writes survive reload                                                                |
+| `cvx-kit/sync/browser` | `await indexedDbAdapter(options?)` | IndexedDB, bounded operation deadlines, BroadcastChannel invalidation                                                     |
+| `cvx-kit/sync/node`    | `nodeAdapter(path)`                | Node's `node:sqlite`; host filesystem permissions/encryption                                                              |
+| `cvx-kit/sync/expo`    | `await expoAdapter(database)`      | Expo SQLite handle; tested through a multi-connection Node SQLite shim, not a device proof; host owns operation deadlines |
+| `cvx-kit/sync/sqlite`  | `await sqliteAdapter(database)`    | Host async SQLite protocol; host owns operation deadlines                                                                 |
+| `cvx-kit/sync/auto`    | `await autoAdapter(options?)`      | Platform-conditioned selection; a supplied database must be used or rejected                                              |
 
 Browser bundles never import Node or Expo. Share one adapter per database. Adapters are host-owned: close them after closing their kits. `retention` sets TTL and entry/byte budgets; disk eviction leaves live rows and watches intact and suppresses rewriting the same evicted snapshot until the server result changes. `writes` sets queue `maxEntries` (default 1,000), `maxBytes` (4 MB) and retry delay. Bounds reject admission; inspect the mutation promise and write state. `checkPersistence`/`checkPersistenceReport` exercise driver contracts. Every driver call must settle, rejecting on its own deadline; core timeouts do not abandon potentially applied storage operations.
 
 Saved data is historical, **not evidence of current authorisation**. Scope is a trusted host boundary, never a tenant/viewer value from an untrusted route. The host must change it when effective grants change. Historical rows can be visible until a fresh refusal arrives; a user whose grants were revoked while offline may see the previous scope's saved rows. Do not persist sensitive previews if that is unacceptable. A refusal fences scope + function name + canonical caller args, excluding pagination options; all shapes/collection ids for that call clear synchronously. Local and peer refusals tombstone matching saved entries. Only a fresh successful server answer can acknowledge a refusal. Every server query error sets this fence by default, including the kit's `UNAUTHENTICATED`, `NOT_FOUND`, arbitrary `ConvexError` data and plain handler errors. Offline, transport, timeout and client-closed failures retain saved rows as `stale`; an error returned by the server is not treated as a transient network failure. Set `isRefusal(error) => boolean | undefined` on `createKit` or `kitCollection` to override classification; `undefined` keeps the default. Returning `false` for a server failure allows saved data to remain visible and persisted even when that failure means the viewer lost access. A query refusal holds delivery but does not erase admitted commands: a read failure does not prove those separate app mutations should be discarded. A mutation rejected with `UNAUTHENTICATED` also holds the queue; correct the session and explicitly resume or purge on logout. Durable marking/removal errors surface as `persistenceError`; retry them. If storage cannot record the tombstone, a later process cannot know: the host must stop using/erase that store before another session restores it. Optimistic rows are never saved as authoritative snapshots.
 
-| Read status | Meaning |
-| --- | --- |
-| `loading` | No usable answer; never exposes saved rows in this state |
-| `historical` | Saved rows; current authorisation and freshness unconfirmed |
-| `live` | Authoritative result received while connected |
-| `stale` | Last authoritative rows retained after disconnect; reconnect alone does not mark them fresh |
-| `error` / `closed` | Read failure / closed scope; refusal and scope teardown clear rows |
+| Read status        | Meaning                                                                                     |
+| ------------------ | ------------------------------------------------------------------------------------------- |
+| `loading`          | No usable answer; never exposes saved rows in this state                                    |
+| `historical`       | Saved rows; current authorisation and freshness unconfirmed                                 |
+| `live`             | Authoritative result received while connected                                               |
+| `stale`            | Last authoritative rows retained after disconnect; reconnect alone does not mark them fresh |
+| `error` / `closed` | Read failure / closed scope; refusal and scope teardown clear rows                          |
 
 `getState()` and `getWriteState()` return stable snapshots with matching subscriptions. The utils are function-valued properties: pass `utils.subscribeState` / `utils.getState` directly to `useSyncExternalStore` without binding. Read state changes alongside collection publication. `persistenceError` is separate from network/read errors.
 
 ## Predictions and delivery
 
-`optimistic(args, tx)` is a synchronous, deterministic, side-effect-free prediction. It edits plain row drafts: `insert`, `update`, `delete`; `tx.in(otherKitCollection)` explicitly edits another collection in the same session. Failed writes roll back only their own effects. Surviving operations rebase in original issue order; confirmation retains the proposal until authoritative refresh, avoiding a temporary return to old rows. These internals use pinned TanStack transaction/publication hooks. On restart, the engine rebuilds registered predictions from durable `queued`, `sent` and `uncertain` records over saved rows before publishing those rows, including `tx.in(...)` targets. A collection registered after the outbox loads rebuilds its layer when it becomes available. Nothing is replayed across scopes. The disk snapshot remains authoritative-only: predicted values live in the reconstructed layer. No mapping from raw `collection.insert/update/delete` to app commands is inferred: call the named `collection.mutations` methods.
+`optimistic(args, tx)` is a synchronous, deterministic, side-effect-free prediction. It edits plain row drafts: `insert`, `update`, `delete`; `tx.in(otherKitCollection)` explicitly edits another collection in the same session. Failed writes roll back only their own effects. Surviving operations rebase in original issue order; confirmation retains the proposal until authoritative refresh, avoiding a temporary return to old rows. These internals use pinned TanStack transaction/publication hooks. On restart, the engine rebuilds registered predictions from durable `queued`, `sent` and `uncertain` records over saved rows before publishing those rows, including `tx.in(...)` targets. A collection registered after the outbox loads rebuilds its layer when it becomes available. If a registered cross-collection target has no saved rows (for example after eviction), its missing base cannot block another usable snapshot: the prediction is skipped and reported in `predictionErrors`; the command remains queued for the server. Nothing is replayed across scopes. The disk snapshot remains authoritative-only: predicted values live in the reconstructed layer. No mapping from raw `collection.insert/update/delete` to app commands is inferred: call the named `collection.mutations` methods.
 
 For inserts prefer an app-chosen stable client key passed in the mutation args and stored by the server; the prediction must use that key. `tx.localId()` is a stable per-write temporary id for presentation. If the server returns the real id as a string, `utils.getRowKey` keeps the renderer's temporary key stable through confirmation. A server-generated id alone cannot prove that an interrupted insert landed: supply `landed(args, freshRows)` or use the optional server ledger below. Cross-query membership, sorting, relations and domain rules are the app's prediction responsibility. A wrong prediction is replaced by the server's answer.
 
 Every declared mutation queues by default. A record is saved as `queued` before send, then saved as `sent` before being handed to Convex. The live Convex client owns retries of that same native call; the engine does not issue a second call while it is in flight. The write promise resolves after the server's result **and durable acknowledgement**, while `confirming` can remain visible until refresh succeeds. A missing refresh never silently drops a proposal. Purge, close and refusal synchronously fence new native handoffs, including writes awaiting admission, a claim or a fresh check. Close may finish saving an already accepted queued record for the next session. Discard cancels its local caller with an error and interrupts the runner's wait, so a never-settling abandoned call does not block subsequent delivery or flush. The abandoned SDK promise remains observed until it settles. An already handed-off native call cannot be undone; purge/discard suppress its later acknowledgement and prediction publication in this session. A terminal rejection of the current native attempt removes the proposal and is recorded with original args; no optimistic rows enter snapshot storage.
 
-| Mode | Restart of `queued` | Restart of `sent` | Cost / limit |
-| --- | --- | --- | --- |
+| Mode                            | Restart of `queued`                          | Restart of `sent`                                                                                                                                              | Cost / limit                                                                                                                                                                                                                         |
+| ------------------------------- | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Default, client delivery ledger | Send in order: it was never handed to Convex | Fetch fresh server rows; apply prediction as a no-op check, or call `landed`. Landed: retire; absent or unknown: hold and report, regardless of owner lifetime | No server additions. An in-flight write at crash/reload needs the app’s decision unless fresh evidence proves it landed. Explicit retry can duplicate an accepted request that commits later; no automatic replay of ambiguous sends |
-| `serverLedger: true` on the kit | Resend with persistent clientId/sequence | Resend in order with the same envelope; server skips applied sequences | Exactly once within ledger retention, including increments/side effects in the Convex transaction; one indexed read + one write per new mutation, one row per device/scope/subject |
+| `serverLedger: true` on the kit | Resend with persistent clientId/sequence     | Resend in order with the same envelope; server skips applied sequences                                                                                         | Exactly once within ledger retention, including increments/side effects in the Convex transaction; one indexed read + one write per new mutation, one row per device/scope/subject                                                   |
 
 Only fresh server answers are used for a landed check, never device-restored rows. A live session remembers a durable `sent` marker that it has not handed to Convex: going offline or holding the queue at that boundary resumes automatically. After a crash that local knowledge is lost and the marker is conservatively ambiguous. Without prediction/`landed`, `onUncertain(write)` may return `retry` or `discard`; default holds the record and exposes `uncertain` in write state. The host can later call `retryWrite(id)` or `discardWrite(id)`. Related means intersecting declared collection targets; related later records wait, disjoint collections continue. Undeclared effects cannot establish a dependency. Queue order is the adapter's admission order, predictions use session issue order. Recovered fallback writes cannot recover an original return value, only their effect; the old caller disappeared on reload. Do not change an alias's operation while old records remain: no server fingerprint can validate an arbitrary ordinary mutation definition. Migrate/purge incompatible queues on deployment. Records loaded at session startup bypass a previous session’s claim immediately: queued writes can send, ledger writes resend their envelope, and fallback sent writes run their safe fresh-evidence check without a lease delay. Ordinary contention with an active peer uses a 5-second claim renewed every 1.5 seconds. Lease expiry never proves death; neither an initial takeover nor an expired claim authorizes replay of a fallback sent write. Any claimed `sent` record without a native call known to this session is reconciled from its current durable state. A positive landed check drops it. An absent or unknown effect always becomes uncertain; neither lease expiry nor client death authorizes replay. Each recovery decision revalidates the durable claim and original sender before changing the record. An explicit retry is a host-authorized new attempt. Server-ledger mode enforces scope-wide FIFO, including across collections and peer sessions; every unresolved predecessor (including uncertain, held and undeclared writes) waits rather than sending a later sequence. Explicit discard permanently retires that sequence; the server permits the resulting gap. Discard cannot cancel a native call already sent: if a later sequence reaches the server first, an earlier discarded call is skipped by the high-water mark. Register all of the kit's mutation collections when resuming its queue. Fallback mode permits disjoint targets to pass an uncertain record.
 
@@ -85,14 +100,14 @@ All four adapters follow the same recovery rule. Memory queues do not survive pr
 
 For example, wire `onUncertain` to a “Not confirmed, retry?” prompt. Return `'retry'` only after the user accepts the possible duplicate, `'discard'` to stop tracking it, or no decision to keep it visible. A later UI can call `retryWrite(write.id)` / `discardWrite(write.id)`. Discard cannot undo a server call already accepted. A prediction no-op or `landed: true` can retire it automatically; `landed: false` cannot authorize replay.
 
-| Operation | Waits for / outcome | Next action on rejection |
-| --- | --- | --- |
-| Mutation promise | Durable admission, native result/rejection, durable ack; refresh may still be `confirming` | Inspect failed/uncertain/error state; fix storage or explicitly decide uncertainty |
-| `flushWrites()` | Current admission/drain and confirming refresh while online; offline returns after admission; held/uncertain work remains observable | Restore connectivity/storage, resume or decide uncertain records; no blanket success claim |
-| `awaitSync()` | First authoritative subscription answer and session durability work | Handle refusal/network error; `retryPersistence()` for storage failures |
-| `retryPersistence()` | Marker loading, outstanding invalidation/grant work and queue retry | Correct the adapter; retry; errors clear after durable success |
-| `purge()` | Synchronous local clear, durable scope tombstone, rows/outbox deletion | Keep the scope unavailable until retry succeeds or host erases storage |
-| `close()` | Stop watches/predictions and await outstanding durability ledger work; queued records survive | Recover storage and retry; a driver call that never settles blocks it |
+| Operation            | Waits for / outcome                                                                                                                  | Next action on rejection                                                                   |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| Mutation promise     | Durable admission, native result/rejection, durable ack; refresh may still be `confirming`                                           | Inspect failed/uncertain/error state; fix storage or explicitly decide uncertainty         |
+| `flushWrites()`      | Current admission/drain and confirming refresh while online; offline returns after admission; held/uncertain work remains observable | Restore connectivity/storage, resume or decide uncertain records; no blanket success claim |
+| `awaitSync()`        | First authoritative subscription answer and session durability work                                                                  | Handle refusal/network error; `retryPersistence()` for storage failures                    |
+| `retryPersistence()` | Marker loading, outstanding invalidation/grant work and queue retry                                                                  | Correct the adapter; retry; errors clear after durable success                             |
+| `purge()`            | Synchronous local clear, durable scope tombstone, rows/outbox deletion                                                               | Keep the scope unavailable until retry succeeds or host erases storage                     |
+| `close()`            | Stop watches/predictions and await outstanding durability ledger work; queued records survive                                        | Recover storage and retry; a driver call that never settles blocks it                      |
 
 ## Optional server ledger on ordinary mutations
 
@@ -105,8 +120,11 @@ export default defineSchema({ contacts, [SYNC_ENGINE_TABLE]: syncEngineTable() }
 import { syncEngineMutation } from 'cvx-kit/sync/server'
 const engineMutation = syncEngineMutation(appMutation)
 export const rename = engineMutation({
-  args: { id: v.id('contacts'), name: v.string() },
-  handler: async (ctx, args) => { await ctx.db.patch(args.id, { name: args.name }); return args.id },
+	args: { id: v.id('contacts'), name: v.string() },
+	handler: async (ctx, args) => {
+		await ctx.db.patch(args.id, { name: args.name })
+		return args.id
+	},
 })
 // Client: createKit({ client, adapter, scope, serverLedger: true })
 ```
@@ -122,7 +140,7 @@ For a kit schema, use the boundary form and register it in the same relations as
 ```ts
 import { syncEngineKTable, syncEngineMutation, syncEngineRules } from 'cvx-kit/sync/server'
 const ledger = syncEngineKTable({ fields: { tenant: k.string(), organizationId: k.string() } })
-const relations = defineRelations({ contacts, sync_engine: ledger }, r => ({ /* app relations */ }))
+const relations = defineRelations({ contacts, sync_engine: ledger }, (r) => ({/* app relations */}))
 const schema = defineSchema({ contacts: contacts.table, sync_engine: ledger.table })
 const querying = createQueryEngine({ schema, relations, cursor })
 // In the app auth config, compose the shipped own-row policy with its other policies:
@@ -131,12 +149,12 @@ const querying = createQueryEngine({ schema, relations, cursor })
 // })
 // Include sync_engine in security.tenancy.tables when applying tenant rules.
 const engineMutation = syncEngineMutation(auth.authMutation, {
-  scope: ctx => ({ tenant: ctx.tenant, organizationId: ctx.org.organizationId }),
+	scope: (ctx) => ({ tenant: ctx.tenant, organizationId: ctx.org.organizationId }),
 })
 export const rename = engineMutation({
-  args: k.strictObject({ id: k.id('contacts'), name: k.string() }),
-  returns: k.id('contacts'),
-  handler: (ctx, args) => ctx.commands.exec('rename', args), // existing Effect command and services
+	args: k.strictObject({ id: k.id('contacts'), name: k.string() }),
+	returns: k.id('contacts'),
+	handler: (ctx, args) => ctx.commands.exec('rename', args), // existing Effect command and services
 })
 ```
 

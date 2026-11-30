@@ -2,7 +2,7 @@
 /* Delivery state machine (persisted states: queued/sent; all other states are session-local).
  * State           Event -> next              Guard / actor
  * saving          admission -> queued        current admission generation/revision; atomic adapter transaction
- * queued          claim -> claimed queued   active run, unheld, unexpired foreign lease absent; runner transaction
+ * queued          claim -> claimed queued   active run, unheld; initial-load recovery or no unexpired foreign lease; runner transaction
  * claimed queued  preparation -> sent       same claim, run/revision; persist sender and remember no handoff yet
  * prepared sent   native handoff -> sent     handoff() alone; synchronous generation/revision/online/owner/sender check
  * prepared sent   offline/hold -> prepared   local no-handoff knowledge survives; resume under a new valid claim
@@ -40,7 +40,8 @@
  * local held: resume(); registered native success still wakes durable acknowledgement, not presentation.
  * durable peer held: bounded retry timer rereads metadata while a pending row or an unpresented local
  *   item waits on it; an empty held queue does not poll. Peer resume need not notify this session.
- * foreign lease: bounded retry timer rereads claim; expiry permits claim, never fallback resend by itself.
+ * foreign lease: initial-load records claim immediately; ordinary live contention uses a 5s lease renewed every 1.5s.
+ *   The bounded retry timer rereads claims; neither takeover nor expiry authorizes fallback resend by itself.
  * missing definition: register() or bounded peer-terminal polling; preserves FIFO/target dependencies.
  * blocked target: predecessor completion/discard/retry interrupts and restarts; its unresolved gate owns the wake.
  * uncertain: bounded fresh-evidence/peer-terminal polling, host retry/discard, or registered native success.
@@ -52,6 +53,7 @@ import { convexToJson, jsonToConvex, type Value } from 'convex/values'
 import { outboxCharge, type OutboxSelection } from './outbox-records'
 import type { SyncPersistence } from './persistence'
 import type { SyncQueuedWrite, SyncFailedWrite, SyncOutboxState } from './outbox-state'
+import { isSyncEngineAcknowledgement } from './protocol'
 
 export type DeliveryWrite = SyncQueuedWrite & {
 	collectionId: string
@@ -88,17 +90,19 @@ export type DeliveryDefinition = {
 		answer: () => Promise<Value>,
 		retry: (error: unknown) => Promise<void>,
 		predictionError: (error: unknown) => void,
-	): Promise<Value>
+		targets: readonly string[],
+	): Promise<Value> | { presentation: Promise<Value>; prepared: Promise<void> }
 	landed(entry: DeliveryWrite): Promise<boolean | undefined>
 	confirmed(entry: DeliveryWrite, result: Value): void
 }
 type NativeAttempt = { sender: string; attempt: string }
 type NativeCall = NativeAttempt & {
+	resultUnavailable?: boolean
 	promise: Promise<Value>
 	status: 'pending' | 'fulfilled' | 'rejected'
 	ambiguous?: boolean
 }
-type NativeOutcome = { result: Value } | { error: unknown }
+type NativeOutcome = { result: Value; resultUnavailable?: boolean } | { error: unknown }
 type RegistryItem = {
 	admitted: boolean
 	outcome?: NativeOutcome & NativeAttempt
@@ -109,6 +113,7 @@ type RegistryItem = {
 	reply: ReturnType<typeof deferred<Value>>
 	answer: ReturnType<typeof deferred<Value>>
 	presentation: Promise<Value>
+	prepared: Promise<void>
 	owner: 'saving' | 'queue' | 'send' | 'confirmation'
 	sequence: number
 }
@@ -129,6 +134,7 @@ export function deliveryQueue(config: {
 	maxBytes?: number
 	retryMs?: number
 	onRejected?(error: unknown): void
+	canPrepare?(targets: readonly string[]): boolean
 }) {
 	const definitions = new Map<string, DeliveryDefinition>(),
 		items = new Map<string, RegistryItem>()
@@ -140,6 +146,10 @@ export function deliveryQueue(config: {
 	const interruptions = new Set<() => void>()
 	const presentations = new Set<() => void>()
 	const prepared = new Map<string, number>()
+	// Only records observed while opening/recovering this session bypass an old
+	// claim. Sent fallback records still cannot hand off without positive evidence
+	// or an explicit host decision; ledger envelopes are safe to resend.
+	const recoveryClaims = new Set<string>()
 	const cancelled = Symbol('delivery interrupted')
 	function interrupt() {
 		for (const wake of interruptions) wake()
@@ -275,8 +285,10 @@ export function deliveryQueue(config: {
 		item.terminal = outcome
 		interruptWrite(item.entry.id)
 		uncertain.delete(item.entry.id)
-		if ('result' in outcome) item.reply.resolve(outcome.result)
-		else item.reply.reject(outcome.error)
+		if ('result' in outcome) {
+			if (outcome.resultUnavailable) item.reply.reject(unavailableResult())
+			else item.reply.resolve(outcome.result)
+		} else item.reply.reject(outcome.error)
 	}
 	const owner = crypto.randomUUID()
 	function renew(entry: DeliveryWrite, current: ReturnType<typeof token>) {
@@ -297,7 +309,7 @@ export function deliveryQueue(config: {
 					(state) => {
 						const row = state.entries.find((e) => e.id === entry.id)
 						if (!active(entry.id, current) || !row || row.owner !== owner) return false
-						row.leaseUntil = Date.now() + 30000
+						row.leaseUntil = Date.now() + 5000
 						return true
 					},
 					{ ids: [entry.id] },
@@ -311,7 +323,7 @@ export function deliveryQueue(config: {
 					.finally(() => {
 						if (!stopped && active(entry.id, current)) arm()
 					})
-			}, 10000)
+			}, 1500)
 			handle.unref?.()
 		}
 		renewals.add(stop)
@@ -390,7 +402,7 @@ export function deliveryQueue(config: {
 		)
 		timer.unref?.()
 	}
-	function finish(item: RegistryItem, outcome: { result: Value } | { error: unknown }) {
+	function finish(item: RegistryItem, outcome: NativeOutcome) {
 		if (items.get(item.entry.id) !== item) return
 		retire(item, outcome)
 		items.delete(item.entry.id)
@@ -399,7 +411,8 @@ export function deliveryQueue(config: {
 		if ('error' in outcome) {
 			item.answer.reject(outcome.error)
 			item.reply.reject(outcome.error)
-		} else item.reply.resolve(outcome.result)
+		} else if (outcome.resultUnavailable) item.reply.reject(unavailableResult())
+		else item.reply.resolve(outcome.result)
 		notify()
 	}
 	// Settlement follows durable terminal evidence and the local native outcome, never
@@ -469,11 +482,12 @@ export function deliveryQueue(config: {
 			reply: deferred<Value>(),
 			answer: deferred<Value>(),
 			presentation: Promise.resolve(null),
+			prepared: Promise.resolve(),
 			owner: 'queue',
 			sequence: ++sequence,
 		}
 		items.set(entry.id, item)
-		item.presentation = definition.activate(
+		const activation = definition.activate(
 			decodeArgs(entry.args),
 			entry.clientKey!,
 			() => item.answer.promise,
@@ -504,7 +518,12 @@ export function deliveryQueue(config: {
 					predictionErrors.delete(predictionErrors.keys().next().value!)
 				notify()
 			},
+			entry.targets,
 		)
+		if ('presentation' in activation) {
+			item.presentation = activation.presentation
+			item.prepared = activation.prepared
+		} else item.presentation = activation
 		void item.presentation.catch(() => {})
 		return item
 	}
@@ -516,6 +535,7 @@ export function deliveryQueue(config: {
 			return state.entries
 		}).then(() => {
 			loaded = true
+			for (const entry of cached.entries) recoveryClaims.add(entry.id)
 		})
 	}
 	let ready = load()
@@ -680,11 +700,26 @@ export function deliveryQueue(config: {
 			}
 		}
 		void call.promise.then(
-			(result) => outcome({ result }),
+			(result) => outcome({ result, resultUnavailable: call.resultUnavailable }),
 			(error) => outcome({ error }),
 		)
 		try {
-			result.resolve(config.execute(ref, args))
+			result.resolve(
+				config.execute(ref, args).catch((cause) => {
+					if (
+						config.serverLedger &&
+						entry.engine &&
+						isSyncEngineAcknowledgement(cause) &&
+						cause.data.clientId === entry.engine.clientId &&
+						cause.data.seq === entry.engine.seq
+					) {
+						// Null is internal refresh signalling only, never a fabricated typed caller result.
+						call.resultUnavailable = true
+						return null
+					}
+					throw cause
+				}),
+			)
 		} catch (cause) {
 			result.reject(cause)
 		}
@@ -755,12 +790,13 @@ export function deliveryQueue(config: {
 					if (
 						candidate.owner &&
 						candidate.owner !== owner &&
-						(candidate.leaseUntil ?? 0) > Date.now()
+						(candidate.leaseUntil ?? 0) > Date.now() &&
+						!recoveryClaims.has(entry.id)
 					)
 						return false
 					if (candidate.delivery === 'sent') candidate.sentBy ??= candidate.owner
 					candidate.owner = owner
-					candidate.leaseUntil = Date.now() + 30000
+					candidate.leaseUntil = Date.now() + 5000
 					return structuredClone(candidate)
 				},
 				{ ids: [entry.id] },
@@ -773,6 +809,7 @@ export function deliveryQueue(config: {
 				continue
 			}
 			entry = claim
+			recoveryClaims.delete(entry.id)
 			const recovered = knownCall(entry)
 			if (entry.engine && recovered?.status === 'rejected' && recovered.ambiguous) {
 				// A transport rejection while offline is not a terminal server refusal.
@@ -942,6 +979,15 @@ export function deliveryQueue(config: {
 		return running
 	}
 	return {
+		async prepare() {
+			await ready
+			for (const entry of cached.entries.filter(isDelivery)) {
+				if (config.canPrepare?.(entry.targets) === false) continue
+				// Preparation follows durable issue order, even if a cross-collection
+				// proposal has to wait for another source's restored base.
+				await activate(entry)?.prepared
+			}
+		},
 		register(key: string, definition: DeliveryDefinition) {
 			definitions.set(key, definition)
 			void ready.then(() => drain()).catch(() => {})
@@ -1013,6 +1059,7 @@ export function deliveryQueue(config: {
 		async flush() {
 			await ready
 			await saving
+			await Promise.all([...items.values()].map((item) => item.prepared))
 			if (!config.online()) return
 			await drain()
 			while (running && config.online() && !held && !cached.held) await running
@@ -1138,4 +1185,8 @@ function deferred<T>() {
 	})
 	void promise.catch(() => {})
 	return { promise, resolve, reject }
+}
+
+function unavailableResult() {
+	return new Error('Write was already applied; its original result is unavailable')
 }

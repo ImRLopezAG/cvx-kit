@@ -14,6 +14,7 @@ import { NoOp } from 'convex-helpers/server/customFunctions'
 import { kCustomMutation, type KCustomBuilder } from '../registration'
 import type { EffectApiBuilder } from '../modules/effect/api'
 import { KObject } from '../k/object'
+import { completeBuilderResult } from '../registration-completion'
 import { k, type KFields } from '../k'
 import { kTable } from '../table'
 
@@ -166,16 +167,7 @@ export function syncEngineMutation(builder: Function, options: EngineOptions<any
 				const { _sync, ...caller } = wire
 				const commit = await prepare(ctx, _sync, _sync ? ((await options.scope?.(ctx)) ?? {}) : {})
 				const result = await definition.handler(ctx, caller)
-				// Returning the Effect lets the outer Effect builder provide its services and error contract.
-				// Effect's public TypeId is a string. Probe it before loading the optional peer;
-				// ordinary Convex handlers must work in applications without Effect installed.
-				// oxlint-disable-next-line anti-slop/no-runtime-typeof -- Probe Effect's public brand before its optional peer is loaded; isEffect validates the value below.
-				if (result && typeof result === 'object' && '~effect/Effect' in result) {
-					const { Effect } = await import('effect')
-					if (Effect.isEffect(result)) return result.pipe(Effect.tap(() => Effect.promise(commit)))
-				}
-				await commit()
-				return result
+				return completeBuilderResult(builder, result, commit)
 			},
 		})
 	}

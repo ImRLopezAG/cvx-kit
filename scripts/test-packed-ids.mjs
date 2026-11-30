@@ -146,6 +146,16 @@ try {
 			throw new Error(`${installer}: zod was installed into a project that does not depend on it`)
 		writeFileSync(join(fixture, 'entries.mjs'), entriesProbe)
 		console.log(`${installer}: ${run('node', ['entries.mjs'], fixture).trim()}`)
+		// Plain Convex ledger users must also bundle without the optional Effect peer.
+		await esbuild.build({
+			absWorkingDir: fixture,
+			stdin: { contents: "export { syncEngineMutation } from 'cvx-kit/sync/server'", resolveDir: fixture },
+			bundle: true,
+			write: false,
+			platform: 'browser',
+			format: 'esm',
+			logLevel: 'silent',
+		})
 		for (const key of Object.keys(manifest.exports).filter((key) =>
 			key.includes('convex.config'),
 		)) {

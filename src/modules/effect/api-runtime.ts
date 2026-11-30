@@ -1,4 +1,5 @@
 import { Cause, Context, Effect, Exit } from 'effect'
+import { registerBuilderCompletion } from '../../registration-completion'
 import type { Scope } from 'effect'
 import { ConvexError, type Value } from 'convex/values'
 import { isSyncEngineAcknowledgement } from '../../sync/protocol'
@@ -56,7 +57,7 @@ export function wrapEffectBuilder(
 		errors?: EffectApiErrorContract
 	},
 ): Function {
-	return (definition: Function | { handler: Function }) => {
+	const wrapped = (definition: Function | { handler: Function }) => {
 		// oxlint-disable-next-line anti-slop/no-runtime-typeof -- Native registration explicitly accepts a callable or an object with a handler.
 		const original = typeof definition === 'function' ? definition : definition.handler
 		// oxlint-disable-next-line anti-slop/no-unknown-parameters -- Private erased callback receives the context already constructed by the checked native/custom builder.
@@ -118,6 +119,11 @@ export function wrapEffectBuilder(
 		// oxlint-disable-next-line anti-slop/no-runtime-typeof -- Preserve the original native callable or object registration form.
 		return builder(typeof definition === 'function' ? handler : withHandler(definition, handler))
 	}
+	return registerBuilderCompletion(wrapped, async (result, commit) => {
+		if (Effect.isEffect(result)) return result.pipe(Effect.tap(() => Effect.promise(commit)))
+		await commit()
+		return result
+	})
 }
 
 /**

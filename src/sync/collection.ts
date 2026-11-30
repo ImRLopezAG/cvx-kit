@@ -522,11 +522,12 @@ export function kitCollection<
 			const targets = new Set([options.id])
 			runtime.queue.register(registration, {
 				targets,
-				activate(input, localId, answer, retry) {
+				activate(input, localId, answer, retry, predictionError) {
 					const run = () =>
 						runtime.journal.run(
 							answer,
 							{
+								onPredictionError: predictionError,
 								optimistic: config.optimistic
 									? (edit) => config.optimistic!(input, editor(collection, edit, localId, targets))
 									: undefined,

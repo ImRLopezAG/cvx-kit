@@ -325,6 +325,7 @@ for (const mode of ['landed', 'lost', 'unknown', 'override'] as const)
 		const id = await db.run((ctx) => ctx.db.insert('contacts', { name: 'before' }))
 		const reader = db.withIdentity({ subject: 'Alice' })
 		const net = transport(reader)
+		let terminate!: (error: Error) => void
 		let handed = false
 		const crashing = {
 			...net.client,
@@ -337,7 +338,7 @@ for (const mode of ['landed', 'lost', 'unknown', 'override'] as const)
 					await (db.mutation as NonNullable<KitClient['mutation']>)(ref, args)
 				}
 				handed = true
-				return new Promise(() => {})
+				return new Promise((_resolve, reject) => { terminate = reject })
 			}) as NonNullable<KitClient['mutation']>,
 		}
 		const predict = (
@@ -372,6 +373,9 @@ for (const mode of ['landed', 'lost', 'unknown', 'override'] as const)
 		void first.mutations.rename({ id, name: 'after' }).catch(() => {})
 		await expect.poll(() => handed).toBe(true)
 		await first.utils.close()
+		// Model actual transport death, not a still-live SDK call after collection teardown.
+		terminate(new Error('Process terminated'))
+		await new Promise(resolve => setTimeout(resolve, 0))
 		// Model the dead connection's expired lease without waiting 30 seconds.
 		await storage.store.outbox!('Alice', (state) => {
 			for (const entry of state.entries) entry.leaseUntil = 0

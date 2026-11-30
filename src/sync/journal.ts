@@ -20,6 +20,7 @@ export type SyncMutationOptions = {
 	/** Synchronous presentation changes against collections from this session. */
 	optimistic?: (edit: SyncOptimisticEditor) => void
 	/** Stable temporary row id for an insert and its queued dependents. */
+	onPredictionError?: (error: unknown) => void
 	clientKey?: SyncLocalId
 }
 type Handle = {
@@ -244,6 +245,7 @@ export function optimisticWrites() {
 			}
 
 			try {
+				try {
 				work.tx.mutate(() => {
 					editing = true
 					try {
@@ -256,6 +258,12 @@ export function optimisticWrites() {
 						editing = false
 					}
 				})
+				} catch (error) {
+					retire(work)
+					work.operations = []
+					if (!options.onPredictionError) throw error
+					options.onPredictionError(error)
+				}
 				const result = await Promise.race([invoke(), cancelled])
 				while (true) {
 					try {

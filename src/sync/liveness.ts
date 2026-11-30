@@ -22,7 +22,7 @@ export function processSessions(proof: string) {
 /** A lifetime lock is retained while a browser tab is frozen and released when it dies. */
 export async function webSession(locks: Pick<LockManager, 'request'>, namespace: string, scope: string, owner: string): Promise<SessionLiveness> {
  const name = (id: string) => 'cvx-kit:sync-session:' + JSON.stringify([namespace, scope, id])
- let acquired!: () => void, failed!: (error: unknown) => void, release!: () => void
+ let acquired!: () => void, failed!: Parameters<ConstructorParameters<typeof Promise<void>>[0]>[1], release!: () => void
  const ready = new Promise<void>((yes,no) => { acquired = yes; failed = no })
  const lifetime = new Promise<void>(yes => { release = yes })
  const holding = locks.request(name(owner), {ifAvailable:true}, async lock => {

@@ -27,6 +27,7 @@ export type KitWriteState = Readonly<{
 	pending: readonly (UncertainWrite & {
 		status: 'saving' | 'queued' | 'sent' | 'confirming' | 'uncertain'
 	})[]
+	predictionErrors: readonly { id: string; message: string }[]
 	failed: readonly SyncFailedWrite[]
 	error?: unknown
 }>
@@ -37,10 +38,12 @@ export type DeliveryDefinition = {
 		localId: string,
 		answer: () => Promise<Value>,
 		retry: (error: unknown) => Promise<void>,
+		predictionError: (error: unknown) => void,
 	): Promise<Value>
 	landed(entry: DeliveryWrite): Promise<boolean | undefined>
 	confirmed(entry: DeliveryWrite, result: Value): void
 }
+type NativeCall = { promise: Promise<Value>; status: 'pending' | 'fulfilled' | 'rejected' }
 type RegistryItem = {
 	entry: DeliveryWrite
 	reply: ReturnType<typeof deferred<Value>>
@@ -68,6 +71,7 @@ export function deliveryQueue(config: {
 }) {
 	const definitions = new Map<string, DeliveryDefinition>(),
 		items = new Map<string, RegistryItem>()
+	const predictionErrors = new Map<string, string>()
 	const uncertain = new Set<string>(),
 		listeners = new Set<() => void>()
 	const wakeups = new Set<() => void>()
@@ -107,10 +111,18 @@ export function deliveryQueue(config: {
 		invalidate()
 		for (const item of items.values()) finish(item, { error: new Error('Writes purged') })
 	}
-	const calls = new Map<string, { promise: Promise<Value>; status: 'pending' | 'fulfilled' | 'rejected' }>()
+	const calls = new Map<string, NativeCall>()
+	const nativePending = new Set<Promise<Value>>()
 	const owner = crypto.randomUUID()
-	const sessionReady = Promise.resolve().then(() => config.storage.openSession?.(config.scope, owner))
-	void sessionReady.catch(() => {})
+	let sessionReady: Promise<Awaited<ReturnType<NonNullable<SyncPersistence['openSession']>>> | undefined> | undefined
+	function openSession() {
+		if (!sessionReady) {
+			const pending = Promise.resolve().then(() => config.storage.openSession?.(config.scope, owner))
+			sessionReady = pending
+			void pending.catch(() => { if (sessionReady === pending) sessionReady = undefined })
+		}
+		return sessionReady
+	}
 	function renew(entry: DeliveryWrite, current: ReturnType<typeof token>) {
 		let stopped = false, handle: ReturnType<typeof setTimeout>
 		const stop = () => { stopped = true; clearTimeout(handle); renewals.delete(stop) }
@@ -231,6 +243,12 @@ export function deliveryQueue(config: {
 				})
 				if (closed) throw new Error('Collection is closed')
 			},
+			(cause) => {
+				predictionErrors.set(entry.id, cause instanceof Error ? cause.message : String(cause))
+				// Bound diagnostics independently from successfully retired writes.
+				if (predictionErrors.size > (config.maxEntries ?? 1000)) predictionErrors.delete(predictionErrors.keys().next().value!)
+				notify()
+			},
 		)
 		void item.presentation.catch(() => {})
 		return item
@@ -254,9 +272,10 @@ export function deliveryQueue(config: {
 			collectionId: entry.collectionId,
 		}
 	}
-	async function reject(entry: DeliveryWrite, cause: unknown) {
+	async function reject(entry: DeliveryWrite, cause: unknown, current: ReturnType<typeof token>) {
 		await transact(
 			(state) => {
+				if (!active(entry.id, current) || !state.entries.some(e => e.id === entry.id)) return
 				state.entries = state.entries.filter((e) => e.id !== entry.id)
 				state.failed.push({
 					id: entry.id,
@@ -268,6 +287,7 @@ export function deliveryQueue(config: {
 			},
 			{ ids: [entry.id] },
 		)
+		if (!active(entry.id, current)) return
 		uncertain.delete(entry.id)
 		const item = items.get(entry.id)
 		if (item) finish(item, { error: cause })
@@ -317,7 +337,7 @@ export function deliveryQueue(config: {
 		const currentRun = () => !closed && !purging && !held && epoch === generation
 		await ready
 		if (!currentRun()) return
-		const liveness = await sessionReady
+		const liveness = await openSession()
 		if (!currentRun()) return
 		await saving
 		if (!currentRun() || !config.online()) return
@@ -445,11 +465,12 @@ export function deliveryQueue(config: {
 			try {
 				let call = calls.get(entry.id)
 				if (!call) {
-					const started = {
+					const started: NativeCall = {
 						promise: Promise.resolve(config.execute(makeFunctionReference<'mutation'>(entry.name), entry.engine ? {...decodeArgs(entry.args), _sync: entry.engine} : decodeArgs(entry.args))),
-						status: 'pending' as 'pending' | 'fulfilled' | 'rejected',
+						status: 'pending',
 					}
-					void started.promise.then(() => { started.status = 'fulfilled' }, () => { started.status = 'rejected' })
+					nativePending.add(started.promise)
+					void started.promise.then(() => { started.status = 'fulfilled'; nativePending.delete(started.promise) }, () => { started.status = 'rejected'; nativePending.delete(started.promise) })
 					call = started
 					if (active(entry.id, current)) calls.set(entry.id, call)
 				}
@@ -462,7 +483,7 @@ export function deliveryQueue(config: {
 					notify()
 					throw cause
 				}
-				await reject(entry, cause)
+				await reject(entry, cause, current)
 				continue
 			}
 			if (!active(entry.id, current)) return
@@ -546,12 +567,15 @@ export function deliveryQueue(config: {
 							)
 								throw new Error('Write queue bounds exceeded')
 							state.entries.push(entry)
+							return true
 						},
 						{ ids: [id] },
 					),
 				)
 				.then(
-					() => {
+					(admitted) => {
+						if (!admitted) { finish(item, {error: new Error('Write admission cancelled')}); return }
+						item.owner = 'queue'
 						if (!active(id, current)) return
 						item.owner = 'queue'
 						void drain().catch(() => {})
@@ -617,15 +641,21 @@ export function deliveryQueue(config: {
 			held = false
 			purging = false
 			uncertain.clear()
+			predictionErrors.clear()
 			for (const item of items.values()) finish(item, { error: new Error('Writes purged') })
 		},
 		async close() {
 			closed = true
 			invalidate()
 			if (timer) clearTimeout(timer)
+			const inFlight = [...nativePending]
 			for (const item of items.values()) finish(item, { error: new Error('Collection is closed') })
 			await saving
-			await (await sessionReady)?.close()
+			const lifetime = sessionReady
+			if (inFlight.length) {
+				// Closing a viewport/session does not cancel the SDK call. Retain proof until it settles or the platform dies.
+				void Promise.allSettled(inFlight).then(async () => (await lifetime)?.close()).catch(() => {})
+			} else await (await lifetime)?.close()
 		},
 		state(): KitWriteState {
 			const rows = new Map<string, KitWriteState['pending'][number]>(
@@ -648,6 +678,7 @@ export function deliveryQueue(config: {
 				held: held || cached.held,
 				pendingCount: rows.size,
 				pending: [...rows.values()],
+				predictionErrors: [...predictionErrors].map(([id, message]) => ({id, message})),
 				failed: cached.failed,
 				error,
 			}

@@ -1,4 +1,5 @@
 // @vitest-environment node
+/* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-unsafe-dictionary-type, anti-slop/no-chained-type-assertions, anti-slop/require-safety-comment-for-type-assertion -- Deterministic transport doubles intentionally erase generic Convex overloads and seed the exact durable record shapes exercised by these interleavings. */
 import { expect, test, vi } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import { kitCollection, type KitClient, type SyncPersistence } from '../src/sync'
@@ -201,5 +202,23 @@ for(const kind of storageKinds) test(`${kind}: retry of a terminal failure tells
  const failed=c.utils.getWriteState().failed[0]
  await expect(c.utils.retryWrite(failed.id)).rejects.toThrow('named mutation')
  expect(calls).toBe(1)
+ await c.utils.close();await storage.cleanup()
+})
+
+for(const kind of storageKinds) test(`${kind}: prediction errors are observable and partial edits roll back while the command succeeds`,async()=>{
+ const storage=await testStorage(kind), sent=deferred<string>()
+ let calls=0
+ const rows=[{_id:'row',name:'before'}]
+ const client={onUpdate(_r:unknown,_a:unknown,deliver:(rows:object[])=>void){queueMicrotask(()=>deliver(rows));return()=>{}},query:async()=>rows,mutation:async()=>{calls++;return sent.promise}} as unknown as KitClient
+ const c=kitCollection({id:'rows',query,scope:'Alice',adapter:storage.store,client,mutations:{write:{mutation,optimistic(_args,tx){tx.update('row',draft=>{draft.name='partial'});throw new Error('prediction broke')}}}})
+ await c.preload();await c.utils.awaitSync()
+ const outcome=c.mutations.write({})
+ await expect.poll(()=>calls).toBe(1)
+ expect(c.toArray.map(r=>r.name)).toEqual(['before'])
+ expect(c.utils.getWriteState()).toMatchObject({predictionErrors:[{message:'prediction broke'}]})
+ sent.resolve('accepted')
+ expect(await outcome).toBe('accepted')
+ await c.utils.flushWrites()
+ expect(c.utils.getWriteState()).toMatchObject({predictionErrors:[{message:'prediction broke'}]})
  await c.utils.close();await storage.cleanup()
 })

@@ -72,6 +72,10 @@ try {
    publish(){published++},fail(error){throw error}})
   const saved={version:2,pages:Array.from({length:2000},(_,i)=>{const savedPage={cursor:i===0?null:String(i),continueCursor:String(i+1),isDone:i===1999,rows:[{_id:String(i)}]};if(i<1999)savedPage.endCursor=String(i+1);return savedPage})}
   p.start();p.restore(saved)
+  let refreshDone=false,fetches=0
+  const refresh=p.refresh(async()=>{fetches++;return null}).then(()=>{refreshDone=true})
+  await Promise.resolve()
+  if(fetches!==0||refreshDone){p.stop();await refresh.catch(()=>{});return false}
   if(active.size!==16||published!==0){const detail={stage:"initial",active:active.size,opened,published};p.stop();return detail}
   for(let answered=0;answered<2000;answered++){
    const w=[...active].find(x=>!x.answered);if(!w){p.stop();return false}
@@ -79,7 +83,8 @@ try {
    w.yes({page:[{_id:String(i)}],continueCursor:String(i+1),isDone:i===1999})
    if(answered<1999&&published!==0){p.stop();return false}
   }
-  const ok=peak<=16&&opened===2001&&published>0;p.stop();return ok&&active.size===0
+  await refresh
+  const ok=peak<=16&&opened===2001&&published>0&&refreshDone&&fetches===0;p.stop();return ok&&active.size===0
  }))
  await proof('query refusal clears only its source while another collection can write', async () => page.evaluate(async () => {
   const {createKit,indexedDbAdapter,makeFunctionReference}=syncTest

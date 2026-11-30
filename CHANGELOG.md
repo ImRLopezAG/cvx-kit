@@ -14,6 +14,8 @@ are this file's matching section.
 
 ### Breaking (experimental sync)
 
+- Without the optional server ledger, interrupted sent writes now stay uncertain until fresh evidence proves they landed or the app explicitly retries/discards them. Remove adapter owner-liveness inference; a client crash cannot prove a server mutation stopped. Queued writes still resume automatically.
+
 - Replace `createSync` and its read/write methods with `kitCollection` and optional `createKit` shared options. Collections consume ordinary Convex queries and mutations; predictions live on the collection.
 - Remove `browseQuery`, `tableMutation`, `syncReceipts`, generated manifests and the manifest CLI. Existing native query/filter primitives remain.
 - Rename adapters to `memoryAdapter`, `indexedDbAdapter`, `nodeAdapter` and `expoAdapter`. Every declared mutation queues by default with a client-owned delivery ledger and observable uncertainty after an interrupted send.

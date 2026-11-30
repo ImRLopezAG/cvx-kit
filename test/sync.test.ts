@@ -469,6 +469,15 @@ test('connection loss makes server rows stale until another authoritative delive
 	expect(grid.getState().status).toBe('live')
 	expect(states).toContain('stale')
 	expect(gridStates).toContain('stale')
+	await grid.dispose()
+	connected = false
+	for (const listener of listeners) listener()
+	await net.deliver(true) // the cached shared head receives while no viewport is mounted
+	connected = true
+	for (const listener of listeners) listener()
+	const resumed = sync.grid(api.projects.page, status)
+	await resumed.preload()
+	expect(resumed.getState().status).toBe('stale')
 	await sync.close()
 	expect(listeners.size).toBe(0)
 })

@@ -122,6 +122,7 @@ export function gridFamily<R extends object>(
 			{ keyOf, head: true, onError: failFamily },
 		)
 		source.listeners.add(() => {
+			if (source.frame && !storage.online()) staleFrames.add(source.frame)
 			if (!ended && source.frame && !source.frame.historical) storage.write(source.frame.result)
 		})
 		return source

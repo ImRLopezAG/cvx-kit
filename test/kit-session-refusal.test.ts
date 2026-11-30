@@ -3,7 +3,7 @@ import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference, type FunctionReturnType } from 'convex/server'
 import { ConvexError } from 'convex/values'
 import { kitCollection, type KitClient } from '../src/sync'
-import { deliveryQueue } from '../src/sync/delivery'
+import { deliveryQueue, type DeliveryWrite } from '../src/sync/delivery'
 import { storageKinds, testStorage } from './fixture-sync/stores'
 
 const query = makeFunctionReference<'query', {}, { _id: string; name: string }[]>('rows:list')
@@ -155,11 +155,13 @@ for (const kind of storageKinds) {
 		try {
 			await q.prepare()
 			q.hold()
+			expect(q.state().holdCause).toBe('manual')
 			await q.close()
 			await storage.reopen()
 			q = open()
 			await q.prepare()
 			expect(q.state().held).toBe(true)
+			expect(q.state().holdCause).toBe('manual')
 			await q.resume()
 			expect((await storage.store.outbox!('manual', (state) => state)).holdCause).toBeUndefined()
 		} finally {
@@ -167,7 +169,7 @@ for (const kind of storageKinds) {
 			await storage.cleanup()
 		}
 	})
-	for (const cause of [undefined, 'query', 'mutation', 'manual', 'retired'] as const)
+	for (const cause of [undefined, 'legacy', 'query', 'mutation', 'manual', 'retired'] as const)
 		test(`${kind}: restart migrates ${cause ?? 'legacy'} hold without losing queued payload`, async () => {
 			const storage = await testStorage(kind)
 			const entry = {
@@ -193,7 +195,9 @@ for (const kind of storageKinds) {
 			try {
 				await q.prepare()
 				const saved = await storage.store.outbox!('migration', (state) => state)
-				expect(saved.held).toBe(cause === 'mutation' || cause === 'manual' || cause === 'retired')
+				expect(saved.held).toBe(cause !== 'query')
+				expect(saved.holdCause).toBe(cause === 'query' ? undefined : (cause ?? 'legacy'))
+				expect(q.state().holdCause).toBe(saved.holdCause)
 				expect(saved.entries).toEqual([entry])
 				await q.close()
 				await storage.reopen()
@@ -203,4 +207,57 @@ for (const kind of storageKinds) {
 				await storage.cleanup()
 			}
 		})
+	test(`${kind}: online legacy hold never sends before explicit resume`, async () => {
+		const storage = await testStorage(kind)
+		let calls = 0
+		await storage.store.outbox!('legacy-online', (state) => {
+			state.held = true
+			const entry: DeliveryWrite = {
+				id: 'draft',
+				name: 'rows:write',
+				args: '{}',
+				fingerprint: 'write',
+				createdAt: 1,
+				collectionId: 'rows',
+				targets: ['rows'],
+				delivery: 'queued',
+			}
+			state.entries.push(entry)
+		})
+		await storage.reopen()
+		const q = deliveryQueue({
+			storage: storage.store,
+			scope: 'legacy-online',
+			online: () => true,
+			execute: async () => {
+				calls++
+				return null
+			},
+			ledger: (f) => f(),
+		})
+		q.register('write', {
+			targets: new Set(['rows']),
+			activate: (_args, _id, answer) => answer(),
+			landed: async () => false,
+			confirmed() {},
+		})
+		try {
+			await q.prepare()
+			await q.flush()
+			expect(calls).toBe(0)
+			expect(q.state()).toMatchObject({ held: true, holdCause: 'legacy', pendingCount: 1 })
+			await q.retry()
+			expect(calls).toBe(0)
+			await q.resume()
+			await q.flush()
+			expect(calls).toBe(1)
+			expect(q.state()).toMatchObject({ held: false, holdCause: undefined, pendingCount: 0 })
+			expect(
+				await storage.store.outbox!('legacy-online', (state) => state.holdCause),
+			).toBeUndefined()
+		} finally {
+			await q.close()
+			await storage.cleanup()
+		}
+	})
 }

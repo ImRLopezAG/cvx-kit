@@ -75,6 +75,8 @@ export type UncertainWrite = Readonly<{
 export type KitWriteState = Readonly<{
 	online: boolean
 	held: boolean
+	/** Durable or current-session hold reason; legacy holds require explicit resume. */
+	holdCause?: SyncOutboxState['holdCause']
 	pendingCount: number
 	pending: readonly (UncertainWrite & {
 		status: 'saving' | 'queued' | 'sent' | 'confirming' | 'uncertain'
@@ -246,6 +248,7 @@ export function deliveryQueue(config: {
 		admissionGeneration = 0,
 		requested = false,
 		held = false,
+		holdCause: SyncOutboxState['holdCause'],
 		error: unknown,
 		sequence = 0
 	let timer: ReturnType<typeof setTimeout> | undefined,
@@ -437,6 +440,7 @@ export function deliveryQueue(config: {
 						...answer.state.failed,
 					]
 					cached.held = answer.state.held
+					cached.holdCause = answer.state.holdCause
 				}
 				error = undefined
 				reconcile(
@@ -608,8 +612,9 @@ export function deliveryQueue(config: {
 	let loaded = false
 	function load() {
 		return transact((state) => {
-			// Older releases held every query refusal without recording its cause.
-			if (state.held && (!state.holdCause || state.holdCause === 'query')) {
+			// Untagged records also represented manual/mutation holds in older releases.
+			if (state.held && !state.holdCause) state.holdCause = 'legacy'
+			if (state.held && state.holdCause === 'query') {
 				state.held = false
 				delete state.holdCause
 			}
@@ -1174,6 +1179,7 @@ export function deliveryQueue(config: {
 		},
 		hold(cause: 'mutation' | 'manual' = 'manual') {
 			held = true
+			holdCause = cause
 			admissionGeneration++
 			invalidate()
 			void transact((state) => {
@@ -1244,6 +1250,7 @@ export function deliveryQueue(config: {
 			const value = {
 				online: config.online(),
 				held: held || cached.held,
+				holdCause: held ? holdCause : cached.held ? cached.holdCause : undefined,
 				pendingCount: rows.size,
 				pending: [...rows.values()],
 				predictionErrors: [...predictionErrors].map(([id, message]) => ({ id, message })),

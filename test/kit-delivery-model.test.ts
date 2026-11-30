@@ -267,6 +267,7 @@ for (const kind of storageKinds)
 					}
 					expect(commit.entered).toBe(true)
 					primary.q.hold()
+					expect(primary.q.state().holdCause).toBe('manual')
 					commit.release.resolve()
 					commit = undefined
 					spawn(primary.q.resume())
@@ -494,6 +495,7 @@ for (const kind of storageKinds)
 						} else if (event === 4 && !session.closed && !q.state().held) {
 							acted = true
 							q.hold()
+							expect(q.state().holdCause).toBe('manual')
 						} else if (event === 5 && !session.closed && q.state().held) {
 							acted = true
 							spawn(q.resume())

@@ -4,17 +4,17 @@ import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
 import { chromium } from '@playwright/test'
 import * as api from '../dist/sync.mjs'
-import { createNodeSQLitePersistence } from '../dist/sync/node.mjs'
-import { createExpoSQLitePersistence } from '../dist/sync/expo.mjs'
+import { nodeAdapter } from '../dist/sync/node.mjs'
+import { expoAdapter } from '../dist/sync/expo.mjs'
 import { sqliteShim } from '../test/fixture-sync/sqlite-shim.ts'
 import { driverWorkload } from './bench-sync-driver-workload.mjs'
-const output = resolve(process.argv[2] ?? '/tmp/sync/phase5-driver-timings.json')
+const output = resolve(process.argv[2] ?? '/tmp/sync/phase8-restore-timings.json')
 const directory = mkdtempSync('/tmp/sync-driver-bench-')
 const { build } = createRequire(import.meta.url)('esbuild')
 const bundle = await build({
 	stdin: {
 		contents:
-			"import * as sync from './dist/sync.mjs'; import {createBrowserPersistence} from './dist/sync/browser.mjs';import {driverWorkload} from './scripts/bench-sync-driver-workload.mjs';globalThis.bench={sync,createBrowserPersistence,driverWorkload}",
+			"import * as sync from './dist/sync.mjs'; import {indexedDbAdapter} from './dist/sync/browser.mjs';import {driverWorkload} from './scripts/bench-sync-driver-workload.mjs';globalThis.bench={sync,indexedDbAdapter,driverWorkload}",
 		resolveDir: process.cwd(),
 	},
 	bundle: true,
@@ -35,10 +35,11 @@ try {
 	await page.goto('https://bench.test/')
 	await page.addScriptTag({ content: bundle.outputFiles[0].text })
 	const factories = {
-		node: async () => createNodeSQLitePersistence(join(directory, 'node.sqlite')),
+		memory: async () => api.memoryAdapter(),
+		node: async () => nodeAdapter(join(directory, 'node.sqlite')),
 		'expo-shim': async () => {
 			const db = sqliteShim(join(directory, 'expo.sqlite'))
-			return { ...(await createExpoSQLitePersistence(db)), close: () => db.closeAsync() }
+			return { ...(await expoAdapter(db)), close: () => db.closeAsync() }
 		},
 	}
 	const drivers = {}
@@ -47,11 +48,11 @@ try {
 		opened.push(drivers[name])
 	}
 	await page.evaluate(async () => {
-		globalThis.driver = await bench.createBrowserPersistence({ name: 'driver-bench' })
+		globalThis.driver = await bench.indexedDbAdapter({ name: 'driver-bench' })
 	})
 	const percentile = (samples, p) =>
 		[...samples].sort((a, b) => a - b)[Math.ceil(samples.length * p) - 1]
-	for (const count of [25, 250, 2500]) {
+	for (const count of [25, 2500]) {
 		const workloads = Object.fromEntries(
 			Object.keys(drivers).map((name) => [
 				name,
@@ -60,10 +61,10 @@ try {
 		)
 		await page.evaluate((count) => {
 			globalThis.workload = bench.driverWorkload(bench.sync, driver, count, () =>
-				bench.createBrowserPersistence({ name: 'driver-bench' }),
+				bench.indexedDbAdapter({ name: 'driver-bench' }),
 			)
 		}, count)
-		for (const operation of ['open', 'read', 'write', 'remove', 'purge', 'warmStart']) {
+		for (const operation of ['warmStart']) {
 			const state = {
 				uptime: execFileSync('uptime', { encoding: 'utf8' }).trim(),
 				power: execFileSync('sh', ['-c', 'pmset -g | grep lowpowermode'], {
@@ -71,7 +72,7 @@ try {
 				}).trim(),
 			}
 			console.log('START', count, operation, JSON.stringify(state))
-			const subjects = ['node', 'expo-shim', 'browser-chromium']
+			const subjects = ['node', 'memory', 'expo-shim', 'browser-chromium']
 			for (const w of Object.values(workloads)) await w.prepare()
 			await page.evaluate(() => workload.prepare())
 			const sample = (name) =>
@@ -81,8 +82,8 @@ try {
 			for (let round = 0; round < 10; round++) for (const name of subjects) await sample(name)
 			const samples = Object.fromEntries(subjects.map((name) => [name, []]))
 			for (let round = 0; round < 1000; round++)
-				for (let offset = 0; offset < 3; offset++) {
-					const name = subjects[(round + offset) % 3]
+				for (let offset = 0; offset < subjects.length; offset++) {
+					const name = subjects[(round + offset) % subjects.length]
 					samples[name].push(await sample(name))
 				}
 			const summary = Object.fromEntries(
@@ -112,7 +113,7 @@ try {
 				JSON.stringify(
 					{
 						method:
-							'1000 measured samples/cell; 10 warm-ups; rotating subjects in the same run; duration inside each runtime; connection open on seeded resident store; policy reads touch TTL/LRU; warm start measures createSync to saved rows in the observed collection; nearest rank milliseconds',
+							'1000 measured samples/cell; 10 warm-ups; rotating subjects in the same run; duration inside each runtime; connection open on seeded resident store; policy reads touch TTL/LRU; warm start measures kitCollection to saved rows in the observed collection; nearest rank milliseconds',
 						engine: browser.version(),
 						results,
 					},
@@ -127,6 +128,6 @@ try {
 	await context.close()
 	console.log('Evidence:', output)
 } finally {
-	for (const d of opened) await d.close()
+	for (const d of opened) await d.close?.()
 	await browser.close()
 }

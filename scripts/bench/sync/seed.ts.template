@@ -1,3 +1,0 @@
-import { mutationGeneric } from 'convex/server'
-import { v } from 'convex/values'
-export const seed = mutationGeneric({args:{start:v.number(),count:v.number()},handler:async(ctx,{start,count})=>{for(let rank=start;rank<start+count;rank++)await ctx.db.insert('items',{rank,title:`item${rank}`,active:true});return null}})

@@ -1,80 +1,34 @@
-// Fresh Node process per sample; interleaved browser-ESM bundles defining equivalent endpoints.
-import { createRequire } from 'node:module'
-import { cpSync, mkdirSync, mkdtempSync, writeFileSync, symlinkSync } from 'node:fs'
+// Equivalent public constructor reachability: current kitCollection against the published rc.6 createSync.
+import { build } from 'esbuild'
+import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { resolve, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-const root = resolve(import.meta.dirname, '..'),
-	output = resolve(process.argv[2] ?? '/tmp/sync/bench')
-mkdirSync(output, { recursive: true })
-const dir = mkdtempSync('/tmp/sync-load-bench-')
-mkdirSync(join(dir, 'convex'))
-symlinkSync(join(root, 'src'), join(dir, 'lib'), 'dir')
-symlinkSync(join(root, 'node_modules'), join(dir, 'node_modules'), 'dir')
-for (const name of ['schema', 'browse', 'kit'])
-	cpSync(join(root, `scripts/bench/sync/${name}.ts.template`), join(dir, `convex/${name}.ts`))
-const { build } = createRequire(import.meta.url)('esbuild')
-const bytes = {}
-for (const subject of ['browse', 'kit']) {
-	const target = join(dir, `${subject}.mjs`)
-	const result = await build({
-		entryPoints: [join(dir, `convex/${subject}.ts`)],
-		outfile: target,
-		bundle: true,
-		platform: 'browser',
-		format: 'esm',
-		conditions: ['convex', 'module'],
-		target: 'esnext',
-		minifySyntax: true,
-		minifyIdentifiers: true,
-		metafile: true,
-		logLevel: 'error',
-	})
-	bytes[subject] = Object.values(result.metafile.outputs)[0].bytes
-}
-const loader = join(dir, 'load.mjs')
-writeFileSync(
-	loader,
-	'const start=performance.now();const m=await import(process.argv[2]);globalThis.keep=m;console.log(JSON.stringify(performance.now()-start))\n',
-)
-const sample = (subject) =>
-	JSON.parse(
-		execFileSync(
-			process.execPath,
-			['--no-warnings', loader, pathToFileURL(join(dir, `${subject}.mjs`)).href],
-			{ encoding: 'utf8' },
-		),
-	)
-for (let i = 0; i < 5; i++) for (const subject of ['browse', 'kit']) sample(subject)
-const state = {
-	uptime: execFileSync('uptime', { encoding: 'utf8' }).trim(),
-	power: execFileSync('sh', ['-c', 'pmset -g | grep lowpowermode'], { encoding: 'utf8' }).trim(),
-}
-console.log('Load timing state', state)
-const samples = { browse: [], kit: [] }
-for (let i = 0; i < 200; i++)
-	for (const subject of i % 2 ? ['kit', 'browse'] : ['browse', 'kit'])
-		samples[subject].push(sample(subject))
-const percentile = (values, p) =>
-	[...values].sort((a, b) => a - b)[Math.ceil(values.length * p) - 1]
-const summary = Object.fromEntries(
-	Object.entries(samples).map(([name, values]) => [
-		name,
-		{ n: values.length, p50: percentile(values, 0.5), p99: percentile(values, 0.99) },
-	]),
-)
-writeFileSync(
-	join(output, 'module-load.json'),
-	JSON.stringify(
-		{
-			state,
-			bytes,
-			samples,
-			summary,
-			method: 'fresh Node process; browser ESM; interleaved; import wall ms; nearest rank',
-		},
-		null,
-		2,
-	),
-)
-console.log(summary, bytes)
+import { gzipSync } from 'node:zlib'
+const output=resolve(process.argv[2]??'/tmp/sync/phase8-load'),dir=mkdtempSync('/tmp/sync-load-bench-')
+mkdirSync(output,{recursive:true})
+try {
+ writeFileSync(join(dir,'package.json'),JSON.stringify({private:true,type:'module',dependencies:{'cvx-kit':'2.0.0-rc.6','@tanstack/db':'1.0.0-rc.1.5','@tanstack/convex-db-collection':'1.0.0-rc.1.5',convex:'1.51.0'}}))
+ execFileSync('bun',['install','--ignore-scripts'],{cwd:dir,stdio:'pipe'})
+ const bytes={}
+ for(const subject of ['rc6','current']) {
+  const result=await build({stdin:{contents:subject==='current'?`export {kitCollection as constructor} from ${JSON.stringify(resolve('dist/sync.mjs'))}`:`export {createSync as constructor} from 'cvx-kit/sync'`,resolveDir:subject==='current'?process.cwd():dir},bundle:true,write:false,platform:'browser',format:'esm',minify:true,logLevel:'error'})
+  const code=result.outputFiles[0].contents
+  writeFileSync(join(dir,subject+'.mjs'),code)
+  bytes[subject]={raw:code.length,gzip:gzipSync(code).length}
+ }
+ if(process.argv.includes('--prepare-only')) {console.log('Prepared both public constructor bundles',bytes)} else {
+ writeFileSync(join(dir,'load.mjs'),'const start=performance.now();const m=await import(process.argv[2]);globalThis.keep=m;console.log(performance.now()-start)')
+ const sample=s=>Number(execFileSync(process.execPath,['--no-warnings',join(dir,'load.mjs'),pathToFileURL(join(dir,s+'.mjs')).href],{encoding:'utf8'}))
+ const state={uptime:execFileSync('uptime',{encoding:'utf8'}).trim(),power:execFileSync('sh',['-c','pmset -g | grep lowpowermode'],{encoding:'utf8'}).trim()}
+ console.log('Timing state',state)
+ for(let i=0;i<10;i++)for(const s of ['rc6','current'])sample(s)
+ const samples={rc6:[],current:[]}
+ for(let i=0;i<1000;i++)for(const s of i%2?['current','rc6']:['rc6','current'])samples[s].push(sample(s))
+ const pct=(a,p)=>[...a].sort((a,b)=>a-b)[Math.ceil(a.length*p)-1]
+ const summary=Object.fromEntries(Object.entries(samples).map(([s,a])=>[s,{n:a.length,p50:pct(a,.5),p99:pct(a,.99)}]))
+ const comparisons={p50Ratio:summary.current.p50/summary.rc6.p50,p99Ratio:summary.current.p99/summary.rc6.p99,p50Difference:summary.current.p50-summary.rc6.p50,p99Difference:summary.current.p99-summary.rc6.p99,gzipRatio:bytes.current.gzip/bytes.rc6.gzip,gzipDifference:bytes.current.gzip-bytes.rc6.gzip}
+ const report={state,method:'1000 rotated fresh Node process imports each, minified browser ESM bundles retaining the public constructor; gzip bytes; wall ms, not React render',bytes,summary,comparisons,samples}
+ writeFileSync(join(output,'module-load.json'),JSON.stringify(report,null,2));console.log(JSON.stringify({bytes,summary,comparisons}))
+ }
+} finally {rmSync(dir,{recursive:true,force:true})}

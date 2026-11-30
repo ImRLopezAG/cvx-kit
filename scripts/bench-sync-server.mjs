@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import {
 	cpSync,
+	readFileSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -81,17 +82,9 @@ try {
 		join(fixture, 'convex.json'),
 		JSON.stringify({ functions: 'convex/', aiFiles: { enabled: false } }),
 	)
-	for (const name of ['schema', 'browse', 'kit', 'plain', 'seed', 'writes'])
+	for (const name of ['schema', 'writes'])
 		cpSync(join(root, `scripts/bench/sync/${name}.ts.template`), join(fixture, `convex/${name}.ts`))
-	cpSync(
-		join(
-			root,
-			process.argv.includes('--writes')
-				? 'scripts/bench/sync/measure-writes.mjs'
-				: 'scripts/bench/sync/measure.mjs',
-		),
-		join(fixture, 'measure.mjs'),
-	)
+	cpSync(join(root,'scripts/bench/sync/measure-writes.mjs'),join(fixture,'measure.mjs'))
 	const cloud = await port()
 	let site = await port()
 	while (site === cloud) site = await port()
@@ -105,13 +98,23 @@ try {
 		'--local-site-port',
 		String(site),
 	])
+	// Verify the owner's proposed name against the actual backend, then restore the legal schema.
+	const schemaPath=join(fixture,'convex/schema.ts'), legal=readFileSync(schemaPath,'utf8')
+	writeFileSync(schemaPath,legal.replace('sync_engine:', '__sync_engine:'))
+	const invalid=await runOwnedProcess({command:process.execPath,args:['node_modules/convex/bin/main.js','dev','--once','--typecheck=disable','--local-backend-version',backendVersion],cwd:fixture,env,timeoutMs:180000,onSpawn:pid=>processes.add(pid)})
+	assert.notEqual(invalid.code,0,'leading underscore table must be refused by Convex')
+	assert.match(invalid.stdout+invalid.stderr,/__sync_engine/,'the backend must identify the proposed table')
+	writeFileSync(join(output,'reserved-table.log'),invalid.stdout+'\n'+invalid.stderr)
+	writeFileSync(schemaPath,legal)
 	assertLocalConvexState(fixture)
+	if (process.argv.includes('--prepare-only')) { console.log('Legal schema deployed; reserved table rejected'); } else {
 	const result = await convex(
 		['dev', '--once', '--typecheck=disable', '--start', 'node measure.mjs'],
 		1200000,
 	)
 	writeFileSync(join(output, 'server-backend.log'), result.stdout + '\n' + result.stderr)
 	console.log(result.stdout)
+	}
 } finally {
 	await cleanup()
 }

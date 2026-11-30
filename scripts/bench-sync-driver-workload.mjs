@@ -18,7 +18,7 @@ export function driverWorkload(api, driver, count, open) {
 			return () => {}
 		},
 	}
-	const key = JSON.stringify([1, scope, 'list', 'bench:list', '1', '', '', '{}', true])
+	const key = JSON.stringify([1, scope, 'collection', 'bench:list', 'bench', null, '', '{}', true])
 	return {
 		async prepare() {
 			await driver.write(scope, key, bytes, policy())
@@ -40,15 +40,12 @@ export function driverWorkload(api, driver, count, open) {
 			else if (operation === 'remove') await driver.remove(scope, key)
 			else if (operation === 'purge') await driver.purge(scope)
 			else if (operation === 'warmStart') {
-				const session = api.createSync({ client, scope, persistence: driver })
-				const source = session.list('bench:list', {})
-				const release = source.utils.retain()
+				const source = api.kitCollection({id:'bench',query:'bench:list',client,scope,adapter:driver})
 				await source.preload()
 				const elapsed = performance.now() - start
 				if (source.toArray.length !== count || source.utils.getState().status !== 'historical')
 					throw new Error('Warm restore did not show saved rows')
-				release()
-				await session.close()
+				await source.utils.close()
 				return elapsed
 			} else throw new Error('Unknown benchmark operation')
 			return performance.now() - start

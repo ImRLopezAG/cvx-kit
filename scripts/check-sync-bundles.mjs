@@ -74,7 +74,7 @@ for (const input of Object.keys(portable.metafile.inputs))
 		input,
 		/convex\/dist\/esm\/server\/|src\/sync\/|@tanstack|src\/(?:table|relations|registration)(?:\/|\.)/,
 	)
-console.log('Portable filters and manifest: no Convex server or sync runtime imports')
+console.log('Portable filters: no Convex server or sync runtime imports')
 
 for (const [condition, platform, excluded] of [
 	['browser', 'browser', /node:|expo-sqlite|auto-node|auto-native|sync\/node/],

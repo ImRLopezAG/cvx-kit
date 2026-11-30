@@ -1,16 +1,4 @@
-import { defineSchema } from 'convex/server'
-import { k } from '../lib/k'
-import { kTable } from '../lib/table'
-import { defineRelations } from '../lib/relations'
-import { defineFilterContract } from '../lib/filters'
-import { syncReceipts } from '../lib/querying'
-import { registerQueryReader } from '../lib/querying'
+import { defineSchema, defineTable } from 'convex/server'
 import { v } from 'convex/values'
-const items = kTable('items',{rank:k.number(),title:k.string(),active:k.boolean()},{publicFields:['rank','title','active']})
-const receipts=syncReceipts()
-export const schema = defineSchema({items:items.table.index('by_rank',['rank']),syncReceipts:receipts.table})
-export const relations = defineRelations({items,syncReceipts:receipts},()=>({}))
-export const contract = defineFilterContract({active:v.boolean(),rank:v.number(),title:v.string()})
-export const cursor = {version:'bench',currentKeyId:'test',keys:{test:new Uint8Array(64).fill(7)}}
-export const context = ctx => ({db:registerQueryReader(ctx.db,ctx.db,{scope:{mode:'trusted',principal:'bench',organization:null,tenant:null,role:null},rules:{},defaultPolicy:'allow'})})
-export default schema
+import { syncEngineTable } from '../lib/sync/server'
+export default defineSchema({items:defineTable({value:v.number()}),sync_engine:syncEngineTable()})

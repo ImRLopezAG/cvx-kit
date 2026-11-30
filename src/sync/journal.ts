@@ -1,4 +1,5 @@
 /* oxlint-disable anti-slop/no-object-parameters, anti-slop/no-unknown-parameters -- The typed public editor erases heterogeneous session collection rows only inside this ownership-checked dispatcher. */
+import { convexToJson, type Value } from 'convex/values'
 import { acknowledgedWithoutResult } from './answer'
 import {
 	TransactionScope,
@@ -8,6 +9,7 @@ import {
 } from '@tanstack/db'
 
 type Key = string | number
+export type PredictionMatch = (serverRow: object, predictedRow: object) => boolean
 type Target<R extends object> = { readonly id: string; readonly toArray: R[] }
 type Item<R> = Omit<R, keyof VirtualRowProps>
 export interface SyncOptimisticEditor {
@@ -25,6 +27,7 @@ export type SyncMutationOptions<Result = unknown> = {
 	clientKey?: SyncLocalId
 	/** Correlates a temporary insert with its server row during confirmation. */
 	key?: (result: Result) => Key | undefined
+	matches?: PredictionMatch
 }
 type Handle = {
 	ready?(): boolean
@@ -52,6 +55,7 @@ type Work = {
 	confirmed: boolean
 	serverKey?: Key
 	insertBases: Map<object, Set<Key>>
+	matches?: PredictionMatch
 	cancel(error: Error): void
 }
 /** Session-owned operation journals rebase independent speculative layers over server rows. */
@@ -109,20 +113,39 @@ export function optimisticWrites() {
 			if (!work.layered) continue
 			work.tx = transaction()
 			work.tx.mutate(() => {
-				// A subscription can beat the result. Until identity is known, defer newly
-				// arriving rows on insert targets rather than expose the same create twice.
+				// Correlate at most one unseen server row per temporary insert. Unrelated
+				// authoritative rows must remain visible even if this create never settles.
 				if (!work.confirmed)
 					for (const [source, baseline] of work.insertBases) {
 						const collection = collectionOf(source)
-						const localKeys = new Set(
-							[...pending].flatMap((item) =>
-								item.operations
-									.filter((op) => op.source === source && op.kind === 'insert')
-									.map((op) => op.key),
-							),
-						)
-						for (const key of collection.keys())
-							if (!baseline.has(key) && !localKeys.has(key)) collection.delete(key)
+						for (const insert of work.operations.filter(
+							(op) => op.source === source && op.kind === 'insert' && op.key === work.clientKey,
+						)) {
+							const predicted = { ...insert.value }
+							for (const op of work.operations)
+								if (op.source === source && op.key === insert.key && op.kind === 'patch')
+									Object.assign(predicted, op.value)
+							for (const row of collection.toArray) {
+								const key = handles.get(source)!.key(row)
+								if (
+									baseline.has(key) ||
+									[...pending].some((item) =>
+										item.operations.some(
+											(op) => op.source === source && op.kind === 'insert' && op.key === key,
+										),
+									)
+								)
+									continue
+								if (
+									work.matches
+										? work.matches(row, predicted)
+										: matchesPrediction(row, predicted, insert.key)
+								) {
+									collection.delete(key)
+									break
+								}
+							}
+						}
 					}
 				for (const op of work.operations) {
 					if (
@@ -251,6 +274,7 @@ export function optimisticWrites() {
 				clientKey: options.clientKey,
 				confirmed: false,
 				insertBases: new Map(),
+				matches: options.matches,
 				cancel(error) {
 					if (failure) return
 					failure = error
@@ -325,7 +349,7 @@ export function optimisticWrites() {
 				}
 				const result = await Promise.race([invoke(), cancelled])
 				if (result !== acknowledgedWithoutResult) work.serverKey = options.key?.(result)
-				work.confirmed = true
+				work.confirmed = result !== acknowledgedWithoutResult
 				// Other unresolved inserts must not defer a row whose identity is now known.
 				if (work.serverKey !== undefined)
 					for (const item of pending)
@@ -359,4 +383,15 @@ export function optimisticWrites() {
 			}
 		},
 	}
+}
+
+function matchesPrediction(server: object, predicted: object, temporaryKey: Key): boolean {
+	const fields = new Map(Object.entries(server))
+	return Object.entries(predicted).every(([field, value]) => {
+		if (value === temporaryKey) return true
+		// SAFETY: predicted and server fields are Convex query values; undefined denotes a missing field.
+		const encode = (item: Value | undefined) =>
+			item === undefined ? undefined : JSON.stringify(convexToJson(item))
+		return encode(value) === encode(fields.get(field))
+	})
 }

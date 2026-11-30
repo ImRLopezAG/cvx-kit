@@ -17,11 +17,12 @@ for (const kind of storageKinds)
 			let reads = 0,
 				keys = 0
 			const server = [{ _id: 'server', name: 'created' }]
-			const transport: unknown = {
+			const transport = {
 				onUpdate(_r: unknown, _a: unknown, yes: typeof receive) {
 					receive = yes
 					queueMicrotask(() => yes([]))
-					return () => {}
+					const release = () => {}
+					return Object.assign(release, { unsubscribe: release, getCurrentValue: () => undefined })
 				},
 				query: async () => {
 					reads++

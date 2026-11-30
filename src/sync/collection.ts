@@ -1,7 +1,7 @@
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- Convex callbacks, stored JSON and function-or-args options are parsed at this I/O boundary. */
 import { clientBoundary } from './client'
 import { deliveryQueue, type KitWriteState, type UncertainWrite, decodeArgs } from './delivery'
-import { optimisticWrites, type SyncOptimisticEditor } from './journal'
+import { optimisticWrites, type SyncOptimisticEditor, type PredictionMatch } from './journal'
 import { createCollection, whenSyncAccepted, type Collection, type UtilsRecord } from '@tanstack/db'
 import type { ConvexClient } from 'convex/browser'
 import type { ConvexReactClient } from 'convex/react'
@@ -47,6 +47,8 @@ export type KitMutationOptions<F extends Mutation, R extends object> = {
 	mutation: F
 	/** Extract the server row key from a mutation result. Bare string ids work without this. */
 	key?: (result: FunctionReturnType<F>) => Key
+	/** Correlate a pending temporary insert before its mutation result arrives. */
+	matches?: (serverRow: R, predictedRow: R) => boolean
 	optimistic?: (args: FunctionArgs<F>, tx: KitEditor<R>) => void
 	landed?: (args: FunctionArgs<F>, rows: readonly R[]) => boolean
 }
@@ -112,7 +114,13 @@ export type KitOptions = {
 	onUncertain?: (
 		write: UncertainWrite,
 	) => void | 'retry' | 'discard' | Promise<void | 'retry' | 'discard'>
-	writes?: { maxEntries?: number; maxBytes?: number; retryMs?: number; failedMaxAgeMs?: number; failedMaxEntries?: number }
+	writes?: {
+		maxEntries?: number
+		maxBytes?: number
+		retryMs?: number
+		failedMaxAgeMs?: number
+		failedMaxEntries?: number
+	}
 }
 export type KitCollectionOptions<
 	Q extends Query,
@@ -173,12 +181,19 @@ export function kitCollection<
 		true,
 	])
 	const definition = JSON.stringify([
-		Object.entries(options.mutations ?? {}).map(([alias, raw]) => [alias, getFunctionName('mutation' in raw ? raw.mutation : raw)]).sort(),
-		Object.entries(options.queries ?? {}).map(([alias, ref]) => [alias, getFunctionName(ref)]).sort(),
+		Object.entries(options.mutations ?? {})
+			.map(([alias, raw]) => [alias, getFunctionName('mutation' in raw ? raw.mutation : raw)])
+			.sort(),
+		Object.entries(options.queries ?? {})
+			.map(([alias, ref]) => [alias, getFunctionName(ref)])
+			.sort(),
 	])
 	const existing = runtime.collections.get(options.id)
 	if (existing) {
-		if (existing.key() !== key || existing.definition !== definition) throw new Error(`Collection id ${options.id} has different query arguments; release it before reuse`)
+		if (existing.key() !== key || existing.definition !== definition)
+			throw new Error(
+				`Collection id ${options.id} has different query arguments; release it before reuse`,
+			)
 		// SAFETY: a session id binds its first declaration; repeated callers share that collection.
 		return existing.collection as KitCollection<R, M, P>
 	}
@@ -279,7 +294,8 @@ export function kitCollection<
 		close: runtime.close,
 		async release() {
 			await runtime.queue.prepare()
-			if (runtime.queue.state().pendingCount) throw new Error('Finish or discard pending session writes before releasing a collection')
+			if (runtime.queue.state().pendingCount)
+				throw new Error('Finish or discard pending session writes before releasing a collection')
 			if (stopped) return
 			stopped = true
 			status = 'closed'
@@ -289,7 +305,8 @@ export function kitCollection<
 			publish = () => {}
 			runtime.journal.release(collection)
 			for (const registration of registrations) runtime.queue.unregister(registration)
-			for (const source of runtime.sources) if (source.collection === eraseCollection(collection)) runtime.sources.delete(source)
+			for (const source of runtime.sources)
+				if (source.collection === eraseCollection(collection)) runtime.sources.delete(source)
 			runtime.collections.delete(options.id)
 			freshReaders.delete(collection)
 			state.notify()
@@ -665,6 +682,8 @@ export function kitCollection<
 								// SAFETY: deliveryQueue creates this id with the sync:local prefix.
 								clientKey: localId as `sync:local:${string}`,
 								key: resultKey,
+								// SAFETY: this mutation predicts this collection's rows; cross-target callbacks must use shared correlation fields.
+								matches: config.matches as PredictionMatch | undefined,
 								onPredictionError: predictionError,
 								optimistic: config.optimistic
 									? (edit) => config.optimistic!(input, editor(collection, edit, localId, targets))

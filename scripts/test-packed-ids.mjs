@@ -51,7 +51,17 @@ import { strict as assert } from 'node:assert'
 import { readFileSync } from 'node:fs'
 const manifest = JSON.parse(readFileSync('node_modules/cvx-kit/package.json', 'utf8'))
 // Entries that need an optional peer this project does not install.
-const needsPeer = { './effect': 'effect', './react': 'react' }
+const needsPeer = {
+	'./effect': ['effect'],
+	'./react': ['react'],
+	// The sync client rests on TanStack DB; the Expo driver also needs expo-sqlite.
+	'./sync': ['@tanstack/db'],
+	'./sync/auto': ['@tanstack/db'],
+	'./sync/browser': ['@tanstack/db'],
+	'./sync/expo': ['@tanstack/db', 'expo-sqlite'],
+	'./sync/node': ['@tanstack/db'],
+	'./sync/sqlite': ['@tanstack/db'],
+}
 const skipped = new Set(['./package.json', './test', './zod', './zod/classic'])
 // Component configs are bundled by Convex, not imported by Node (their component
 // dependencies use extensionless ESM imports); the script bundles them instead.
@@ -66,9 +76,11 @@ for (const [key, target] of Object.entries(manifest.exports)) {
 		await import(specifier)
 		imported.push(key)
 	} catch (error) {
-		const peer = needsPeer[key]
+		const peers = needsPeer[key]
 		assert.ok(
-			peer && error.code === 'ERR_MODULE_NOT_FOUND' && error.message.includes("'" + peer + "'"),
+			peers &&
+				error.code === 'ERR_MODULE_NOT_FOUND' &&
+				peers.some((peer) => error.message.includes("'" + peer + "'")),
 			specifier + ' failed without zod: ' + error.message,
 		)
 	}

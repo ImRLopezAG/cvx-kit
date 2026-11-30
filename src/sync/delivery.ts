@@ -38,7 +38,8 @@
  * closed/purging: close is terminal; purge fences and retires all work; later admission starts a new run.
  * offline: connection changed()/explicit flush or retry. Local known-success acknowledgement bypasses sends.
  * local held: resume(); registered native success still wakes durable acknowledgement, not presentation.
- * durable peer held: bounded retry timer rereads metadata; peer resume need not notify this session.
+ * durable peer held: bounded retry timer rereads metadata while a pending row or an unpresented local
+ *   item waits on it; an empty held queue does not poll. Peer resume need not notify this session.
  * foreign lease: bounded retry timer rereads claim; expiry permits claim, never fallback resend by itself.
  * missing definition: register() or bounded peer-terminal polling; preserves FIFO/target dependencies.
  * blocked target: predecessor completion/discard/retry interrupts and restarts; its unresolved gate owns the wake.
@@ -724,7 +725,9 @@ export function deliveryQueue(config: {
 		if (!currentRun() || !config.online()) return
 		await transact((state) => state.entries)
 		if (!currentRun()) return
-		if (cached.held && !held) schedule()
+		// Poll a peer's durable hold only while something waits on it: a pending row, or a
+		// local item whose acknowledged result still has to be presented after the hold lifts.
+		if (cached.held && !held && (items.size > 0 || cached.entries.some(isDelivery))) schedule()
 		const blocked = new Set<string>()
 		for (const raw of cached.entries.slice()) {
 			if (!isDelivery(raw)) continue

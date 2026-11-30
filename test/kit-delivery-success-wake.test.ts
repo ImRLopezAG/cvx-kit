@@ -200,3 +200,39 @@ for (const kind of storageKinds)
 				await storage.cleanup()
 			}
 		})
+for (const kind of storageKinds)
+	test(`${kind}: an empty peer-held queue stops polling storage`, async () => {
+		const storage = await testStorage(kind)
+		await storage.store.outbox!('idle-held', (s) => {
+			s.held = true
+		})
+		let reads = 0
+		const counted: typeof storage.store = {
+			...storage.store,
+			outbox(scope, update) {
+				reads++
+				return storage.store.outbox!(scope, update)
+			},
+		}
+		const queue = deliveryQueue({
+			storage: counted,
+			scope: 'idle-held',
+			online: () => true,
+			ledger: <T>(f: () => Promise<T>) => f(),
+			retryMs: 1,
+			execute: async () => {
+				throw new Error('unexpected send')
+			},
+		})
+		try {
+			await queue.flush()
+			await new Promise((resolve) => setTimeout(resolve, 150))
+			const settled = reads
+			await new Promise((resolve) => setTimeout(resolve, 300))
+			expect(queue.state().pendingCount).toBe(0)
+			expect(reads).toBe(settled)
+		} finally {
+			await queue.close()
+			await storage.cleanup()
+		}
+	})

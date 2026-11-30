@@ -318,6 +318,7 @@ export function cursorPages<R extends object>(config: {
 				try {
 					// Synchronous split completion splices pages (and therefore restored).
 					// Only install the original intervals; children install themselves.
+					// oxlint-disable-next-line unicorn/no-useless-spread -- Split callbacks mutate the iterated array synchronously.
 					for (const page of [...restored]) {
 						if (pages !== restored) break // A synchronous InvalidCursor reset won.
 						subscribe(page)

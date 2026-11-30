@@ -454,8 +454,13 @@ test('connection loss makes server rows stale until another authoritative delive
 	list.utils.subscribeState(() => states.push(list.utils.getState().status))
 	const gridStates: string[] = []
 	grid.subscribeState(() => gridStates.push(grid.getState().status))
+	const writeSnapshot = sync.getWriteState()
 	connected = false
 	for (const listener of listeners) listener()
+	expect(sync.getWriteState()).not.toBe(writeSnapshot)
+	const offlineSnapshot = sync.getWriteState()
+	for (const listener of listeners) listener()
+	expect(sync.getWriteState()).toBe(offlineSnapshot)
 	expect(list.utils.getState().status).toBe('stale')
 	expect(grid.getState().status).toBe('stale')
 	expect(list.toArray).toHaveLength(1)
@@ -510,5 +515,40 @@ test('grid state subscriptions publish historical and live frames together and u
 	const count = seen.length
 	await grid.dispose()
 	expect(seen).toHaveLength(count)
+	await sync.close()
+})
+
+test('state subscribers see durable errors and recovery without a row change', async () => {
+	const { reader } = await setup()
+	const base = createMemoryPersistence()
+	const failure = new Error('storage unavailable')
+	let fail = true
+	const net = transport(reader)
+	const sync = createSync({
+		client: net.client,
+		scope: 'state-storage',
+		persistence: {
+			...base,
+			async write(...args) {
+				if (fail) throw failure
+				return base.write(...args)
+			},
+		},
+	})
+	const list = sync.list(api.projects.list, status)
+	const errors: unknown[] = []
+	const release = list.utils.subscribeState(() =>
+		errors.push(list.utils.getState().persistenceError),
+	)
+	await expect(list.utils.awaitSync()).rejects.toThrow('storage unavailable')
+	expect(errors).toContain(failure)
+	const snapshot = list.utils.getState()
+	expect(list.utils.getState()).toBe(snapshot)
+	fail = false
+	await net.deliver()
+	await list.utils.awaitSync()
+	expect(errors.at(-1)).toBeUndefined()
+	expect(list.utils.getState()).not.toBe(snapshot)
+	release()
 	await sync.close()
 })

@@ -332,7 +332,9 @@ export function createQueryEngine<
 	const maxPageSize = settings.maxPageSize ?? 100
 	if (!Number.isSafeInteger(maxPageSize) || maxPageSize <= 0 || maxPageSize > 1000)
 		throw new Error('Invalid central page size: maxPageSize must be an integer from 1 to 1000')
-	const planner = createPlanner(config.schema, relations, maxPageSize)
+	// Preserve the default grammar boundary; smaller configured ceilings retain the central error contract.
+	const plannerBoundary = Math.max(100, maxPageSize)
+	const planner = createPlanner(config.schema, relations, plannerBoundary)
 	const schema = planner.streamSchema
 	// Copy callback references once: later option mutation cannot replace engine authority.
 	const policies = new Map<

@@ -42,3 +42,13 @@ export type { SyncQueuedWrite, SyncFailedWrite, SyncOutboxState } from './sync/o
 
 export { SyncRetryableWriteError } from './sync/write-queue'
 export type { SyncWriteState, SyncWriteQueueOptions } from './sync/write-queue'
+
+export { kitCollection, createKit, memoryAdapter } from './sync/collection'
+export type {
+	KitClient,
+	KitState,
+	KitUtils,
+	KitOptions,
+	KitCollectionOptions,
+	KitCollection,
+} from './sync/collection'

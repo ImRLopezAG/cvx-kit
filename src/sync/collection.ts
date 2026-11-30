@@ -1,4 +1,5 @@
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- Convex callbacks, stored JSON and function-or-args options are parsed at this I/O boundary. */
+import { ScopeRetiredError } from './opened-scopes'
 import { clientBoundary } from './client'
 import { deliveryQueue, type KitWriteState, type UncertainWrite, decodeArgs } from './delivery'
 import { optimisticWrites, type SyncOptimisticEditor, type PredictionMatch } from './journal'
@@ -876,10 +877,10 @@ export function createKit(options: KitOptions) {
 			return kitCollection({ ...options, ...input } as KitCollectionOptions<Q, M, P>)
 		},
 		purge: () => shared(options).purge(),
-		close: () => shared(options).close(),
+		close: () => shared(options, true).close(),
 	}
 }
-function shared(options: KitOptions) {
+function shared(options: KitOptions, includeClosed = false) {
 	let adapter = options.adapter ?? defaultAdapters.get(options.client)
 	if (!adapter) {
 		adapter = memoryAdapter()
@@ -890,7 +891,7 @@ function shared(options: KitOptions) {
 	let scopes = clients.get(options.client)
 	if (!scopes) clients.set(options.client, (scopes = new Map()))
 	let current = scopes.get(options.scope)
-	if (!current || current.closed) {
+	if (!current || (current.closed && !includeClosed)) {
 		current = session({ ...options, adapter })
 		scopes.set(options.scope, current)
 	}
@@ -906,6 +907,7 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 		origin = crypto.randomUUID()
 	const channel = options.channel ?? adapter.channel
 	let closed = false,
+		retired = false,
 		writes = Promise.resolve()
 	const sources = new Set<{
 		base: Promise<void>
@@ -978,6 +980,7 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 	const unpeer = channel?.subscribe((message) => {
 		if (!validInvalidation(message, scope) || message.origin === origin) return
 		if (message.kind === 'retire') {
+			retired = true
 			// Close fences admission and publication synchronously; the retiring host owns storage.
 			void close().catch(() => {})
 			return
@@ -1026,7 +1029,10 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 			for (const s of sources) s.stop(new Error('Collection is closed'))
 		}
 		await queue.close()
-		await ledger.wait()
+		await ledger.wait(
+			undefined,
+			retired ? (cause) => cause instanceof ScopeRetiredError : undefined,
+		)
 	}
 	return {
 		journal,

@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { expect, test } from 'vite-plus/test'
-import { makeFunctionReference } from 'convex/server'
+import { makeFunctionReference, type FunctionReturnType } from 'convex/server'
 import { ConvexError } from 'convex/values'
 import { kitCollection, type KitClient } from '../src/sync'
 import { deliveryQueue } from '../src/sync/delivery'
@@ -23,13 +23,17 @@ for (const kind of storageKinds) {
 					listeners.push({ yes, no: no! })
 					return Object.assign(() => {}, { unsubscribe() {}, getCurrentValue: () => undefined })
 				},
-				query: async () => [{ _id: 'one', name: 'server' }],
-				mutation: async () => {
+				query: async (ref) => {
+					// SAFETY: both registered fixture queries return this exact row shape.
+					return [{ _id: 'one', name: 'server' }] as FunctionReturnType<typeof ref>
+				},
+				mutation: async (ref) => {
 					calls++
 					await new Promise<void>((r) => {
 						answer = r
 					})
-					return null
+					// SAFETY: the sole registered fixture mutation returns null.
+					return null as FunctionReturnType<typeof ref>
 				},
 			}
 			const other = kitCollection({

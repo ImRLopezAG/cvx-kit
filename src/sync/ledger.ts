@@ -21,9 +21,18 @@ export function durabilityLedger() {
 	const pending = new Set<Work>()
 	const matches = (work: Work, keys?: readonly string[]) =>
 		!keys || !work.keys || work.keys.some((key) => keys.includes(key))
-	function error(keys?: readonly string[], fatalOnly = false) {
+	function error(
+		keys?: readonly string[],
+		fatalOnly = false,
+		ignore?: (cause: unknown) => boolean,
+	) {
 		for (const work of latest.values())
-			if (matches(work, keys) && (!fatalOnly || work.fatal) && work.error !== undefined)
+			if (
+				matches(work, keys) &&
+				(!fatalOnly || work.fatal) &&
+				work.error !== undefined &&
+				!ignore?.(work.error)
+			)
 				return work.error
 	}
 	return {
@@ -99,14 +108,14 @@ export function durabilityLedger() {
 					latest.delete(id)
 			notify()
 		},
-		async wait(keys?: readonly string[]) {
+		async wait(keys?: readonly string[], ignore?: (cause: unknown) => boolean) {
 			// Recheck after every await: a completion can enqueue more durable work.
 			for (;;) {
 				const jobs = [...pending].filter((work) => work.barrier && matches(work, keys))
 				if (!jobs.length) break
 				await Promise.allSettled(jobs.map((work) => work.pending!))
 			}
-			const cause = error(keys, true)
+			const cause = error(keys, true, ignore)
 			if (cause !== undefined) throw cause
 		},
 	}

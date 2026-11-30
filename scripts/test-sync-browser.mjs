@@ -65,6 +65,26 @@ try {
 		results.push(name)
 		console.log('PASS ' + name)
 	}
+ await proof('query refusal clears only its source while another collection can write', async () => page.evaluate(async () => {
+  const {createKit,indexedDbAdapter,makeFunctionReference}=syncTest
+  const adapter=await indexedDbAdapter({name:crypto.randomUUID()})
+  const watchers=new Map();let sent=0
+  const client={
+   onUpdate(ref,_args,yes,no){watchers.set(syncTest.getFunctionName(ref),{yes,no});queueMicrotask(()=>yes([{_id:'row',name:'saved'}]));return()=>{}},
+   query:async()=>[{_id:'row',name:'saved'}],
+   mutation:async()=>{sent++;return null},
+  }
+  const kit=createKit({adapter,client,scope:'refused-reader'})
+  const broken=kit.collection({id:'broken',query:makeFunctionReference('refusal:broken')})
+  const good=kit.collection({id:'good',query:makeFunctionReference('refusal:good'),mutations:{edit:makeFunctionReference('refusal:edit')}})
+  await Promise.all([broken.preload(),good.preload()]);await Promise.all([broken.utils.awaitSync(),good.utils.awaitSync()])
+  watchers.get('refusal:broken').no(new syncTest.KitError({code:'UnknownFailure'}))
+  let rejection
+  try{await good.mutations.edit({})}catch(error){rejection=String(error)}
+  const ok=broken.toArray.length===0&&good.toArray.length===1&&!good.utils.getWriteState().held&&sent===1&&!rejection
+  await kit.close();await adapter.close()
+  return ok||{sent,rejection}
+ }))
  await proof('cold and warm list/object/pages publish rows before final readiness', async () => page.evaluate(async () => {
   const {kitCollection,indexedDbAdapter,makeFunctionReference,createLiveQueryCollection}=syncTest
   for(const kind of ['list','object','pages']) for(const warm of [false,true]) {

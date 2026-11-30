@@ -496,7 +496,7 @@ export function deliveryQueue(config: {
 		void drain().catch(() => {})
 	}
 	// This is the only native mutation handoff. Prepare all host-controlled inputs before
-	// the final synchronous check; register lifetime ownership before invoking the SDK.
+	// the final synchronous check; register the native call before invoking the SDK.
 	function handoff(entry: DeliveryWrite, current: ReturnType<typeof token>) {
 		const existing = calls.get(entry.id)
 		const ref = makeFunctionReference<'mutation'>(entry.name)

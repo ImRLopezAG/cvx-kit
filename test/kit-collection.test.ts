@@ -419,8 +419,10 @@ for (const mode of ['landed', 'lost', 'unknown', 'override'] as const)
 		release()
 		await freshNet.deliver()
 		await resumed.utils.flushWrites()
-		if (kind === 'node' && mode === 'lost') {
-			// Node has no cross-process death proof: the host must explicitly authorize retry.
+		if (mode === 'lost') {
+			// Absence cannot distinguish a lost call from one still committing: the host authorizes retry.
+			expect(replayed).toBe(0)
+			expect(uncertain).toBe(1)
 			expect(resumed.utils.getWriteState().pending.map(w => w.status)).toEqual(['uncertain'])
 			await resumed.utils.retryWrite(resumed.utils.getWriteState().pending[0].id)
 			await resumed.utils.flushWrites()

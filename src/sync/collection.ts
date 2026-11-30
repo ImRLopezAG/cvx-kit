@@ -1,4 +1,5 @@
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- Convex callbacks, stored JSON and function-or-args options are parsed at this I/O boundary. */
+import { clientBoundary } from './client'
 import { deliveryQueue, type KitWriteState, type UncertainWrite, decodeArgs } from './delivery'
 import { optimisticWrites, type SyncOptimisticEditor } from './journal'
 import { createCollection, whenSyncAccepted, type Collection, type UtilsRecord } from '@tanstack/db'
@@ -150,7 +151,8 @@ export function kitCollection<
 >(options: KitCollectionOptions<Q, M, P>): KitCollection<Extract<Row<Q>, object>, M, P> {
 	type R = Extract<Row<Q>, object>
 	const runtime = shared(options),
-		{ client, scope } = options
+		{ scope } = options
+	const client = clientBoundary(options.client)
 	const name = getFunctionName(options.query),
 		pageSize = options.pageSize
 	if (pageSize !== undefined && (!Number.isSafeInteger(pageSize) || pageSize < 1))
@@ -846,7 +848,8 @@ function shared(options: KitOptions) {
 	return current
 }
 function session(options: KitOptions & { adapter: SyncPersistence }) {
-	const { adapter, scope, client } = options
+	const { adapter, scope } = options
+	const client = clientBoundary(options.client)
 	const journal = optimisticWrites()
 	const ledger = durabilityLedger(),
 		origin = crypto.randomUUID()

@@ -1,0 +1,85 @@
+// @vitest-environment node
+import { expect, test } from 'vite-plus/test'
+import { ConvexClient } from 'convex/browser'
+import { ConvexReactClient } from 'convex/react'
+import { makeFunctionReference } from 'convex/server'
+import { kitCollection } from '../src/sync'
+import { storageKinds, testStorage } from './fixture-sync/stores'
+
+// Only the wire is inert; subscriptions, queries and close use the installed SDK.
+class Socket {
+	onopen?: () => void
+	onclose?: () => void
+	constructor() {
+		queueMicrotask(() => this.onopen?.())
+	}
+	send() {}
+	close() {
+		queueMicrotask(() => this.onclose?.())
+	}
+}
+const query = makeFunctionReference<'query', {}, { _id: string }[]>('rows:list')
+for (const kind of storageKinds)
+	for (const sdkKind of ['react', 'simple'] as const)
+		for (const during of [false, true])
+			test(`${kind}: ${sdkKind} closed ${during ? 'during' : 'before'} query keeps saved rows`, async () => {
+				const storage = await testStorage(kind)
+				const seed = kitCollection({
+					id: 'rows',
+					scope: 'lifecycle',
+					query,
+					adapter: storage.store,
+					client: {
+						onUpdate(_r, _a, yes) {
+							queueMicrotask(() => yes([{ _id: 'saved' }]))
+							const release = () => {}
+							return Object.assign(release, {
+								unsubscribe: release,
+								getCurrentValue: () => undefined,
+							})
+						},
+					},
+				})
+				await seed.preload()
+				await seed.utils.awaitSync()
+				await seed.utils.close()
+				// SAFETY: the inert socket implements the methods used by the real SDK transport.
+				const socket: unknown = Socket
+				// SAFETY: Socket provides the open/send/close operations the SDK uses.
+				const options = { webSocketConstructor: socket as typeof WebSocket, logger: false as const }
+				const sdk =
+					sdkKind === 'react'
+						? new ConvexReactClient('https://example.convex.cloud', options)
+						: new ConvexClient('https://example.convex.cloud', options)
+				const c = kitCollection({
+					id: 'rows',
+					scope: 'lifecycle',
+					query,
+					client: sdk,
+					adapter: storage.store,
+				})
+				try {
+					await c.preload()
+					await expect.poll(() => c.toArray.map((row) => row._id)).toEqual(['saved'])
+					if (!during) await sdk.close()
+					const refresh = c.utils.refresh()
+					void refresh.catch(() => {})
+					if (during) await sdk.close()
+					const outcome = await Promise.race([
+						refresh.then(
+							() => 'resolved',
+							() => 'rejected',
+						),
+						new Promise<string>((r) => setTimeout(() => r('pending'), 100)),
+					])
+					expect(outcome).toBe('rejected')
+					expect(c.toArray.map((row) => row._id)).toEqual(['saved'])
+					expect(c.utils.getState().status).toBe('stale')
+					await c.utils.close()
+					expect(await storage.store.entries('lifecycle')).toHaveLength(1)
+				} finally {
+					await sdk.close()
+					await c.utils.close()
+					await storage.cleanup()
+				}
+			})

@@ -1,4 +1,5 @@
 /* oxlint-disable anti-slop/no-unknown-parameters -- Refusal classification inspects opaque errors delivered by Convex. */
+import { LocalClientError } from './client'
 import type { DefaultFunctionArgs } from 'convex/server'
 import { convexToJson, type Value } from 'convex/values'
 
@@ -99,6 +100,7 @@ export function authorizationRefusal(error: unknown): boolean {
 
 /** Subscription errors are server answers unless explicitly identified as local transport failures. */
 export function queryRefusal(error: unknown): boolean {
+	if (error instanceof LocalClientError) return false
 	if (error instanceof Object) {
 		// ConvexError data (including arbitrary app data) is always a server answer.
 		if ('data' in error) return true

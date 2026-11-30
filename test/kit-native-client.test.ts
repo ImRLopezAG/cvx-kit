@@ -31,10 +31,10 @@ for (const sdk of ['simple', 'react'] as const)
 					const id = net.adds()[0]!.queryId
 					if (outcome !== 'local-close') {
 						net.transition(id, outcome, [{ _id: 'server' }])
-						if (read === 'query')
-							expect(net.removes().map((remove) => remove.queryId)).toContain(id)
 					}
 					await net.client.close()
+					if (read === 'query' && outcome !== 'local-close')
+						expect(net.removes().map((remove) => remove.queryId)).toContain(id)
 					const answer = await settled
 					if (outcome === 'success') expect(answer).toEqual({ value: [{ _id: 'server' }] })
 					else {

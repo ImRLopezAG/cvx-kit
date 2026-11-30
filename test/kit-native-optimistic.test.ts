@@ -14,6 +14,54 @@ import { storageKinds, testStorage } from './fixture-sync/stores'
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('rows:optimistic')
 const mutation = makeFunctionReference<'mutation', {}, null>('rows:write')
 
+test('a reentrant optimistic callback cannot borrow its enclosing server transition evidence', async () => {
+	const net = nativeClient('react')
+	if (!('watchQuery' in net.client)) throw new Error('Expected React client')
+	const boundary = clientBoundary(net.client)
+	const other = makeFunctionReference<'query', {}, number>('other:reentrant')
+	const stop = 'onUpdate' in boundary ? boundary.onUpdate(query, {}, () => {}) : () => {}
+	let armed = false
+	const stopOther = net.client.watchQuery(other, {}).onUpdate(() => {
+		if (!armed) return
+		armed = false
+		void net.client
+			.mutation(
+				mutation,
+				{},
+				{
+					optimisticUpdate(store) {
+						store.setQuery(query, {}, [{ _id: 'local-only' }])
+					},
+				},
+			)
+			.catch(() => {})
+	})
+	try {
+		net.open()
+		const [id, otherId] = net.adds().map((add) => add.queryId)
+		net.transition(id!, 'success', [])
+		net.transition(otherId!, 'success', 0)
+		net.disconnect()
+		let settled = false
+		const read = boundary.query!(query, {}).then((value) => {
+			settled = true
+			return value
+		})
+		await net.reconnect()
+		armed = true
+		net.transition(otherId!, 'success', 1)
+		await new Promise((resolve) => setTimeout(resolve, 5))
+		expect(settled).toBe(false)
+		net.rejectMutation()
+		net.transition(id!, 'success', [])
+		expect(await read).toEqual([])
+	} finally {
+		stop()
+		stopOther()
+		await net.client.close()
+	}
+})
+
 test.each(storageKinds)(
 	'%s deferred server snapshot saves when an unrelated mutation settles',
 	async (kind) => {

@@ -49,6 +49,7 @@ export function clientBoundary(client: KitClient): KitClient {
 	const previous = boundaries.get(client)
 	if (previous) return previous
 	const listeners = new Set<() => void>()
+	const deliveries = new Set<() => void>()
 	let closed = 'closed' in client && client.closed === true
 	let generation = 0
 	const connectionState = () => {
@@ -103,6 +104,15 @@ export function clientBoundary(client: KitClient): KitClient {
 	if ('close' in client && typeof client.close === 'function') {
 		const close = client.close
 		client.close = function (this: unknown, ...args: unknown[]) {
+			// Preserve server outcomes received before close while validating after any
+			// synchronous app callback has registered its native mutation.
+			for (const deliver of [...deliveries]) {
+				try {
+					deliver()
+				} catch {
+					/* Observers cannot prevent the app's SDK close. */
+				}
+			}
 			closed = true
 			for (const listener of [releaseConnection, releaseTransitions, ...listeners]) {
 				try {
@@ -135,7 +145,10 @@ export function clientBoundary(client: KitClient): KitClient {
 			let lastGeneration = generation,
 				wasInflight = mutationsInFlight(client)
 			let current: (() => Value | undefined) | undefined
+			let sequence = 0
+			const pending = new Set<() => void>()
 			const observe = (value: Value | Error, failed = false, resynced = false) => {
+				const revision = ++sequence
 				checkConnection()
 				const nextStamp = stamp()
 				const safe =
@@ -156,14 +169,27 @@ export function clientBoundary(client: KitClient): KitClient {
 					baselineKnown = true
 				}
 				lastGeneration = generation
-				const previousSafe = notifyingSafe
-				notifyingSafe = safe
-				try {
-					if (failed) fail?.(value instanceof Error ? value : new Error(String(value)))
-					else receive(value)
-				} finally {
-					notifyingSafe = previousSafe
+				const deliver = () => {
+					if (sync && !failed && !pending.delete(deliver)) return
+					deliveries.delete(deliver)
+					if (revision !== sequence) return
+					const accepted = safe && !mutationsInFlight(client)
+					const observed = observations.get(key)
+					if (observed && sameOutcome(observed.value, value)) observed.safe = accepted
+					const previousSafe = notifyingSafe
+					notifyingSafe = accepted
+					try {
+						if (failed) fail?.(value instanceof Error ? value : new Error(String(value)))
+						else receive(value)
+					} finally {
+						notifyingSafe = previousSafe
+					}
 				}
+				if (sync && !failed) {
+					pending.add(deliver)
+					deliveries.add(deliver)
+					queueMicrotask(deliver)
+				} else deliver()
 			}
 			const recheck = () => {
 				const inflight = mutationsInFlight(client)
@@ -222,6 +248,8 @@ export function clientBoundary(client: KitClient): KitClient {
 					notify()
 				}
 				return subscription(() => {
+					for (const deliver of pending) deliveries.delete(deliver)
+					pending.clear()
 					listeners.delete(onClose)
 					rechecks.delete(recheck)
 					forget()

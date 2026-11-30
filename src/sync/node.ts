@@ -19,9 +19,7 @@ import {
 } from './persistence'
 
 /** File-backed snapshots for Node. The caller closes the driver after sync.close(). */
-export function nodeAdapter(
-	path: string,
-): SyncPersistence & { close(): Promise<void> } {
+export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<void> } {
 	const database = new DatabaseSync(path)
 	database.exec(
 		'CREATE TABLE IF NOT EXISTS cvx_sync (scope TEXT NOT NULL, key TEXT NOT NULL, snapshot TEXT NOT NULL, usedAt REAL NOT NULL DEFAULT 0, PRIMARY KEY (scope, key))',
@@ -58,6 +56,9 @@ export function nodeAdapter(
 	}
 
 	for (const sql of outboxDDL) database.exec(sql)
+	database.exec(
+		'CREATE TABLE IF NOT EXISTS cvx_sync_opened (deployment TEXT NOT NULL, scope TEXT NOT NULL, PRIMARY KEY(deployment,scope))',
+	)
 	const read = database.prepare('SELECT snapshot, usedAt FROM cvx_sync WHERE scope = ? AND key = ?')
 	const list = database.prepare(
 		'SELECT key, length(CAST(snapshot AS BLOB)) AS bytes, usedAt FROM cvx_sync WHERE scope = ?',
@@ -76,6 +77,19 @@ export function nodeAdapter(
 	}
 	return {
 		durability: path === ':memory:' ? 'memory' : 'persistent',
+		scopeRegistry: {
+			async register(deployment, scope) {
+				database
+					.prepare('INSERT OR IGNORE INTO cvx_sync_opened(deployment,scope) VALUES(?,?)')
+					.run(deployment, scope)
+			},
+			async list(deployment) {
+				return database
+					.prepare('SELECT scope FROM cvx_sync_opened WHERE deployment=?')
+					.all(deployment)
+					.map((row) => String(row.scope))
+			},
+		},
 		async outbox(scope, change, select) {
 			database.exec('BEGIN IMMEDIATE')
 			try {

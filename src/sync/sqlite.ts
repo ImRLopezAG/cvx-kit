@@ -34,6 +34,9 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 		'CREATE TABLE IF NOT EXISTS cvx_sync_scopes (scope TEXT PRIMARY KEY NOT NULL, state TEXT NOT NULL)',
 	)
 	for (const sql of outboxDDL) await database.execAsync(sql)
+	await database.execAsync(
+		'CREATE TABLE IF NOT EXISTS cvx_sync_opened (deployment TEXT NOT NULL, scope TEXT NOT NULL, PRIMARY KEY(deployment,scope))',
+	)
 	const snapshots = transactionalPersistence({
 		async run<T>(scope: string, change: (state: SnapshotState) => T) {
 			let result!: T
@@ -61,6 +64,25 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 	})
 	return {
 		...snapshots,
+		scopeRegistry: {
+			async register(deployment, scope) {
+				await database.withExclusiveTransactionAsync(async (tx) => {
+					await tx.runAsync(
+						'INSERT OR IGNORE INTO cvx_sync_opened(deployment,scope) VALUES(?,?)',
+						deployment,
+						scope,
+					)
+				})
+			},
+			async list(deployment) {
+				const row = await database.getFirstAsync<{ scopes: string }>(
+					'SELECT json_group_array(scope) AS scopes FROM cvx_sync_opened WHERE deployment=?',
+					deployment,
+				)
+				// SAFETY: the registry contains only TEXT scope IDs.
+				return JSON.parse(row?.scopes ?? '[]') as string[]
+			},
+		},
 		async outbox<T>(
 			scope: string,
 			change: (state: SyncOutboxState) => T,

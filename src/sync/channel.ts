@@ -3,11 +3,12 @@ export type SyncInvalidation = Readonly<{
 	scope: string
 	identity: string | null
 	origin: string
-	kind: 'invalidate' | 'evict'
+	kind: 'invalidate' | 'evict' | 'retire'
 }>
 /** Delivery preserves publication order per origin. Null invalidates the scope. Invalidate identities
  * are refusal keys (legacy snapshot keys are normalized to their refusal identity).
  * Eviction identities are concrete storage keys and never revoke authorization.
+ * Retire is terminal for every currently open session of the scope; its identity is null.
  */
 export interface SyncInvalidationChannel {
 	publish(message: SyncInvalidation): void
@@ -46,11 +47,12 @@ export function validInvalidation(message: unknown, scope: string): message is S
 	if (
 		!('kind' in message) ||
 		typeof message.kind !== 'string' ||
-		!['invalidate', 'evict'].includes(message.kind)
+		!['invalidate', 'evict', 'retire'].includes(message.kind)
 	)
 		return false
 	if (!('identity' in message)) return false
-	if (message.identity === null) return message.kind === 'invalidate'
+	if (message.identity === null) return message.kind === 'invalidate' || message.kind === 'retire'
+	if (message.kind === 'retire') return false
 	if (
 		typeof message.identity !== 'string' ||
 		message.identity.length === 0 ||

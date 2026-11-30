@@ -99,81 +99,85 @@ export async function indexedDbAdapter(
 			'IndexedDB connection was closed by the browser',
 		)
 	}
-	const driver = transactionalPersistence({
-		async run<T>(scope: string, change: (state: SnapshotState) => T): Promise<T> {
-			if (terminal) throw terminal
-			return new Promise<T>((resolve, reject) => {
-				let result: T
-				let failure: Error | undefined
-				let tx: IDBTransaction
+	async function run<T>(
+		scope: IDBValidKey,
+		change: (state: SnapshotState & { opened?: string[] }) => T,
+	): Promise<T> {
+		if (terminal) throw terminal
+		return new Promise<T>((resolve, reject) => {
+			let result: T
+			let failure: Error | undefined
+			let tx: IDBTransaction
+			try {
+				tx = database.transaction('scopes', 'readwrite', { durability: 'strict' })
+			} catch (cause) {
+				reject(
+					new PersistenceUnavailableError('closed', 'IndexedDB transaction could not start', {
+						cause,
+					}),
+				)
+				return
+			}
+			let settled = false
+			const timer = setTimeout(() => {
+				if (settled) return
+				settled = true
+				const error = new PersistenceUnavailableError(
+					'timeout',
+					'IndexedDB transaction deadline exceeded',
+				)
 				try {
-					tx = database.transaction('scopes', 'readwrite', { durability: 'strict' })
+					tx.abort()
+				} catch {
+					// A transaction whose outcome cannot be cancelled must not be reused for recovery.
+					terminal = error
+					database.close()
+				}
+				reject(error)
+			}, operationTimeoutMs)
+			timer.unref?.()
+			tx.oncomplete = () => {
+				clearTimeout(timer)
+				if (!settled) {
+					settled = true
+					resolve(result)
+				}
+			}
+			tx.onabort = () => {
+				clearTimeout(timer)
+				if (settled) return
+				settled = true
+				reject(
+					failure ??
+						new PersistenceUnavailableError(
+							tx.error?.name === 'QuotaExceededError' ? 'quota' : 'unavailable',
+							'IndexedDB transaction failed',
+							{ cause: tx.error },
+						),
+				)
+			}
+			tx.onerror = () => {}
+			const store = tx.objectStore('scopes')
+			const read = store.get(scope)
+			read.onsuccess = () => {
+				if (settled) return
+				try {
+					// SAFETY: this database's private store is written only with SnapshotState envelopes.
+					const state =
+						(read.result as (SnapshotState & { opened?: string[] }) | undefined) ??
+						emptySnapshotState()
+					const before = JSON.stringify(state)
+					result = change(state)
+					if (JSON.stringify(state) !== before) store.put(state, scope)
 				} catch (cause) {
-					reject(
-						new PersistenceUnavailableError('closed', 'IndexedDB transaction could not start', {
-							cause,
-						}),
-					)
-					return
+					failure =
+						cause instanceof Error ? cause : new Error('IndexedDB callback failed', { cause })
+					tx.abort()
 				}
-				let settled = false
-				const timer = setTimeout(() => {
-					if (settled) return
-					settled = true
-					const error = new PersistenceUnavailableError(
-						'timeout',
-						'IndexedDB transaction deadline exceeded',
-					)
-					try {
-						tx.abort()
-					} catch {
-						// A transaction whose outcome cannot be cancelled must not be reused for recovery.
-						terminal = error
-						database.close()
-					}
-					reject(error)
-				}, operationTimeoutMs)
-				timer.unref?.()
-				tx.oncomplete = () => {
-					clearTimeout(timer)
-					if (!settled) {
-						settled = true
-						resolve(result)
-					}
-				}
-				tx.onabort = () => {
-					clearTimeout(timer)
-					if (settled) return
-					settled = true
-					reject(
-						failure ??
-							new PersistenceUnavailableError(
-								tx.error?.name === 'QuotaExceededError' ? 'quota' : 'unavailable',
-								'IndexedDB transaction failed',
-								{ cause: tx.error },
-							),
-					)
-				}
-				tx.onerror = () => {}
-				const store = tx.objectStore('scopes')
-				const read = store.get(scope)
-				read.onsuccess = () => {
-					if (settled) return
-					try {
-						// SAFETY: this database's private store is written only with SnapshotState envelopes.
-						const state = (read.result as SnapshotState | undefined) ?? emptySnapshotState()
-						const before = JSON.stringify(state)
-						result = change(state)
-						if (JSON.stringify(state) !== before) store.put(state, scope)
-					} catch (cause) {
-						failure =
-							cause instanceof Error ? cause : new Error('IndexedDB callback failed', { cause })
-						tx.abort()
-					}
-				}
-			})
-		},
-	})
+			}
+		})
+	}
+	const driver = transactionalPersistence({ run })
 	async function outbox<T>(
 		scope: string,
 		change: (state: SyncOutboxState) => T,
@@ -307,6 +311,15 @@ export async function indexedDbAdapter(
 	}
 	return {
 		...driver,
+		scopeRegistry: {
+			register: (deployment, scope) =>
+				run(['opened-scopes', deployment], (state) => {
+					state.opened ??= []
+					if (!state.opened.includes(scope)) state.opened.push(scope)
+				}),
+			list: (deployment) =>
+				run(['opened-scopes', deployment], (state) => [...(state.opened ?? [])]),
+		},
 		outbox,
 		channel,
 		async close() {

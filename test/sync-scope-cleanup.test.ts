@@ -1,0 +1,185 @@
+// @vitest-environment node
+import { expect, test } from 'vite-plus/test'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { memoryAdapter, createMemoryInvalidationChannel } from '../src/sync'
+import { validInvalidation } from '../src/sync/channel'
+import { expoAdapter } from '../src/sync/expo'
+import { sqliteShim } from './fixture-sync/sqlite-shim'
+import { storageKinds, testStorage } from './fixture-sync/stores'
+
+test.each(storageKinds)(
+	'%s remembers scopes across sessions and purges all other viewers',
+	async (kind) => {
+		const { openedScopeRegistry } = await import('../src/sync/opened-scopes')
+		const fixture = await testStorage(kind)
+		try {
+			let registry = openedScopeRegistry({ adapter: fixture.store, deployment: 'production' })
+			for (const scope of ['forgotten-viewer', 'previous-viewer', 'current-viewer']) {
+				await registry.register(scope)
+				await fixture.store.write(scope, 'private-args', 'private-row')
+				await fixture.store.outbox!(scope, (state) => {
+					state.entries.push({
+						id: 'write',
+						name: 'private:write',
+						args: 'private-args',
+						fingerprint: 'v1',
+						createdAt: 1,
+					})
+					state.failed.push({
+						id: 'failed',
+						name: 'private:write',
+						args: 'private-args',
+						message: 'failed',
+						createdAt: 1,
+					})
+				})
+			}
+			await registry.register('forgotten-viewer')
+			const other = openedScopeRegistry({ adapter: fixture.store, deployment: 'preview' })
+			await other.register('preview-viewer')
+			await fixture.store.write('preview-viewer', 'private-args', 'preview-row')
+			await fixture.reopen()
+			registry = openedScopeRegistry({ adapter: fixture.store, deployment: 'production' })
+			expect((await registry.scopes()).sort()).toEqual([
+				'current-viewer',
+				'forgotten-viewer',
+				'previous-viewer',
+			])
+			await registry.purgeOtherScopes({ keep: 'current-viewer' })
+			for (const scope of ['forgotten-viewer', 'previous-viewer']) {
+				expect(await fixture.store.read(scope, 'private-args')).toBeUndefined()
+				expect(
+					await fixture.store.outbox!(scope, (state) => [
+						state.entries.length,
+						state.failed.length,
+					]),
+				).toEqual([0, 0])
+			}
+			expect(await fixture.store.read('current-viewer', 'private-args')).toBe('private-row')
+			expect(await fixture.store.outbox!('current-viewer', (state) => state.entries.length)).toBe(1)
+			expect(await fixture.store.read('preview-viewer', 'private-args')).toBe('preview-row')
+			expect(
+				await openedScopeRegistry({ adapter: fixture.store, deployment: 'preview' }).scopes(),
+			).toEqual(['preview-viewer'])
+			await registry.purgeOtherScopes()
+			expect(await fixture.store.read('current-viewer', 'private-args')).toBeUndefined()
+			expect(await fixture.store.outbox!('current-viewer', (state) => state.entries.length)).toBe(0)
+		} finally {
+			await fixture.cleanup()
+		}
+	},
+)
+
+test.each(storageKinds)(
+	'%s automatically registers before persistence and fences retired adapters',
+	async (kind) => {
+		const { openedScopeRegistry } = await import('../src/sync/opened-scopes')
+		const fixture = await testStorage(kind)
+		const channel = createMemoryInvalidationChannel()
+		const registry = openedScopeRegistry({ adapter: fixture.store, deployment: 'test', channel })
+		try {
+			await registry.adapter.write('old', 'private-args', 'private-row')
+			await registry.adapter.outbox!('queue-only', (state) => {
+				state.entries.push({
+					id: 'write',
+					name: 'private:write',
+					args: 'private-args',
+					fingerprint: 'v1',
+					createdAt: 1,
+				})
+			})
+			expect((await registry.scopes()).sort()).toEqual(['old', 'queue-only'])
+			expect(await fixture.store.entries('queue-only')).toEqual([])
+			const events: string[] = []
+			const unsubscribe = channel.subscribe((message) =>
+				events.push(message.kind + ':' + message.scope),
+			)
+			await registry.purgeOtherScopes({ keep: ['queue-only'] })
+			unsubscribe()
+			expect(events).toEqual(['retire:old'])
+			expect(await fixture.store.pending('old')).toContain(null)
+			expect(await fixture.store.outbox!('old', (state) => [state.held, state.holdCause])).toEqual([
+				true,
+				'retired',
+			])
+			await expect(registry.adapter.write('old', 'late', 'private-row')).rejects.toThrow('retired')
+			await expect(
+				registry.adapter.outbox!('old', (state) => {
+					state.held = false
+				}),
+			).rejects.toThrow('retired')
+			expect(await fixture.store.entries('old')).toEqual([])
+			expect((await fixture.store.write('old', 'late-raw-write', 'private-row')).admitted).toBe(
+				false,
+			)
+			await registry.adapter.unmark('old', null)
+			expect(await fixture.store.pending('old')).toContain(null)
+		} finally {
+			registry.close()
+			await fixture.cleanup()
+		}
+	},
+)
+
+test('registration rejection prevents saving rows and outbox args and can be retried', async () => {
+	const { openedScopeRegistry } = await import('../src/sync/opened-scopes')
+	const raw = memoryAdapter()
+	let fail = true
+	const registry = openedScopeRegistry({
+		deployment: 'test',
+		adapter: {
+			...raw,
+			scopeRegistry: {
+				list: (deployment) => raw.scopeRegistry!.list(deployment),
+				async register(deployment, scope) {
+					if (fail) throw new Error('registry unavailable')
+					await raw.scopeRegistry!.register(deployment, scope)
+				},
+			},
+		},
+	})
+	try {
+		await expect(registry.adapter.write('old', 'key', 'row')).rejects.toThrow(
+			'registry unavailable',
+		)
+		await expect(
+			registry.adapter.outbox!('old', (state) => {
+				state.held = true
+			}),
+		).rejects.toThrow('registry unavailable')
+		expect(await raw.entries('old')).toEqual([])
+		fail = false
+		await registry.adapter.write('old', 'key', 'row')
+		expect(await registry.scopes()).toEqual(['old'])
+	} finally {
+		registry.close()
+	}
+})
+
+test('Expo registry survives closing and reopening the underlying SQLite database', async () => {
+	const directory = await mkdtemp(join(tmpdir(), 'sync-scope-expo-'))
+	const path = join(directory, 'store.db')
+	let handle = sqliteShim(path)
+	try {
+		let adapter = await expoAdapter(handle)
+		await adapter.scopeRegistry!.register('production', 'old')
+		await handle.closeAsync()
+		handle = sqliteShim(path)
+		adapter = await expoAdapter(handle)
+		expect(await adapter.scopeRegistry!.list('production')).toEqual(['old'])
+	} finally {
+		await handle.closeAsync()
+		await rm(directory, { recursive: true, force: true })
+	}
+})
+
+test('retirement channel messages only accept a whole scope identity', () => {
+	expect(
+		validInvalidation({ scope: 'old', identity: null, kind: 'retire', origin: 'host' }, 'old'),
+	).toBe(true)
+	expect(
+		validInvalidation({ scope: 'old', identity: 'key', kind: 'retire', origin: 'host' }, 'old'),
+	).toBe(false)
+})

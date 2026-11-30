@@ -34,3 +34,5 @@ export type { KitWriteState, UncertainWrite } from './sync/delivery'
 export type { SyncQueuedWrite, SyncFailedWrite, SyncOutboxState } from './sync/outbox-state'
 
 export { lastKnownScope } from './sync/last-scope'
+export { openedScopeRegistry, ScopeRetiredError } from './sync/opened-scopes'
+export type { ScopeRegistryPersistence } from './sync/persistence'

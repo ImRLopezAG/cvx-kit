@@ -23,6 +23,8 @@ import { refusalForStorage, refusalIdentity } from './refusal'
  * acknowledges them. Session recovery must not acknowledge them as completed deletions.
  */
 export interface SyncPersistence {
+	/** Device-wide IDs only, partitioned by deployment within this adapter's storage. */
+	readonly scopeRegistry?: ScopeRegistryPersistence
 	/** Persistent means committed queue bytes survive reopening this driver; hosts still own encryption/backup. Omitted is conservatively memory-only. */
 	readonly durability?: 'persistent' | 'memory'
 	/** Optional queue capability. Atomic across connections to this scope; rollback on throw.
@@ -44,6 +46,10 @@ export interface SyncPersistence {
 	markerVersions(scope: string): Promise<MarkerVersion[]>
 	pending(scope: string): Promise<(string | null)[]>
 	unmark(scope: string, key: string | null, expected?: string | null): Promise<void>
+}
+export interface ScopeRegistryPersistence {
+	register(deployment: string, scope: string): Promise<void>
+	list(deployment: string): Promise<string[]>
 }
 export type MarkerVersion = { key: string | null; generation: string }
 export type RestorePolicy = { now: number; ttlMs: number }
@@ -86,6 +92,7 @@ export function admission(
 
 /** Memory-only storage. Reuse the instance to restore across sessions. */
 export function memoryAdapter(): SyncPersistence {
+	const opened = new Map<string, Set<string>>()
 	const queues = new Map<string, MemoryOutbox>()
 	const scopes = new Map<string, Map<string, SnapshotEntry & { snapshot: string }>>()
 	const markers = new Map<string, Map<string | null, string>>()
@@ -97,6 +104,16 @@ export function memoryAdapter(): SyncPersistence {
 	}
 	return {
 		durability: 'memory',
+		scopeRegistry: {
+			async register(deployment, scope) {
+				let scopes = opened.get(deployment)
+				if (!scopes) opened.set(deployment, (scopes = new Set()))
+				scopes.add(scope)
+			},
+			async list(deployment) {
+				return [...(opened.get(deployment) ?? [])]
+			},
+		},
 		async outbox(scope, change, select) {
 			let queue = queues.get(scope)
 			if (!queue) queues.set(scope, (queue = new MemoryOutbox()))

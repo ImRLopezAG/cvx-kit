@@ -1,4 +1,26 @@
 /* oxlint-disable anti-slop/no-unknown-parameters -- Native Convex payloads and transport rejections cross this boundary. */
+/* Delivery state machine (persisted states: queued/sent; all other states are session-local).
+ * State           Event -> next              Guard / actor
+ * saving          admission -> queued        current admission generation/revision; atomic adapter transaction
+ * queued          claim -> prepared sent     active run, unheld, owned durable claim; delivery runner
+ * prepared sent   native handoff -> sent     handoff() alone; synchronous generation/revision/online/owner/sender check
+ * prepared sent   offline/hold -> prepared   this session remembers no handoff; resume under a new valid claim
+ * sent (own call) native result -> ack/failed same sender + current durable claim; atomic removal, then settle caller
+ * sent (foreign)  fresh landed -> ack        revalidated sender + claim; recovery runner
+ * sent (foreign)  fresh absent -> queued     matching owner proven dead BEFORE query starts; revalidated sender + claim
+ * sent (foreign)  unknown/live owner -> uncertain host retry/discard, fresh recheck or server-ledger replay
+ * uncertain       explicit retry -> queued  new revision; rejected calls only are retired; host owns replay decision
+ * any pending     discard -> discarded      synchronous revision/cancellation; durable removal; host decision
+ * any pending     purge/close -> retired    synchronous run cancellation before callbacks; session owner
+ * ack             refresh -> complete       server result + durable ack already settle caller; presentation may wait
+ *
+ * In ledger mode every unresolved scope predecessor blocks later sequences. Explicit
+ * discard leaves a permanent sequence gap (the server accepts gaps); it cannot cancel
+ * a native call already sent. Fallback blocks only intersecting targets. Interrupting
+ * a wait never cancels the SDK call: nativePending retains lifetime ownership until
+ * that call really settles. No host callback or await occurs between the final gate
+ * check and native registration/handoff. Async recovery never publishes on old claims.
+ */
 import { makeFunctionReference, type DefaultFunctionArgs } from 'convex/server'
 import { convexToJson, jsonToConvex, type Value } from 'convex/values'
 import { outboxCharge, type OutboxSelection } from './outbox-records'

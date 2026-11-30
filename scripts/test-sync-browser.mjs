@@ -8,7 +8,7 @@ const { build } = createRequire(import.meta.url)('esbuild')
 const bundle = await build({
 	stdin: {
 		contents:
-			"import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={...sync,...browser,makeFunctionReference,getFunctionName}",
+			"import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={...sync,...browser,deliveryQueue,makeFunctionReference,getFunctionName}",
 		resolveDir: process.cwd(),
 	},
 	bundle: true,
@@ -68,6 +68,51 @@ try {
 	await page.exposeBinding('syncServer', (_source, kind, name, args) =>
 		server.call(kind, name, args),
 	)
+	await proof('ordered Web Lock death proof never reuses a delayed negative snapshot', () => page.evaluate(async () => {
+  const storage=await syncTest.indexedDbAdapter({name:'ordered-death'})
+  const deferred=()=>{let resolve;const promise=new Promise(yes=>{resolve=yes});return {promise,resolve}}
+  const native=deferred(),queried=deferred(),fresh=deferred();let calls=0,effects=0
+  const definition=landed=>({targets:new Set(['rows']),activate:(_a,_id,answer)=>answer(),landed,confirmed(){}})
+  const config={storage,scope:'Alice',online:()=>true,ledger:f=>f(),retryMs:100000}
+  const a=syncTest.deliveryQueue({...config,execute:async()=>{calls++;await native.promise;effects++;return null}})
+  const b=syncTest.deliveryQueue({...config,execute:async()=>{calls++;effects++;return null}})
+  a.register('a',definition(async()=>false));b.register('a',definition(async()=>{const value=effects>0;queried.resolve();await fresh.promise;return value}))
+  await a.flush();await b.flush();void a.enqueue('a','x:run',{}).catch(()=>{})
+  while(calls<1)await new Promise(r=>setTimeout(r,1))
+  await storage.outbox('Alice',s=>{s.entries[0].leaseUntil=0})
+  const recovering=b.retry();await queried.promise;await a.close();native.resolve()
+  const observer=await storage.openSession('Alice','observer')
+  const saved=await storage.outbox('Alice',s=>s.entries[0])
+  while(await observer.isAlive(saved.sentBy))await new Promise(r=>setTimeout(r,1))
+  fresh.resolve();await recovering
+  const safe=calls===1&&effects===1
+  await b.retry();const good=safe&&calls===1&&b.state().pendingCount===0
+  await observer.close();await b.close();await storage.close();return good
+ }))
+ await proof('public synchronous write subscriber fences purge before native handoff',()=>page.evaluate(async()=>{
+  const adapter=await syncTest.indexedDbAdapter({name:'subscriber-purge'});let calls=0,notifications=0,purging
+  const client={onUpdate(_r,_a,receive){queueMicrotask(()=>receive([]));return()=>{}},query:async()=>[],mutation:async()=>{calls++;return null}}
+  const collection=syncTest.kitCollection({id:'rows',query:syncTest.makeFunctionReference('x:list'),scope:'Alice',adapter,client,mutations:{write:syncTest.makeFunctionReference('x:write')}})
+  await collection.preload();await collection.utils.flushWrites()
+  const unsubscribe=collection.utils.subscribeWrites(()=>{if(collection.utils.getWriteState().pending.some(w=>w.status==='sent')&&++notifications===2)purging=collection.utils.purge()})
+  void collection.mutations.write({}).catch(()=>{})
+  while(!purging)await new Promise(r=>setTimeout(r,1))
+  await purging;const good=calls===0&&collection.utils.getWriteState().pendingCount===0
+  unsubscribe();await collection.utils.close();await adapter.close();return good
+ }))
+ await proof('discard releases delivery while abandoned native promise retains its lifetime lock',()=>page.evaluate(async()=>{
+  const storage=await syncTest.indexedDbAdapter({name:'interrupt-native'});let release,calls=0
+  const native=new Promise(yes=>{release=yes})
+  const q=syncTest.deliveryQueue({storage,scope:'Alice',online:()=>true,execute:async()=>++calls===1?native:null,ledger:f=>f()})
+  const definition={targets:new Set(['rows']),activate:(_a,_id,answer)=>answer(),landed:async()=>false,confirmed(){}}
+  q.register('a',definition);await q.flush();void q.enqueue('a','x:run',{}).catch(()=>{})
+  while(calls<1)await new Promise(r=>setTimeout(r,1))
+  const saved=await storage.outbox('Alice',s=>s.entries[0]);await q.discardWrite(saved.id)
+  await q.enqueue('a','x:run',{});await q.flush();await q.close()
+  const observer=await storage.openSession('Alice','observer'),retained=await observer.isAlive(saved.sentBy)
+  release(null);while(await observer.isAlive(saved.sentBy))await new Promise(r=>setTimeout(r,1))
+  await observer.close();await storage.close();return calls===2&&retained
+ }))
 	await proof('native mutation: offline IndexedDB queue survives browser reload', async () => {
 	 const saved = await page.evaluate(async ({id}) => {
 	  const adapter=await syncTest.indexedDbAdapter({name:'outbox-reload'})

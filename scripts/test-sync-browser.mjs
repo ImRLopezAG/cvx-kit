@@ -8,7 +8,7 @@ const { build } = createRequire(import.meta.url)('esbuild')
 const bundle = await build({
 	stdin: {
 		contents:
-			"import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {KitError} from './src/errors.ts'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={...sync,...browser,deliveryQueue,KitError,makeFunctionReference,getFunctionName}",
+			"import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
 		resolveDir: process.cwd(),
 	},
 	bundle: true,
@@ -65,6 +65,65 @@ try {
 		results.push(name)
 		console.log('PASS ' + name)
 	}
+ await proof('closed real SDK queries retain IndexedDB snapshots before and during close', async () => page.evaluate(async () => {
+  const {kitCollection,indexedDbAdapter,makeFunctionReference,ConvexClient,ConvexReactClient}=syncTest
+  class Socket {constructor(){queueMicrotask(()=>this.onopen?.())} send(){} close(){queueMicrotask(()=>this.onclose?.())}}
+  for(const SDK of [ConvexClient,ConvexReactClient]) for(const during of [false,true]) {
+   const store=await indexedDbAdapter({name:crypto.randomUUID()})
+   const query=makeFunctionReference('review21:list')
+   const seed=kitCollection({id:'rows',scope:'review21-close',query,adapter:store,client:{onUpdate(_r,_a,yes){queueMicrotask(()=>yes([{_id:'saved'}]));return()=>{}}}})
+   await seed.preload();await seed.utils.awaitSync();await seed.utils.close()
+   const sdk=new SDK('https://example.convex.cloud',{webSocketConstructor:Socket,logger:false})
+   const c=kitCollection({id:'rows',scope:'review21-close',query,adapter:store,client:sdk})
+   void c.preload()
+   for(let i=0;i<100&&!c.has('saved');i++) await new Promise(r=>setTimeout(r,5))
+   if(!during) await sdk.close()
+   const refresh=c.utils.refresh();void refresh.catch(()=>{})
+   if(during) await sdk.close()
+   const outcome=await Promise.race([refresh.then(()=>false,()=>true),new Promise(r=>setTimeout(()=>r(false),300))])
+   if(!outcome||!c.has('saved')||c.utils.getState().status!=='stale') return false
+   await c.utils.close();await sdk.close()
+   if((await store.entries('review21-close')).length!==1) return false
+   await store.close()
+  }
+  return true
+ }))
+ await proof('result-unavailable ledger acknowledgement refreshes without calling the app key', async () => page.evaluate(async () => {
+  const {kitCollection,indexedDbAdapter,makeFunctionReference,ConvexError}=syncTest
+  const store=await indexedDbAdapter({name:crypto.randomUUID()});let keys=0,reads=0
+  const c=kitCollection({id:'rows',scope:'review21-ack',adapter:store,serverLedger:true,query:makeFunctionReference('review21:list'),client:{onUpdate(_r,_a,yes){queueMicrotask(()=>yes([]));return()=>{}},query:async()=>{reads++;return [{_id:'server',name:'mine'}]},mutation:async(_r,args)=>{throw new ConvexError({_sync:'already-applied',...args._sync})}},mutations:{create:{mutation:makeFunctionReference('review21:create'),key:result=>{keys++;return result.id},optimistic:(_args,tx)=>tx.insert({_id:tx.localId(),name:'mine'})}}})
+  await c.preload();await c.utils.awaitSync();let unavailable=false
+  try{await c.mutations.create({})}catch(error){unavailable=String(error).includes('result is unavailable')}
+  await c.utils.flushWrites()
+  const ok=unavailable&&keys===0&&reads>0&&c.toArray.length===1&&c.has('server')
+  await c.utils.close();await store.close();return ok
+ }))
+ await proof('unresolved temporary create never suppresses unrelated authoritative inserts', async () => page.evaluate(async () => {
+  const {kitCollection,indexedDbAdapter,makeFunctionReference}=syncTest
+  const store=await indexedDbAdapter({name:crypto.randomUUID()});let receive,sent=false
+  const c=kitCollection({id:'rows',scope:'review21-match',adapter:store,query:makeFunctionReference('review21:list'),client:{onUpdate(_r,_a,yes){receive=yes;queueMicrotask(()=>yes([]));return()=>{}},mutation:()=>{sent=true;return new Promise(()=>{})}},mutations:{create:{mutation:makeFunctionReference('review21:create'),optimistic:(_args,tx)=>tx.insert({_id:tx.localId(),name:'mine'})}}})
+  await c.preload();await c.utils.awaitSync();void c.mutations.create({}).catch(()=>{})
+  for(let i=0;i<100&&!sent;i++) await new Promise(r=>setTimeout(r,5))
+  receive([{_id:'own',name:'mine'},{_id:'unrelated',name:'other'}]);await new Promise(r=>setTimeout(r,20))
+  const ok=c.has('unrelated')&&!c.has('own')&&c.toArray.length===2
+  await c.utils.close();await store.close();return ok
+ }))
+ await proof('InvalidCursor clears the range and saved IndexedDB snapshot before replacement', async () => page.evaluate(async () => {
+  const {kitCollection,indexedDbAdapter,makeFunctionReference}=syncTest
+  const store=await indexedDbAdapter({name:crypto.randomUUID()});let receive,fail
+  const client={onUpdate(_r,_a,yes,no){receive=yes;fail=no;return()=>{}}}
+  const options={id:'pages',scope:'review21-reset',adapter:store,query:makeFunctionReference('review21:pages'),pageSize:2}
+  const c=kitCollection({...options,client});void c.preload()
+  receive({page:[{_id:'old'}],continueCursor:'next',isDone:false});await c.utils.awaitSync()
+  fail(new Error('InvalidCursor: changed'))
+  const empty=c.toArray.length===0&&c.utils.getState().status==='loading'&&!c.utils.getState().hasMore
+  await c.utils.close()
+  const absent=(await store.entries(options.scope)).length===0
+  const offline=kitCollection({...options,client:{...client,connectionState:()=>({isWebSocketConnected:false})}})
+  void offline.preload();await offline.utils.retryPersistence()
+  const ok=empty&&absent&&offline.toArray.length===0&&offline.utils.getState().status==='loading'
+  await offline.utils.close();await store.close();return ok
+ }))
  await proof('CDP offline vetoes a still-connected SDK state and reconnect resumes guarded delivery', async () => {
   await page.evaluate(async () => {
    globalThis.platformCalls=0

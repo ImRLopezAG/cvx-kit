@@ -93,3 +93,66 @@ for (const kind of storageKinds)
 				await s.cleanup()
 			}
 		})
+for (const kind of storageKinds)
+	test(`${kind}: an uncertain restored create does not hide continuing unrelated inserts`, async () => {
+		const s = await testStorage(kind)
+		let server: Row[] = []
+		const listeners = new Set<(rows: Row[]) => void>()
+		let calls = 0
+		const wire = () => {
+			const transport = {
+				onUpdate(_ref: typeof query, _args: {}, receive: (rows: Row[]) => void) {
+					listeners.add(receive)
+					queueMicrotask(() => receive(server))
+					const release = () => {
+						listeners.delete(receive)
+					}
+					return Object.assign(release, { unsubscribe: release, getCurrentValue: () => undefined })
+				},
+				query: async () => server,
+				mutation: async () => {
+					calls++
+					return new Promise(() => {})
+				},
+			}
+			// SAFETY: this fixture uses only the declared list query and create mutation.
+			return transport as KitClient
+		}
+		const open = (client: KitClient) =>
+			kitCollection({
+				id: 'rows',
+				query,
+				client,
+				scope: 'uncertain-correlation',
+				adapter: s.store,
+				mutations: {
+					create: {
+						mutation,
+						optimistic: (_args, tx) => tx.insert({ _id: tx.localId(), name: 'mine' }),
+					},
+				},
+			})
+		const a = open(wire())
+		let b: ReturnType<typeof open> | undefined
+		try {
+			await a.preload()
+			await a.utils.awaitSync()
+			void a.mutations.create().catch(() => {})
+			await expect.poll(() => calls).toBe(1)
+			await a.utils.close()
+			b = open(wire())
+			await b.preload()
+			await b.utils.awaitSync()
+			await expect.poll(() => b!.utils.getWriteState().pending[0]?.status).toBe('uncertain')
+			for (let i = 0; i < 3; i++) {
+				server = [...server, { _id: 'other-' + i, name: 'other' }]
+				for (const receive of listeners) receive(server)
+				await expect.poll(() => b!.has('other-' + i)).toBe(true)
+			}
+			expect(calls).toBe(1)
+		} finally {
+			await a.utils.close()
+			await b?.utils.close()
+			await s.cleanup()
+		}
+	})

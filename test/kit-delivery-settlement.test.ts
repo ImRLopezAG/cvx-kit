@@ -1,0 +1,233 @@
+// @vitest-environment node
+import { expect, test } from 'vite-plus/test'
+import { deliveryQueue, type DeliveryDefinition } from '../src/sync/delivery'
+import type { SyncPersistence } from '../src/sync'
+import { storageKinds, testStorage } from './fixture-sync/stores'
+function deferred<T>() {
+	let resolve!: (v: T) => void, reject!: (e: Error) => void
+	const promise = new Promise<T>((yes, no) => {
+		resolve = yes
+		reject = no
+	})
+	void promise.catch(() => {})
+	return { promise, resolve, reject }
+}
+const definition = (landed: () => Promise<boolean>): DeliveryDefinition => ({
+	targets: new Set(['rows']),
+	activate: (_a, _id, answer) => answer(),
+	landed,
+	confirmed() {},
+})
+for (const kind of storageKinds) {
+	for (const outcome of ['success', 'rejection'] as const)
+		for (const peer of [false, true])
+			test(`${kind}: ${peer ? 'landed-recovery' : outcome === 'success' ? 'ack' : 'reject'} commit then hold settles own ${outcome}`, async () => {
+				const storage = await testStorage(kind),
+					native = deferred<string>()
+				let calls = 0,
+					landed = false,
+					held = false,
+					result: import('convex/values').Value = 'pending'
+				let a: ReturnType<typeof deliveryQueue>
+				const adapter: SyncPersistence = {
+					...storage.store,
+					async outbox(scope, change, select) {
+						let removed = false
+						const answer = await storage.store.outbox!(
+							scope,
+							(state) => {
+								const before = state.entries.length
+								const answer = change(state)
+								removed = before > 0 && state.entries.length === 0
+								return answer
+							},
+							select,
+						)
+						if (removed && !held) {
+							held = true
+							a.hold()
+						}
+						return answer
+					},
+				}
+				const config = {
+					storage: adapter,
+					scope: 'commit-hold',
+					online: () => true,
+					ledger: <T>(f: () => Promise<T>) => f(),
+					retryMs: 100000,
+				}
+				a = deliveryQueue({
+					...config,
+					execute: async () => {
+						calls++
+						return native.promise
+					},
+				})
+				const b = deliveryQueue({
+					...config,
+					execute: async () => {
+						throw new Error('peer must not send')
+					},
+				})
+				a.register(
+					'write',
+					definition(async () => landed),
+				)
+				b.register(
+					'write',
+					definition(async () => landed),
+				)
+				await a.flush()
+				await b.flush()
+				void a.enqueue('write', 'x:write', {}).then(
+					(value) => {
+						result = value
+					},
+					(error) => {
+						result = error.message
+					},
+				)
+				await expect.poll(() => calls).toBe(1)
+				if (peer) {
+					await storage.store.outbox!('commit-hold', (state) => {
+						state.entries[0].leaseUntil = 0
+					})
+					await b.retry()
+				}
+				if (outcome === 'success') native.resolve('own-result')
+				else native.reject(new Error('own-rejection'))
+				if (peer) {
+					landed = true
+					await b.retry()
+				}
+				try {
+					await expect.poll(() => held).toBe(true)
+					await a.resume()
+					await a.flush()
+					expect(result).toBe(outcome === 'success' ? 'own-result' : 'own-rejection')
+					expect(a.state().pending).toEqual([])
+				} finally {
+					await a.close()
+					await b.close()
+					await storage.cleanup()
+				}
+			})
+	for (const outcome of ['success', 'rejection'] as const)
+		test(`${kind}: peer acknowledgement settles original ${outcome} without closing caller`, async () => {
+			const storage = await testStorage(kind),
+				native = deferred<string>()
+			let calls = 0,
+				landed = false,
+				result: import('convex/values').Value = 'pending'
+			const config = {
+				storage: storage.store,
+				scope: 'peer-terminal',
+				online: () => true,
+				ledger: <T>(f: () => Promise<T>) => f(),
+				retryMs: 100000,
+			}
+			const a = deliveryQueue({
+					...config,
+					execute: async () => {
+						calls++
+						return native.promise
+					},
+				}),
+				b = deliveryQueue({
+					...config,
+					execute: async () => {
+						throw new Error('peer must not send')
+					},
+				})
+			a.register(
+				'write',
+				definition(async () => landed),
+			)
+			b.register(
+				'write',
+				definition(async () => landed),
+			)
+			await a.flush()
+			await b.flush()
+			void a.enqueue('write', 'x:write', {}).then(
+				(value) => {
+					result = value
+				},
+				(error) => {
+					result = error.message
+				},
+			)
+			await expect.poll(() => calls).toBe(1)
+			await storage.store.outbox!('peer-terminal', (state) => {
+				state.entries[0].leaseUntil = 0
+			})
+			await b.retry()
+			if (outcome === 'success') native.resolve('original-result')
+			else native.reject(new Error('original-rejection'))
+			// Let the original transport settle while the peer still owns its durable row.
+			await new Promise<void>((resolve) => setImmediate(resolve))
+			landed = true
+			await b.retry()
+			await a.retry()
+			await a.flush()
+			try {
+				expect(result).toBe(outcome === 'success' ? 'original-result' : 'original-rejection')
+				expect(a.state().pending).toEqual([])
+				expect(await storage.store.outbox!('peer-terminal', (s) => s.entries)).toEqual([])
+			} finally {
+				await a.close()
+				await b.close()
+				await storage.cleanup()
+			}
+		})
+}
+for (const kind of storageKinds)
+	test(`${kind}: reclaimed ledger sender consumes its own known native outcome`, async () => {
+		const storage = await testStorage(kind),
+			native = deferred<string>()
+		let calls = 0
+		const q = deliveryQueue({
+			storage: storage.store,
+			scope: 'reclaimed',
+			serverLedger: true,
+			online: () => true,
+			ledger: (f) => f(),
+			execute: async () => {
+				calls++
+				return native.promise
+			},
+		})
+		q.register(
+			'a',
+			definition(async () => false),
+		)
+		await q.flush()
+		let result: import('convex/values').Value = 'pending'
+		void q.enqueue('a', 'x:run', {}).then(
+			(value) => {
+				result = value
+			},
+			(error) => {
+				result = error.message
+			},
+		)
+		await expect.poll(() => calls).toBe(1)
+		await storage.store.outbox!('reclaimed', (s) => {
+			Object.assign(s.entries[0], { owner: 'peer', sentBy: 'peer', leaseUntil: Date.now() + 30000 })
+		})
+		native.resolve('original-result')
+		await new Promise<void>((resolve) => setImmediate(resolve))
+		await storage.store.outbox!('reclaimed', (s) => {
+			s.entries[0].leaseUntil = 0
+		})
+		try {
+			await q.retry()
+			expect(result).toBe('original-result')
+			expect(q.state().pending).toEqual([])
+			expect(calls).toBe(1)
+		} finally {
+			await q.close()
+			await storage.cleanup()
+		}
+	})

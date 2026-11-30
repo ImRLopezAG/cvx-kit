@@ -135,7 +135,7 @@ test('browseQuery rejects custom execution, search, relations and nested public 
 	for (const key of ['handler', 'map', 'middleware', 'search', 'relationsSelection', 'topN']) {
 		expect(() => browseQuery({ ...definition, [key]: () => ({}) })).toThrow('does not support')
 	}
-	expect(() => browseQuery({ ...definition, index: 'search_name' })).toThrow('native search')
+	expect(() => browseQuery({ ...definition, index: 'search_name' })).toThrow('not declared')
 	const nested = kTable('nested', { data: k.array(k.string()) }, { publicFields: ['data'] })
 	const nestedSchema = defineSchema({ nested: nested.table.index('by_data', ['data']) })
 	const nestedRelations = defineRelations({ nested }, () => ({}))
@@ -205,4 +205,102 @@ test('browseQuery page size defaults to 100, accepts a bounded override and name
 	).rejects.toThrow('browseQuery maxPageSize (250)')
 	for (const maxPageSize of [0, 1001, 1.5])
 		expect(() => browseQuery({ ...definition, maxPageSize })).toThrow('maxPageSize')
+})
+
+test.each([
+	['option', { handler: () => {} }, /browseQuery table "items".*handler/],
+	['page bound', { maxPageSize: 0 }, /browseQuery table "items".*maxPageSize/],
+	['order', { order: 'sideways' }, /browseQuery table "items".*order.*sideways/],
+	[
+		'missing index',
+		{ index: 'missing' },
+		/browseQuery table "items".*index "missing".*not declared/,
+	],
+	[
+		'implicit index',
+		{ index: 'by_creation_time' },
+		/browseQuery table "items".*index "by_creation_time".*implicit/,
+	],
+	[
+		'reserved arg',
+		{ args: { filters: v.string() } },
+		/browseQuery table "items".*filters.*reserved/,
+	],
+	[
+		'filter mismatch',
+		{ contract: defineFilterContract({ name: v.number() }) },
+		/browseQuery table "items".*mismatch.*name/i,
+	],
+	[
+		'fixed constraint',
+		{ constraints: { score: { contains: 'bad' } } },
+		/browseQuery table "items".*constraints.*score/,
+	],
+])('browse definition diagnostic identifies %s', (_name, extra, message) => {
+	// SAFETY: invalid constructor inputs exercise diagnostics that types ordinarily prevent.
+	expect(() => browseQuery({ ...definition, ...extra } as never)).toThrow(message)
+})
+
+test('browse projection and real search index errors name the exact table and fields/index', () => {
+	const rich = kTable(
+		'rich',
+		{ label: k.string(), tags: k.array(k.string()), nested: k.object({ a: k.string() }) },
+		{ publicFields: ['label', 'tags', 'nested'] },
+	)
+	const richSchema = defineSchema({
+		rich: rich.table
+			.index('by_label', ['label'])
+			.searchIndex('search_label', { searchField: 'label' }),
+	})
+	const richRelations = defineRelations({ rich }, () => ({}))
+	const common = {
+		...definition,
+		schema: richSchema,
+		relations: richRelations,
+		table: 'rich' as const,
+		contract: defineFilterContract({}),
+		constraints: {},
+		context: (ctx: GenericQueryCtx<DataModelFromSchemaDefinition<typeof richSchema>>) => ({
+			db: ctx.db,
+		}),
+	}
+	expect(() => browseQuery({ ...common, index: 'by_label' })).toThrow(
+		/browseQuery table "rich".*scalar public projection.*nested.*tags/,
+	)
+	expect(() => browseQuery({ ...common, index: 'search_label' })).toThrow(
+		/browseQuery table "rich".*index "search_label".*native search/,
+	)
+})
+
+test('an ordinary nested-field index is refused for its root path, not blamed on native search', () => {
+	const nested = kTable(
+		'nested',
+		{ label: k.string(), private: k.object({ key: k.string() }) },
+		{ publicFields: ['label'] },
+	)
+	const nestedSchema = defineSchema({ nested: nested.table.index('by_key', ['private.key']) })
+	const nestedRelations = defineRelations({ nested }, () => ({}))
+	expect(() =>
+		browseQuery({
+			...definition,
+			schema: nestedSchema,
+			relations: nestedRelations,
+			table: 'nested',
+			index: 'by_key',
+			contract: defineFilterContract({}),
+			constraints: {},
+			context: (ctx) => ({ db: ctx.db }),
+		}),
+	).toThrow(/browseQuery table "nested".*index "by_key".*root scalar.*private.key/)
+})
+
+test('browse registry ownership errors retain the table context', () => {
+	const replacement = kTable('items', { name: k.string(), score: k.number(), owner: k.string() })
+	expect(() =>
+		browseQuery({
+			...definition,
+			schema: defineSchema({ items: replacement.table }),
+			context: (ctx) => ({ db: ctx.db }),
+		}),
+	).toThrow(/browseQuery table "items".*ownership/)
 })

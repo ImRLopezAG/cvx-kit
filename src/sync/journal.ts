@@ -1,4 +1,5 @@
 /* oxlint-disable anti-slop/no-object-parameters, anti-slop/no-unknown-parameters -- The typed public editor erases heterogeneous session collection rows only inside this ownership-checked dispatcher. */
+import { acknowledgedWithoutResult } from './answer'
 import {
 	TransactionScope,
 	type Transaction,
@@ -229,11 +230,11 @@ export function optimisticWrites() {
 			})
 		},
 		async run<Result>(
-			invoke: () => Promise<Result>,
+			invoke: () => Promise<Result | typeof acknowledgedWithoutResult>,
 			options: SyncMutationOptions<Result> = {},
 
 			retryRefresh?: (error: unknown) => Promise<void>,
-		): Promise<Result> {
+		): Promise<Result | typeof acknowledgedWithoutResult> {
 			const releases: (() => void)[] = []
 			let failure: Error | undefined
 			let reject!: (error: Error) => void
@@ -323,7 +324,7 @@ export function optimisticWrites() {
 					options.onPredictionError(error)
 				}
 				const result = await Promise.race([invoke(), cancelled])
-				work.serverKey = options.key?.(result)
+				if (result !== acknowledgedWithoutResult) work.serverKey = options.key?.(result)
 				work.confirmed = true
 				// Other unresolved inserts must not defer a row whose identity is now known.
 				if (work.serverKey !== undefined)

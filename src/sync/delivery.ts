@@ -48,6 +48,7 @@
  * pending native: native resolve/reject, lease renewal/rebind, or retirement interruption.
  * presentation held: resume()/peer-hold polling; caller settlement remains independent.
  */
+import { acknowledgedWithoutResult } from './answer'
 import { makeFunctionReference, type DefaultFunctionArgs } from 'convex/server'
 import { convexToJson, jsonToConvex, type Value } from 'convex/values'
 import { outboxCharge, type OutboxSelection } from './outbox-records'
@@ -87,11 +88,13 @@ export type DeliveryDefinition = {
 	activate(
 		args: DefaultFunctionArgs,
 		localId: string,
-		answer: () => Promise<Value>,
+		answer: () => Promise<Value | typeof acknowledgedWithoutResult>,
 		retry: (error: unknown) => Promise<void>,
 		predictionError: (error: unknown) => void,
 		targets: readonly string[],
-	): Promise<Value> | { presentation: Promise<Value>; prepared: Promise<void> }
+	):
+		| Promise<Value | typeof acknowledgedWithoutResult>
+		| { presentation: Promise<Value | typeof acknowledgedWithoutResult>; prepared: Promise<void> }
 	landed(entry: DeliveryWrite): Promise<boolean | undefined>
 	confirmed(entry: DeliveryWrite, result: Value): void
 }
@@ -111,8 +114,8 @@ type RegistryItem = {
 	presenting?: boolean
 	entry: DeliveryWrite
 	reply: ReturnType<typeof deferred<Value>>
-	answer: ReturnType<typeof deferred<Value>>
-	presentation: Promise<Value>
+	answer: ReturnType<typeof deferred<Value | typeof acknowledgedWithoutResult>>
+	presentation: Promise<Value | typeof acknowledgedWithoutResult>
 	prepared: Promise<void>
 	owner: 'saving' | 'queue' | 'send' | 'confirmation'
 	sequence: number
@@ -531,11 +534,14 @@ export function deliveryQueue(config: {
 			if (closed || purging || held || cached.held) continue
 			if (!item.confirmed) {
 				item.confirmed = true
-				definitions.get(item.entry.fingerprint)?.confirmed(item.entry, item.terminal.result)
+				if (!item.terminal.resultUnavailable)
+					definitions.get(item.entry.fingerprint)?.confirmed(item.entry, item.terminal.result)
 			}
 			if (items.get(item.entry.id) !== item || closed || purging || held || cached.held) continue
 			item.presenting = true
-			item.answer.resolve(item.terminal.result)
+			item.answer.resolve(
+				item.terminal.resultUnavailable ? acknowledgedWithoutResult : item.terminal.result,
+			)
 			void item.presentation.then(
 				() => finish(item, item.terminal!),
 				(cause) => finish(item, { error: cause }),
@@ -552,7 +558,7 @@ export function deliveryQueue(config: {
 			admitted: cached.entries.some((row) => row.id === entry.id),
 			entry,
 			reply: deferred<Value>(),
-			answer: deferred<Value>(),
+			answer: deferred<Value | typeof acknowledgedWithoutResult>(),
 			presentation: Promise.resolve(null),
 			prepared: Promise.resolve(),
 			owner: 'queue',

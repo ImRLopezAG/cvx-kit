@@ -12,6 +12,43 @@ are this file's matching section.
 
 ## [Unreleased]
 
+## [2.0.0-rc.8]
+
+Fixes what two applications found when they moved real screens onto rc.7's `kitCollection`. All changes are in the experimental sync module.
+
+### Security
+
+- Saved rows are now cleared on any error the server returns for a collection's query, including the kit's own `UNAUTHENTICATED` and an app's `NOT_FOUND`. rc.7 only recognised four error codes, so a signed-out browser could keep showing saved rows and restore them offline. Being offline, a transport failure or a closed client still keeps saved rows as stale. `isRefusal(error)` on `createKit` or `kitCollection` overrides the rule.
+
+### Changed (experimental sync)
+
+- A paginated collection loads one live page after another with the previous page's cursor, as Convex's own client does. rc.7 asked for one larger first page and stopped at the endpoint's page limit.
+- A repeated write is signalled by `ConvexError({ _sync: 'already-applied', clientId, seq })`, which the client treats as confirmation. A wrapped mutation keeps its own return type; rc.7 changed it to a union. Apps must not throw that shape themselves.
+- The hold a tab keeps on a write it is sending is 5 seconds, renewed every 1.5 seconds. A reloaded tab no longer waits for its previous session's hold.
+- A server error that is temporary, such as an internal error, also clears that query's saved rows. Exempt known codes with `isRefusal`.
+
+### Added (experimental sync)
+
+- `cvx-kit/sync/server` fits kit apps: `syncEngineMutation` accepts plain, kit, Effect and auth builders and `k.strictObject` args; `syncEngineKTable` registers with the relations; `syncEngineRules` supplies the own-row policy for deny-by-default writers; extra columns such as a tenant id can be added and are filled from trusted context. `applySyncEngineEffect` in `cvx-kit/effect` wraps an Effect command.
+- `key: (result) => result.id` on a mutation says where the created row's key is, and `matches(serverRow, predictedRow)` ties a pending create to its server row.
+- `clearFailed()`. `discardWrite` now also removes a rejected write. Rejected writes are kept on the device for seven days, up to the newest 100.
+- `utils.release()` releases one collection before its scope closes.
+- `cvx-kit/sync/testing`: `testKit` gives collections fed from supplied rows that record mutation calls, for component tests.
+- `lastKnownScope` stores the scope a viewer last had on this device, to open before the network answers. The reference states what this exposes.
+
+### Fixed (experimental sync)
+
+- A write queued offline is shown again after an offline reload.
+- A created row is no longer shown twice when the mutation returns an object.
+- While a create is unconfirmed, other new rows keep arriving; rc.7 briefly held them back.
+- Read and write state report offline when the browser does.
+- `utils.subscribeState` and `utils.getState` can be passed unbound to `useSyncExternalStore`.
+
+### Limits
+
+- Unchanged from rc.7: experimental; proven in headless Chromium and Node; the Expo adapter is tested against a stand-in; Firefox and Safari were not run.
+- Two users creating identical rows at the same moment can be matched to the wrong pending create until its result arrives. Use `matches` with a unique field to avoid it.
+
 ## [2.0.0-rc.7]
 
 Rebuilds the experimental local-first module around one constructor, `kitCollection`. This breaks the rc.6 `cvx-kit/sync` API. Nothing outside the sync module changes, except that three rc.6 exports of `cvx-kit/querying` are removed.

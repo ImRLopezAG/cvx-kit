@@ -8,7 +8,7 @@ const { build } = createRequire(import.meta.url)('esbuild')
 const bundle = await build({
 	stdin: {
 		contents:
-			"import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={...sync,...browser,deliveryQueue,makeFunctionReference,getFunctionName}",
+			"import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {KitError} from './src/errors.ts'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={...sync,...browser,deliveryQueue,KitError,makeFunctionReference,getFunctionName}",
 		resolveDir: process.cwd(),
 	},
 	bundle: true,
@@ -90,6 +90,152 @@ try {
   await q.enqueue('a','x:run',{});await q.flush();await q.close()
   release(null);await storage.close();return calls===2
  }))
+	await proof('offline reload rebuilds queued prediction before first row event', async () => {
+		await page.evaluate(
+			async ({ id }) => {
+				const adapter = await syncTest.indexedDbAdapter({ name: 'prediction-first-paint' })
+				let online = true
+				const client = {
+					onUpdate(ref, args, receive) {
+						void syncServer('query', syncTest.getFunctionName(ref), args).then(receive)
+						return () => {}
+					},
+					connectionState: () => ({ isWebSocketConnected: online }),
+					mutation: () => {
+						throw Error('offline write must not send')
+					},
+				}
+				const c = syncTest.kitCollection({
+					id: 'projects',
+					query: syncTest.makeFunctionReference('projects:list'),
+					scope: 'Alice',
+					adapter,
+					client,
+					mutations: {
+						rename: {
+							mutation: syncTest.makeFunctionReference('projects:rename'),
+							optimistic: (a, tx) =>
+								tx.update(a.id, (d) => {
+									d.name = a.name
+								}),
+						},
+					},
+				})
+				await c.preload()
+				await c.utils.awaitSync()
+				online = false
+				void c.mutations.rename({ id, name: 'predicted before first event' }).catch(() => {})
+				await c.utils.flushWrites()
+				await c.utils.close()
+				await adapter.close()
+			},
+			{ id: server.id },
+		)
+		await ready(page)
+		return page.evaluate(async () => {
+			const adapter = await syncTest.indexedDbAdapter({ name: 'prediction-first-paint' }),
+				frames = []
+			const client = {
+				onUpdate() {
+					return () => {}
+				},
+				connectionState: () => ({ isWebSocketConnected: false }),
+				mutation: () => {
+					throw Error('offline write must not send')
+				},
+			}
+			const c = syncTest.kitCollection({
+				id: 'projects',
+				query: syncTest.makeFunctionReference('projects:list'),
+				scope: 'Alice',
+				adapter,
+				client,
+				mutations: {
+					rename: {
+						mutation: syncTest.makeFunctionReference('projects:rename'),
+						optimistic: (a, tx) =>
+							tx.update(a.id, (d) => {
+								d.name = a.name
+							}),
+					},
+				},
+			})
+			const observer = c.subscribeChanges(() => {
+				if (c.size) frames.push(c.toArray.map((r) => r.name))
+			})
+			await c.preload()
+			await c.utils.flushWrites()
+			const good =
+				frames.length > 0 &&
+				frames.every((rows) => rows[0] === 'predicted before first event') &&
+				c.toArray[0]?.name === 'predicted before first event' &&
+				c.utils.getWriteState().pendingCount === 1
+			observer.unsubscribe()
+			await c.utils.close()
+			await adapter.close()
+			return good
+		})
+	})
+	await proof(
+		'UNAUTHENTICATED refusal clears real IndexedDB and fences an offline reload',
+		async () => {
+			const cleared = await page.evaluate(async () => {
+				const adapter = await syncTest.indexedDbAdapter({ name: 'unauthenticated-refusal' })
+				let refuse
+				const client = {
+					onUpdate(_r, _a, receive, reject) {
+						refuse = reject
+						queueMicrotask(() => receive([{ _id: 'saved', name: 'private' }]))
+						return () => {}
+					},
+				}
+				const c = syncTest.kitCollection({
+					id: 'private',
+					query: syncTest.makeFunctionReference('private:list'),
+					scope: 'Alice',
+					adapter,
+					client,
+				})
+				await c.preload()
+				await c.utils.awaitSync()
+				if ((await adapter.entries('Alice')).length !== 1)
+					throw Error('fixture did not persist the private snapshot')
+				refuse(new syncTest.KitError({ code: 'UNAUTHENTICATED' }))
+				await c.utils.retryPersistence()
+				const good =
+					c.size === 0 &&
+					c.utils.getState().status === 'error' &&
+					(await adapter.entries('Alice')).length === 0
+				await c.utils.close()
+				await adapter.close()
+				return good
+			})
+			assert.equal(cleared, true, 'refusal must remove rows and their durable snapshot')
+			await ready(page)
+			return page.evaluate(async () => {
+				const adapter = await syncTest.indexedDbAdapter({ name: 'unauthenticated-refusal' })
+				const client = {
+					onUpdate() {
+						return () => {}
+					},
+					connectionState: () => ({ isWebSocketConnected: false }),
+				}
+				const c = syncTest.kitCollection({
+					id: 'private',
+					query: syncTest.makeFunctionReference('private:list'),
+					scope: 'Alice',
+					adapter,
+					client,
+				})
+				void c.preload().catch(() => {})
+				await c.utils.retryPersistence()
+				const good = c.size === 0 && (await adapter.entries('Alice')).length === 0
+				await c.utils.close()
+				await adapter.close()
+				return good
+			})
+		},
+	)
 	await proof('native mutation: offline IndexedDB queue survives browser reload', async () => {
 	 const saved = await page.evaluate(async ({id}) => {
 	  const adapter=await syncTest.indexedDbAdapter({name:'outbox-reload'})

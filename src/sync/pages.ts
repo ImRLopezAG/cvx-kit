@@ -41,6 +41,7 @@ export function cursorPages<R extends object>(config: {
 	): () => void
 	publish(rows: R[], saved: SavedPages<R> | undefined, hasMore: boolean): void
 	fail(cause: unknown): void
+	reset?(): void
 	maxBytes: number
 }) {
 	let id = ++paginationId,
@@ -227,6 +228,8 @@ export function cursorPages<R extends object>(config: {
 		for (const page of pages) stopPage(page)
 		pages = []
 		wanted = 1
+		restoredMore = false
+		config.reset?.()
 		id = ++paginationId
 		const first = make(null)
 		pages.push(first)

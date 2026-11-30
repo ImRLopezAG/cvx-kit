@@ -262,6 +262,26 @@ export function kitCollection<
 						}
 					},
 					fail,
+					reset() {
+						++refreshEpoch
+						received = false
+						baseReady = false
+						hasMore = false
+						status = 'loading'
+						error = undefined
+						evicted = true
+						lastSnapshot = undefined
+						first.reject(new Error('Pagination range invalidated'))
+						first = deferred<void>()
+						runtime.journal.reset(collection, clear)
+						// Serialize removal behind older saves and before any replacement save.
+						const invalidatedKey = key
+						void runtime
+							.enqueue('cache:' + invalidatedKey, 'cache', () =>
+								runtime.store.remove(invalidatedKey, false),
+							)
+							.catch(() => {})
+					},
 				})
 	function saveSnapshot(value: unknown) {
 		const bytes = encode(value)

@@ -63,6 +63,7 @@ export function optimisticWrites() {
 	const scope = new TransactionScope()
 	const handles = new Map<object, Handle>()
 	const pending = new Set<Work>()
+	const suspended = new Set<object>()
 	let sequence = 0
 	// SAFETY: only registered session collections enter this erased operation dispatcher.
 	const collectionOf = (source: object) => source as Collection<object, Key>
@@ -117,6 +118,7 @@ export function optimisticWrites() {
 				// authoritative rows must remain visible even if this create never settles.
 				if (!work.confirmed)
 					for (const [source, baseline] of work.insertBases) {
+						if (suspended.has(source)) continue
 						const collection = collectionOf(source)
 						for (const insert of work.operations.filter(
 							(op) => op.source === source && op.kind === 'insert' && op.key === work.clientKey,
@@ -148,6 +150,7 @@ export function optimisticWrites() {
 						}
 					}
 				for (const op of work.operations) {
+					if (suspended.has(op.source)) continue
 					if (
 						// The authoritative row replaces this write's entire temporary-row effect.
 						op.key === work.clientKey &&
@@ -238,7 +241,18 @@ export function optimisticWrites() {
 				throw new Error('Cannot release a collection with pending optimistic writes')
 			handles.delete(source)
 		},
+		reset<T>(source: object, action: () => T): T {
+			suspended.add(source)
+			const affected = component([source])
+			return batch([...affected.sources, source], () => {
+				for (const work of affected.works) rollback(work)
+				const result = action()
+				rebase(affected.works)
+				return result
+			})
+		},
 		publish<T>(source: object, action: () => T): T {
+			suspended.delete(source)
 			if (!pending.size) return action()
 			return batch([...targets(), source], () => {
 				const result = action()

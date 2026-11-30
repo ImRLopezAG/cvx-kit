@@ -10,18 +10,12 @@ export function clientBoundary(client: KitClient): KitClient {
 	if (previous) return previous
 	const listeners = new Set<() => void>()
 	let closed = 'closed' in client && client.closed === true
-	// True once every rejection the SDK settled before close() has been delivered. A query
-	// rejection that was already settled when the host closed the client is a server answer and
-	// keeps its own error; only rejections settled from close() onwards are local.
-	let abandoned = closed
 	const closedError = () => new LocalClientError('The Convex client is closed')
-	if ('close' in client && typeof client.close === 'function') {
+	const hasClose = 'close' in client && typeof client.close === 'function'
+	if (hasClose) {
 		const close = client.close.bind(client)
 		client.close = (...args: unknown[]) => {
 			closed = true
-			queueMicrotask(() => {
-				abandoned = true
-			})
 			for (const listener of listeners) listener()
 			return close(...args)
 		}
@@ -65,25 +59,63 @@ export function clientBoundary(client: KitClient): KitClient {
 				? { isWebSocketConnected: false }
 				: (client.connectionState?.() ?? { isWebSocketConnected: true }),
 	}
-	if (client.query)
-		boundary.query = (ref, args) =>
-			new Promise((resolve, reject) => {
-				if (closed) {
-					reject(closedError())
-					return
-				}
-				// Queued behind the `abandoned` marker, so an already settled native rejection wins.
-				const onClose = () => queueMicrotask(() => reject(closedError()))
-				listeners.add(onClose)
-				try {
-					Promise.resolve(client.query!(ref, args))
-						.then(resolve, (error) => reject(abandoned ? closedError() : error))
-						.finally(() => listeners.delete(onClose))
-				} catch (error) {
-					listeners.delete(onClose)
-					reject(closed ? closedError() : error)
-				}
-			})
+	if (client.query) {
+		// Custom transports without a close lifecycle retain their explicit one-shot read.
+		if (!hasClose) boundary.query = client.query.bind(client)
+		else
+			boundary.query = (ref, args) =>
+				new Promise((resolve, reject) => {
+					if (closed) {
+						reject(closedError())
+						return
+					}
+					let release: (() => void) | undefined
+					let settled = false
+					const finish = (complete: () => void) => {
+						if (settled) return
+						settled = true
+						listeners.delete(onClose)
+						try {
+							complete()
+						} finally {
+							release?.()
+						}
+					}
+					const receive = (value: Parameters<typeof resolve>[0]) => finish(() => resolve(value))
+					const fail = (error: unknown) => finish(() => reject(error))
+					const onClose = () => fail(closedError())
+					listeners.add(onClose)
+					try {
+						// Capture outcomes synchronously at the subscription boundary, before the
+						// SDK's async query promise can adopt them or local close can abandon it.
+						if ('onUpdate' in client) {
+							const watch = client.onUpdate(ref, args, receive, fail)
+							release = watch
+							if (settled) release()
+							else {
+								const value = watch.getCurrentValue()
+								if (value !== undefined) receive(value)
+							}
+						} else {
+							const watch = client.watchQuery(ref, args)
+							const notify = () => {
+								if (settled) return
+								try {
+									const value = watch.localQueryResult()
+									if (value !== undefined) receive(value)
+								} catch (error) {
+									fail(error)
+								}
+							}
+							release = watch.onUpdate(notify)
+							if (settled) release()
+							else notify()
+						}
+					} catch (error) {
+						fail(error)
+					}
+				})
+	}
 	if (client.mutation) boundary.mutation = client.mutation.bind(client)
 	if (client.subscribeToConnectionState)
 		boundary.subscribeToConnectionState = (listener) =>

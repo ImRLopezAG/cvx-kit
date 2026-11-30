@@ -127,17 +127,18 @@ for (const kind of storageKinds)
 	for (const refusal of ['convex-error', 'plain-error'] as const)
 		test(`${kind}: a ${refusal} refusal delivered before the client closes still clears saved rows`, async () => {
 			const storage = await testStorage(kind)
-			let reject!: (cause: Error) => void
+			let reject: ((cause: Error) => void) | undefined
+			let subscriptions = 0
 			const release = () => {}
 			const client: KitClient & { close(): void } = {
-				onUpdate(_r, _a, yes) {
-					queueMicrotask(() => yes([{ _id: 'secret' }]))
+				onUpdate(_r, _a, yes, no) {
+					if (subscriptions++) reject = no!
+					else queueMicrotask(() => yes([{ _id: 'secret' }]))
 					return Object.assign(release, { unsubscribe: release, getCurrentValue: () => undefined })
 				},
-				query: () =>
-					new Promise<never>((_yes, no) => {
-						reject = no
-					}),
+				query: async () => {
+					throw new Error('SDK reads must use the subscription boundary')
+				},
 				close() {},
 			}
 			const rows = kitCollection({
@@ -152,7 +153,7 @@ for (const kind of storageKinds)
 				await rows.utils.awaitSync()
 				await expect.poll(() => storage.store.entries('close-race').then((e) => e.length)).toBe(1)
 				const refresh = rows.utils.refresh().catch((cause: unknown) => cause)
-				reject(
+				reject!(
 					refusal === 'convex-error'
 						? new ConvexError({ code: 'UNAUTHENTICATED' })
 						: new Error('Uncaught Error: not signed in'),

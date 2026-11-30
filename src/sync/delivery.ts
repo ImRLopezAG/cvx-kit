@@ -40,7 +40,7 @@
  * local held: resume(); registered native success still wakes durable acknowledgement, not presentation.
  * durable peer held: bounded retry timer rereads metadata; peer resume need not notify this session.
  * foreign lease: bounded retry timer rereads claim; expiry permits claim, never fallback resend by itself.
- * missing definition: register() wakes; ledger also polls, preserving scope FIFO until registered/discarded.
+ * missing definition: register() or bounded peer-terminal polling; preserves FIFO/target dependencies.
  * blocked target: predecessor completion/discard/retry interrupts and restarts; its unresolved gate owns the wake.
  * uncertain: bounded fresh-evidence/peer-terminal polling, host retry/discard, or registered native success.
  * pending native: native resolve/reject, lease renewal/rebind, or retirement interruption.
@@ -249,6 +249,13 @@ export function deliveryQueue(config: {
 			{ ids: [entry.id] },
 		)
 	}
+	async function acknowledgeKnownSuccesses() {
+		for (const item of items.values()) {
+			if (closed || purging) return
+			const success = calls.get(item.entry.id)?.find((call) => call.status === 'fulfilled')
+			if (!item.terminal && success) await acknowledgeSuccess(item, success)
+		}
+	}
 
 	function interruptWrite(id: string) {
 		// Close already invalidated every delivery generation. Preserve admission's
@@ -372,7 +379,10 @@ export function deliveryQueue(config: {
 		timer = setTimeout(
 			() => {
 				timer = undefined
-				void drain().catch(() => {})
+				// Durable success repair must not wait behind an unrelated SDK call.
+				void acknowledgeKnownSuccesses()
+					.then(() => drain())
+					.catch(() => schedule())
 			},
 			Math.min(30000, (config.retryMs ?? 250) * 2 ** Math.min(attempt++, 7)),
 		)
@@ -656,8 +666,10 @@ export function deliveryQueue(config: {
 							generation,
 							revision: waiting.revision,
 						})
-					)
+					) {
 						interruptWrite(entry.id)
+						void acknowledgeSuccess(item, call).catch(() => schedule())
+					}
 				}
 				reconcile(new Set([entry.id]))
 			}
@@ -706,11 +718,7 @@ export function deliveryQueue(config: {
 		const currentRun = () => !closed && !purging && !held && epoch === generation
 		await ready
 		await saving
-		for (const item of items.values()) {
-			if (closed || purging) return
-			const success = calls.get(item.entry.id)?.find((call) => call.status === 'fulfilled')
-			if (!item.terminal && success) await acknowledgeSuccess(item, success)
-		}
+		await acknowledgeKnownSuccesses()
 		if (!currentRun()) return
 		await saving
 		if (!currentRun() || !config.online()) return
@@ -724,8 +732,8 @@ export function deliveryQueue(config: {
 			let entry = raw
 			const definition = definitions.get(entry.fingerprint)
 			if (!definition || entry.targets.some((target) => blocked.has(target))) {
+				schedule()
 				if (config.serverLedger || entry.engine) {
-					schedule()
 					break
 				}
 				for (const target of entry.targets) blocked.add(target)

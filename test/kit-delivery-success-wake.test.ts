@@ -14,11 +14,12 @@ function deferred<T>() {
 }
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
 for (const kind of storageKinds)
-	for (const mode of ['normal', 'held', 'purged'] as const)
+	for (const mode of ['normal', 'held', 'purged', 'unrelated'] as const)
 		test(`${kind}: original fallback success wakes uncertainty without a retry (${mode})`, async () => {
 			const storage = await testStorage(kind),
 				original = deferred<Value>(),
-				replacement = deferred<Value>()
+				replacement = deferred<Value>(),
+				unrelated = deferred<Value>()
 			const calls: string[] = [],
 				presented: Value[] = []
 			let result: Value = 'pending',
@@ -34,7 +35,11 @@ for (const kind of storageKinds)
 				...config,
 				execute: async (_ref, args) => {
 					calls.push(String(args.key))
-					return args.key === 'original' ? original.promise : 'successor-result'
+					return args.key === 'original'
+						? original.promise
+						: args.key === 'unrelated'
+							? unrelated.promise
+							: 'successor-result'
 				},
 			})
 			const b = deliveryQueue({
@@ -54,6 +59,7 @@ for (const kind of storageKinds)
 			}
 			a.register('write', definition)
 			b.register('write', { ...definition, confirmed() {} })
+			a.register('unrelated', { ...definition, targets: new Set(['other']), confirmed() {} })
 			await a.flush()
 			await b.flush()
 			void a.enqueue('write', 'x:write', { key: 'original' }).then(
@@ -79,6 +85,10 @@ for (const kind of storageKinds)
 				await a.retry()
 				await a.flush()
 				expect(a.state().pending[0].status).toBe('uncertain')
+				if (mode === 'unrelated') {
+					void a.enqueue('unrelated', 'x:write', { key: 'unrelated' }).catch(() => {})
+					await expect.poll(() => calls.length).toBe(3)
+				}
 				void a.enqueue('write', 'x:write', { key: 'successor' }).then(
 					(value) => {
 						later = value
@@ -87,10 +97,10 @@ for (const kind of storageKinds)
 						later = error.message
 					},
 				)
-				await expect.poll(() => a.state().pendingCount).toBe(2)
+				await expect.poll(() => a.state().pendingCount).toBe(mode === 'unrelated' ? 3 : 2)
 				await expect
 					.poll(() => storage.store.outbox!('success-wake', (s) => s.entries.length))
-					.toBe(2)
+					.toBe(mode === 'unrelated' ? 3 : 2)
 				if (mode === 'held') a.hold()
 				if (mode === 'purged') await a.purge()
 				original.resolve('own-success')
@@ -104,6 +114,7 @@ for (const kind of storageKinds)
 					expect(await storage.store.outbox!('success-wake', (s) => s.entries)).toEqual([])
 				} else {
 					await expect.poll(() => result).toBe('own-success')
+					if (mode === 'unrelated') unrelated.resolve('other-result')
 					if (mode === 'held') {
 						expect(later).toBe('pending')
 						expect(presented).toEqual([])
@@ -111,7 +122,11 @@ for (const kind of storageKinds)
 						await a.resume()
 					}
 					await expect.poll(() => later).toBe('successor-result')
-					expect(calls).toEqual(['original', 'replacement', 'successor'])
+					expect(calls).toEqual(
+						mode === 'unrelated'
+							? ['original', 'replacement', 'unrelated', 'successor']
+							: ['original', 'replacement', 'successor'],
+					)
 					expect(presented).toEqual(['own-success', 'successor-result'])
 				}
 			} finally {
@@ -122,7 +137,7 @@ for (const kind of storageKinds)
 			}
 		})
 for (const kind of storageKinds)
-	for (const gate of ['peer hold', 'fresh evidence'] as const)
+	for (const gate of ['peer hold', 'fresh evidence', 'missing definition'] as const)
 		test(`${kind}: ${gate} gate observes changed durable/fresh facts without manual retry`, async () => {
 			const storage = await testStorage(kind)
 			let online = false,
@@ -153,11 +168,13 @@ for (const kind of storageKinds)
 				await a.close()
 				await storage.store.outbox!('gate-wake', (s) => {
 					if (gate === 'peer hold') s.held = true
+					else if (gate === 'missing definition') s.entries[0].fingerprint = 'unknown'
 					else Object.assign(s.entries[0], { delivery: 'sent', sentBy: 'old', sentAttempt: 'old' })
 				})
 				online = true
 				const b = deliveryQueue(config)
 				b.register('write', definition)
+				if (gate === 'missing definition') void b.enqueue('write', 'x:write', {}).catch(() => {})
 				try {
 					await b.flush()
 					if (gate === 'peer hold') {
@@ -165,12 +182,16 @@ for (const kind of storageKinds)
 						await storage.store.outbox!('gate-wake', (s) => {
 							s.held = false
 						})
+					} else if (gate === 'missing definition') {
+						await storage.store.outbox!('gate-wake', (s) => {
+							s.entries = s.entries.filter((e) => e.fingerprint !== 'unknown')
+						})
 					} else {
 						expect(b.state().pending[0].status).toBe('uncertain')
 						landed = true
 					}
 					await expect.poll(() => b.state().pendingCount).toBe(0)
-					expect(calls).toBe(gate === 'peer hold' ? 1 : 0)
+					expect(calls).toBe(gate === 'fresh evidence' ? 0 : 1)
 				} finally {
 					await b.close()
 				}

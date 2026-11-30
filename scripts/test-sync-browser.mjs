@@ -8,7 +8,7 @@ const { build } = createRequire(import.meta.url)('esbuild')
 const bundle = await build({
 	stdin: {
 		contents:
-			"import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
+			"import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {cursorPages} from './src/sync/pages.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={cursorPages,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
 		resolveDir: process.cwd(),
 	},
 	bundle: true,
@@ -65,6 +65,22 @@ try {
 		results.push(name)
 		console.log('PASS ' + name)
 	}
+ await proof('large saved ranges admit at most sixteen unanswered restore subscriptions', async () => page.evaluate(async () => {
+  const active=new Set();let opened=0,published=0,peak=0
+  const p=syncTest.cursorPages({size:1,key:r=>r._id,maxBytes:1024*1024,
+   subscribe(args,yes){const w={args,yes,answered:false};active.add(w);opened++;peak=Math.max(peak,[...active].filter(x=>!x.answered).length);return()=>active.delete(w)},
+   publish(){published++},fail(error){throw error}})
+  const saved={version:2,pages:Array.from({length:2000},(_,i)=>({cursor:i===0?null:String(i),...(i<1999?{endCursor:String(i+1)}:{}),continueCursor:String(i+1),isDone:i===1999,rows:[{_id:String(i)}]}))}
+  p.start();p.restore(saved)
+  if(active.size!==16||published!==0){const detail={stage:"initial",active:active.size,opened,published};p.stop();return detail}
+  for(let answered=0;answered<2000;answered++){
+   const w=[...active].find(x=>!x.answered);if(!w){p.stop();return false}
+   w.answered=true;const i=w.args.paginationOpts.cursor===null?0:Number(w.args.paginationOpts.cursor)
+   w.yes({page:[{_id:String(i)}],continueCursor:String(i+1),isDone:i===1999})
+   if(answered<1999&&published!==0){p.stop();return false}
+  }
+  const ok=peak<=16&&opened===2001&&published>0;p.stop();return ok&&active.size===0
+ }))
  await proof('query refusal clears only its source while another collection can write', async () => page.evaluate(async () => {
   const {createKit,indexedDbAdapter,makeFunctionReference}=syncTest
   const adapter=await indexedDbAdapter({name:crypto.randomUUID()})

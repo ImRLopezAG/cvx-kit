@@ -52,6 +52,11 @@ export function cursorPages<R extends object>(config: {
 		hydrating = false,
 		restoredMore = false,
 		loading: ReturnType<typeof pending> | undefined
+	// Limit first answers during restore, while retaining answered live watchers.
+	const restoreConcurrency = 16
+	let waiting: Page<R>[] = [],
+		admitting = false
+	const unconfirmed = new Set<Page<R>>()
 	const input = (page: Page<R>): DefaultFunctionArgs => {
 		const paginationOpts: DefaultFunctionArgs = { numItems: config.size, cursor: page.cursor, id }
 		if (page.endCursor !== undefined) paginationOpts.endCursor = page.endCursor
@@ -77,6 +82,7 @@ export function cursorPages<R extends object>(config: {
 	function stopPage(page: Page<R>) {
 		page.active = false
 		page.revision++
+		unconfirmed.delete(page)
 		page.release()
 		if (page.split) for (const child of page.split) stopPage(child)
 	}
@@ -85,7 +91,12 @@ export function cursorPages<R extends object>(config: {
 		// A restored range remains historical until every saved interval has a
 		// fresh answer. Do not replace it with a fresh prefix while peers load.
 		if (restoring) {
-			if (pages.some((page) => !page.result || page.result.pageStatus === 'SplitRequired')) return
+			if (
+				pages.some(
+					(page) => !page.result || page.split || page.result.pageStatus === 'SplitRequired',
+				)
+			)
+				return
 			restoring = false
 		}
 		const visible: Page<R>[] = []
@@ -146,7 +157,27 @@ export function cursorPages<R extends object>(config: {
 		for (const child of children) complete(child)
 		output()
 	}
+	function admit() {
+		if (admitting) return
+		admitting = true
+		try {
+			while (!stopped && waiting.length && unconfirmed.size < restoreConcurrency) {
+				const page = waiting.shift()!
+				if (!page.active) continue
+				unconfirmed.add(page)
+				install(page)
+			}
+		} finally {
+			admitting = false
+		}
+	}
 	function subscribe(page: Page<R>) {
+		if (restoring) {
+			waiting.push(page)
+			admit()
+		} else install(page)
+	}
+	function install(page: Page<R>) {
 		const revision = ++page.revision
 		const accept = (value: unknown) => {
 			if (stopped || !page.active || revision !== page.revision || value === undefined) return
@@ -196,6 +227,9 @@ export function cursorPages<R extends object>(config: {
 				config.fail(cause)
 				loading?.reject(cause)
 				loading = undefined
+			} finally {
+				unconfirmed.delete(page)
+				admit()
 			}
 		}
 		page.accept = accept
@@ -233,6 +267,8 @@ export function cursorPages<R extends object>(config: {
 		subscribe(next)
 	}
 	function reset() {
+		waiting = []
+		unconfirmed.clear()
 		for (const page of pages) stopPage(page)
 		pages = []
 		wanted = 1
@@ -255,6 +291,8 @@ export function cursorPages<R extends object>(config: {
 		},
 		stop() {
 			stopped = true
+			waiting = []
+			unconfirmed.clear()
 			for (const page of pages) stopPage(page)
 			pages = []
 			loading?.reject(new Error('Collection subscription stopped'))
@@ -311,18 +349,16 @@ export function cursorPages<R extends object>(config: {
 			// SAFETY: each saved page above passed the cursor, rows and result metadata checks.
 			restored.at(-1)!.endCursor = (value.pages.at(-1) as SavedPages<R>['pages'][number]).endCursor
 			if (!stopped) {
+				waiting = []
+				unconfirmed.clear()
 				for (const page of pages) stopPage(page)
 				pages = restored
 				restoring = true
 				hydrating = true
 				try {
-					// Synchronous split completion splices pages (and therefore restored).
-					// Only install the original intervals; children install themselves.
-					// oxlint-disable-next-line unicorn/no-useless-spread -- Split callbacks mutate the iterated array synchronously.
-					for (const page of [...restored]) {
-						if (pages !== restored) break // A synchronous InvalidCursor reset won.
-						subscribe(page)
-					}
+					// Keep admission separate from pages, which split callbacks splice.
+					waiting = [...restored]
+					admit()
 				} finally {
 					hydrating = false
 					// Cached SDK subscriptions may answer synchronously. Let the caller

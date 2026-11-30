@@ -11,6 +11,43 @@ const query = makeFunctionReference<
 	{ page: RestoreRow[]; continueCursor: string; isDone: boolean }
 >('restore:pages')
 for (const kind of storageKinds)
+	test(`${kind}: restore admits at most 16 unconfirmed intervals and stays historical`, async () => {
+		const storage = await testStorage(kind)
+		const options = { id: 'capped', scope: 'viewer', query, pageSize: 2 }
+		const seed = kitCollection({
+			...options,
+			adapter: storage.store,
+			client: restoreTransport(42).client,
+		})
+		await seed.preload()
+		await seed.utils.awaitSync()
+		for (let i = 0; i < 19; i++) await seed.loadMore()
+		await seed.utils.close()
+		await storage.reopen()
+		const net = restoreTransport(42, 0, true)
+		const c = kitCollection({ ...options, adapter: storage.store, client: net.client })
+		try {
+			await c.preload()
+			expect(c.toArray).toHaveLength(40)
+			expect(net.watches()).toHaveLength(16)
+			const answered = new Set<ReturnType<typeof net.watches>[number]>()
+			for (let i = 0; i < 20; i++) {
+				const watch = net.watches().find((watch) => !answered.has(watch))!
+				answered.add(watch)
+				net.answer(watch)
+				expect(net.watches().length - answered.size).toBe(Math.min(16, 19 - i))
+				if (i < 19) expect(c.utils.getState().status).toBe('historical')
+			}
+			await c.utils.awaitSync()
+			expect(c.utils.getState().status).toBe('live')
+			expect(net.watches()).toHaveLength(20)
+		} finally {
+			await c.utils.close()
+			expect(net.watches()).toHaveLength(0)
+			await storage.cleanup()
+		}
+	})
+for (const kind of storageKinds)
 	test(`${kind}: saved intervals subscribe together and publish one complete live range`, async () => {
 		const storage = await testStorage(kind)
 		const options = { id: 'saved', scope: 'viewer', query, pageSize: 2 }

@@ -37,6 +37,9 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 	await database.execAsync(
 		'CREATE TABLE IF NOT EXISTS cvx_sync_opened (deployment TEXT NOT NULL, scope TEXT NOT NULL, PRIMARY KEY(deployment,scope))',
 	)
+	await database.execAsync(
+		'CREATE TABLE IF NOT EXISTS cvx_sync_epochs (scope TEXT PRIMARY KEY, epoch INTEGER NOT NULL)',
+	)
 	const snapshots = transactionalPersistence({
 		async run<T>(scope: string, change: (state: SnapshotState) => T) {
 			let result!: T
@@ -65,6 +68,30 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 	return {
 		...snapshots,
 		scopeRegistry: {
+			async epoch(scope) {
+				return (
+					(
+						await database.getFirstAsync<{ epoch: number }>(
+							'SELECT epoch FROM cvx_sync_epochs WHERE scope=?',
+							scope,
+						)
+					)?.epoch ?? 0
+				)
+			},
+			async advanceEpoch(scope) {
+				let epoch = 0
+				await database.withExclusiveTransactionAsync(async (tx) => {
+					await tx.runAsync(
+						'INSERT INTO cvx_sync_epochs(scope,epoch) VALUES(?,1) ON CONFLICT(scope) DO UPDATE SET epoch=epoch+1',
+						scope,
+					)
+					epoch = (await tx.getFirstAsync<{ epoch: number }>(
+						'SELECT epoch FROM cvx_sync_epochs WHERE scope=?',
+						scope,
+					))!.epoch
+				})
+				return epoch
+			},
 			async register(deployment, scope) {
 				await database.withExclusiveTransactionAsync(async (tx) => {
 					await tx.runAsync(

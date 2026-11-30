@@ -906,6 +906,15 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 	const ledger = durabilityLedger(),
 		origin = crypto.randomUUID()
 	const channel = options.channel ?? adapter.channel
+	// Capture this lifetime once; reading a current epoch on delivery would bless stale messages.
+	const scopeEpoch =
+		adapter.scopeEpoch?.(scope) ?? adapter.scopeRegistry?.epoch(scope) ?? Promise.resolve(0)
+	let boundEpoch: number | undefined
+	void scopeEpoch
+		.then((epoch) => {
+			boundEpoch = epoch
+		})
+		.catch(() => {})
 	let closed = false,
 		retired = false,
 		writes = Promise.resolve()
@@ -980,9 +989,14 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 	const unpeer = channel?.subscribe((message) => {
 		if (!validInvalidation(message, scope) || message.origin === origin) return
 		if (message.kind === 'retire') {
-			retired = true
-			// Close fences admission and publication synchronously; the retiring host owns storage.
-			void close().catch(() => {})
+			const retire = (epoch: number) => {
+				if (message.epoch <= epoch) return
+				retired = true
+				// Fence synchronously once bound; the retiring host owns durable cleanup.
+				void close().catch(() => {})
+			}
+			if (boundEpoch !== undefined) retire(boundEpoch)
+			else void scopeEpoch.then(retire).catch(() => {})
 			return
 		}
 		if (message.kind === 'evict') {

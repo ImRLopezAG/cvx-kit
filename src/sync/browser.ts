@@ -101,7 +101,7 @@ export async function indexedDbAdapter(
 	}
 	async function run<T>(
 		scope: IDBValidKey,
-		change: (state: SnapshotState & { opened?: string[] }) => T,
+		change: (state: SnapshotState & { opened?: string[]; epoch?: number }) => T,
 	): Promise<T> {
 		if (terminal) throw terminal
 		return new Promise<T>((resolve, reject) => {
@@ -164,7 +164,7 @@ export async function indexedDbAdapter(
 				try {
 					// SAFETY: this database's private store is written only with SnapshotState envelopes.
 					const state =
-						(read.result as (SnapshotState & { opened?: string[] }) | undefined) ??
+						(read.result as (SnapshotState & { opened?: string[]; epoch?: number }) | undefined) ??
 						emptySnapshotState()
 					const before = JSON.stringify(state)
 					result = change(state)
@@ -312,6 +312,9 @@ export async function indexedDbAdapter(
 	return {
 		...driver,
 		scopeRegistry: {
+			epoch: (scope) => run(['scope-epoch', scope], (state) => state.epoch ?? 0),
+			advanceEpoch: (scope) =>
+				run(['scope-epoch', scope], (state) => (state.epoch = (state.epoch ?? 0) + 1)),
 			register: (deployment, scope) =>
 				run(['opened-scopes', deployment], (state) => {
 					state.opened ??= []

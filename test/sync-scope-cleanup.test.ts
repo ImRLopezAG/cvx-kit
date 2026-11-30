@@ -69,7 +69,7 @@ test.each(storageKinds)(
 			expect(
 				await openedScopeRegistry({ adapter: fixture.store, deployment: 'preview' }).scopes(),
 			).toEqual(['preview-viewer'])
-			await registry.purgeOtherScopes()
+			await registry.purgeOtherScopes({ keep: 'signed-out' })
 			expect(await fixture.store.read('current-viewer', 'private-args')).toBeUndefined()
 			expect(await fixture.store.outbox!('current-viewer', (state) => state.entries.length)).toBe(0)
 		} finally {
@@ -112,7 +112,7 @@ test.each(
 			},
 			async mutation(ref) {
 				nativeWrites++
-					// SAFETY: this recipe only invokes the declared null-returning write mutation.
+				// SAFETY: this recipe only invokes the declared null-returning write mutation.
 				return null as FunctionReturnType<typeof ref>
 			},
 		}
@@ -120,24 +120,33 @@ test.each(
 			await device.adapter.write(confirmedScope, 'saved', 'old-private-row')
 			await device.adapter.write(staleScope, 'saved', 'old-stale-row')
 			if (hint === 'stale') saved.write(staleScope)
-			// Exact provisional-to-confirmed recipe: an absent hint retires every inventory ID.
+			for (const scope of [confirmedScope, staleScope]) {
+				await device.adapter.outbox!(scope, (state) => {
+					state.entries.push({
+						id: scope,
+						name: 'scope:write',
+						args: '{}',
+						fingerprint: 'confirmed\nwrite\nscope:write',
+						createdAt: 1,
+						collectionId: 'confirmed',
+						targets: ['confirmed'],
+						delivery: 'queued',
+						clientKey: 'sync:local:' + scope,
+					})
+				})
+			}
+			// A hint authorizes provisional reads only; no inventory cleanup before confirmation.
 			const scope = saved.read()
-			await device.purgeOtherScopes({ keep: scope ? [scope] : [] })
-			if (scope) {
-				await device.activate(scope)
-				kit = createKit({ client, adapter: device.adapter, scope })
-			}
-			if (scope !== confirmedScope) {
-				if (kit) {
-					await kit.purge()
-					await kit.close()
-				}
-				device.close()
-				device = openedScopeRegistry({ adapter: fixture.store, deployment: 'test' })
-				await device.purgeOtherScopes({ keep: confirmedScope })
-				await device.activate(confirmedScope)
-				kit = createKit({ client, adapter: device.adapter, scope: confirmedScope })
-			}
+			if (scope) expect(await device.adapter.read(scope, 'saved')).toBe('old-stale-row')
+			device.close()
+			device = openedScopeRegistry({ adapter: fixture.store, deployment: 'test' })
+			await device.purgeOtherScopes({ keep: confirmedScope })
+			await device.activate(confirmedScope)
+			expect(await fixture.store.read(confirmedScope, 'saved')).toBe('old-private-row')
+			expect(await fixture.store.outbox!(confirmedScope, (state) => state.entries.length)).toBe(1)
+			expect(await fixture.store.read(staleScope, 'saved')).toBeUndefined()
+			expect(await fixture.store.outbox!(staleScope, (state) => state.entries.length)).toBe(0)
+			kit = createKit({ client, adapter: device.adapter, scope: confirmedScope })
 			saved.write(confirmedScope)
 			const collection = kit!.collection({
 				id: 'confirmed',
@@ -147,9 +156,9 @@ test.each(
 			await collection.preload()
 			await collection.mutations.write({})
 			await collection.utils.awaitSync()
-			expect(nativeWrites).toBe(1)
+			expect(nativeWrites).toBe(2)
 			expect(saved.read()).toBe(confirmedScope)
-			expect(await fixture.store.read(confirmedScope, 'saved')).toBeUndefined()
+			expect(await fixture.store.read(confirmedScope, 'saved')).toBe('old-private-row')
 		} finally {
 			await kit?.close()
 			device.close()
@@ -218,6 +227,7 @@ test('registration rejection prevents saving rows and outbox args and can be ret
 		adapter: {
 			...raw,
 			scopeRegistry: {
+				...raw.scopeRegistry!,
 				list: (deployment) => raw.scopeRegistry!.list(deployment),
 				async register(deployment, scope) {
 					if (fail) throw new Error('registry unavailable')
@@ -261,12 +271,25 @@ test('Expo registry survives closing and reopening the underlying SQLite databas
 	}
 })
 
-test('retirement channel messages only accept a whole scope identity', () => {
+test('retirement channel messages only accept a whole scope identity and durable epoch', () => {
+	for (const epoch of [undefined, 0, -1, NaN, Infinity, 1.5, '1'])
+		expect(
+			validInvalidation(
+				{ scope: 'old', identity: null, kind: 'retire', origin: 'host', epoch },
+				'old',
+			),
+		).toBe(false)
 	expect(
-		validInvalidation({ scope: 'old', identity: null, kind: 'retire', origin: 'host' }, 'old'),
+		validInvalidation(
+			{ scope: 'old', identity: null, kind: 'retire', origin: 'host', epoch: 1 },
+			'old',
+		),
 	).toBe(true)
 	expect(
-		validInvalidation({ scope: 'old', identity: 'key', kind: 'retire', origin: 'host' }, 'old'),
+		validInvalidation(
+			{ scope: 'old', identity: 'key', kind: 'retire', origin: 'host', epoch: 1 },
+			'old',
+		),
 	).toBe(false)
 })
 
@@ -279,7 +302,7 @@ test.each(storageKinds)(
 		let fresh: ReturnType<typeof openedScopeRegistry> | undefined
 		try {
 			await old.adapter.write('viewer', 'old', 'private-row')
-			await old.purgeOtherScopes()
+			await old.purgeOtherScopes({ keep: 'other-viewer' })
 			await expect(old.activate('viewer')).rejects.toThrow('retired')
 			// A failed earlier cleanup may have left queue bytes behind a retirement hold.
 			await fixture.store.outbox!('viewer', (state) => {
@@ -339,6 +362,28 @@ test.each(storageKinds)(
 		} finally {
 			old.close()
 			fresh?.close()
+			await fixture.cleanup()
+		}
+	},
+)
+
+// A caller must name the authoritative survivor even when there is no saved hint.
+test.each(storageKinds)(
+	'%s rejects empty destructive cleanup without touching payloads',
+	async (kind) => {
+		const { openedScopeRegistry } = await import('../src/sync/opened-scopes')
+		const fixture = await testStorage(kind)
+		const device = openedScopeRegistry({ adapter: fixture.store, deployment: 'test' })
+		try {
+			await device.adapter.write('current', 'saved', 'private')
+			// @ts-expect-error Empty survivor lists must also fail at the type boundary.
+			await expect(device.purgeOtherScopes({ keep: [] })).rejects.toThrow('confirmed')
+			await expect(device.purgeOtherScopes({ keep: '' })).rejects.toThrow('confirmed')
+			// @ts-expect-error A missing survivor is never permission to delete every viewer.
+			await expect(device.purgeOtherScopes()).rejects.toThrow('confirmed')
+			expect(await device.adapter.read('current', 'saved')).toBe('private')
+		} finally {
+			device.close()
 			await fixture.cleanup()
 		}
 	},

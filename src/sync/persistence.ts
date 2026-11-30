@@ -25,6 +25,8 @@ import { refusalForStorage, refusalIdentity } from './refusal'
 export interface SyncPersistence {
 	/** Device-wide IDs only, partitioned by deployment within this adapter's storage. */
 	readonly scopeRegistry?: ScopeRegistryPersistence
+	/** Bind once to the epoch of the wrapper lifetime. */
+	readonly scopeEpoch?: (scope: string) => Promise<number>
 	/** Persistent means committed queue bytes survive reopening this driver; hosts still own encryption/backup. Omitted is conservatively memory-only. */
 	readonly durability?: 'persistent' | 'memory'
 	/** Optional queue capability. Atomic across connections to this scope; rollback on throw.
@@ -48,6 +50,9 @@ export interface SyncPersistence {
 	unmark(scope: string, key: string | null, expected?: string | null): Promise<void>
 }
 export interface ScopeRegistryPersistence {
+	/** Durable per-scope monotonic epoch; payload purge must never reset it. */
+	epoch(scope: string): Promise<number>
+	advanceEpoch(scope: string): Promise<number>
 	register(deployment: string, scope: string): Promise<void>
 	list(deployment: string): Promise<string[]>
 }
@@ -93,6 +98,7 @@ export function admission(
 /** Memory-only storage. Reuse the instance to restore across sessions. */
 export function memoryAdapter(): SyncPersistence {
 	const opened = new Map<string, Set<string>>()
+	const epochs = new Map<string, number>()
 	const queues = new Map<string, MemoryOutbox>()
 	const scopes = new Map<string, Map<string, SnapshotEntry & { snapshot: string }>>()
 	const markers = new Map<string, Map<string | null, string>>()
@@ -105,6 +111,14 @@ export function memoryAdapter(): SyncPersistence {
 	return {
 		durability: 'memory',
 		scopeRegistry: {
+			async epoch(scope) {
+				return epochs.get(scope) ?? 0
+			},
+			async advanceEpoch(scope) {
+				const epoch = (epochs.get(scope) ?? 0) + 1
+				epochs.set(scope, epoch)
+				return epoch
+			},
 			async register(deployment, scope) {
 				let scopes = opened.get(deployment)
 				if (!scopes) opened.set(deployment, (scopes = new Set()))

@@ -1,10 +1,14 @@
 /* oxlint-disable anti-slop/no-runtime-typeof -- Validate primitive fields received from another tab. */
-export type SyncInvalidation = Readonly<{
-	scope: string
-	identity: string | null
-	origin: string
-	kind: 'invalidate' | 'evict' | 'retire'
-}>
+export type SyncInvalidation = Readonly<
+	{
+		scope: string
+		origin: string
+	} & (
+		| { kind: 'invalidate' | 'evict'; identity: string | null }
+		/** Retirement targets lifetimes bound before this durable epoch. */
+		| { kind: 'retire'; identity: null; epoch: number }
+	)
+>
 /** Delivery preserves publication order per origin. Null invalidates the scope. Invalidate identities
  * are refusal keys (legacy snapshot keys are normalized to their refusal identity).
  * Eviction identities are concrete storage keys and never revoke authorization.
@@ -48,6 +52,14 @@ export function validInvalidation(message: unknown, scope: string): message is S
 		!('kind' in message) ||
 		typeof message.kind !== 'string' ||
 		!['invalidate', 'evict', 'retire'].includes(message.kind)
+	)
+		return false
+	if (
+		message.kind === 'retire' &&
+		(!('epoch' in message) ||
+			typeof message.epoch !== 'number' ||
+			!Number.isSafeInteger(message.epoch) ||
+			message.epoch < 1)
 	)
 		return false
 	if (!('identity' in message)) return false

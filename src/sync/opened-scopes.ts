@@ -1,6 +1,6 @@
 import type { SyncPersistence } from './persistence'
 import type { SyncInvalidationChannel } from './channel'
-import { createMemoryInvalidationChannel } from './channel'
+import { createMemoryInvalidationChannel, validInvalidation } from './channel'
 
 const localChannels = new WeakMap<SyncPersistence, SyncInvalidationChannel>()
 
@@ -13,7 +13,8 @@ export class ScopeRetiredError extends Error {
 }
 
 /** Track every opened scope, including viewers whose logout cleanup never ran.
- * Pass adapter to the kit; await purgeOtherScopes before opening the next viewer.
+ * Pass adapter to the kit. Only authoritative confirmation permits purgeOtherScopes;
+ * a saved scope hint may open provisional reads but must never authorize cleanup.
  * Scope IDs must include the deployment when deployments share a storage backend.
  */
 export function openedScopeRegistry(options: {
@@ -31,10 +32,19 @@ export function openedScopeRegistry(options: {
 	}
 	const registrations = new Map<string, Promise<void>>()
 	const retired = new Set<string>()
+	const epochs = new Map<string, number>()
+	const retirements = new Map<string, number>()
 	const origin = crypto.randomUUID()
 	const unsubscribe = channel.subscribe((message) => {
-		if (message.origin !== origin && message.kind === 'retire' && message.identity === null)
-			retired.add(message.scope)
+		if (
+			message.origin !== origin &&
+			validInvalidation(message, message.scope) &&
+			message.kind === 'retire'
+		) {
+			retirements.set(message.scope, Math.max(retirements.get(message.scope) ?? 0, message.epoch))
+			const epoch = epochs.get(message.scope)
+			if (epoch !== undefined && message.epoch > epoch) retired.add(message.scope)
+		}
 	})
 	function assertActive(scope: string) {
 		if (retired.has(scope)) throw new ScopeRetiredError()
@@ -42,10 +52,18 @@ export function openedScopeRegistry(options: {
 	function register(scope: string) {
 		let pending = registrations.get(scope)
 		if (!pending) {
-			pending = registry!.register(deployment, scope).catch((error) => {
-				registrations.delete(scope)
-				throw error
-			})
+			// Start the epoch snapshot before any registration await can cross a retirement.
+			pending = registry!
+				.epoch(scope)
+				.then(async (epoch) => {
+					epochs.set(scope, epoch)
+					if ((retirements.get(scope) ?? 0) > epoch) retired.add(scope)
+					await registry!.register(deployment, scope)
+				})
+				.catch((error) => {
+					registrations.delete(scope)
+					throw error
+				})
 			registrations.set(scope, pending)
 		}
 		return pending
@@ -58,6 +76,10 @@ export function openedScopeRegistry(options: {
 	const adapter: SyncPersistence = {
 		...raw,
 		channel,
+		scopeEpoch: async (scope) => {
+			await register(scope)
+			return epochs.get(scope)!
+		},
 		async read(scope, ...args) {
 			await register(scope)
 			if (retired.has(scope)) return
@@ -119,8 +141,12 @@ export function openedScopeRegistry(options: {
 		async activate(scope: string) {
 			await ready(scope)
 			const held = await raw.outbox?.(scope, (state) => state.holdCause === 'retired')
-			if (!held && !(await raw.pending(scope)).includes(null)) return
+			if (!held && !(await raw.pending(scope)).includes(null)) {
+				epochs.set(scope, await registry.advanceEpoch(scope))
+				return
+			}
 			assertActive(scope)
+			const epoch = await registry.advanceEpoch(scope)
 			const receipt = await raw.mark(scope, null)
 			await raw.outbox?.(scope, (state) => {
 				assertActive(scope)
@@ -129,7 +155,7 @@ export function openedScopeRegistry(options: {
 					state.holdCause = 'retired'
 				}
 			})
-			channel.publish({ scope, identity: null, kind: 'retire', origin })
+			channel.publish({ scope, identity: null, kind: 'retire', origin, epoch })
 			await raw.purge(scope)
 			await raw.outbox?.(scope, (state) => {
 				assertActive(scope)
@@ -143,23 +169,30 @@ export function openedScopeRegistry(options: {
 			assertActive(scope)
 			const generation = receipt?.find((marker) => marker.key === null)?.generation
 			if (generation !== undefined) await raw.unmark(scope, null, generation)
+			epochs.set(scope, await registry.advanceEpoch(scope))
 		},
 		/** Release the channel subscription after closing all kits using this wrapper. */
 		close: unsubscribe,
 		scopes: () => registry.list(deployment),
-		async purgeOtherScopes({ keep = [] }: { keep?: string | readonly string[] } = {}) {
-			// oxlint-disable-next-line anti-slop/no-runtime-typeof -- Normalize the public single-ID or ID-list option.
-			const retained = new Set(typeof keep === 'string' ? [keep] : keep)
+		/** Keep only authoritatively confirmed scopes. Never pass a convenience hint. */
+		async purgeOtherScopes(options: { keep: string | readonly [string, ...string[]] }) {
+			const keep = options?.keep
+			// oxlint-disable-next-line anti-slop/no-runtime-typeof -- Normalize the public single-ID or nonempty ID-list option.
+			const ids = typeof keep === 'string' ? [keep] : keep
+			if (!ids?.length || ids.some((id) => !id.trim()))
+				throw new Error('Destructive cleanup requires a nonempty confirmed scope to keep')
+			const retained = new Set(ids)
 			await Promise.all(registrations.values())
 			for (const scope of await registry.list(deployment)) {
 				if (retained.has(scope)) continue
 				retired.add(scope)
+				const epoch = await registry.advanceEpoch(scope)
 				await raw.mark(scope, null)
 				await raw.outbox?.(scope, (state) => {
 					state.held = true
 					state.holdCause = 'retired'
 				})
-				channel.publish({ scope, identity: null, kind: 'retire', origin })
+				channel.publish({ scope, identity: null, kind: 'retire', origin, epoch })
 				await raw.purge(scope)
 				await raw.outbox?.(scope, (state) => {
 					state.entries = []

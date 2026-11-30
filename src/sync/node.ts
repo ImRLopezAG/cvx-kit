@@ -59,6 +59,9 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 	database.exec(
 		'CREATE TABLE IF NOT EXISTS cvx_sync_opened (deployment TEXT NOT NULL, scope TEXT NOT NULL, PRIMARY KEY(deployment,scope))',
 	)
+	database.exec(
+		'CREATE TABLE IF NOT EXISTS cvx_sync_epochs (scope TEXT PRIMARY KEY, epoch INTEGER NOT NULL)',
+	)
 	const read = database.prepare('SELECT snapshot, usedAt FROM cvx_sync WHERE scope = ? AND key = ?')
 	const list = database.prepare(
 		'SELECT key, length(CAST(snapshot AS BLOB)) AS bytes, usedAt FROM cvx_sync WHERE scope = ?',
@@ -78,6 +81,21 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 	return {
 		durability: path === ':memory:' ? 'memory' : 'persistent',
 		scopeRegistry: {
+			async epoch(scope) {
+				return Number(
+					database.prepare('SELECT epoch FROM cvx_sync_epochs WHERE scope=?').get(scope)?.epoch ??
+						0,
+				)
+			},
+			async advanceEpoch(scope) {
+				return Number(
+					database
+						.prepare(
+							'INSERT INTO cvx_sync_epochs(scope,epoch) VALUES(?,1) ON CONFLICT(scope) DO UPDATE SET epoch=epoch+1 RETURNING epoch',
+						)
+						.get(scope)!.epoch,
+				)
+			},
 			async register(deployment, scope) {
 				database
 					.prepare('INSERT OR IGNORE INTO cvx_sync_opened(deployment,scope) VALUES(?,?)')

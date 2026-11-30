@@ -28,6 +28,20 @@ function random(seed: number) {
 	}
 }
 const turn = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+async function recover(q: ReturnType<typeof writeQueue>) {
+	for (let attempt = 0; ; attempt++) {
+		try {
+			await q.retry()
+			await q.flush()
+			return
+		} catch (error) {
+			// A previously running attempt may still report its retryable refresh failure.
+			// Recover independently of that attempt before asserting online quiescence.
+			if (!(error instanceof SyncRetryableWriteError) || attempt >= 8) throw error
+			await turn()
+		}
+	}
+}
 
 for (const kind of storageKinds)
 	test(`owned caller state machine: ${kind}, seeds 1..40`, async () => {
@@ -43,6 +57,7 @@ for (const kind of storageKinds)
 					refreshFault = false,
 					refreshRetries = 0,
 					gate: (() => void) | undefined
+				const accountingFailures: string[] = []
 				const base = fixture.store.outbox!
 				// SAFETY: the fault wrapper forwards the same generic atomic transaction and selection after injection.
 				const store = {
@@ -54,10 +69,12 @@ for (const kind of storageKinds)
 						}
 						const result = await base(...args)
 						await base(scope, (state) => {
-							expect(state.bytes, `seed ${seed} accounting`).toBe(
-								[...state.entries, ...state.failed].reduce((sum, e) => sum + outboxCharge(e), 0),
+							const recomputed = [...state.entries, ...state.failed].reduce(
+								(sum, entry) => sum + outboxCharge(entry),
+								0,
 							)
-							expect(state.bytes, `seed ${seed} capacity`).toBeLessThanOrEqual(16000)
+							if (state.bytes !== recomputed || state.bytes > 16000)
+								accountingFailures.push(JSON.stringify({ seed, bytes: state.bytes, recomputed }))
 						})
 						return result
 					}) as typeof base,
@@ -103,7 +120,16 @@ for (const kind of storageKinds)
 				})
 				await q.ready
 				const issued: { id: string; settled: boolean; promise: Promise<unknown> }[] = []
-				const check = () => {
+				const check = async () => {
+					await base(scope, (state) => {
+						const recomputed = [...state.entries, ...state.failed].reduce(
+							(sum, entry) => sum + outboxCharge(entry),
+							0,
+						)
+						expect(state.bytes, `seed ${seed}, command accounting`).toBe(recomputed)
+						expect(state.bytes, `seed ${seed}, command capacity`).toBeLessThanOrEqual(16000)
+					})
+					expect(accountingFailures).toEqual([])
 					const owners = q.ownership(),
 						state = q.state()
 					expect(new Set(owners.map((o) => o.id)).size, `seed ${seed}`).toBe(owners.length)
@@ -126,7 +152,7 @@ for (const kind of storageKinds)
 							q.close()
 							closed = true
 							await Promise.all(issued.map((call) => call.promise))
-							check()
+							await check()
 							break
 						}
 						const action = Math.floor(rng() * 15)
@@ -189,7 +215,7 @@ for (const kind of storageKinds)
 						}
 						await turn()
 						await Promise.resolve()
-						check()
+						await check()
 					}
 					gate?.()
 					gate = undefined
@@ -200,16 +226,16 @@ for (const kind of storageKinds)
 					online = true
 					if (!closed) {
 						await q.resume()
-						await q.retry()
-						await q.flush()
+						await recover(q)
 					}
 					await Promise.resolve()
-					check()
+					await check()
 					expect(
 						issued.every((c) => c.settled),
 						`quiescent seed ${seed}`,
 					).toBe(true)
 					expect(q.ownership(), `quiescent seed ${seed}`).toEqual([])
+					expect(accountingFailures).toEqual([])
 				} finally {
 					gate?.()
 					q.close()
@@ -235,6 +261,7 @@ for (const kind of storageKinds)
 				for (let seed = 41; seed <= 48; seed++) {
 					const rng = random(seed),
 						scope = `confirm-${restart}-${seed}`
+					const accountingFailures: string[] = []
 					const base = fixture.store.outbox!
 					let online = false,
 						failures = restart ? Infinity : 1 + Math.floor(rng() * 4),
@@ -246,10 +273,12 @@ for (const kind of storageKinds)
 						outbox: (async (...args: Parameters<typeof base>) => {
 							const result = await base(...args)
 							await base(scope, (state) => {
-								expect(state.bytes, `seed ${seed}`).toBe(
-									[...state.entries, ...state.failed].reduce((n, e) => n + outboxCharge(e), 0),
+								const recomputed = [...state.entries, ...state.failed].reduce(
+									(sum, entry) => sum + outboxCharge(entry),
+									0,
 								)
-								expect(state.bytes, `seed ${seed}`).toBeLessThanOrEqual(30000)
+								if (state.bytes !== recomputed || state.bytes > 30000)
+									accountingFailures.push(JSON.stringify({ seed, bytes: state.bytes, recomputed }))
 							})
 							return result
 						}) as typeof base,
@@ -308,13 +337,13 @@ for (const kind of storageKinds)
 							await q.ready
 						}
 						// Explicit flush retries and scheduled retry both use the saved checkpoint.
-						while (failures > 0) await q.flush().catch(() => {})
-						await q.flush()
+						await recover(q)
 						await Promise.all(calls)
 						expect(q.state().pending).toEqual([])
 						expect(q.state().failed).toEqual([])
 						expect(q.ownership()).toEqual([])
 						expect(sends).toBe(2)
+						expect(accountingFailures).toEqual([])
 					} finally {
 						q.close()
 						await Promise.all(calls)

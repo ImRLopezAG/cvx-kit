@@ -28,7 +28,8 @@ for (const kind of storageKinds)
 					base = fixture.store.outbox!
 				let online = false,
 					peak = 0,
-					violation = false
+					violation = false,
+					accountingMismatch = false
 				// SAFETY: metering forwards the generic atomic outbox result unchanged and inspects through the same driver API.
 				const storage = {
 					...fixture.store,
@@ -37,12 +38,12 @@ for (const kind of storageKinds)
 						await base('A', (state) => {
 							peak = Math.max(peak, state.bytes ?? 0)
 							violation ||= (state.bytes ?? 0) > limit
-							expect(state.bytes).toBe(
+							accountingMismatch ||=
+								state.bytes !==
 								[...state.entries, ...state.failed].reduce(
 									(sum, entry) => sum + outboxCharge(entry),
 									0,
-								),
-							)
+								)
 						})
 						return result
 					}) as typeof base,
@@ -75,6 +76,7 @@ for (const kind of storageKinds)
 					if (limit === 80000 && character !== '\n') expect(result).toBeInstanceOf(Error)
 					else expect(result).toBe(null)
 					expect(violation).toBe(false)
+					expect(accountingMismatch).toBe(false)
 					expect(peak).toBeLessThanOrEqual(limit)
 				} finally {
 					q.close()

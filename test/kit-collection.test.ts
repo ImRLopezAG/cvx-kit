@@ -11,10 +11,13 @@ import {
 } from 'convex/server'
 import { v } from 'convex/values'
 import { createLiveQueryCollection, eq } from '@tanstack/db'
-import { kitCollection, memoryAdapter } from '../src/sync'
+import { type KitClient, kitCollection, memoryAdapter } from '../src/sync'
 import { transport } from './fixture-sync/transport'
 
-const schema = defineSchema({ contacts: defineTable({ name: v.string() }) })
+const schema = defineSchema({
+	contacts: defineTable({ name: v.string() }),
+	effects: defineTable({ name: v.string() }),
+})
 export const list = queryGeneric({
 	args: {},
 	handler: async (ctx) => {
@@ -30,6 +33,7 @@ export const rename = mutationGeneric({
 	args: { id: v.id('contacts'), name: v.string() },
 	handler: async (ctx, args) => {
 		await ctx.db.patch(args.id, { name: args.name })
+		await ctx.db.insert('effects', { name: args.name })
 		return args.name
 	},
 })
@@ -41,7 +45,7 @@ const query = makeFunctionReference<'query', {}, { _id: string; name: string }[]
 function backend() {
 	return convexTest(schema, {
 		'./_generated/api.ts': async () => ({}),
-		'./contacts.ts': async () => ({ list, pages, rename, detail }),
+		'./contacts.ts': async () => ({ list, pages, rename, detail, create, remove }),
 	})
 }
 
@@ -180,4 +184,407 @@ test('paginated native query accumulates real pages in one collection', async ()
 	expect(contacts.toArray.map((r) => r.name)).toEqual(['a', 'b', 'c', 'd', 'e'])
 	expect(contacts.utils.getState().hasMore).toBe(false)
 	await contacts.utils.close()
+})
+
+const renameRef = makeFunctionReference<'mutation', { id: string; name: string }, string>(
+	'contacts:rename',
+)
+const detailRef = makeFunctionReference<
+	'query',
+	{ id: string },
+	{ _id: string; name: string } | null
+>('contacts:detail')
+test('native mutation helpers predict updates, isolate rollback and pass ordinary queries through', async () => {
+	const db = backend()
+	const id = await db.run((ctx) => ctx.db.insert('contacts', { name: 'before' }))
+	const reader = db.withIdentity({ subject: 'Alice' })
+	const net = transport(reader)
+	let reject!: (error: Error) => void
+	let resolve!: (value: string) => void
+	const calls: { id: string; name: string }[] = []
+	const client = {
+		...net.client,
+		// SAFETY: convex-test accepts the same reference and args as the client generic transport.
+		query: reader.query as NonNullable<KitClient['query']>,
+		// SAFETY: this transport preserves Convex mutation args/results and only gates delivery.
+		mutation: (async (_ref: typeof renameRef, args: { id: string; name: string }) => {
+			calls.push(args)
+			if (args.name === 'bad')
+				return new Promise<string>((_, no) => {
+					reject = no
+				})
+			return new Promise<string>((yes) => {
+				resolve = async (value) => {
+					await db.mutation(renameRef, args)
+					yes(value)
+				}
+			})
+		}) as NonNullable<KitClient['mutation']>,
+	}
+	const contacts = kitCollection({
+		id: 'writes',
+		query,
+		client,
+		scope: 'Alice',
+		mutations: {
+			rename: {
+				mutation: renameRef,
+				optimistic: (args, tx) =>
+					tx.update(args.id, (d) => {
+						d.name = args.name
+					}),
+			},
+			shorthand: renameRef,
+		},
+		queries: { detail: detailRef },
+	})
+	await contacts.preload()
+	await contacts.utils.awaitSync()
+	const a = contacts.mutations.rename({ id, name: 'bad' })
+	void a.catch(() => {})
+	const b = contacts.mutations.rename({ id, name: 'winner' })
+	expect(contacts.get(id)?.name).toBe('winner')
+	await expect.poll(() => calls.length).toBe(1)
+	reject(new Error('one failed'))
+	await expect(a).rejects.toThrow('one failed')
+	expect(contacts.get(id)?.name).toBe('winner')
+	await expect.poll(() => calls.length).toBe(2)
+	resolve('winner')
+	await expect(b).resolves.toBe('winner')
+	expect(contacts.get(id)?.name).toBe('winner')
+	expect((await contacts.queries.detail({ id }))?.name).toBe('winner')
+	await contacts.utils.close()
+})
+
+test('every native mutation queues offline, survives restart and sends original args once', async () => {
+	const storage = await testStorage('node')
+	const db = backend()
+	const id = await db.run((ctx) => ctx.db.insert('contacts', { name: 'before' }))
+	const reader = db.withIdentity({ subject: 'Alice' })
+	let online = false,
+		sent = 0
+	const net = transport(reader)
+	const client = {
+		...net.client,
+		// SAFETY: convex-test accepts the same reference and args as the client generic transport.
+		query: reader.query as NonNullable<KitClient['query']>,
+		// SAFETY: this transport preserves Convex mutation args/results and only gates delivery.
+		mutation: (async (ref: typeof renameRef, args: { id: string; name: string }) => {
+			sent++
+			// SAFETY: convex-test resolves the mutation refs accepted at this transport boundary.
+			return (db.mutation as NonNullable<KitClient['mutation']>)(ref, args)
+		}) as NonNullable<KitClient['mutation']>,
+		connectionState: () => ({ isWebSocketConnected: online }),
+	}
+	const options = {
+		id: 'offline',
+		client,
+		query,
+		scope: 'Alice',
+		adapter: storage.store,
+		mutations: {
+			rename: {
+				mutation: renameRef,
+				optimistic: (
+					args: { id: string; name: string },
+					tx: import('../src/sync/collection').KitEditor<{ _id: string; name: string }>,
+				) =>
+					tx.update(args.id, (d) => {
+						d.name = args.name
+					}),
+			},
+		},
+	}
+	const first = kitCollection(options)
+	await first.preload()
+	await first.utils.awaitSync()
+	const pending = first.mutations.rename({ id, name: 'queued' })
+	void pending.catch(() => {})
+	expect(first.get(id)?.name).toBe('queued')
+	await first.utils.flushWrites()
+	expect(sent).toBe(0)
+	expect(first.utils.getWriteState().pendingCount).toBe(1)
+	await first.utils.close()
+	await storage.reopen()
+	online = true
+	const reopened = kitCollection({ ...options, client: { ...client }, adapter: storage.store })
+	await reopened.preload()
+	await reopened.utils.flushWrites()
+	expect(sent).toBe(1)
+	expect(reopened.get(id)?.name).toBe('queued')
+	expect(reopened.utils.getWriteState().pendingCount).toBe(0)
+	await reopened.utils.close()
+	await storage.cleanup()
+})
+
+for (const mode of ['landed', 'lost', 'unknown', 'override'] as const)
+	test(`restart reconciles sent ${mode} using fresh server rows`, async () => {
+		const storage = await testStorage('node')
+		const db = backend()
+		const id = await db.run((ctx) => ctx.db.insert('contacts', { name: 'before' }))
+		const reader = db.withIdentity({ subject: 'Alice' })
+		const net = transport(reader)
+		let handed = false
+		const crashing = {
+			...net.client,
+			// SAFETY: convex-test accepts the same reference and args as the client generic transport.
+		query: reader.query as NonNullable<KitClient['query']>,
+			// SAFETY: this transport preserves Convex mutation args/results and only gates delivery.
+		mutation: (async (ref, args) => {
+				if (mode !== 'lost') {
+					// SAFETY: convex-test resolves this transport's native mutation refs and args.
+					await (db.mutation as NonNullable<KitClient['mutation']>)(ref, args)
+				}
+				handed = true
+				return new Promise(() => {})
+			}) as NonNullable<KitClient['mutation']>,
+		}
+		const predict = (
+			args: { id: string; name: string },
+			tx: import('../src/sync/collection').KitEditor<{ _id: string; name: string }>,
+		) =>
+			tx.update(args.id, (d) => {
+				d.name = args.name
+			})
+		const definition =
+			mode === 'unknown'
+				? renameRef
+				: mode === 'override'
+					? {
+							mutation: renameRef,
+							landed: (
+								_args: { id: string; name: string },
+								rows: readonly { _id: string; name: string }[],
+							) => rows.some((row) => row.name === 'after'),
+						}
+					: { mutation: renameRef, optimistic: predict }
+		const opts = {
+			id: 'crash',
+			query,
+			scope: 'Alice',
+			adapter: storage.store,
+			mutations: { rename: definition },
+		}
+		const first = kitCollection({ ...opts, client: crashing })
+		await first.preload()
+		await first.utils.awaitSync()
+		void first.mutations.rename({ id, name: 'after' }).catch(() => {})
+		await expect.poll(() => handed).toBe(true)
+		await first.utils.close()
+		// Model the dead connection's expired lease without waiting 30 seconds.
+		await storage.store.outbox!('Alice', (state) => {
+			for (const entry of state.entries) entry.leaseUntil = 0
+		})
+		await storage.reopen()
+		let replayed = 0,
+			uncertain = 0
+		const freshNet = transport(reader, true)
+		let release!: () => void
+		const gate = new Promise<void>((r) => {
+			release = r
+		})
+		const client = {
+			...freshNet.client,
+			// SAFETY: this transport preserves Convex query args/results and only gates delivery.
+			query: (async (ref, args) => {
+				await gate
+				// SAFETY: convex-test resolves the query refs accepted at this transport boundary.
+				return (reader.query as NonNullable<KitClient['query']>)(ref, args)
+			}) as NonNullable<KitClient['query']>,
+			// SAFETY: this transport preserves Convex mutation args/results and only gates delivery.
+		mutation: (async (ref, args) => {
+				replayed++
+				// SAFETY: convex-test resolves the mutation refs accepted at this transport boundary.
+				// SAFETY: convex-test resolves the mutation refs accepted at this transport boundary.
+			return (db.mutation as NonNullable<KitClient['mutation']>)(ref, args)
+			}) as NonNullable<KitClient['mutation']>,
+		}
+		const resumed = kitCollection({
+			...opts,
+			adapter: storage.store,
+			client,
+			onUncertain: () => {
+				uncertain++
+			},
+		})
+		void resumed.preload()
+		await new Promise((r) => setTimeout(r, 10))
+		// The restored 'before' row must never make the landed write look lost.
+		expect(replayed).toBe(0)
+		release()
+		await freshNet.deliver()
+		await resumed.utils.flushWrites()
+		if (mode === 'unknown') {
+			expect(replayed).toBe(0)
+			expect(uncertain).toBe(1)
+			expect(resumed.utils.getWriteState().pending[0].status).toBe('uncertain')
+			await resumed.utils.discardWrite(resumed.utils.getWriteState().pending[0].id)
+		} else {
+			expect(replayed).toBe(mode === 'lost' ? 1 : 0)
+			expect(await db.run((ctx) => ctx.db.query('effects').collect())).toHaveLength(1)
+		}
+		await resumed.utils.close()
+		await storage.cleanup()
+	})
+
+export const create = mutationGeneric({
+	args: { name: v.string() },
+	handler: async (ctx, args) => ctx.db.insert('contacts', args),
+})
+export const remove = mutationGeneric({
+	args: { id: v.id('contacts') },
+	handler: async (ctx, args) => {
+		await ctx.db.delete(args.id)
+		return null
+	},
+})
+const createRef = makeFunctionReference<'mutation', { name: string }, string>('contacts:create')
+const removeRef = makeFunctionReference<'mutation', { id: string }, null>('contacts:remove')
+test('predicted insert and delete replace local ids without replacing the collection', async () => {
+	const db = convexTest(schema, {
+		'./_generated/api.ts': async () => ({}),
+		'./contacts.ts': async () => ({ list, pages, rename, detail, create, remove }),
+	})
+	const reader = db.withIdentity({ subject: 'Alice' })
+	const net = transport(reader)
+	let release!: () => void
+	const gate = new Promise<void>((r) => {
+		release = r
+	})
+	const client = {
+		...net.client,
+		// SAFETY: convex-test accepts the same reference and args as the client generic transport.
+		query: reader.query as NonNullable<KitClient['query']>,
+		// SAFETY: this transport preserves Convex mutation args/results and only gates delivery.
+		mutation: (async (ref, args) => {
+			await gate
+			// SAFETY: convex-test resolves the mutation refs accepted at this transport boundary.
+			return (db.mutation as NonNullable<KitClient['mutation']>)(ref, args)
+		}) as NonNullable<KitClient['mutation']>,
+	}
+	const contacts = kitCollection({
+		id: 'insert',
+		query,
+		client,
+		scope: 'Alice',
+		mutations: {
+			create: {
+				mutation: createRef,
+				optimistic: (args, tx) => tx.insert({ _id: tx.localId(), name: args.name }),
+			},
+			remove: { mutation: removeRef, optimistic: (args, tx) => tx.delete(args.id) },
+		},
+	})
+	await contacts.preload()
+	await contacts.utils.awaitSync()
+	const same = contacts
+	const inserting = contacts.mutations.create({ name: 'new' })
+	const local = contacts.toArray[0]._id
+	expect(local).toMatch(/^sync:local:/)
+	release()
+	const real = await inserting
+	await contacts.utils.flushWrites()
+	expect(contacts).toBe(same)
+	expect(contacts.toArray[0]._id).toBe(real)
+	expect(contacts.utils.getRowKey(contacts.toArray[0])).toBe(local)
+	const deleting = contacts.mutations.remove({ id: real })
+	expect(contacts.toArray).toEqual([])
+	await deleting
+	await contacts.utils.flushWrites()
+	expect(contacts.toArray).toEqual([])
+	await contacts.utils.close()
+})
+
+test('state snapshots are stable and notify alongside rows; purge clears both collections', async () => {
+	const db = backend()
+	await db.run((ctx) => ctx.db.insert('contacts', { name: 'saved' }))
+	const reader = db.withIdentity({ subject: 'Alice' })
+	const net = transport(reader)
+	const client = net.client
+	const adapter = memoryAdapter()
+	const a = kitCollection({ id: 'a', query, client, adapter, scope: 'Alice' }),
+		b = kitCollection({ id: 'b', query, client, adapter, scope: 'Alice' })
+	const observed: string[] = []
+	const release = a.subscribeChanges(() => {
+		if (a.toArray.length) observed.push(a.utils.getState().status)
+	})
+	await Promise.all([a.preload(), b.preload()])
+	await a.utils.awaitSync()
+	expect(observed).not.toContain('loading')
+	expect(a.utils.getState()).toBe(a.utils.getState())
+	expect(a.utils.getWriteState()).toBe(a.utils.getWriteState())
+	let notifications = 0
+	const un = a.utils.subscribeState(() => {
+		notifications++
+	})
+	await a.utils.purge()
+	expect(a.toArray).toEqual([])
+	expect(b.toArray).toEqual([])
+	expect(notifications).toBeGreaterThan(0)
+	un()
+	release.unsubscribe()
+	await a.utils.close()
+})
+
+export const filtered = queryGeneric({
+	args: { name: v.string() },
+	handler: async (ctx, args) =>
+		(await ctx.db.query('contacts').collect()).filter((row) => row.name === args.name),
+})
+test('args thunk refresh changes storage and refusal identity without leaking previous rows', async () => {
+	const db = convexTest(schema, {
+		'./_generated/api.ts': async () => ({}),
+		'./contacts.ts': async () => ({ filtered }),
+	})
+	for (const name of ['a', 'b']) await db.run((ctx) => ctx.db.insert('contacts', { name }))
+	const net = transport(db)
+	let name = 'a'
+	const ref = makeFunctionReference<'query', { name: string }, { _id: string; name: string }[]>(
+		'contacts:filtered',
+	)
+	const c = kitCollection({
+		id: 'args',
+		query: ref,
+		args: () => ({ name }),
+		// SAFETY: convex-test provides the query transport for the declared test refs.
+		client: { ...net.client, query: db.query as NonNullable<KitClient['query']> },
+		scope: 'public',
+	})
+	await c.preload()
+	await c.utils.awaitSync()
+	expect(c.toArray.map((r) => r.name)).toEqual(['a'])
+	name = 'b'
+	await c.utils.refresh()
+	expect(c.toArray.map((r) => r.name)).toEqual(['b'])
+	await c.utils.close()
+})
+
+test('a disconnected rejection is uncertain and never blindly reissued in the live session', async () => {
+	const db = backend()
+	const id = await db.run((ctx) => ctx.db.insert('contacts', { name: 'before' }))
+	const reader = db.withIdentity({ subject: 'Alice' })
+	const net = transport(reader)
+	let online = true, calls = 0
+	const client: KitClient = {
+		...net.client,
+		// SAFETY: convex-test's query transport accepts the same reference and args at this test boundary.
+		// SAFETY: convex-test accepts the same reference and args as the client generic transport.
+		query: reader.query as NonNullable<KitClient['query']>,
+		connectionState: () => ({ isWebSocketConnected: online }),
+		mutation: async () => {
+			calls++
+			online = false
+			throw new Error('Connection closed without acknowledgement')
+		},
+	}
+	const c = kitCollection({ id: 'uncertain', query, client, scope: 'Alice', mutations: { rename: { mutation: renameRef, optimistic: (args, tx) => tx.update(args.id, d => { d.name = args.name }) } } })
+	await c.preload()
+	await c.utils.awaitSync()
+	void c.mutations.rename({ id, name: 'after' }).catch(() => {})
+	await expect.poll(() => calls).toBe(1)
+	online = true
+	await c.utils.flushWrites().catch(() => {})
+	expect(c.utils.getWriteState().pending[0].status).toBe('uncertain')
+	expect(calls).toBe(1)
+	await c.utils.close()
 })

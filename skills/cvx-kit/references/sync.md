@@ -12,6 +12,15 @@ queue. Install the optional `@tanstack/db` and `@tanstack/convex-db-collection` 
 `createMemoryPersistence()` and `persist:false` keep queues in memory and report `durable:false`.
 The core imports no React or platform storage. Existing server entries do not load sync.
 
+The engine is most useful for saved reads on a slow/offline warm start, reusing compatible
+saved filters, or optimistic writes that fit a secured server definition. It is not a general
+speed upgrade: Accord's 30-load browser trial found warm first rows 16–22% sooner at 100 ms
+round-trip delay, no clear cold-load improvement, and the same 48 ms revisit time with its existing
+hooks. Its main bundle grew 56,360 bytes. At no artificial delay the server beat the saved copy
+in most runs; machine load also made tail timings noisy. Keep existing hooks when they already
+meet the screen's needs. An offline-capable route must mount the local reader without first
+awaiting a network loader; persistence cannot unblock a route that never mounts it.
+
 ```ts
 import { createSync, createMemoryPersistence } from 'cvx-kit/sync'
 
@@ -233,7 +242,20 @@ await sync.mutation(api.projects.rename, { id, name: 'New name' })
 `tableMutation(definition)` owns native public mutation registration and execution. It requires
 an exact registry/schema binding and a non-variant table. `operation` is `insert`, `patch` or
 hard `remove`; this is not the audited CRUD factory's soft archive. `fields` are native `k`
-validators matching storage, without transforms, refinements or defaults. `idArg` defaults to `id`;
+validators matching storage. Portable top-level checks are supported: `min`, `max`, `gt`, `lt`,
+`length`, `regex`, `int`, `safe` and `finite` (including the `k.int()` root). For example,
+`k.string().max(120).regex(/^[a-z/]+$/)` is valid. The server runs the `k` checks and the client
+runs the fingerprinted manifest description before creating a proposal or queue entry. String
+bounds count Unicode code points, array bounds count elements, and int64 bounds remain bigint.
+Optional/nullable wrappers and descriptions are allowed. Nested checks, format helpers,
+`multipleOf`, callback `refine`/`check`, normalisers (`trim`/`lower`/`upper`/`overwrite`), defaults,
+transforms, pipes and catches are not represented in this version's portable check grammar;
+the definition error names the table, field and unsupported operation. Native validator JSON
+alone omits those semantics; arbitrary callbacks cannot be shipped in a generated manifest.
+Use the validation-only `before` hook for server-only business checks, or an existing secured
+mutation with the callback optimistic path. Those checks may reject an optimistic proposal.
+
+`idArg` defaults to `id`;
 reserved, storage-field or ambiguous names reject. Fixed `constraints` restrict target rows and
 stamp inserts/patches. `server` declares field fillers receiving only the trusted scope; these fields
 are unpredictable on the client. Predictable/server/constraint overlaps, unknown fields, custom
@@ -863,6 +885,38 @@ still apply and may split a smaller range. Set a smaller cap for large DTOs. For
 100 rows cannot establish exhaustion. Increasing this option changes admission, not projection
 semantics, so it does not change the manifest fingerprint. The general query engine keeps a default
 100 cap and accepts the same ceiling through its server `maxPageSize` option.
+
+### Definition rules and diagnostics
+
+Constructor failures name `browseQuery table "…"` or `tableMutation table "…"`, preserve the
+underlying cause, and name affected options, fields or indexes. Import-time manifest errors also
+identify the module. A minified stack is not needed to identify the rejected definition.
+
+| `browseQuery` rule      | Accepted definition / refusal reason                                                                                                                                                                                                                                                                                                         |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Options                 | Only `schema`, `relations`, `table`, `contract`, `index`, `order`, `maxPageSize`, `constraints`, `args`, `context`, `version`, `policyVersion`, `cursor`, `budgets`. No custom handler, mapper, relations selection, middleware or search mode                                                                                               |
+| Ownership               | Table belongs to the supplied relation registry, is non-variant, and the native schema uses exactly that registry's table objects. Registry/schema/DTO validation failures keep their original reason                                                                                                                                        |
+| Public projection       | Full registry public DTO, including system identity fields; every field must be string, number, int64, boolean, null, id, literal or a union of those. Optionality is allowed. Array, object, bytes, record and any fields reject, with the offending field names. No subset projection option yet                                           |
+| Index                   | Named, active, explicitly declared regular index with root scalar fields (plus system `_id`/`_creationTime`). Unknown/staged names list available active indexes; implicit `by_creation_time`/`by_id` need an explicit regular index. Native search indexes are identified separately. Nested paths/container fields reject with their names |
+| Filters                 | Shared contract fields must exist and exactly match stored native domains and optionality. Fixed `constraints` must parse under that contract's bounded scalar filter grammar; errors retain field paths. Arbitrary residual semantics do not certify coverage                                                                               |
+| Residual args           | Native Convex validators; `filters` and `paginationOpts` are reserved. The constructor owns both                                                                                                                                                                                                                                             |
+| Ordering and page bound | `asc` or `desc`; `maxPageSize` is an integer 1..1000, default 100. Per-call count above the cap rejects with its configured value                                                                                                                                                                                                            |
+| Cursor configuration    | Optional explicit `cursor` uses 1..32-character alphanumeric/underscore/hyphen `version`, `currentKeyId` and key IDs; nonempty key map of 32- or 64-byte Uint8Arrays, including current ID. Otherwise the engine resolves its documented server cursor environment at first pagination; this is a runtime configuration obligation           |
+| Trusted adapter         | `context(host, residualArgs)` supplies the authorized managed reader. It cannot replace projection/execution. Host callbacks and policy changes require a version/policy revision; code identity is not fingerprinted. Read/byte/fanout budgets continue to apply                                                                            |
+
+| `tableMutation` rule          | Accepted definition / refusal reason                                                                                                                                                                                                                                                                                     |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Options                       | Only `schema`, `relations`, `table`, `operation`, `fields`, `idArg`, `receipts`, `lifetimeMs`, `constraints`, `server`, `context`, `before`, `version`, `policyVersion`. No custom handler or undeclared effect                                                                                                          |
+| Ownership and operation       | Exact registry/schema binding, non-variant registered table; operation is `insert`, `patch` or hard `remove`                                                                                                                                                                                                             |
+| Lifetime                      | Positive safe-integer `lifetimeMs`; receipt retention must cover it                                                                                                                                                                                                                                                      |
+| ID arg                        | Default `id`; begins with ASCII letter, then letters/digits/underscore. Cannot be a storage field, `constructor`, `prototype`, or a reserved transport/system name                                                                                                                                                       |
+| Field names                   | Predictable/server/constraint fields must exist in storage. `__proto__`, `constructor`, `prototype`, `_sync`, `_id`, `_creationTime` and chosen `idArg` are reserved                                                                                                                                                     |
+| Predictable validators        | Native storage validator JSON must match. Only the portable checks and wrappers listed in the write section above are accepted; error names unsupported operation and field. Check descriptions and native top-level optionality participate in fingerprints                                                             |
+| Ownership of written fields   | Predictable fields cannot overlap server fillers or constraints. Server fillers cannot overlap constraints. `remove` declares no predictable or server-filled fields (constraints may still restrict the target)                                                                                                         |
+| Constraints and server fields | Constraints are fixed Convex values cloned at definition time and encoded in metadata/fingerprint. Server fillers receive trusted scope only. These must satisfy storage on execution; they are not inferred from public args                                                                                            |
+| Receipts and adapter          | Host must install the kit receipt table named by `receipts` with its protocol fields and `by_scope_key` index. Context must authorize every call, including receipt hits, and return a writer plus nonempty trusted viewer/tenant scope. These are execution obligations, not proof obtained by inspecting callback code |
+| Validation hook               | `before` validates declared fields without a writer or replacement result. Do not hide effects in it or in auth adapters. Change versions when callback semantics change                                                                                                                                                 |
+| Metadata bounds               | Definition fingerprint canonicalization is bounded (depth 16, 4096 nodes, 1,000,000 bytes, 1024 array items and 256 object fields). Oversized or non-Convex constraint metadata rejects with table context                                                                                                               |
 
 Tenant authorization and index selection are separate. The measured two-tenant fixture has 20
 interleaved rows per tenant: `by_score` plus tenant RLS reads **40 documents**, returning only the

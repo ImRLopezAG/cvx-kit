@@ -25,6 +25,25 @@ export function ownedQuery(
 	})
 }
 const boundaries = new WeakMap<KitClient, KitClient>()
+const acknowledgements = new WeakMap<KitClient, () => boolean>()
+/** A local SDK overlay must not clear a durable query refusal. */
+export const canAcknowledge = (client: KitClient) => acknowledgements.get(client)?.() ?? true
+/** Defer all source snapshots while native mutations may own SDK overlays. */
+export function mutationsInFlight(client: KitClient) {
+	try {
+		const state = client.connectionState?.()
+		return state?.inflightMutations !== undefined
+			? state.inflightMutations > 0
+			: (state?.hasInflightRequests ?? false)
+	} catch {
+		return true
+	}
+}
+type NativeSync = {
+	hasSyncedPastLastReconnect(): boolean
+	getMaxObservedTimestamp(): { toString(): string } | undefined
+	addOnTransitionHandler(listener: () => void): () => void
+}
 /** Observe close before the SDK can abandon outstanding query promises. */
 export function clientBoundary(client: KitClient): KitClient {
 	const previous = boundaries.get(client)
@@ -41,9 +60,17 @@ export function clientBoundary(client: KitClient): KitClient {
 			return undefined
 		}
 	}
+	const sync = nativeSync(client)
+	const stamp = () => sync?.getMaxObservedTimestamp()?.toString()
+	let transitionStamp = stamp()
+	const rechecks = new Set<() => void>()
+	let notifyingSafe = true
 	let connection = connectionState()
 	let connected = connection?.isWebSocketConnected ?? !closed
-	const observations = new Map<string, { value: Value | Error; generation: number }>()
+	const observations = new Map<
+		string,
+		{ value: Value | Error; generation: number; safe: boolean }
+	>()
 	const owners = new Map<string, number>()
 	const checkConnection = () => {
 		const state = connectionState()
@@ -59,19 +86,32 @@ export function clientBoundary(client: KitClient): KitClient {
 	}
 	const releaseConnection = closed
 		? undefined
-		: client.subscribeToConnectionState?.(checkConnection)
+		: client.subscribeToConnectionState?.(() => {
+				checkConnection()
+				for (const recheck of rechecks) recheck()
+			})
+	const releaseTransitions = sync?.addOnTransitionHandler(() => {
+		transitionStamp = stamp()
+		checkConnection()
+		for (const recheck of rechecks) recheck()
+	})
 	const keyOf = (ref: Parameters<typeof getFunctionName>[0], args: DefaultFunctionArgs) =>
 		// SAFETY: Convex query arguments are a record of native Convex values.
 		JSON.stringify([getFunctionName(ref), convexToJson(args as Record<string, Value>)])
 	const closedError = () => new LocalClientError('The Convex client is closed')
 	const hasClose = 'close' in client && typeof client.close === 'function'
 	if ('close' in client && typeof client.close === 'function') {
-		const close = client.close.bind(client)
-		client.close = (...args: unknown[]) => {
+		const close = client.close
+		client.close = function (this: unknown, ...args: unknown[]) {
 			closed = true
-			releaseConnection?.()
-			for (const listener of listeners) listener()
-			return close(...args)
+			for (const listener of [releaseConnection, releaseTransitions, ...listeners]) {
+				try {
+					listener?.()
+				} catch {
+					/* A consumer callback cannot prevent SDK close. */
+				}
+			}
+			return close.apply(this, args)
 		}
 	}
 	const boundary: KitClient = {
@@ -92,18 +132,53 @@ export function clientBoundary(client: KitClient): KitClient {
 			}
 			let baseline: unknown,
 				baselineKnown = false
-			const observe = (value: Value | Error, failed = false) => {
+			let lastGeneration = generation,
+				wasInflight = mutationsInFlight(client)
+			let current: (() => Value | undefined) | undefined
+			const observe = (value: Value | Error, failed = false, resynced = false) => {
 				checkConnection()
-				// Native simple-client replays its cache on a timer for every new listener.
-				// A matching initial cache callback carries no new server evidence.
-				if (!baselineKnown || !sameOutcome(value, baseline)) {
-					observations.set(key, { value, generation: connected ? generation : -1 })
+				const nextStamp = stamp()
+				const safe =
+					!mutationsInFlight(client) &&
+					(!sync ||
+						nextStamp !== transitionStamp ||
+						resynced ||
+						(baselineKnown && sameOutcome(value, baseline) && sync.hasSyncedPastLastReconnect()))
+				// A new listener's initial cache replay is not a new server outcome.
+				if (
+					!baselineKnown ||
+					!sameOutcome(value, baseline) ||
+					resynced ||
+					(lastGeneration !== generation && sync?.hasSyncedPastLastReconnect())
+				) {
+					observations.set(key, { value, generation: connected ? generation : -1, safe })
 					baseline = value
 					baselineKnown = true
 				}
-				if (failed) fail?.(value instanceof Error ? value : new Error(String(value)))
-				else receive(value)
+				lastGeneration = generation
+				const previousSafe = notifyingSafe
+				notifyingSafe = safe
+				try {
+					if (failed) fail?.(value instanceof Error ? value : new Error(String(value)))
+					else receive(value)
+				} finally {
+					notifyingSafe = previousSafe
+				}
 			}
+			const recheck = () => {
+				const inflight = mutationsInFlight(client)
+				const idle = wasInflight && !inflight
+				wasInflight = inflight
+				if (closed || !current || !connected || (sync && !sync.hasSyncedPastLastReconnect())) return
+				if (lastGeneration === generation && !idle) return
+				try {
+					const value = current()
+					if (value !== undefined) observe(value, false, true)
+				} catch (error) {
+					observe(error instanceof Error ? error : new Error(String(error)), true, true)
+				}
+			}
+			rechecks.add(recheck)
 			const onClose = () => fail?.(closedError())
 			listeners.add(onClose)
 			try {
@@ -116,6 +191,7 @@ export function clientBoundary(client: KitClient): KitClient {
 						(error) => observe(error instanceof Error ? error : new Error(String(error)), true),
 					)
 					release = watch
+					current = () => watch.getCurrentValue()
 					try {
 						baseline = watch.getCurrentValue()
 						baselineKnown = baseline !== undefined
@@ -125,6 +201,7 @@ export function clientBoundary(client: KitClient): KitClient {
 					}
 				} else {
 					const watch = client.watchQuery(ref, args)
+					current = () => watch.localQueryResult()
 					try {
 						baseline = watch.localQueryResult()
 						baselineKnown = baseline !== undefined
@@ -146,11 +223,13 @@ export function clientBoundary(client: KitClient): KitClient {
 				}
 				return subscription(() => {
 					listeners.delete(onClose)
+					rechecks.delete(recheck)
 					forget()
 					release()
 				})
 			} catch (error) {
 				listeners.delete(onClose)
+				rechecks.delete(recheck)
 				forget()
 				throw closed ? closedError() : error
 			}
@@ -199,7 +278,11 @@ export function clientBoundary(client: KitClient): KitClient {
 				const eligible = () => {
 					checkConnection()
 					const observed = observations.get(key)
-					return observed && connected && observed.generation === generation
+					return (
+						connected &&
+						!mutationsInFlight(client) &&
+						(!sync || (observed?.safe && observed.generation === generation))
+					)
 				}
 				try {
 					const receive = (value: Value) => {
@@ -221,28 +304,34 @@ export function clientBoundary(client: KitClient): KitClient {
 		reads.set(boundary, read)
 	}
 
-	if (client.mutation) {
-		const mutate = client.mutation.bind(client)
-		// Native watches expose optimistic overlays with no public server-only view.
-		// Keep this client free of native predictions; the kit owns its overlay layer.
-		if (hasClose)
-			client.mutation = (ref, args, options) => {
-				if (options?.optimisticUpdate !== undefined)
-					return Promise.reject(
-						new LocalClientError(
-							'Native optimistic updates cannot share a kit client; use kit predictions or a separate client',
-						),
-					)
-				return mutate(ref, args, options)
-			}
-		boundary.mutation = client.mutation.bind(client)
-	}
+	if (client.mutation) boundary.mutation = client.mutation.bind(client)
+	acknowledgements.set(client, () => notifyingSafe && !mutationsInFlight(client))
+	acknowledgements.set(boundary, () => notifyingSafe && !mutationsInFlight(client))
 	if (client.subscribeToConnectionState)
 		boundary.subscribeToConnectionState = (listener) =>
 			closed ? () => {} : client.subscribeToConnectionState!(listener)
 	boundaries.set(client, boundary)
 	boundaries.set(boundary, boundary)
 	return boundary
+}
+
+/** Installed SDK internals expose resync completion, including unchanged queries. */
+function nativeSync(client: KitClient): NativeSync | undefined {
+	try {
+		const sync = 'sync' in client ? client.sync : 'client' in client ? client.client : undefined
+		if (
+			sync &&
+			typeof sync === 'object' &&
+			'hasSyncedPastLastReconnect' in sync &&
+			typeof sync.hasSyncedPastLastReconnect === 'function' &&
+			'getMaxObservedTimestamp' in sync &&
+			'addOnTransitionHandler' in sync
+		)
+			// SAFETY: the installed SDK exposes these runtime methods on BaseConvexClient.
+			return sync as NativeSync
+	} catch {
+		// A closed SDK cannot expose its sync client. Local close handling remains authoritative.
+	}
 }
 
 function subscription(release: () => void) {

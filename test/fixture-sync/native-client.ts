@@ -14,7 +14,7 @@ export function nativeClient(kind: 'simple' | 'react') {
 			paginationOpts?: { id?: number; cursor: string | null; numItems: number; endCursor?: string }
 		}[]
 	}
-	type Message = { type: string; newVersion: number; modifications: Add[] }
+	type Message = { requestId?: number; type: string; newVersion: number; modifications: Add[] }
 	class Socket {
 		onopen?: () => void
 		onmessage?: (event: { data: string }) => void
@@ -65,6 +65,18 @@ export function nativeClient(kind: 'simple' | 'react') {
 				.flatMap((m) => m.modifications)
 				.filter((m) => m.type === 'Add'),
 		mutations: () => socket.sent.filter((m) => m.type === 'Mutation'),
+		rejectMutation() {
+			const message = socket.sent.filter((m) => m.type === 'Mutation').at(-1)!
+			socket.onmessage?.({
+				data: JSON.stringify({
+					type: 'MutationResponse',
+					requestId: message.requestId,
+					success: false,
+					result: 'rejected',
+					logLines: [],
+				}),
+			})
+		},
 		removes: () =>
 			socket.sent
 				.filter((m) => m.type === 'ModifyQuerySet')

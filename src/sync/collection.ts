@@ -1,6 +1,6 @@
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- Convex callbacks, stored JSON and function-or-args options are parsed at this I/O boundary. */
 import { ScopeRetiredError } from './opened-scopes'
-import { clientBoundary, ownedQuery } from './client'
+import { clientBoundary, ownedQuery, mutationsInFlight, canAcknowledge } from './client'
 import { deliveryQueue, type KitWriteState, type UncertainWrite, decodeArgs } from './delivery'
 import { optimisticWrites, type SyncOptimisticEditor, type PredictionMatch } from './journal'
 import { createCollection, whenSyncAccepted, type Collection, type UtilsRecord } from '@tanstack/db'
@@ -67,6 +67,8 @@ export type KitClient = (Pick<ConvexClient, 'onUpdate'> | Pick<ConvexReactClient
 			isWebSocketConnected: boolean
 			connectionCount?: number
 			connectionRetries?: number
+			hasInflightRequests?: boolean
+			inflightMutations?: number
 		}
 	}
 export type KitState = Readonly<{
@@ -213,7 +215,8 @@ export function kitCollection<
 		stopped = false,
 		refused = false,
 		evicted = false,
-		lastSnapshot: string | undefined
+		lastSnapshot: string | undefined,
+		deferredSnapshot: string | undefined
 	let readOwner = new AbortController()
 	const replaceRead = () => {
 		readOwner.abort()
@@ -301,12 +304,22 @@ export function kitCollection<
 		const bytes = encode(value)
 		if (bytes !== lastSnapshot) evicted = false
 		lastSnapshot = bytes
-		if (!evicted)
-			void runtime
-				.enqueue('cache:' + key, 'cache', async () =>
-					permit.allows() && !stopped && !evicted ? runtime.store.write(key, bytes) : false,
-				)
-				.catch(() => {})
+		persistSnapshot(bytes)
+	}
+	function persistSnapshot(bytes: string) {
+		if (evicted) return
+		deferredSnapshot = bytes
+		void runtime
+			.enqueue('cache:' + key, 'cache', async () => {
+				if (!permit.allows() || stopped || evicted || bytes !== lastSnapshot) return false
+				// SDK optimistic callbacks precede its inflight counter increment. This queued
+				// check runs after that synchronous call, without wrapping the app's mutation.
+				if (mutationsInFlight(client)) return false
+				const saved = await runtime.store.write(key, bytes)
+				if (deferredSnapshot === bytes) deferredSnapshot = undefined
+				return saved
+			})
+			.catch(() => {})
 	}
 	const utils: KitUtils = {
 		getState: state.get,
@@ -518,15 +531,7 @@ export function kitCollection<
 				const all = [...unique.values()]
 				publish(all)
 				first.resolve()
-				const bytes = encode(all)
-				if (bytes !== lastSnapshot) evicted = false
-				lastSnapshot = bytes
-				if (!evicted)
-					void runtime
-						.enqueue('cache:' + key, 'cache', async () =>
-							permit.allows() && !stopped && !evicted ? runtime.store.write(key, bytes) : false,
-						)
-						.catch(() => {})
+				saveSnapshot(all)
 			} catch (cause) {
 				fail(cause)
 			}
@@ -859,6 +864,8 @@ export function kitCollection<
 			evicted = true
 		},
 		connection() {
+			if (deferredSnapshot !== undefined && !mutationsInFlight(client))
+				persistSnapshot(deferredSnapshot)
 			if (status === 'live' && !runtime.online()) {
 				status = 'stale'
 				state.notify()
@@ -1089,6 +1096,7 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 		online: () => platformOnline() && (client.connectionState?.().isWebSocketConnected ?? true),
 		grant(permit: ReturnType<typeof fence.acquire>) {
 			const needed = fence.has(permit.key) || !fence.loaded || store.needsGrant(permit.key)
+			if (!canAcknowledge(client)) return !needed && permit.allows()
 			if (!permit.grant()) return false
 			if (needed) {
 				const ack = { allows: permit.allows, complete: store.grantAcknowledgement(permit.key) }

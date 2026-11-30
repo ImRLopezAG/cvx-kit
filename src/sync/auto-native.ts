@@ -1,4 +1,4 @@
-import { createSQLitePersistence } from './sqlite'
+import { sqliteAdapter } from './sqlite'
 import { PersistenceUnavailableError } from './unavailable'
 import {
 	persistenceFallback,
@@ -8,17 +8,17 @@ import {
 export type { AutoPersistenceOptions, SelectedPersistence } from './auto-options'
 export { PersistenceUnavailableError } from './unavailable'
 /** React Native export condition. A host handle avoids loading the optional Expo peer. */
-export async function createPersistence(
+export async function autoAdapter(
 	options: AutoPersistenceOptions = {},
 ): Promise<SelectedPersistence> {
 	try {
 		if (options.database)
-			return { ...(await createSQLitePersistence(options.database)), backend: 'sqlite' }
+			return { ...(await sqliteAdapter(options.database)), backend: 'sqlite' }
 		const { openDatabaseAsync } = await import('expo-sqlite')
 		const database = await openDatabaseAsync(options.name ?? 'cvx-kit-sync.sqlite')
 		try {
 			return {
-				...(await createSQLitePersistence(database)),
+				...(await sqliteAdapter(database)),
 				backend: 'expo-sqlite',
 				close: () => database.closeAsync(),
 			}

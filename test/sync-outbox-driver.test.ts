@@ -1,9 +1,9 @@
 // @vitest-environment node
 import { expect, test } from 'vite-plus/test'
-import { createMemoryPersistence, checkPersistence } from '../src/sync'
+import { memoryAdapter, checkPersistence } from '../src/sync'
 
 test('outbox transactions are atomic, scoped, isolated from cache eviction and rollback on errors', async () => {
-	const store = createMemoryPersistence()
+	const store = memoryAdapter()
 	await store.outbox!('A', (state) => {
 		state.entries.push({
 			id: 'one',
@@ -39,7 +39,7 @@ test('outbox transactions are atomic, scoped, isolated from cache eviction and r
 
 test('conformance rejects a driver that drops queued writes', async () => {
 	const { checkPersistence } = await import('../src/sync')
-	const base = createMemoryPersistence()
+	const base = memoryAdapter()
 	await expect(
 		checkPersistence({
 			...base,
@@ -52,23 +52,23 @@ test.each(['memory', 'node', 'indexeddb', 'expo'] as const)(
 	'%s outbox passes the exported transactional conformance checks',
 	async (kind) => {
 		const { checkPersistence } = await import('../src/sync')
-		const { createNodeSQLitePersistence } = await import('../src/sync/node')
-		const { createBrowserPersistence } = await import('../src/sync/browser')
-		const { createSQLitePersistence } = await import('../src/sync/sqlite')
+		const { nodeAdapter } = await import('../src/sync/node')
+		const { indexedDbAdapter } = await import('../src/sync/browser')
+		const { sqliteAdapter } = await import('../src/sync/sqlite')
 		const { IDBFactory } = await import('fake-indexeddb')
 		const { sqliteShim } = await import('./fixture-sync/sqlite-shim')
 		const handle = kind === 'expo' ? sqliteShim() : undefined
 		const store =
 			kind === 'memory'
-				? createMemoryPersistence()
+				? memoryAdapter()
 				: kind === 'node'
-					? createNodeSQLitePersistence(':memory:')
+					? nodeAdapter(':memory:')
 					: kind === 'indexeddb'
-						? await createBrowserPersistence({
+						? await indexedDbAdapter({
 								indexedDB: new IDBFactory(),
 								name: crypto.randomUUID(),
 							})
-						: await createSQLitePersistence(handle!)
+						: await sqliteAdapter(handle!)
 		try {
 			await checkPersistence(store)
 		} finally {
@@ -83,7 +83,7 @@ test.each(['memory', 'node', 'indexeddb', 'expo'] as const)(
 )
 
 test('conformance rejects an outbox driver that ignores record selection', async () => {
-	const base = createMemoryPersistence()
+	const base = memoryAdapter()
 	const driver = {
 		...base,
 		outbox: async <T>(scope: string, change: (state: import('../src/sync').SyncOutboxState) => T) =>

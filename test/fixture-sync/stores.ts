@@ -2,10 +2,10 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { IDBFactory } from 'fake-indexeddb'
-import { createMemoryPersistence, type SyncPersistence } from '../../src/sync'
-import { createNodeSQLitePersistence } from '../../src/sync/node'
-import { createBrowserPersistence } from '../../src/sync/browser'
-import { createSQLitePersistence } from '../../src/sync/sqlite'
+import { memoryAdapter, type SyncPersistence } from '../../src/sync'
+import { nodeAdapter } from '../../src/sync/node'
+import { indexedDbAdapter } from '../../src/sync/browser'
+import { sqliteAdapter } from '../../src/sync/sqlite'
 import { sqliteShim } from './sqlite-shim'
 export const storageKinds = ['memory', 'node', 'indexeddb', 'expo'] as const
 export async function testStorage(kind: (typeof storageKinds)[number]) {
@@ -15,12 +15,12 @@ export async function testStorage(kind: (typeof storageKinds)[number]) {
 	const handle = kind === 'expo' ? sqliteShim(join(dir, 'expo.db')) : undefined
 	let close = async () => {}
 	async function open(): Promise<SyncPersistence> {
-		if (kind === 'memory') return createMemoryPersistence()
-		if (kind === 'expo') return createSQLitePersistence(handle!)
+		if (kind === 'memory') return memoryAdapter()
+		if (kind === 'expo') return sqliteAdapter(handle!)
 		const store =
 			kind === 'node'
-				? createNodeSQLitePersistence(join(dir, 'queue.db'))
-				: await createBrowserPersistence({ indexedDB: idb, name })
+				? nodeAdapter(join(dir, 'queue.db'))
+				: await indexedDbAdapter({ indexedDB: idb, name })
 		close = () => store.close()
 		return store
 	}

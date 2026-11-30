@@ -25,7 +25,7 @@ for (const entry of [
 const client = await build({
 	absWorkingDir: root,
 	stdin: {
-		contents: "import {createSync} from 'cvx-kit/sync'; console.log(createSync)",
+		contents: "import {kitCollection} from 'cvx-kit/sync'; console.log(kitCollection)",
 		resolveDir: root,
 	},
 	bundle: true,
@@ -38,7 +38,7 @@ for (const input of Object.keys(client.metafile.inputs))
 	assert.doesNotMatch(input, /node:sqlite|convex\/react|react\//)
 console.log('cvx-kit/sync: browser bundle has no Node SQLite or React runtime')
 
-for (const entry of ['src/sync.ts', 'test/fixture-sync/sync-manifest.generated.ts']) {
+for (const entry of ['src/sync.ts']) {
 	const result = await build({
 		absWorkingDir: root,
 		entryPoints: [entry],
@@ -90,7 +90,7 @@ for (const [condition, platform, excluded] of [
 		absWorkingDir: root,
 		stdin: {
 			contents:
-				"import {createPersistence} from 'cvx-kit/sync/auto'; console.log(createPersistence)",
+				"import {autoAdapter} from 'cvx-kit/sync/auto'; console.log(autoAdapter)",
 			resolveDir: root,
 		},
 		bundle: true,

@@ -10,6 +10,15 @@ export-name API audit) — until then, the six 0.1.0 helper surfaces may still
 be renamed in a minor. Every release tag gets a GitHub Release whose notes
 are this file's matching section.
 
+## [Unreleased]
+
+### Breaking (experimental sync)
+
+- Replace `createSync` and its read/write methods with `kitCollection` and optional `createKit` shared options. Collections consume ordinary Convex queries and mutations; predictions live on the collection.
+- Remove `browseQuery`, `tableMutation`, `syncReceipts`, generated manifests and the manifest CLI. Existing native query/filter primitives remain.
+- Rename adapters to `memoryAdapter`, `indexedDbAdapter`, `nodeAdapter` and `expoAdapter`. Every declared mutation queues by default with a client-owned delivery ledger and observable uncertainty after an interrupted send.
+- Add optional `cvx-kit/sync/server` helpers for a subject-owned `sync_engine` high-water mark, composing with ordinary app mutation builders. This mode safely deduplicates interrupted deliveries while its rows are retained.
+
 ## [2.0.0-rc.6]
 
 Adds an experimental local-first client, `cvx-kit/sync`, and two server constructors it builds on. Nothing existing changes behaviour. Server entries do not load any of it.

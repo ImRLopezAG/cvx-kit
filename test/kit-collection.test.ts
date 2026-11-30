@@ -15,7 +15,7 @@ import { type KitClient, kitCollection, memoryAdapter } from '../src/sync'
 import { transport } from './fixture-sync/transport'
 
 const schema = defineSchema({
-	contacts: defineTable({ name: v.string() }),
+	contacts: defineTable({ name: v.string() }).index('by_name', ['name']),
 	effects: defineTable({ name: v.string() }),
 })
 export const list = queryGeneric({
@@ -27,7 +27,7 @@ export const list = queryGeneric({
 })
 export const pages = queryGeneric({
 	args: { paginationOpts: paginationOptsValidator },
-	handler: (ctx, args) => ctx.db.query('contacts').paginate(args.paginationOpts),
+	handler: (ctx, args) => ctx.db.query('contacts').withIndex('by_name').paginate(args.paginationOpts),
 })
 export const rename = mutationGeneric({
 	args: { id: v.id('contacts'), name: v.string() },
@@ -317,9 +317,10 @@ test('every native mutation queues offline, survives restart and sends original 
 	await storage.cleanup()
 })
 
+for (const kind of storageKinds)
 for (const mode of ['landed', 'lost', 'unknown', 'override'] as const)
-	test(`restart reconciles sent ${mode} using fresh server rows`, async () => {
-		const storage = await testStorage('node')
+	test(`${kind}: restart reconciles sent ${mode} using fresh server rows`, async () => {
+		const storage = await testStorage(kind)
 		const db = backend()
 		const id = await db.run((ctx) => ctx.db.insert('contacts', { name: 'before' }))
 		const reader = db.withIdentity({ subject: 'Alice' })
@@ -587,4 +588,104 @@ test('a disconnected rejection is uncertain and never blindly reissued in the li
 	expect(c.utils.getWriteState().pending[0].status).toBe('uncertain')
 	expect(calls).toBe(1)
 	await c.utils.close()
+})
+
+test('a mutation admitted during a send is drained without another user action', async () => {
+	const db = backend()
+	const id = await db.run(ctx => ctx.db.insert('contacts', { name: 'before' }))
+	const reader = db.withIdentity({ subject: 'Alice' })
+	let release!: () => void
+	const gate = new Promise<void>(resolve => { release = resolve })
+	let calls = 0
+	const client: KitClient = {
+		...transport(reader).client,
+		// SAFETY: this mock supplies the generic mutation transport; the test asserts delivery count only.
+		mutation: (async () => { calls++; if (calls === 1) await gate; return 'ok' }) as NonNullable<KitClient['mutation']>,
+	}
+	const c = kitCollection({ id: 'drain', query, client, adapter: memoryAdapter(), scope: 'Alice', mutations: { rename: renameRef } })
+	await c.preload()
+	const a = c.mutations.rename({ id, name: 'A' })
+	await expect.poll(() => calls).toBe(1)
+	const b = c.mutations.rename({ id, name: 'B' })
+	await expect.poll(() => c.utils.getWriteState().pendingCount).toBe(2)
+	release()
+	await a
+	await expect.poll(() => calls).toBe(2)
+	await b
+	await c.utils.flushWrites()
+	await c.utils.close()
+})
+
+test('default memory cache is isolated between Convex clients', async () => {
+	const db = backend()
+	await db.run(ctx => ctx.db.insert('contacts', { name: 'private' }))
+	const a = kitCollection({ id: 'same', query, client: transport(db.withIdentity({ subject: 'Alice' })).client, scope: 'Alice' })
+	await a.preload()
+	await a.utils.awaitSync()
+	const b = kitCollection({ id: 'same', query, client: transport(db, true).client, scope: 'Alice' })
+	void b.preload().catch(() => {})
+	await new Promise(resolve => setTimeout(resolve, 0))
+	expect(b.toArray).toEqual([])
+	await a.utils.close()
+	await b.utils.close()
+})
+
+
+test('loaded native prefix has no holes after a live insertion crosses a page boundary', async () => {
+ const db = backend()
+ for (const name of ['a', 'b', 'c', 'd', 'e']) await db.run(ctx => ctx.db.insert('contacts', { name }))
+ const net = transport(db)
+ const ref = makeFunctionReference<'query', {paginationOpts: {cursor: string|null; numItems: number}}, {page: {_id: string; name: string}[]; continueCursor: string; isDone: boolean}>('contacts:pages')
+ const c = kitCollection({id: 'prefix', query: ref, pageSize: 2, client: net.client, scope: 'public'})
+ await c.preload()
+ await c.utils.awaitSync()
+ await c.loadMore()
+ await db.run(ctx => ctx.db.insert('contacts', {name: 'aa'}))
+ await net.deliver()
+ expect(c.toArray.map(r => r.name).sort()).toEqual(['a','aa','b','c'])
+ 
+ await c.utils.close()
+})
+
+
+for (const kind of storageKinds) test(`${kind}: uncertain blocks the collection and lets unrelated collections drain`, async () => {
+ const storage = await testStorage(kind)
+ const db = backend(), reader = db.withIdentity({subject:'Alice'})
+ const id = await db.run(ctx => ctx.db.insert('contacts', {name:'before'}))
+ let sent = 0
+ const client: KitClient = {...transport(reader).client,
+ // SAFETY: the crashing transport accepts validated native mutation refs and intentionally never acknowledges.
+ mutation: (async () => {sent++; return new Promise(() => {})}) as NonNullable<KitClient['mutation']>}
+ const options = {id:'related',query,scope:'Alice',adapter:storage.store,mutations:{rename:renameRef}}
+ const c = kitCollection({...options,client})
+ await c.preload()
+ void c.mutations.rename({id,name:'ambiguous'}).catch(() => {})
+ await expect.poll(() => sent).toBe(1)
+ void c.mutations.rename({id,name:'dependent'}).catch(() => {})
+ await expect.poll(() => c.utils.getWriteState().pendingCount).toBe(2)
+ await c.utils.close()
+ await storage.store.outbox!('Alice', state => {for(const e of state.entries) e.leaseUntil = 0})
+ await storage.reopen()
+ const calls: string[] = []
+ const resumedClient: KitClient = {...transport(reader).client,
+ // SAFETY: convex-test implements the generic native client transport.
+ query: reader.query as NonNullable<KitClient['query']>,
+ // SAFETY: all refs are native fixtures, with the same args as the client API.
+ mutation: (async (ref,args) => {
+ calls.push(args.name)
+ // SAFETY: convex-test resolves native fixture mutation references and arguments.
+ return (reader.mutation as NonNullable<KitClient['mutation']>)(ref,args)
+ }) as NonNullable<KitClient['mutation']>}
+ const r = kitCollection({...options,client:resumedClient,adapter:storage.store})
+ const unrelated = kitCollection({...options,id:'unrelated',client:resumedClient,adapter:storage.store})
+ await Promise.all([r.preload(),unrelated.preload()])
+ await unrelated.mutations.rename({id,name:'unrelated'})
+ await r.utils.flushWrites()
+ expect(calls).toEqual(['unrelated'])
+ expect(r.utils.getWriteState().pending.map(w => w.status).sort()).toEqual(['queued','uncertain'])
+ await r.utils.discardWrite(r.utils.getWriteState().pending.find(w => w.status === 'uncertain')!.id)
+ await r.utils.flushWrites()
+ expect(calls).toEqual(['unrelated','dependent'])
+ await r.utils.close()
+ await storage.cleanup()
 })

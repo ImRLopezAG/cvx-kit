@@ -1,9 +1,9 @@
 // @vitest-environment node
 import { expect, test } from 'vite-plus/test'
-import { createMemoryPersistence, checkPersistenceReport } from '../src/sync'
+import { memoryAdapter, checkPersistenceReport } from '../src/sync'
 
 test('self-check attempts every disposable cleanup after a marker read failure', async () => {
-	const base = createMemoryPersistence(),
+	const base = memoryAdapter(),
 		touched = new Set<string>(),
 		purged: string[] = [],
 		cleared: (string | null)[] = []

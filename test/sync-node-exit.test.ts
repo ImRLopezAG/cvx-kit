@@ -23,7 +23,7 @@ test('an unconsumed default idle source does not keep a Node process alive', asy
 			[
 				'--input-type=module',
 				'-e',
-				`import {createSync} from ${JSON.stringify(pathToFileURL(outfile).href)}; createSync({client:{onUpdate(){return ()=>{}}},scope:'timer'}).list('test:list',{}); console.log('ready')`,
+				`import {kitCollection} from ${JSON.stringify(pathToFileURL(outfile).href)}; kitCollection({id:'timer',query:'test:list',client:{onUpdate(){return ()=>{}}},scope:'timer'}); console.log('ready')`,
 			],
 			{ encoding: 'utf8', timeout: 2500 },
 		)

@@ -8,7 +8,7 @@ import { PersistenceUnavailableError } from './unavailable'
 export type { AutoPersistenceOptions, SelectedPersistence } from './auto-options'
 export { PersistenceUnavailableError } from './unavailable'
 /** Unknown runtimes require an injected driver or explicit memory fallback. */
-export async function createPersistence(
+export async function autoAdapter(
 	options: AutoPersistenceOptions = {},
 ): Promise<SelectedPersistence> {
 	rejectUnsupportedDatabase(options)

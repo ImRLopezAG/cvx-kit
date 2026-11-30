@@ -19,7 +19,7 @@ import {
 } from './persistence'
 
 /** File-backed snapshots for Node. The caller closes the driver after sync.close(). */
-export function createNodeSQLitePersistence(
+export function nodeAdapter(
 	path: string,
 ): SyncPersistence & { close(): Promise<void> } {
 	const database = new DatabaseSync(path)

@@ -73,6 +73,7 @@ export function deliveryQueue(config: {
 		saving = Promise.resolve(),
 		running: Promise<void> | undefined,
 		closed = false,
+		requested = false,
 		held = false,
 		error: unknown,
 		sequence = 0
@@ -375,8 +376,12 @@ export function deliveryQueue(config: {
 		}
 	}
 	function drain() {
-		if (running) return running
+		if (running) {
+			requested = true
+			return running
+		}
 		if (closed) return Promise.resolve()
+		requested = false
 		running = run()
 			.catch((cause) => {
 				error = cause
@@ -386,6 +391,7 @@ export function deliveryQueue(config: {
 			.finally(() => {
 				running = undefined
 				notify()
+				if (requested && !closed && !held && config.online()) void drain().catch(() => {})
 			})
 		void running.catch(() => {})
 		return running
@@ -447,7 +453,9 @@ export function deliveryQueue(config: {
 		async flush() {
 			await ready
 			await saving
+			if (!config.online()) return
 			await drain()
+			while (running && config.online() && !held && !cached.held) await running
 			await saving
 			if (config.online() && !held && !cached.held)
 				await Promise.all(

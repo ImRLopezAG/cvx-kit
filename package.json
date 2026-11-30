@@ -19,8 +19,7 @@
 		"url": "git+https://github.com/ImRLopezAG/cvx-kit.git"
 	},
 	"bin": {
-		"cvx-kit-codemod-v2": "./tools/codemod-v2/index.mjs",
-		"cvx-kit-sync-manifest": "./tools/sync-manifest/index.mjs"
+		"cvx-kit-codemod-v2": "./tools/codemod-v2/index.mjs"
 	},
 	"files": [
 		"dist",
@@ -30,7 +29,6 @@
 		"LICENSE",
 		"skills/cvx-kit/references/*.md",
 		"tools/codemod-v2/*.mjs",
-		"tools/sync-manifest/*.mjs",
 		"tools/codemod-v2/transforms/*.mjs"
 	],
 	"type": "module",
@@ -214,6 +212,10 @@
 				"types": "./dist/sync/auto-default.d.mts",
 				"default": "./dist/sync/auto-default.mjs"
 			}
+		},
+		"./sync/server": {
+			"types": "./dist/sync/server.d.mts",
+			"import": "./dist/sync/server.mjs"
 		}
 	},
 	"scripts": {
@@ -253,7 +255,6 @@
 	"devDependencies": {
 		"@edge-runtime/vm": "^5.0.0",
 		"@playwright/test": "^1.65.1",
-		"@tanstack/convex-db-collection": "1.0.0-rc.1.5",
 		"@tanstack/db": "1.0.0-rc.1.5",
 		"@tanstack/react-db": "1.0.0-rc.1.5",
 		"@types/node": "^26.6.11",
@@ -276,7 +277,6 @@
 		"zod": "4.6.7"
 	},
 	"peerDependencies": {
-		"@tanstack/convex-db-collection": "^1.0.0-rc.1.5",
 		"@tanstack/db": "^1.0.0-rc.1.5",
 		"convex": "^1.46.0",
 		"convex-helpers": ">=0.1.130 <0.2.0",
@@ -296,9 +296,6 @@
 			"optional": true
 		},
 		"@tanstack/db": {
-			"optional": true
-		},
-		"@tanstack/convex-db-collection": {
 			"optional": true
 		},
 		"expo-sqlite": {

@@ -8,7 +8,7 @@ const { build } = createRequire(import.meta.url)('esbuild')
 const bundle = await build({
 	stdin: {
 		contents:
-			"import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {unsafeTrustGeneratedSyncManifest} from './src/filters.ts'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={...sync,...browser,unsafeTrustGeneratedSyncManifest,makeFunctionReference,getFunctionName}",
+			"import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={...sync,...browser,makeFunctionReference,getFunctionName}",
 		resolveDir: process.cwd(),
 	},
 	bundle: true,
@@ -23,16 +23,15 @@ await build({
 		contents: `
 import {convexTest} from 'convex-test'
 import {makeFunctionReference} from 'convex/server'
-import {schema} from './test/fixture-sync/functions'
-import * as queries from './test/fixture-sync/functions'
-import * as writes from './test/fixture-sync/writes'
-import {tableMutationMetadata} from './src/querying'
-const t=convexTest(schema,{'./projects.ts':async()=>queries,'./writes.ts':async()=>writes,'./_generated/server.ts':async()=>({})})
-const reader=t.withIdentity({subject:'Alice'})
-export const id=await t.run(ctx=>ctx.db.insert('projects',{name:'before',budget:1,status:'active'}))
-export const metadata=await tableMutationMetadata(writes.renameOwned)
-export async function call(kind,name,args){return reader[kind](makeFunctionReference(name),args)}
-export async function receipts(){return t.run(ctx=>ctx.db.query('syncReceipts').collect())}
+import {defineSchema,defineTable,queryGeneric,mutationGeneric} from 'convex/server'
+import {v} from 'convex/values'
+const schema=defineSchema({projects:defineTable({name:v.string()})})
+const list=queryGeneric({args:{},handler:ctx=>ctx.db.query('projects').collect()})
+const rename=mutationGeneric({args:{id:v.id('projects'),name:v.string()},handler:async(ctx,args)=>{await ctx.db.patch(args.id,{name:args.name});return args.name}})
+const t=convexTest(schema,{'./projects.ts':async()=>({list,rename}),'./_generated/server.ts':async()=>({})})
+export const id=await t.run(ctx=>ctx.db.insert('projects',{name:'before'}))
+export async function call(kind,name,args){return t[kind](makeFunctionReference(name),args)}
+
 `,
 		resolveDir: process.cwd(),
 	},
@@ -69,102 +68,29 @@ try {
 	await page.exposeBinding('syncServer', (_source, kind, name, args) =>
 		server.call(kind, name, args),
 	)
-	await proof(
-		'real handlers: offline queue survives Chromium reload and replays once',
-		async () => {
-			const saved = await page.evaluate(
-				async ({ id, metadata }) => {
-					const persistence = await syncTest.createBrowserPersistence({ name: 'outbox-reload' })
-					const ref = syncTest.makeFunctionReference('projects:list')
-					const client = {
-						query: (ref, args) => syncServer('query', syncTest.getFunctionName(ref), args),
-						mutation: (ref, args) => syncServer('mutation', syncTest.getFunctionName(ref), args),
-						onUpdate(ref, args, receive) {
-							void syncServer('query', syncTest.getFunctionName(ref), args).then(receive)
-							return () => {}
-						},
-						connectionState: () => ({ isWebSocketConnected: false }),
-					}
-					const sync = syncTest.createSync({
-						client,
-						scope: 'Alice',
-						persistence,
-						manifest: syncTest.unsafeTrustGeneratedSyncManifest({ 'writes:renameOwned': metadata }),
-					})
-					const rows = sync.list(ref, { status: 'active' }),
-						release = rows.utils.retain()
-					await rows.utils.awaitSync()
-					const pending = sync
-						.mutation(syncTest.makeFunctionReference('writes:renameOwned'), {
-							id,
-							name: 'saved offline',
-						})
-						.catch((e) => e)
-					await sync.flushWrites()
-					const good =
-						rows.toArray[0]?.name === 'saved offline' &&
-						sync.getWriteState().durable &&
-						sync.getWriteState().pendingCount === 1
-					release()
-					await sync.close()
-					await pending
-					await persistence.close()
-					return good
-				},
-				{ id: server.id, metadata: server.metadata },
-			)
-			assert.equal(saved, true)
-			await ready(page)
-			const replayed = await page.evaluate(
-				async ({ metadata }) => {
-					const persistence = await syncTest.createBrowserPersistence({ name: 'outbox-reload' })
-					let online = false
-					const client = {
-						query: (ref, args) => syncServer('query', syncTest.getFunctionName(ref), args),
-						mutation: (ref, args) => syncServer('mutation', syncTest.getFunctionName(ref), args),
-						onUpdate(ref, args, receive) {
-							if (online)
-								void syncServer('query', syncTest.getFunctionName(ref), args).then(receive)
-							return () => {}
-						},
-						connectionState: () => ({ isWebSocketConnected: online }),
-					}
-					const sync = syncTest.createSync({
-						client,
-						scope: 'Alice',
-						persistence,
-						manifest: syncTest.unsafeTrustGeneratedSyncManifest({ 'writes:renameOwned': metadata }),
-					})
-					const saved = sync.list(syncTest.makeFunctionReference('projects:list'), {
-							status: 'active',
-						}),
-						release = saved.utils.retain()
-					await saved.preload()
-					await sync.flushWrites()
-					if (
-						saved.utils.getState().status !== 'historical' ||
-						saved.toArray[0]?.name !== 'saved offline'
-					)
-						throw Error('Missing offline restored proposal')
-					online = true
-					await sync.flushWrites()
-					const rows = await client.query(syncTest.makeFunctionReference('projects:list'), {
-						status: 'active',
-					})
-					const good = rows[0]?.name === 'saved offline' && sync.getWriteState().pendingCount === 0
-					release()
-					await sync.close()
-					await persistence.close()
-					return good
-				},
-				{ metadata: server.metadata },
-			)
-			return replayed && (await server.receipts()).length === 1
-		},
-	)
+	await proof('native mutation: offline IndexedDB queue survives browser reload', async () => {
+	 const saved = await page.evaluate(async ({id}) => {
+	  const adapter=await syncTest.indexedDbAdapter({name:'outbox-reload'})
+	  const client={onUpdate(ref,args,receive){void syncServer('query',syncTest.getFunctionName(ref),args).then(receive);return ()=>{}},connectionState:()=>({isWebSocketConnected:false}),mutation:(ref,args)=>syncServer('mutation',syncTest.getFunctionName(ref),args)}
+	  const c=syncTest.kitCollection({id:'projects',query:syncTest.makeFunctionReference('projects:list'),scope:'Alice',adapter,client,mutations:{rename:{mutation:syncTest.makeFunctionReference('projects:rename'),optimistic:(a,tx)=>tx.update(a.id,d=>{d.name=a.name})}}})
+	  await c.preload();void c.mutations.rename({id,name:'saved offline'}).catch(()=>{});await c.utils.flushWrites()
+	  const good=c.toArray[0]?.name==='saved offline' && c.utils.getWriteState().pendingCount===1
+	  await c.utils.close();await adapter.close();return good
+	 },{id:server.id})
+	 assert.equal(saved,true)
+	 await ready(page)
+	 return page.evaluate(async () => {
+	  const adapter=await syncTest.indexedDbAdapter({name:'outbox-reload'})
+	  const client={onUpdate(ref,args,receive){void syncServer('query',syncTest.getFunctionName(ref),args).then(receive);return ()=>{}},query:(ref,args)=>syncServer('query',syncTest.getFunctionName(ref),args),mutation:(ref,args)=>syncServer('mutation',syncTest.getFunctionName(ref),args)}
+	  const c=syncTest.kitCollection({id:'projects',query:syncTest.makeFunctionReference('projects:list'),scope:'Alice',adapter,client,mutations:{rename:{mutation:syncTest.makeFunctionReference('projects:rename'),optimistic:(a,tx)=>tx.update(a.id,d=>{d.name=a.name})}}})
+	  await c.preload();await c.utils.flushWrites()
+	  const good=c.toArray[0]?.name==='saved offline' && c.utils.getWriteState().pendingCount===0
+	  await c.utils.close();await adapter.close();return good
+	 })
+	})
 	await proof('real IndexedDB full conformance', () =>
 		page.evaluate(async () => {
-			const d = await syncTest.createBrowserPersistence({ name: 'conformance' })
+			const d = await syncTest.indexedDbAdapter({ name: 'conformance' })
 			try {
 				await syncTest.checkPersistence(d)
 				return true
@@ -176,7 +102,7 @@ try {
 	await proof('held transaction reaches deadline and the aborted marker cannot commit later', () =>
 		page.evaluate(async () => {
 			const name = 'held-transaction'
-			const d = await syncTest.createBrowserPersistence({ name, operationTimeoutMs: 50 })
+			const d = await syncTest.indexedDbAdapter({ name, operationTimeoutMs: 50 })
 			const request = indexedDB.open(name)
 			const other = await new Promise((resolve) => {
 				request.onsuccess = () => resolve(request.result)
@@ -220,13 +146,13 @@ try {
 
 	await proof('restart saved result round trip', async () => {
 		await page.evaluate(async () => {
-			const d = await syncTest.createBrowserPersistence({ name: 'restart' })
+			const d = await syncTest.indexedDbAdapter({ name: 'restart' })
 			await d.write('viewer', 'page', 'saved')
 			await d.close()
 		})
 		await ready(page)
 		return page.evaluate(async () => {
-			const d = await syncTest.createBrowserPersistence({ name: 'restart' })
+			const d = await syncTest.indexedDbAdapter({ name: 'restart' })
 			const saved = await d.read('viewer', 'page')
 			await d.close()
 			return saved === 'saved'
@@ -239,7 +165,7 @@ try {
 		async () => {
 			for (const tab of [page, peer]) {
 				await tab.evaluate(async () => {
-					globalThis.driver = await syncTest.createBrowserPersistence({ name: 'tabs' })
+					globalThis.driver = await syncTest.indexedDbAdapter({ name: 'tabs' })
 					globalThis.callbacks = []
 					const client = {
 						onUpdate(ref, args, success, error) {
@@ -247,8 +173,7 @@ try {
 							return () => {}
 						},
 					}
-					globalThis.session = syncTest.createSync({ client, scope: 'viewer', persistence: driver })
-					globalThis.rows = session.list('tasks:list', {})
+					globalThis.rows = syncTest.kitCollection({id:'tasks',query:syncTest.makeFunctionReference('tasks:list'),client,scope:'viewer',adapter:driver})
 					void rows.preload().catch(() => {})
 				})
 				await tab.waitForFunction(() => callbacks.length > 0)
@@ -262,26 +187,26 @@ try {
 				() => rows.toArray.length === 0 && rows.utils.getState().status === 'error',
 			)
 			const fenced = await peer.evaluate(async () => {
-				await session.close()
-				const next = syncTest.createSync({
+				await rows.utils.close()
+				const source = syncTest.kitCollection({
+					id:'tasks', query:syncTest.makeFunctionReference('tasks:list'),
 					client: {
 						onUpdate() {
 							return () => {}
 						},
 					},
 					scope: 'viewer',
-					persistence: driver,
+					adapter: driver,
 				})
-				const source = next.list('tasks:list', {})
 				void source.preload().catch(() => {})
 				await new Promise((r) => setTimeout(r, 30))
 				const safe = source.toArray.length === 0
-				await next.close()
+				await source.utils.close()
 				await driver.close()
 				return safe
 			})
 			await page.evaluate(async () => {
-				await session.close()
+				await rows.utils.close()
 				await driver.close()
 			})
 			return fenced
@@ -296,7 +221,7 @@ try {
 				},
 			}
 			try {
-				await syncTest.createBrowserPersistence({ indexedDB: factory })
+				await syncTest.indexedDbAdapter({ indexedDB: factory })
 				return false
 			} catch (e) {
 				return e.reason === 'unavailable'
@@ -305,7 +230,7 @@ try {
 	)
 	await proof('browser deletion terminates the connection without reopening', () =>
 		page.evaluate(async () => {
-			const d = await syncTest.createBrowserPersistence({ name: 'delete' })
+			const d = await syncTest.indexedDbAdapter({ name: 'delete' })
 			await new Promise((resolve, reject) => {
 				const request = indexedDB.deleteDatabase('delete')
 				request.onsuccess = resolve
@@ -333,7 +258,7 @@ try {
 			}
 			let reason
 			try {
-				await syncTest.createBrowserPersistence({
+				await syncTest.indexedDbAdapter({
 					name: 'blocked',
 					indexedDB: factory,
 					openTimeoutMs: 100,
@@ -359,7 +284,7 @@ try {
 	await page.addScriptTag({ content: bundle.outputFiles[0].text })
 	await proof('real quota failure aborts payload and metadata atomically', () =>
 		page.evaluate(async () => {
-			const d = await syncTest.createBrowserPersistence({ name: 'quota' })
+			const d = await syncTest.indexedDbAdapter({ name: 'quota' })
 			try {
 				await d.write(
 					'q',

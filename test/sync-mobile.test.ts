@@ -1,15 +1,15 @@
 // @vitest-environment node
 import { expect, test } from 'vite-plus/test'
 import { checkPersistence } from '../src/sync'
-import { createSQLitePersistence } from '../src/sync/sqlite'
-import { createExpoSQLitePersistence } from '../src/sync/expo'
+import { sqliteAdapter } from '../src/sync/sqlite'
+import { expoAdapter } from '../src/sync/expo'
 import { sqliteShim } from './fixture-sync/sqlite-shim'
 
 test('mobile adapters execute the full contract over real SQLite through the Expo API shim', async () => {
 	const db = sqliteShim()
 	try {
-		await checkPersistence(await createExpoSQLitePersistence(db))
-		await checkPersistence(await createSQLitePersistence(db))
+		await checkPersistence(await expoAdapter(db))
+		await checkPersistence(await sqliteAdapter(db))
 	} finally {
 		await db.closeAsync()
 	}
@@ -17,13 +17,13 @@ test('mobile adapters execute the full contract over real SQLite through the Exp
 test('locked or unkeyed host databases reject and never create another store', async () => {
 	const db = sqliteShim()
 	await db.closeAsync()
-	await expect(createExpoSQLitePersistence(db)).rejects.toThrow()
+	await expect(expoAdapter(db)).rejects.toThrow()
 })
 
 test('mobile payload, budget eviction, metadata and grouped markers roll back together', async () => {
 	const db = sqliteShim()
 	try {
-		const driver = await createExpoSQLitePersistence(db)
+		const driver = await expoAdapter(db)
 		const policy = { now: 1, maxEntries: 1, maxBytes: 10, maxEntryBytes: 10, ttlMs: 100 }
 		await driver.write('s', 'old', 'old', policy)
 		await db.execAsync(
@@ -45,7 +45,7 @@ test('mobile payload, budget eviction, metadata and grouped markers roll back to
 test('repeated keys in one marker group still have one acknowledged generation', async () => {
 	const db = sqliteShim()
 	try {
-		const d = await createExpoSQLitePersistence(db)
+		const d = await expoAdapter(db)
 		const receipt = await d.mark('s', 'same', 'same')
 		expect(await d.pending('s')).toEqual(['same'])
 		const last = receipt && receipt.at(-1)

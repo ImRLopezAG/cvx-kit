@@ -2,14 +2,14 @@
 import { IDBFactory } from 'fake-indexeddb'
 import { expect, test, vi } from 'vite-plus/test'
 import { checkPersistence } from '../src/sync'
-import { createBrowserPersistence } from '../src/sync/browser'
+import { indexedDbAdapter } from '../src/sync/browser'
 import { ownedMarkers } from '../src/sync/ownership'
 
 test('IndexedDB conforms, survives restart and fences cross-connection acknowledgements', async () => {
 	const indexedDB = new IDBFactory(),
 		name = crypto.randomUUID()
-	const first = await createBrowserPersistence({ indexedDB, name })
-	const second = await createBrowserPersistence({ indexedDB, name })
+	const first = await indexedDbAdapter({ indexedDB, name })
+	const second = await indexedDbAdapter({ indexedDB, name })
 	try {
 		await checkPersistence(first)
 		await first.write('s', 'k', 'saved')
@@ -32,7 +32,7 @@ test('IndexedDB conforms, survives restart and fences cross-connection acknowled
 test('browser-deleted and blocked stores reject without a replacement cache', async () => {
 	const indexedDB = new IDBFactory(),
 		name = crypto.randomUUID()
-	const first = await createBrowserPersistence({ indexedDB, name })
+	const first = await indexedDbAdapter({ indexedDB, name })
 	indexedDB.deleteDatabase(name)
 	await new Promise((r) => setTimeout(r, 10))
 	await expect(first.read('s', 'k')).rejects.toMatchObject({ reason: 'versionchange' })
@@ -47,7 +47,7 @@ test('browser-deleted and blocked stores reject without a replacement cache', as
 		higher.onblocked = () => resolve()
 	})
 	await expect(
-		createBrowserPersistence({ indexedDB, name, openTimeoutMs: 10 }),
+		indexedDbAdapter({ indexedDB, name, openTimeoutMs: 10 }),
 	).rejects.toMatchObject({ reason: 'blocked' })
 	database.close()
 	const upgraded = await new Promise<IDBDatabase>((resolve) => {
@@ -61,7 +61,7 @@ test('a browser without cross-tab messaging rejects instead of silently dropping
 	Object.defineProperty(globalThis, 'BroadcastChannel', { configurable: true, value: undefined })
 	try {
 		await expect(
-			createBrowserPersistence({ indexedDB: new IDBFactory(), name: crypto.randomUUID() }),
+			indexedDbAdapter({ indexedDB: new IDBFactory(), name: crypto.randomUUID() }),
 		).rejects.toMatchObject({ reason: 'unsupported' })
 	} finally {
 		Object.defineProperty(globalThis, 'BroadcastChannel', descriptor)
@@ -81,7 +81,7 @@ test.each([
 ] as const)('IndexedDB %s rejects its deadline and cannot commit later', async (operation) => {
 	const indexedDB = new IDBFactory(),
 		name = crypto.randomUUID()
-	const driver = await createBrowserPersistence({ indexedDB, name, operationTimeoutMs: 20 })
+	const driver = await indexedDbAdapter({ indexedDB, name, operationTimeoutMs: 20 })
 	const request = indexedDB.open(name)
 	const other = await new Promise<IDBDatabase>((resolve) => {
 		request.onsuccess = () => resolve(request.result)
@@ -126,17 +126,19 @@ test.each([
 })
 
 test('a timed-out refusal marker remains failed in the session ledger until recovery', async () => {
-	const { createSync } = await import('../src/sync')
+	const { kitCollection } = await import('../src/sync')
 	const { makeFunctionReference } = await import('convex/server')
 	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
 	try {
 		const indexedDB = new IDBFactory(),
 			name = crypto.randomUUID()
-		const driver = await createBrowserPersistence({ indexedDB, name, operationTimeoutMs: 20 })
+		const driver = await indexedDbAdapter({ indexedDB, name, operationTimeoutMs: 20 })
 		let answer!: (value: { _id: string }[]) => void, fail!: (error: Error) => void
-		const sync = createSync({
+		const rows = kitCollection({
+			id: "tasks",
+			query: makeFunctionReference<'query', {}, { _id: string }[]>('tasks:list'),
 			scope: 's',
-			persistence: driver,
+			adapter: driver,
 			client: {
 				onUpdate(_r, _a, receive, error) {
 					answer = receive
@@ -146,7 +148,6 @@ test('a timed-out refusal marker remains failed in the session ledger until reco
 				},
 			},
 		})
-		const rows = sync.list(makeFunctionReference<'query', {}, { _id: string }[]>('tasks:list'), {})
 		void rows.preload().catch(() => {})
 		answer([{ _id: 'saved' }])
 		await rows.utils.awaitSync()
@@ -165,7 +166,7 @@ test('a timed-out refusal marker remains failed in the session ledger until reco
 		keep()
 		try {
 			fail(new Error('Access refused'))
-			const closed = expect(sync.close()).rejects.toMatchObject({ reason: 'timeout' })
+			const closed = expect(rows.utils.close()).rejects.toMatchObject({ reason: 'timeout' })
 			await vi.advanceTimersByTimeAsync(21)
 			await closed
 			expect(rows.toArray).toEqual([])
@@ -176,8 +177,8 @@ test('a timed-out refusal marker remains failed in the session ledger until reco
 				blocker.oncomplete = () => resolve()
 			})
 			other.close()
-			await sync.retryInvalidations()
-			await sync.close()
+			await rows.utils.retryPersistence()
+			await rows.utils.close()
 			await driver.close()
 		}
 	} finally {

@@ -59,11 +59,8 @@ describe('packed Convex components', () => {
 		const manifest = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8'))
 		expect(manifest.bin).toEqual({
 			'cvx-kit-codemod-v2': './tools/codemod-v2/index.mjs',
-			'cvx-kit-sync-manifest': './tools/sync-manifest/index.mjs',
 		})
-		expect(packedFiles.filter((file) => file.startsWith('tools/sync-manifest/'))).toEqual([
-			'tools/sync-manifest/index.mjs',
-		])
+		expect(packedFiles.filter((file) => file.startsWith('tools/sync-manifest/'))).toEqual([])
 		const codemod = packedFiles.filter((file) => file.startsWith('tools/codemod-v2/'))
 		expect(codemod).toContain('tools/codemod-v2/index.mjs')
 		expect(codemod).toContain('tools/codemod-v2/transforms/schema.mjs')
@@ -151,8 +148,7 @@ describe('packed Convex components', () => {
 			packedFiles.filter(
 				(file) =>
 					file.startsWith('tools/') &&
-					!file.startsWith('tools/codemod-v2/') &&
-					file !== 'tools/sync-manifest/index.mjs',
+					!file.startsWith('tools/codemod-v2/'),
 			),
 		).toEqual([])
 	})

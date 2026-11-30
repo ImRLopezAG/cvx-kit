@@ -1,11 +1,11 @@
 // @vitest-environment node
 import { expect, test } from 'vite-plus/test'
-import { createMemoryPersistence, checkPersistence } from '../src/sync'
+import { memoryAdapter, checkPersistence } from '../src/sync'
 import { ownedMarkers } from '../src/sync/ownership'
 import { validInvalidation } from '../src/sync/channel'
 
 test('an older session cannot acknowledge another session newer refusal', async () => {
-	const driver = createMemoryPersistence()
+	const driver = memoryAdapter()
 	const first = ownedMarkers(driver, 'scope')
 	const second = ownedMarkers(driver, 'scope')
 	await Promise.all([first.pending(), second.pending()])
@@ -18,7 +18,7 @@ test('an older session cannot acknowledge another session newer refusal', async 
 })
 
 test('clock regression never moves LRU backwards or prolongs expired snapshots', async () => {
-	const d = createMemoryPersistence()
+	const d = memoryAdapter()
 	const p = { now: 100, maxEntries: 2, maxBytes: 100, maxEntryBytes: 100, ttlMs: 10 }
 	await d.write('s', 'a', 'a', p)
 	await d.read('s', 'a', { now: 95, ttlMs: 10 })
@@ -52,11 +52,11 @@ test('channel input validates scope, kind, origin and identities before delivery
 })
 
 test('conformance checks the memory ownership and regression contract', async () => {
-	await checkPersistence(createMemoryPersistence())
+	await checkPersistence(memoryAdapter())
 })
 
 test('marker generation loading recovers after a transient driver failure', async () => {
-	const base = createMemoryPersistence()
+	const base = memoryAdapter()
 	let failing = true
 	const owned = ownedMarkers(
 		{

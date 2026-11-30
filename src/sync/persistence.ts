@@ -85,7 +85,7 @@ export function admission(
 }
 
 /** Memory-only storage. Reuse the instance to restore across sessions. */
-export function createMemoryPersistence(): SyncPersistence {
+export function memoryAdapter(): SyncPersistence {
 	const queues = new Map<string, MemoryOutbox>()
 	const scopes = new Map<string, Map<string, SnapshotEntry & { snapshot: string }>>()
 	const markers = new Map<string, Map<string | null, string>>()

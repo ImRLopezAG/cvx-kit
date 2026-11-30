@@ -1,5 +1,5 @@
 import type { SyncPersistence } from './persistence'
-import { createMemoryPersistence } from './persistence'
+import { memoryAdapter } from './persistence'
 import type { SQLiteHandle } from './sqlite'
 import { PersistenceUnavailableError } from './unavailable'
 export type AutoPersistenceOptions = {
@@ -26,7 +26,7 @@ export function persistenceFallback(
 					cause,
 				})
 	if (options.fallback !== 'memory') throw error
-	return { ...createMemoryPersistence(), backend: 'memory', unavailable: error }
+	return { ...memoryAdapter(), backend: 'memory', unavailable: error }
 }
 
 /** Unsupported conditions must reject a supplied handle before considering fallback. */

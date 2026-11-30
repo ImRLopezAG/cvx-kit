@@ -13,7 +13,7 @@ import {
 	type PaginationResult,
 } from 'convex/server'
 import { convexToJson, jsonToConvex, type Value } from 'convex/values'
-import { createMemoryPersistence, type SyncPersistence } from './persistence'
+import { memoryAdapter as createMemoryAdapter, type SyncPersistence } from './persistence'
 import { durabilityLedger } from './ledger'
 import { retainedStore, type SyncRetention } from './retention'
 import {
@@ -83,7 +83,7 @@ type Row<Q extends Query> =
 		: NonNullable<FunctionReturnType<Q>> extends readonly (infer R)[]
 			? R
 			: NonNullable<FunctionReturnType<Q>>
-type CallerArgs<Q extends Query> = Omit<FunctionArgs<Q>, 'paginationOpts'>
+type CallerArgs<Q extends Query> = Omit<FunctionArgs<Q>, 'paginationOpts'> & { paginationOpts?: never }
 type ArgsOption<Q extends Query> =
 	{} extends CallerArgs<Q>
 		? { args?: CallerArgs<Q> | (() => CallerArgs<Q>) }
@@ -125,8 +125,8 @@ export type KitCollection<
 	loadMore(): Promise<void>
 }
 
-export const memoryAdapter = createMemoryPersistence
-const defaultAdapter = memoryAdapter()
+export const memoryAdapter = createMemoryAdapter
+const defaultAdapters = new WeakMap<object, SyncPersistence>()
 const freshReaders = new WeakMap<object, () => Promise<object[]>>()
 const sessions = new WeakMap<object, WeakMap<object, Map<string, ReturnType<typeof session>>>>()
 
@@ -142,6 +142,7 @@ export function kitCollection<
 		pageSize = options.pageSize
 	if (pageSize !== undefined && (!Number.isSafeInteger(pageSize) || pageSize < 1))
 		throw new Error('pageSize must be a positive safe integer')
+	let requestedItems: number | undefined = pageSize
 	const args = () => (typeof options.args === 'function' ? options.args() : (options.args ?? {}))
 	let initialArgs = args()
 	let refusal = refusalIdentity(scope, name, initialArgs)
@@ -221,7 +222,7 @@ export function kitCollection<
 		id: options.id + ':' + key,
 		getKey: keyOf,
 		utils,
-		gcTime: 0,
+		gcTime: Infinity,
 		sync: {
 			rowUpdateMode: 'full',
 			sync(params) {
@@ -315,7 +316,7 @@ export function kitCollection<
 		const input =
 			pageSize === undefined
 				? caller
-				: { ...caller, paginationOpts: { cursor, numItems: pageSize } }
+				: { ...caller, paginationOpts: { cursor, numItems: requestedItems! } }
 		const page = {
 			args: input,
 			// SAFETY: an empty array contains no incompatible query rows.
@@ -443,7 +444,11 @@ export function kitCollection<
 			await utils.awaitSync()
 			if (!hasMore) return
 			first = deferred<void>()
-			open(initialArgs, pages.at(-1)!.cursor)
+			// Reacquire one complete prefix. Independent moving page boundaries can leave holes.
+			requestedItems = (requestedItems ?? 0) + pageSize!
+			for (const page of pages) page.release()
+			pages.length = 0
+			open(initialArgs, null)
 			await first.promise
 			await accepted
 		})().finally(() => {
@@ -471,7 +476,10 @@ export function kitCollection<
 				if (!before) throw new Error('Optimistic row is not in the collection')
 				const draft: T = structuredClone(before)
 				change(draft)
-				edit.patch(source, key, draft)
+				const previous = new Map(Object.entries(before))
+				const fields = Object.fromEntries(Object.entries(draft).filter(([field, value]) => encode(value) !== encode(previous.get(field))))
+				// SAFETY: fields are the changed own properties of this collection's typed row.
+				edit.patch(source as { id: string; toArray: T[] }, key, fields as Partial<T>)
 			},
 			delete: (key) => edit.remove(source, key),
 			// SAFETY: temporary ids deliberately inhabit the query id slot until confirmation.
@@ -492,7 +500,7 @@ export function kitCollection<
 					options.query,
 					pageSize === undefined
 						? args()
-						: { ...args(), paginationOpts: { numItems: pageSize, cursor: null } },
+						: { ...args(), paginationOpts: { numItems: requestedItems!, cursor: null } },
 				)
 				const rows = pageSize !== undefined && isRow(result) ? result.page : result
 				if (Array.isArray(rows) && rows.every(isRow)) return rows
@@ -504,7 +512,7 @@ export function kitCollection<
 				throw cause
 			}
 		}
-		await utils.awaitSync()
+		await refresh()
 		return pages.flatMap((page) => page.rows)
 	})
 	// SAFETY: each mapped alias invokes its supplied mutation ref with its inferred args.
@@ -657,7 +665,11 @@ export function createKit(options: KitOptions) {
 	}
 }
 function shared(options: KitOptions) {
-	const adapter = options.adapter ?? defaultAdapter
+	let adapter = options.adapter ?? defaultAdapters.get(options.client)
+	if (!adapter) {
+		adapter = memoryAdapter()
+		defaultAdapters.set(options.client, adapter)
+	}
 	let clients = sessions.get(adapter)
 	if (!clients) sessions.set(adapter, (clients = new WeakMap()))
 	let scopes = clients.get(options.client)

@@ -22,7 +22,7 @@ export type BrowserPersistenceOptions = {
 	operationTimeoutMs?: number
 }
 /** IndexedDB snapshots. No fallback occurs after this store is selected. */
-export async function createBrowserPersistence(
+export async function indexedDbAdapter(
 	options: BrowserPersistenceOptions = {},
 ): Promise<SyncPersistence & { channel: SyncInvalidationChannel; close(): Promise<void> }> {
 	const factory = options.indexedDB ?? globalThis.indexedDB
@@ -326,7 +326,7 @@ export function createBrowserInvalidationChannel(
 		)
 	const channel = new BroadcastChannel('cvx-kit-sync:' + name)
 	channel.onmessage = (event) => {
-		// Validation includes each receiver's scope again in createSync.
+		// Validation includes each receiver's scope again by the collection session.
 		const data = event.data
 		if (
 			!(data instanceof Object) ||

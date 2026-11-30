@@ -1,4 +1,4 @@
-import { createBrowserPersistence } from './browser'
+import { indexedDbAdapter } from './browser'
 import {
 	persistenceFallback,
 	rejectUnsupportedDatabase,
@@ -8,12 +8,12 @@ import {
 export type { AutoPersistenceOptions, SelectedPersistence } from './auto-options'
 export { PersistenceUnavailableError } from './unavailable'
 /** Browser export condition. IndexedDB only; memory fallback is explicit. */
-export async function createPersistence(
+export async function autoAdapter(
 	options: AutoPersistenceOptions = {},
 ): Promise<SelectedPersistence> {
 	rejectUnsupportedDatabase(options)
 	try {
-		return { ...(await createBrowserPersistence({ name: options.name })), backend: 'indexeddb' }
+		return { ...(await indexedDbAdapter({ name: options.name })), backend: 'indexeddb' }
 	} catch (error) {
 		return persistenceFallback(options, error)
 	}

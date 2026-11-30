@@ -29,7 +29,7 @@ export interface SQLiteHandle extends SQLiteTransaction {
 	): Promise<void>
 }
 /** Uses the supplied connection only. The host owns encryption, deadlines and closing. */
-export async function createSQLitePersistence(database: SQLiteHandle): Promise<SyncPersistence> {
+export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersistence> {
 	await database.execAsync(
 		'CREATE TABLE IF NOT EXISTS cvx_sync_scopes (scope TEXT PRIMARY KEY NOT NULL, state TEXT NOT NULL)',
 	)

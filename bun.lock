@@ -15,7 +15,6 @@
       "devDependencies": {
         "@edge-runtime/vm": "^5.0.0",
         "@playwright/test": "^1.65.1",
-        "@tanstack/convex-db-collection": "1.0.0-rc.1.5",
         "@tanstack/db": "1.0.0-rc.1.5",
         "@tanstack/react-db": "1.0.0-rc.1.5",
         "@types/node": "^26.6.11",
@@ -38,7 +37,6 @@
         "zod": "4.6.7",
       },
       "peerDependencies": {
-        "@tanstack/convex-db-collection": "^1.0.0-rc.1.5",
         "@tanstack/db": "^1.0.0-rc.1.5",
         "convex": "^1.46.0",
         "convex-helpers": ">=0.1.130 <0.2.0",
@@ -48,7 +46,6 @@
         "zod": "^4.6.7",
       },
       "optionalPeers": [
-        "@tanstack/convex-db-collection",
         "@tanstack/db",
         "effect",
         "expo-sqlite",
@@ -567,13 +564,9 @@
 
     "@standard-schema/spec": ["@standard-schema/spec@1.1.0", "", {}, "sha512-l2aFy5jALhniG5HgqrD6jXLi/rUWrKvqN/qJx6yoJsgKhblVd+iqqU4RCXavm/jPityDo5TCvKMnpjKnOriy0w=="],
 
-    "@tanstack/convex-db-collection": ["@tanstack/convex-db-collection@1.0.0-rc.1.5", "", { "dependencies": { "@standard-schema/spec": "^1.1.0", "@tanstack/db": "1.0.0-rc.1.5", "@tanstack/offline-transactions": "1.2.1" }, "peerDependencies": { "convex": "^1.47.0", "typescript": ">=4.7" } }, "sha512-U8HLeObpgYDjZQHWn+q1CazumFggeumfHsGG527mngOQTimVov/vwpIImIS92w/uPdYN6UFWVdwYmnVOBXk1mg=="],
-
     "@tanstack/db": ["@tanstack/db@1.0.0-rc.1.5", "", { "dependencies": { "@standard-schema/spec": "^1.1.0", "@tanstack/db-ivm": "1.0.0-rc.1.3", "@tanstack/pacer-lite": "^0.3.0" }, "peerDependencies": { "typescript": ">=4.7" } }, "sha512-Cpbrc7e1ZcM5j+l/hltVB4IuA6P2i1Py7WRqUsbb0Whof/eylpEfJzx0wgw/2PiOF+s3wJlIXArmghe/zjZR/g=="],
 
     "@tanstack/db-ivm": ["@tanstack/db-ivm@1.0.0-rc.1.3", "", { "dependencies": { "fractional-indexing": "^3.4.0" }, "peerDependencies": { "typescript": ">=4.7" } }, "sha512-4LhRE/6nypOURscUzRyjqffaANVBK8TDv/011cLz79NMxNpZuNgjzwV3s9Z+Rb1d4je+ooRBfPt8hPmGp6dPMw=="],
-
-    "@tanstack/offline-transactions": ["@tanstack/offline-transactions@1.2.1", "", { "peerDependencies": { "@react-native-community/netinfo": ">=11.0.0", "@tanstack/db": "^1.0.0-rc.0", "react-native": ">=0.70.0" }, "optionalPeers": ["@react-native-community/netinfo", "react-native"] }, "sha512-/tOkmOis4xu56ARlCSvSzCkng1YjCrixv9EFRPZZ8qeBz8mr5PAcUuMZWJB1jwD2/ypgjuTiCNFHQz5M/wBWbA=="],
 
     "@tanstack/pacer-lite": ["@tanstack/pacer-lite@0.3.0", "", {}, "sha512-+YeHKWX5Zd1Irga2smwAolGtzOcf8VVYhM2QI5XEA5TN58iKKufTjhvrbTCEgLLglR1ynHMGVT/l4m5PkwOdaw=="],
 

@@ -5,7 +5,8 @@ import { v } from 'convex/values'
 import { k } from '../src/k'
 import { kTable } from '../src/table'
 import { defineRelations } from '../src/relations'
-import { browseQuery } from '../src/querying'
+import { createQueryEngine } from '../src/querying'
+import { queryGeneric, paginationOptsValidator } from 'convex/server'
 import { defineFilterContract, type SharedFilters } from '../src/filters'
 import { registerQueryReader } from '../src/querying/security'
 const fields = {
@@ -27,26 +28,10 @@ const items = kTable(
 )
 const schema = defineSchema({ items: items.table.index('by_text', ['text']) })
 const relations = defineRelations({ items }, () => ({}))
-const endpoint = browseQuery({
-	schema,
-	relations,
-	table: 'items',
-	contract,
-	index: 'by_text',
-	cursor: { version: '1', currentKeyId: 'x', keys: { x: new Uint8Array(64).fill(5) } },
-	context: (ctx) => ({
-		db: registerQueryReader(ctx.db, ctx.db, {
-			scope: {
-				mode: 'trusted',
-				principal: 'fixture',
-				organization: null,
-				tenant: null,
-				role: null,
-			},
-			rules: {},
-			defaultPolicy: 'allow',
-		}),
-	}),
+const engine = createQueryEngine({ schema, relations }, { cursor: { version: '1', currentKeyId: 'x', keys: { x: new Uint8Array(64).fill(5) } } })
+const endpoint = queryGeneric({
+ args: { filters: contract.schema.validator, paginationOpts: paginationOptsValidator },
+ handler: (ctx, args) => engine({ db: registerQueryReader(ctx.db, ctx.db, { scope: { mode: 'trusted', principal: 'fixture', organization: null, tenant: null, role: null }, rules: {}, defaultPolicy: 'allow' }) }).items.orderBy('by_text').paginate({ filters: args.filters, cursor: args.paginationOpts.cursor, numItems: args.paginationOpts.numItems }),
 })
 const cases: SharedFilters<typeof fields>[] = [
 	{},

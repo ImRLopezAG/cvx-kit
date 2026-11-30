@@ -3,17 +3,17 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, test } from 'vite-plus/test'
-import { createMemoryPersistence, checkPersistence } from '../src/sync'
-import { createNodeSQLitePersistence } from '../src/sync/node'
+import { memoryAdapter, checkPersistence } from '../src/sync'
+import { nodeAdapter } from '../src/sync/node'
 
 test('memory driver satisfies the snapshot contract', async () => {
-	await checkPersistence(createMemoryPersistence())
+	await checkPersistence(memoryAdapter())
 })
 test('Node SQLite satisfies the same contract and survives reopening', async () => {
 	const directory = mkdtempSync(join(tmpdir(), 'cvx-sync-'))
 	try {
 		const path = join(directory, 'cache.sqlite')
-		const first = createNodeSQLitePersistence(path)
+		const first = nodeAdapter(path)
 		await checkPersistence(first)
 		const envelope = JSON.stringify({
 			page: [{ _id: 'a' }],
@@ -24,7 +24,7 @@ test('Node SQLite satisfies the same contract and survives reopening', async () 
 		})
 		await first.write('A', 'first', envelope)
 		await first.close()
-		const second = createNodeSQLitePersistence(path)
+		const second = nodeAdapter(path)
 		expect(await second.read('A', 'first')).toBe(envelope)
 		expect(await second.read('B', 'first')).toBeUndefined()
 		await second.close()
@@ -37,7 +37,7 @@ test('driver conformance exposes deletion failures', async () => {
 	const locked = new Error('disk locked')
 	await expect(
 		checkPersistence({
-			...createMemoryPersistence(),
+			...memoryAdapter(),
 			async remove() {
 				throw locked
 			},
@@ -46,7 +46,7 @@ test('driver conformance exposes deletion failures', async () => {
 })
 
 test('driver conformance rejects a driver that silently rewrites malformed snapshot bytes', async () => {
-	const memory = createMemoryPersistence()
+	const memory = memoryAdapter()
 	await expect(
 		checkPersistence({
 			...memory,
@@ -62,8 +62,8 @@ test.each(['memory', 'sqlite'])(
 	async (kind) => {
 		const directory = mkdtempSync(join(tmpdir(), 'cvx-retention-'))
 		const sqlite =
-			kind === 'sqlite' ? createNodeSQLitePersistence(join(directory, 'cache.sqlite')) : undefined
-		const driver = sqlite ?? createMemoryPersistence()
+			kind === 'sqlite' ? nodeAdapter(join(directory, 'cache.sqlite')) : undefined
+		const driver = sqlite ?? memoryAdapter()
 		const policy = { now: 1, maxEntries: 2, maxBytes: 6, maxEntryBytes: 4, ttlMs: 10 }
 		try {
 			await driver.write('A', 'a', 'aa', policy)
@@ -105,7 +105,7 @@ test('SQLite rolls back eviction payload and metadata if replacement fails', asy
 	const directory = mkdtempSync(join(tmpdir(), 'cvx-atomic-'))
 	try {
 		const path = join(directory, 'cache.sqlite')
-		const driver = createNodeSQLitePersistence(path)
+		const driver = nodeAdapter(path)
 		await driver.write('A', 'old', 'old', {
 			now: 1,
 			maxEntries: 1,
@@ -141,8 +141,8 @@ test.each(['memory', 'sqlite'])(
 	async (kind) => {
 		const directory = mkdtempSync(join(tmpdir(), 'cvx-restore-'))
 		const sqlite =
-			kind === 'sqlite' ? createNodeSQLitePersistence(join(directory, 'cache.sqlite')) : undefined
-		const driver = sqlite ?? createMemoryPersistence()
+			kind === 'sqlite' ? nodeAdapter(join(directory, 'cache.sqlite')) : undefined
+		const driver = sqlite ?? memoryAdapter()
 		try {
 			await driver.write('A', 'row', 'row', {
 				now: 1,
@@ -163,7 +163,7 @@ test.each(['memory', 'sqlite'])(
 )
 
 test('driver conformance requires admission information for policy writes', async () => {
-	const base = createMemoryPersistence()
+	const base = memoryAdapter()
 	await expect(
 		checkPersistence({
 			...base,
@@ -179,11 +179,11 @@ test('SQLite deletion markers survive reopening and grouped marker writes roll b
 	const directory = mkdtempSync(join(tmpdir(), 'cvx-markers-'))
 	try {
 		const path = join(directory, 'cache.sqlite')
-		const first = createNodeSQLitePersistence(path)
+		const first = nodeAdapter(path)
 		await first.write('A', 'saved', 'saved')
 		await first.mark('A', 'saved', null)
 		await first.close()
-		const second = createNodeSQLitePersistence(path)
+		const second = nodeAdapter(path)
 		expect(new Set(await second.pending('A'))).toEqual(new Set(['saved', null]))
 		expect(await second.read('A', 'saved', { now: Date.now(), ttlMs: 100000 })).toBeUndefined()
 		await second.purge('A')
@@ -209,7 +209,7 @@ test.each(['read', 'write', 'remove', 'purge', 'entries', 'mark', 'pending', 'un
 		const unavailable = new Error(operation + ' unavailable')
 		await expect(
 			checkPersistence({
-				...createMemoryPersistence(),
+				...memoryAdapter(),
 				[operation]: async () => {
 					throw unavailable
 				},

@@ -1,1 +1,1 @@
-export { browse, list, page } from '../fixture-packed-sync/consumer'
+export { list, detail, page, rename, countedRename } from '../fixture-packed-sync/consumer'

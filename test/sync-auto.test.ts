@@ -1,10 +1,10 @@
 // @vitest-environment node
 import { expect, test } from 'vite-plus/test'
-import { createPersistence as nodePersistence } from '../src/sync/auto-node'
-import { createPersistence as browserPersistence } from '../src/sync/auto-browser'
-import { createPersistence as nativePersistence } from '../src/sync/auto-native'
-import { createPersistence as unsupportedPersistence } from '../src/sync/auto-default'
-import { checkPersistenceReport, createMemoryPersistence } from '../src/sync'
+import { autoAdapter as nodePersistence } from '../src/sync/auto-node'
+import { autoAdapter as browserPersistence } from '../src/sync/auto-browser'
+import { autoAdapter as nativePersistence } from '../src/sync/auto-native'
+import { autoAdapter as unsupportedPersistence } from '../src/sync/auto-default'
+import { checkPersistenceReport, memoryAdapter } from '../src/sync'
 import { sqliteShim } from './fixture-sync/sqlite-shim'
 
 test('auto selection reports the backend and requires explicit memory fallback', async () => {
@@ -24,8 +24,8 @@ test('auto selection reports the backend and requires explicit memory fallback',
 	}
 })
 test('device self-check returns structured success, failure and bounded timeout', async () => {
-	expect((await checkPersistenceReport(createMemoryPersistence())).status).toBe('passed')
-	const driver = createMemoryPersistence()
+	expect((await checkPersistenceReport(memoryAdapter())).status).toBe('passed')
+	const driver = memoryAdapter()
 	expect(
 		await checkPersistenceReport({
 			...driver,

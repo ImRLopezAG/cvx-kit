@@ -221,7 +221,22 @@ export function clientBoundary(client: KitClient): KitClient {
 		reads.set(boundary, read)
 	}
 
-	if (client.mutation) boundary.mutation = client.mutation.bind(client)
+	if (client.mutation) {
+		const mutate = client.mutation.bind(client)
+		// Native watches expose optimistic overlays with no public server-only view.
+		// Keep this client free of native predictions; the kit owns its overlay layer.
+		if (hasClose)
+			client.mutation = (ref, args, options) => {
+				if (options?.optimisticUpdate !== undefined)
+					return Promise.reject(
+						new LocalClientError(
+							'Native optimistic updates cannot share a kit client; use kit predictions or a separate client',
+						),
+					)
+				return mutate(ref, args, options)
+			}
+		boundary.mutation = client.mutation.bind(client)
+	}
 	if (client.subscribeToConnectionState)
 		boundary.subscribeToConnectionState = (listener) =>
 			closed ? () => {} : client.subscribeToConnectionState!(listener)

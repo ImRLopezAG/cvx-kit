@@ -3,6 +3,7 @@ import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import { clientBoundary, LocalClientError } from '../src/sync/client'
 import { kitCollection, type KitClient } from '../src/sync'
+import type { DeliveryWrite } from '../src/sync/delivery'
 import { nativeClient } from './fixture-sync/native-client'
 import { storageKinds, testStorage } from './fixture-sync/stores'
 import { restoreTransport } from './fixture-sync/restore'
@@ -19,7 +20,7 @@ for (const sdk of ['simple', 'react'] as const)
 					read === 'query'
 						? boundary.query!(query, {})
 						: new Promise((resolve, reject) => {
-								release = boundary.onUpdate!(query, {}, resolve, reject)
+								if ('onUpdate' in boundary) release = boundary.onUpdate(query, {}, resolve, reject)
 							})
 				const settled = result.then(
 					(value) => ({ value }),
@@ -75,7 +76,7 @@ for (const kind of storageKinds)
 				await seed.loadMore()
 				await seed.utils.close()
 				await storage.store.outbox!(common.scope, (state) => {
-					state.entries.push({
+					const entry: DeliveryWrite = {
 						id: 'sent',
 						name: 'rows:write',
 						args: '{}',
@@ -85,7 +86,8 @@ for (const kind of storageKinds)
 						targets: ['rows'],
 						delivery: 'sent',
 						sentBy: 'dead-owner',
-					})
+					}
+					state.entries.push(entry)
 				})
 				const net = nativeClient(sdk),
 					rows = kitCollection({ ...common, client: net.client })

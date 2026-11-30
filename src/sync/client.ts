@@ -12,7 +12,7 @@ export function clientBoundary(client: KitClient): KitClient {
 	let closed = 'closed' in client && client.closed === true
 	const closedError = () => new LocalClientError('The Convex client is closed')
 	const hasClose = 'close' in client && typeof client.close === 'function'
-	if (hasClose) {
+	if ('close' in client && typeof client.close === 'function') {
 		const close = client.close.bind(client)
 		client.close = (...args: unknown[]) => {
 			closed = true

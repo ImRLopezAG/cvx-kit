@@ -10,6 +10,7 @@ import {
 	lastKnownScope,
 } from '../src/sync'
 import { makeFunctionReference, type FunctionReturnType } from 'convex/server'
+import type { DeliveryWrite } from '../src/sync/delivery'
 import { validInvalidation } from '../src/sync/channel'
 import { expoAdapter } from '../src/sync/expo'
 import { sqliteShim } from './fixture-sync/sqlite-shim'
@@ -122,7 +123,7 @@ test.each(
 			if (hint === 'stale') saved.write(staleScope)
 			for (const scope of [confirmedScope, staleScope]) {
 				await device.adapter.outbox!(scope, (state) => {
-					state.entries.push({
+					const entry: DeliveryWrite = {
 						id: scope,
 						name: 'scope:write',
 						args: '{}',
@@ -132,7 +133,8 @@ test.each(
 						targets: ['confirmed'],
 						delivery: 'queued',
 						clientKey: 'sync:local:' + scope,
-					})
+					}
+					state.entries.push(entry)
 				})
 			}
 			// A hint authorizes provisional reads only; no inventory cleanup before confirmation.

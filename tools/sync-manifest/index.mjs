@@ -36,6 +36,7 @@ async function main() {
 		return path !== '..' && !path.startsWith('../') && !isAbsolute(path)
 	}
 	if (!root) {
+		let conventionalRoot
 		for (let candidate = directory; ; candidate = dirname(candidate)) {
 			const config = await readFile(resolve(candidate, 'convex.json'), 'utf8').catch((error) => {
 				if (error.code === 'ENOENT') return undefined
@@ -45,12 +46,10 @@ async function main() {
 				root = resolve(candidate, JSON.parse(config).functions ?? 'convex')
 				break
 			}
-			if (candidate.split(/[\\/]/).at(-1) === 'convex') {
-				root = candidate
-				break
-			}
+			if (candidate.split(/[\\/]/).at(-1) === 'convex') conventionalRoot ??= candidate
 			if (dirname(candidate) === candidate) break
 		}
+		root ??= conventionalRoot
 	}
 	root ??= directory
 	if (!contains(root, directory))

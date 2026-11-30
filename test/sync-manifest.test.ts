@@ -46,12 +46,12 @@ test('manifest discovers constructor-owned queries, leaves arbitrary handlers ex
 
 test('manifest skips test fixtures, honors ignore globs and names a subdirectory from the functions root', () => {
 	const dir = mkdtempSync('/tmp/sync-manifest-root-')
-	const api = join(dir, 'src/api'),
+	const api = join(dir, 'apps/convex/src/api'),
 		output = join(dir, 'manifest.ts')
 	const querying = resolve('src/querying.ts')
 	mkdirSync(join(api, '__tests__'), { recursive: true })
 	symlinkSync(resolve('node_modules'), join(dir, 'node_modules'))
-	writeFileSync(join(dir, 'convex.json'), JSON.stringify({ functions: 'src/' }))
+	writeFileSync(join(dir, 'convex.json'), JSON.stringify({ functions: 'apps/convex/src/' }))
 	const source = `export { arbitrary as customers } from '${resolve('test/fixture-sync/counterexample.ts')}'`
 	writeFileSync(join(api, 'sync.ts'), source)
 	for (const name of [
@@ -60,6 +60,7 @@ test('manifest skips test fixtures, honors ignore globs and names a subdirectory
 		'bad.test.ts',
 		'bad.spec.ts',
 		'ignored.ts',
+		'also-ignored.ts',
 	])
 		writeFileSync(join(api, name), 'throw Error("must not import test helpers")')
 	const args = [
@@ -71,11 +72,15 @@ test('manifest skips test fixtures, honors ignore globs and names a subdirectory
 		querying,
 		'--ignore',
 		'**/ignored.ts',
+		'--ignore',
+		'**/also-ignored.ts',
 	]
 	try {
 		execFileSync('bun', args, { encoding: 'utf8' })
 		expect(readFileSync(output, 'utf8')).toContain('"api/sync:customers"')
-		execFileSync('bun', [...args, '--root', join(dir, 'src'), '--check'], { encoding: 'utf8' })
+		execFileSync('bun', [...args, '--root', join(dir, 'apps/convex/src'), '--check'], {
+			encoding: 'utf8',
+		})
 	} finally {
 		rmSync(dir, { recursive: true, force: true })
 	}

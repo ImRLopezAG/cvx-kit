@@ -416,7 +416,9 @@ export function kitCollection<
 							if (!bytes || !valid() || epoch !== refreshEpoch || !permit.allows()) return
 							try {
 								const decoded = decode(bytes)
-								const rows = paginated?.restore(decoded) ?? decoded
+								const rows = paginated ? paginated.restore(decoded) : decoded
+								// A synchronously rejected saved cursor has already reset the source.
+								if (rows === null) return
 								if (paginated) hasMore = paginated.hasMore()
 								if (received) return
 								if (!Array.isArray(rows) || !rows.every(isRow))

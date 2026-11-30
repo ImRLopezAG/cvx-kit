@@ -48,6 +48,8 @@ export function cursorPages<R extends object>(config: {
 		pages: Page<R>[] = [],
 		wanted = 1,
 		stopped = false,
+		restoring = false,
+		hydrating = false,
 		restoredMore = false,
 		loading: ReturnType<typeof pending> | undefined
 	const input = (page: Page<R>): DefaultFunctionArgs => {
@@ -79,7 +81,13 @@ export function cursorPages<R extends object>(config: {
 		if (page.split) for (const child of page.split) stopPage(child)
 	}
 	function output() {
-		if (stopped) return
+		if (stopped || hydrating) return
+		// A restored range remains historical until every saved interval has a
+		// fresh answer. Do not replace it with a fresh prefix while peers load.
+		if (restoring) {
+			if (pages.some((page) => !page.result || page.result.pageStatus === 'SplitRequired')) return
+			restoring = false
+		}
 		const visible: Page<R>[] = []
 		for (const p of pages) {
 			if (!p.result || p.result.pageStatus === 'SplitRequired') break
@@ -228,6 +236,7 @@ export function cursorPages<R extends object>(config: {
 		for (const page of pages) stopPage(page)
 		pages = []
 		wanted = 1
+		restoring = false
 		restoredMore = false
 		config.reset?.()
 		id = ++paginationId
@@ -261,7 +270,7 @@ export function cursorPages<R extends object>(config: {
 			return result
 		},
 		hasMore: () => (pages.at(-1)?.result ? !pages.at(-1)!.result!.isDone : restoredMore),
-		restore(value: unknown): R[] | undefined {
+		restore(value: unknown): R[] | undefined | null {
 			if (
 				!isObject(value) ||
 				value.version !== 2 ||
@@ -270,6 +279,7 @@ export function cursorPages<R extends object>(config: {
 			)
 				return
 			const rows: R[] = []
+			const restored: Page<R>[] = []
 			for (const p of value.pages) {
 				if (
 					!isObject(p) ||
@@ -281,19 +291,45 @@ export function cursorPages<R extends object>(config: {
 					!(p.endCursor === undefined || typeof p.endCursor === 'string')
 				)
 					throw new Error('Invalid saved paginated collection')
+				const previous = restored.at(-1)
+				if (
+					(restored.length === 0 ? p.cursor !== null : p.cursor !== previous!.endCursor) ||
+					(p.endCursor !== undefined && p.endCursor !== p.continueCursor)
+				)
+					throw new Error('Invalid saved paginated interval')
+				// Seal the shared boundary from the saved continuation even for older
+				// snapshots which did not explicitly record an intermediate endCursor.
+				restored.push(make(p.cursor, p.endCursor ?? p.continueCursor))
 				// SAFETY: persisted rows passed the object-array check above; the query owns the projection.
 				rows.push(...(p.rows as R[]))
 			}
 			wanted = value.pages.length
 			// SAFETY: every saved page above passed the isDone boolean check.
 			restoredMore = !(value.pages.at(-1) as Record<string, unknown>).isDone
-			if (
-				!stopped &&
-				pages.length < wanted &&
-				pages.at(-1)?.result &&
-				!pages.at(-1)!.result!.isDone
-			)
-				append()
+			// The final page retains its original open/bounded contract; every
+			// preceding page is sealed against the next saved cursor.
+			// SAFETY: each saved page above passed the cursor, rows and result metadata checks.
+			restored.at(-1)!.endCursor = (value.pages.at(-1) as SavedPages<R>['pages'][number]).endCursor
+			if (!stopped) {
+				for (const page of pages) stopPage(page)
+				pages = restored
+				restoring = true
+				hydrating = true
+				try {
+					for (const page of restored) {
+						if (pages !== restored) break // A synchronous InvalidCursor reset won.
+						subscribe(page)
+					}
+				} finally {
+					hydrating = false
+					// Cached SDK subscriptions may answer synchronously. Let the caller
+					// install the saved frame before publishing their fresh replacement.
+					queueMicrotask(output)
+				}
+				// A synchronous SDK cursor refusal reset this range while installing
+				// its subscriptions. The caller must not publish those invalid rows.
+				if (pages !== restored) return null
+			}
 			return rows
 		},
 		async refresh(fetch: (args: DefaultFunctionArgs) => Promise<Value>) {

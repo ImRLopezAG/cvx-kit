@@ -178,3 +178,31 @@ test.each([
 		))!.fingerprint
 	expect(await fingerprint(left)).not.toBe(await fingerprint(right))
 })
+
+test('browseQuery page size defaults to 100, accepts a bounded override and names maxPageSize in errors', async () => {
+	const endpoint = browseQuery({ ...definition, maxPageSize: 250 })
+	const normal = browseQuery(definition)
+	const t = convexTest(schema, {
+		'./items.ts': async () => ({ endpoint, normal }),
+		'./_generated/server.ts': async () => ({}),
+	})
+	await t.run(async (ctx) => {
+		for (let score = 0; score < 190; score++)
+			await ctx.db.insert('items', { name: `item${score}`, score, owner: 'A' })
+	})
+	const input = { tenant: 'A', paginationOpts: { numItems: 200, cursor: null } }
+	const result = await t.query(makeFunctionReference<'query'>('items:endpoint'), input)
+	expect(result.page).toHaveLength(190)
+	expect(result.isDone).toBe(true)
+	await expect(t.query(makeFunctionReference<'query'>('items:normal'), input)).rejects.toThrow(
+		'browseQuery maxPageSize (100)',
+	)
+	await expect(
+		t.query(makeFunctionReference<'query'>('items:endpoint'), {
+			...input,
+			paginationOpts: { numItems: 251, cursor: null },
+		}),
+	).rejects.toThrow('browseQuery maxPageSize (250)')
+	for (const maxPageSize of [0, 1001, 1.5])
+		expect(() => browseQuery({ ...definition, maxPageSize })).toThrow('maxPageSize')
+})

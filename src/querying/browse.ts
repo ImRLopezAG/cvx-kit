@@ -29,6 +29,7 @@ import { type ManagedQueryContext, type ManagedBudgets } from './security'
 import { type CursorCodecConfig } from './cursors'
 import { digest } from './planner'
 import type { EnginePaginationResult } from '../table'
+import { k } from '../k'
 import { nativePagination, type NativePagination } from './filters'
 
 export interface BrowseMetadata {
@@ -66,6 +67,8 @@ export interface BrowseDefinition<
 	/** Fixed root index; native search is not a browse mode. */
 	index: string
 	order?: 'asc' | 'desc'
+	/** Maximum requested rows, default 100; integer 1..1000. Read/byte budgets still apply. */
+	maxPageSize?: number
 	constraints?: SharedFilters<F>
 	args?: A
 	context: (
@@ -102,6 +105,7 @@ export function browseQuery<
 		'contract',
 		'index',
 		'order',
+		'maxPageSize',
 		'constraints',
 		'args',
 		'context',
@@ -114,6 +118,9 @@ export function browseQuery<
 		if (!allowed.has(key))
 			throw new Error(`browseQuery does not support ${key}; only root scalar browse is supported`)
 	const { schema, relations, table, contract, index, context } = definition
+	const maxPageSize = definition.maxPageSize ?? 100
+	if (!Number.isSafeInteger(maxPageSize) || maxPageSize < 1 || maxPageSize > 1000)
+		throw new Error('browseQuery maxPageSize must be an integer from 1 to 1000')
 	const order = definition.order ?? 'asc'
 	if (order !== 'asc' && order !== 'desc') throw new Error('browseQuery requires asc or desc order')
 	const metadata = getRelationMetadata(relations).tables[table]
@@ -147,6 +154,7 @@ export function browseQuery<
 		{ schema, relations },
 		{
 			cursor: definition.cursor,
+			maxPageSize,
 			budgets: definition.budgets,
 			policyVersion: definition.policyVersion,
 		},
@@ -190,7 +198,19 @@ export function browseQuery<
 		queryGeneric,
 		NoOp,
 	)({
-		args: { ...args, filters: contract.schema.optional(), paginationOpts: nativePagination() },
+		args: {
+			...args,
+			filters: contract.schema.optional(),
+			paginationOpts: nativePagination().extend({
+				numItems: k
+					.int()
+					.min(1)
+					.max(
+						maxPageSize,
+						`browseQuery maxPageSize (${maxPageSize}) exceeded; configure maxPageSize on the server`,
+					),
+			}),
+		},
 		returns: result,
 		handler: async (host, input) => {
 			const { filters, paginationOpts, ...residual } = input

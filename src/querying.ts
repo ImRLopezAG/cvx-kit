@@ -329,7 +329,10 @@ export function createQueryEngine<
 	const { relations } = config
 	// Retain released one-argument calls; a second argument overrides legacy fields.
 	const settings = { ...config, ...options }
-	const planner = createPlanner(config.schema, relations)
+	const maxPageSize = settings.maxPageSize ?? 100
+	if (!Number.isSafeInteger(maxPageSize) || maxPageSize <= 0 || maxPageSize > 1000)
+		throw new Error('Invalid central page size: maxPageSize must be an integer from 1 to 1000')
+	const planner = createPlanner(config.schema, relations, maxPageSize)
 	const schema = planner.streamSchema
 	// Copy callback references once: later option mutation cannot replace engine authority.
 	const policies = new Map<
@@ -353,9 +356,6 @@ export function createQueryEngine<
 		}
 	}
 	let cursorCodec = settings.cursor === undefined ? undefined : createCursorCodec(settings.cursor)
-	const maxPageSize = settings.maxPageSize ?? 100
-	if (!Number.isSafeInteger(maxPageSize) || maxPageSize <= 0 || maxPageSize > 100)
-		throw new Error('Invalid central page size')
 	const engineVersion = settings.engineVersion ?? 'scalar-1'
 	const policyVersion = settings.policyVersion ?? '1'
 	// Cursors from 0.1.24 and earlier bound the full registry identity, not the

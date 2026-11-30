@@ -1,7 +1,7 @@
 import { evaluateFilter } from './shared/evaluate'
 import type { SchemaDefinition, GenericSchema } from 'convex/server'
 import type { PropertyValidators, Value, VObject } from 'convex/values'
-import type { KSchema, KType } from '../k'
+import { k, type KSchema, type KType } from '../k'
 import {
 	getRelationExecutor,
 	getRelationMetadata,
@@ -37,6 +37,7 @@ export type StoredConstraint = NonNullable<QueryInput['filters']>
 export function createPlanner(
 	schema: SchemaDefinition<GenericSchema, boolean>,
 	relations: RelationRegistryIdentity,
+	maxPageSize = 100,
 ) {
 	const owned = getRelationExecutor(relations)
 	owned.assertSchema(schema.tables)
@@ -130,7 +131,9 @@ export function createPlanner(
 			if (!Object.hasOwn(metadata.tables, table)) throw new Error('Unknown query table')
 			let validator = inputs.get(table)
 			if (!validator) {
-				validator = paginationSchema(owned.pagination(table))
+				validator = paginationSchema(
+					owned.pagination(table).extend({ numItems: k.int().min(1).max(maxPageSize) }),
+				)
 				inputs.set(table, validator)
 			}
 			// Server constraints are independently validated against stored fields,

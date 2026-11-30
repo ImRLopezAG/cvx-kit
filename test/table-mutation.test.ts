@@ -310,3 +310,164 @@ test.each([1n, new Uint8Array([1, 2, 255]).buffer, NaN, -0])(
 		expect(decodeWriteValue(encodeWriteValue({ tenant: value }))).toEqual({ tenant: value })
 	},
 )
+
+test('bounded write fields validate on server and before client prediction or admission', async () => {
+	const { createSync } = await import('../src/sync')
+	const { unsafeTrustGeneratedSyncManifest } = await import('../src/filters')
+	const endpoint = tableMutation({
+		...base,
+		operation: 'patch',
+		fields: {
+			name: k
+				.string()
+				.min(1)
+				.max(3)
+				.regex(/^[a-z😀]+$/u),
+			score: k.number().min(0).max(10),
+		},
+	})
+	const t = convexTest(schema, {
+		'./items.ts': async () => ({ endpoint }),
+		'./_generated/server.ts': async () => ({}),
+	}).withIdentity({ subject: 'alice' })
+	const id = await t.run((ctx) => ctx.db.insert('items', { name: 'old', score: 0, owner: 'alice' }))
+	const ref = makeFunctionReference<'mutation'>('items:endpoint')
+	await t.mutation(ref, { id, name: '😀😀😀', score: 10, _sync: await token(endpoint) })
+	const definition = (await tableMutationMetadata(endpoint))!
+	let sends = 0
+	const sync = createSync({
+		scope: 'alice',
+		manifest: unsafeTrustGeneratedSyncManifest({ 'items:endpoint': definition }),
+		client: {
+			mutation: async () => {
+				sends++
+				return null
+			},
+			query: async () => null,
+		} as any,
+	})
+	for (const fields of [
+		{ name: 'long' },
+		{ name: 'A' },
+		{ name: '' },
+		{ score: -1 },
+		{ score: 11 },
+	]) {
+		const input = { id, name: 'ok', score: 1, ...fields }
+		await expect(t.mutation(ref, { ...input, _sync: await token(endpoint) })).rejects.toThrow()
+		await expect(sync.mutation(ref, input)).rejects.toThrow(/items:endpoint.*(name|score)/)
+		expect(sync.getWriteState().pendingCount).toBe(0)
+	}
+	expect(sends).toBe(0)
+	await sync.mutation(ref, { id, name: 'ok', score: 5 })
+	expect(sends).toBe(1)
+	const changed = tableMutation({
+		...base,
+		operation: 'patch',
+		fields: { name: k.string().max(4) },
+	})
+	const original = tableMutation({
+		...base,
+		operation: 'patch',
+		fields: { name: k.string().max(3) },
+	})
+	expect((await tableMutationMetadata(changed))!.fingerprint).not.toBe(
+		(await tableMutationMetadata(original))!.fingerprint,
+	)
+	await sync.close()
+})
+
+test.each([
+	['unsupported option', { handler: () => {} }, /tableMutation table "items".*handler/],
+	['operation', { operation: 'upsert' }, /tableMutation table "items".*operation.*upsert/],
+	['lifetime', { lifetimeMs: 0 }, /tableMutation table "items".*lifetimeMs/],
+	['id argument', { idArg: 'name' }, /tableMutation table "items".*id.*name/],
+	[
+		'unknown field',
+		{ fields: { absent: k.string() } },
+		/tableMutation table "items".*[Uu]nknown.*absent/,
+	],
+	['field type', { fields: { name: k.number() } }, /tableMutation table "items".*name.*storage/],
+	['transform', { fields: { name: k.string().trim() } }, /tableMutation table "items".*name.*trim/],
+	[
+		'callback refinement',
+		{ fields: { name: k.string().refine(() => true) } },
+		/tableMutation table "items".*name.*refine/,
+	],
+	['overlap', { server: { name: () => 'x' } }, /tableMutation table "items".*predictable.*name/],
+	[
+		'server constraint overlap',
+		{ server: { owner: () => 'x' }, constraints: { owner: 'x' } },
+		/tableMutation table "items".*constraints.*owner/,
+	],
+	['remove fields', { operation: 'remove' }, /tableMutation table "items".*remove.*name/],
+])('definition diagnostic identifies %s', (_name, extra, message) => {
+	expect(() =>
+		tableMutation({ ...base, operation: 'patch', fields: { name: k.string() }, ...extra } as any),
+	).toThrow(message)
+})
+
+test.each([
+	['exact unicode length', k.string().length(2), '😀a', '😀ab'],
+	['exclusive lower bound', k.number().gt(0), 1, 0],
+	['exclusive upper bound', k.number().lt(5), 4, 5],
+	['integer root', k.int(), 1, 1.5],
+	['integer refinement', k.number().int(), 1, 1.5],
+	['safe refinement', k.number().safe(), 1, Number.MAX_SAFE_INTEGER + 1],
+	['finite refinement', k.number().finite(), 1, Infinity],
+	['int64 bounds', k.int64().min(1n).max(3n), 2n, 4n],
+	['array bounds', k.array(k.string()).min(1).max(2), ['a'], ['a', 'b', 'c']],
+	['nullable check', k.string().max(2).nullable(), null, 'long'],
+	['optional check', k.string().max(2).optional(), undefined, 'long'],
+])(
+	'portable %s agrees at client admission and the real server',
+	async (_label, field, valid, invalid) => {
+		const { createSync } = await import('../src/sync')
+		const { unsafeTrustGeneratedSyncManifest } = await import('../src/filters')
+		const rows = kTable('bounded', { value: field })
+		const localSchema = defineSchema({ bounded: rows.table, syncReceipts: receipts.table })
+		const localRelations = defineRelations({ bounded: rows, syncReceipts: receipts }, () => ({}))
+		const endpoint = tableMutation({
+			schema: localSchema,
+			relations: localRelations,
+			table: 'bounded',
+			operation: 'patch',
+			fields: { value: field },
+			receipts: 'syncReceipts',
+			lifetimeMs: 60_000,
+			context: (host) => ({ db: host.db, scope: 'alice' }),
+		})
+		const t = convexTest(localSchema, {
+			'./bounded.ts': async () => ({ endpoint }),
+			'./_generated/server.ts': async () => ({}),
+		})
+		const id = await t.run((ctx) => ctx.db.insert('bounded', { value: valid }))
+		const ref = makeFunctionReference<'mutation'>('bounded:endpoint')
+		const args = valid === undefined ? { id } : { id, value: valid }
+		await t.mutation(ref, { ...args, _sync: await token(endpoint) })
+		await expect(
+			t.mutation(ref, { id, value: invalid, _sync: await token(endpoint) }),
+		).rejects.toThrow()
+		let sends = 0
+		const sync = createSync({
+			scope: 'alice',
+			manifest: unsafeTrustGeneratedSyncManifest({
+				'bounded:endpoint': (await tableMutationMetadata(endpoint))!,
+			}),
+			client: {
+				mutation: async () => {
+					sends++
+					return null
+				},
+				query: async () => null,
+			} as any,
+		})
+		await expect(sync.mutation(ref, { id, value: invalid })).rejects.toThrow(
+			/bounded:endpoint.*value/,
+		)
+		expect(sends).toBe(0)
+		await sync.mutation(ref, args)
+		expect(sends).toBe(1)
+		await sync.close()
+	},
+)

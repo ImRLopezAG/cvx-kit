@@ -12,6 +12,7 @@ import {
 } from './outbox-state'
 import { type SyncManifest, isTrustedSyncManifest } from '../querying/shared/coverage'
 import type { SyncMutationOptions } from './optimistic'
+import { matchesWriteCheck } from '../querying/shared/write-checks'
 
 export class SyncRetryableWriteError extends Error {}
 export type SyncWriteState = Readonly<{
@@ -544,6 +545,21 @@ export function writeQueue(config: QueueConfiguration) {
 			const definition = config.manifest[name]
 			if (!isTrustedSyncManifest(config.manifest) || definition?.eligibility !== 'write')
 				return Promise.reject(new Error('Opaque mutations cannot be queued'))
+			for (const [field, validator] of Object.entries(definition.validators)) {
+				const value = args[field]
+				if (value === undefined && validator.optional) continue
+				if (
+					value === null &&
+					validator.json.type === 'union' &&
+					validator.json.value.some((member) => member.type === 'null')
+				)
+					continue
+				for (const check of validator.checks ?? [])
+					if (!matchesWriteCheck(check, value))
+						return Promise.reject(
+							new Error(`${name} field "${field}" failed ${check.op} validation`),
+						)
+			}
 			const createdAt = Date.now(),
 				id = `${createdAt}:${crypto.randomUUID()}`
 			const entry: SyncQueuedWrite = {

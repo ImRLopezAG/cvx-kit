@@ -63,20 +63,20 @@ export type KitState = Readonly<{
 	hasMore: boolean
 }>
 export interface KitUtils extends UtilsRecord {
-	getState(): KitState
-	subscribeState(listener: () => void): () => void
-	awaitSync(): Promise<void>
-	refresh(): Promise<void>
-	retryPersistence(): Promise<void>
-	purge(): Promise<void>
-	close(): Promise<void>
-	getWriteState(): KitWriteState
-	subscribeWrites(listener: () => void): () => void
-	flushWrites(): Promise<void>
-	resumeWrites(): Promise<void>
-	retryWrite(id: string): Promise<void>
-	discardWrite(id: string): Promise<void>
-	getRowKey(row: { _id: string }): string
+	getState: () => KitState
+	subscribeState: (listener: () => void) => () => void
+	awaitSync: () => Promise<void>
+	refresh: () => Promise<void>
+	retryPersistence: () => Promise<void>
+	purge: () => Promise<void>
+	close: () => Promise<void>
+	getWriteState: () => KitWriteState
+	subscribeWrites: (listener: () => void) => () => void
+	flushWrites: () => Promise<void>
+	resumeWrites: () => Promise<void>
+	retryWrite: (id: string) => Promise<void>
+	discardWrite: (id: string) => Promise<void>
+	getRowKey: (row: { _id: string }) => string
 }
 type Row<Q extends Query> =
 	NonNullable<FunctionReturnType<Q>> extends PaginationResult<infer R>

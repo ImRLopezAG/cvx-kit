@@ -95,3 +95,17 @@ for(const kind of storageKinds.filter(k=>k!=='node')) for(const discard of [fals
  expect(b.state().pending.map(w=>w.status)).toEqual(['uncertain'])
  call.resolve(null);await b.close();await storage.cleanup()
 })
+
+for(const kind of storageKinds) test(`${kind}: discard while refusal holds the queue permanently removes the write`,async()=>{
+ const storage=await testStorage(kind)
+ let online=false,calls=0
+ const q=deliveryQueue({storage:storage.store,scope:'held-discard',online:()=>online,execute:async()=>{calls++;return null},ledger:action=>action()})
+ q.register('write',{targets:new Set(['rows']),activate:(_a,_id,answer)=>answer(),landed:async()=>false,confirmed(){}})
+ await q.flush();void q.enqueue('write','write',{}).catch(()=>{});await q.flush()
+ const id=q.state().pending[0].id
+ q.hold();await q.flush();await q.discardWrite(id)
+ expect(q.state().pending).toEqual([])
+ online=true;await q.resume();await q.flush()
+ expect(calls).toBe(0)
+ await q.close();await storage.cleanup()
+})

@@ -302,13 +302,15 @@ export function deliveryQueue(config: {
 		if (retry && native?.status === 'rejected') calls.delete(id)
 		revisions.set(id, (revisions.get(id) ?? 0) + 1)
 		const current = token(id)
+		// A refusal pauses sends, not the host's explicit decisions. Newer decisions still supersede older ones.
+		const decisionActive = () => !closed && !purging && current.revision === (revisions.get(id) ?? 0)
 		if (!retry) {
 			const item = items.get(id)
 			if (item) finish(item, { error: new Error('Write discarded; a native call already sent cannot be undone') })
 		}
 		const decision = await transact(
 			(state) => {
-				if (!active(id, current)) return
+				if (!decisionActive()) return
 				const entry = state.entries.find((e) => e.id === id)
 				if (!entry) return state.failed.some(e => e.id === id) ? 'failed' : 'missing'
 				if (retry && isDelivery(entry)) {
@@ -320,7 +322,7 @@ export function deliveryQueue(config: {
 			},
 			{ ids: [id] },
 		)
-		if (!active(id, current)) return
+		if (!decisionActive()) return
 		if (retry && decision === 'failed') throw new Error('A terminal failure is settled; invoke the named mutation again to create a new write')
 		if (retry && decision === 'missing') throw new Error('Write is no longer pending')
 		uncertain.delete(id)

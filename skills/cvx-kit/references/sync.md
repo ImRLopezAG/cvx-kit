@@ -129,3 +129,5 @@ Adopt the engine where saved startup rows, local joins or offline commands justi
 A throwing prediction does not cancel the ordinary server command. The engine rolls back all partial edits from that callback and sends without that prediction; `getWriteState().predictionErrors` exposes `{ id, message }` diagnostics, retained after success until purge/session teardown (bounded by `writes.maxEntries`, default 1,000). The command promise still reports its own server outcome. Fix the prediction before relying on recovery inference. Lifetime-ownership acquisition failures prevent handoff and can be retried after the platform recovers.
 
 Collection close is not platform death: if its native call remains pending, its lifetime ownership proof remains held until that call settles or the platform terminates. Close still fences handoffs and settles local callers immediately; it does not wait indefinitely for that SDK call.
+
+A held queue pauses sends, not explicit host decisions: `discardWrite` still removes a pending record while held, and it cannot reappear when the host resumes. `retryWrite` may authorize another attempt while held; sending waits for resume.

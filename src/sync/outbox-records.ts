@@ -6,7 +6,7 @@ export type OutboxSelection = {
 	clientKeys?: readonly string[]
 	dependsOn?: string
 }
-export type OutboxMeta = { held: boolean; next: number; count: number; bytes: number }
+export type OutboxMeta = { held: boolean; next: number; count: number; bytes: number; engine?: { clientId: string; next: number } }
 export type OutboxRecord = {
 	sequence: number
 	kind: 'pending' | 'confirming' | 'failed'
@@ -43,6 +43,7 @@ export function planOutbox<T>(
 ) {
 	const state: SyncOutboxState = {
 		held: meta.held,
+		engine: meta.engine && { ...meta.engine },
 		entries: [],
 		failed: [],
 		count: meta.count,
@@ -92,6 +93,7 @@ export function planOutbox<T>(
 		meta.bytes -= old.bytes
 	}
 	meta.held = state.held
+	meta.engine = state.engine
 	return { result, meta, writes, removed }
 }
 /** Indexed point/head/dependency selection shared by both SQLite adapters. */

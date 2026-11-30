@@ -9,6 +9,7 @@ export type DeliveryWrite = SyncQueuedWrite & {
 	collectionId: string
 	targets: string[]
 	delivery: 'queued' | 'sent'
+	engine?: { clientId: string; seq: number }
 }
 export type UncertainWrite = Readonly<{
 	id: string
@@ -47,6 +48,7 @@ type RegistryItem = {
 }
 export function deliveryQueue(config: {
 	storage: SyncPersistence
+	serverLedger?: boolean
 	scope: string
 	online(): boolean
 	execute(
@@ -182,7 +184,10 @@ export function deliveryQueue(config: {
 		void item.presentation.catch(() => {})
 		return item
 	}
-	const ready = transact((state) => state.entries).then((entries) => {
+	const ready = transact((state) => {
+		if (config.serverLedger && !state.engine) state.engine = { clientId: crypto.randomUUID(), next: 1 }
+		return state.entries
+	}).then((entries) => {
 		for (const raw of entries) if (isDelivery(raw)) fresh.add(raw.id)
 	})
 	void ready.catch(() => {})
@@ -271,7 +276,7 @@ export function deliveryQueue(config: {
 				for (const target of entry.targets) blocked.add(target)
 				continue
 			}
-			if (entry.delivery === 'sent' && fresh.has(entry.id)) {
+			if (!entry.engine && entry.delivery === 'sent' && fresh.has(entry.id)) {
 				let landed: boolean | undefined
 				try {
 					landed = await definition.landed(entry)
@@ -337,7 +342,7 @@ export function deliveryQueue(config: {
 			try {
 				const result = await config.execute(
 					makeFunctionReference<'mutation'>(entry.name),
-					decodeArgs(entry.args),
+					entry.engine ? { ...decodeArgs(entry.args), _sync: entry.engine } : decodeArgs(entry.args),
 				)
 				if (closed) return
 				// Acknowledgement is durable before the caller is told it committed. Never persist speculative rows.
@@ -414,6 +419,10 @@ export function deliveryQueue(config: {
 				.then(() =>
 					transact(
 						(state) => {
+							if (config.serverLedger) {
+								if (!state.engine || !Number.isSafeInteger(state.engine.next)) throw new Error('Server ledger sequence exhausted')
+								entry.engine = { clientId: state.engine.clientId, seq: state.engine.next++ }
+							}
 							if (state.held || held) throw new Error('Writes are held after refusal')
 							if (
 								(state.count ?? state.entries.length) >= (config.maxEntries ?? 1000) ||

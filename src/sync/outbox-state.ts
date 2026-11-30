@@ -24,6 +24,8 @@ export type SyncOutboxState = {
 	entries: SyncQueuedWrite[]
 	failed: SyncFailedWrite[]
 	held: boolean
+	/** Persistent device/scope sequence allocation for the optional server ledger. */
+	engine?: { clientId: string; next: number }
 	/** Incremental accounting across all scope records, including unselected records. */
 	count?: number
 	bytes?: number

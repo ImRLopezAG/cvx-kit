@@ -91,6 +91,8 @@ type ArgsOption<Q extends Query> =
 export type KitOptions = {
 	client: KitClient
 	scope: string
+	/** All declared mutations use the server wrapper; sent writes can then be safely resent. */
+	serverLedger?: boolean
 	adapter?: SyncPersistence
 	retention?: Partial<SyncRetention>
 	channel?: SyncInvalidationChannel
@@ -665,6 +667,7 @@ function shared(options: KitOptions) {
 		current = session({ ...options, adapter })
 		scopes.set(options.scope, current)
 	}
+	if (current.serverLedger !== !!options.serverLedger) throw new Error('Collections sharing a session must use the same serverLedger mode')
 	return current
 }
 function session(options: KitOptions & { adapter: SyncPersistence }) {
@@ -712,6 +715,7 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 	const rowKeys = new Map<string, string>()
 	const queue = deliveryQueue({
 		storage: adapter,
+		serverLedger: options.serverLedger,
 		scope,
 		online: () => client.connectionState?.().isWebSocketConnected ?? true,
 		execute: (ref, args) => {
@@ -771,6 +775,7 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 	}
 	return {
 		journal,
+		serverLedger: !!options.serverLedger,
 		queue,
 		rowKeys,
 		get closed() {

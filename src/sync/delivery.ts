@@ -15,6 +15,7 @@
  * sent (fallback) fresh landed -> removed   even live owner; revalidate sender/claim; recovery runner
  * sent (fallback) absent/unknown -> uncertain no local native call; host retry/discard alone authorizes replay
  * uncertain       fresh landed -> removed   positive fresh evidence; revalidate sender/claim before retiring
+ * uncertain       local success -> known    registered fulfilled call supersedes uncertainty; wake even without native wait
  * uncertain       explicit retry -> queued  new revision; rejected calls only are retired; host owns replay decision
  * removed         reconcile -> settled      every authoritative read/commit; own success, matching terminal rejection, or explicit retirement error; interrupt continuation
  * sent            sender/attempt changes -> rebind interrupt obsolete local wait; pending caller follows logical write
@@ -32,6 +33,18 @@
  * a wait never cancels the SDK call; a late server commit remains possible.
  * No host callback or await occurs between the final gate
  * check and native registration/handoff. Async recovery never publishes on old claims.
+ *
+ * Runner gate / wake source (uncertainty is also a native-outcome consumer):
+ * closed/purging: close is terminal; purge fences and retires all work; later admission starts a new run.
+ * offline: connection changed()/explicit flush or retry. Local known-success acknowledgement bypasses sends.
+ * local held: resume(); registered native success still wakes durable acknowledgement, not presentation.
+ * durable peer held: bounded retry timer rereads metadata; peer resume need not notify this session.
+ * foreign lease: bounded retry timer rereads claim; expiry permits claim, never fallback resend by itself.
+ * missing definition: register() wakes; ledger also polls, preserving scope FIFO until registered/discarded.
+ * blocked target: predecessor completion/discard/retry interrupts and restarts; its unresolved gate owns the wake.
+ * uncertain: bounded fresh-evidence/peer-terminal polling, host retry/discard, or registered native success.
+ * pending native: native resolve/reject, lease renewal/rebind, or retirement interruption.
+ * presentation held: resume()/peer-hold polling; caller settlement remains independent.
  */
 import { makeFunctionReference, type DefaultFunctionArgs } from 'convex/server'
 import { convexToJson, jsonToConvex, type Value } from 'convex/values'
@@ -203,6 +216,40 @@ export function deliveryQueue(config: {
 			local.find((call) => sameAttempt(entry, call))
 		)
 	}
+	function hasSuccessfulWork() {
+		return [...items.values()].some(
+			(item) =>
+				!item.terminal && calls.get(item.entry.id)?.some((call) => call.status === 'fulfilled'),
+		)
+	}
+	// Acknowledgement consumes proof of logical success, not permission to send.
+	// Hold/connectivity/lease/definition gates cannot mask that proof; presentation
+	// remains separately fenced by reconcile(). Discard/purge/close still retire it.
+	function acknowledgeSuccess(item: RegistryItem, call: NativeCall) {
+		const entry = item.entry,
+			revision = revisions.get(entry.id) ?? 0
+		return transact(
+			(state) => {
+				const row = state.entries.find((row) => row.id === entry.id)
+				if (
+					closed ||
+					purging ||
+					items.get(entry.id) !== item ||
+					item.terminal ||
+					revision !== (revisions.get(entry.id) ?? 0) ||
+					!calls.get(entry.id)?.includes(call) ||
+					call.status !== 'fulfilled' ||
+					!row ||
+					row.fingerprint !== entry.fingerprint
+				)
+					return false
+				state.entries = state.entries.filter((row) => row.id !== entry.id)
+				return true
+			},
+			{ ids: [entry.id] },
+		)
+	}
+
 	function interruptWrite(id: string) {
 		// Close already invalidated every delivery generation. Preserve admission's
 		// revision so a write accepted before close can finish saving for next session.
@@ -211,7 +258,7 @@ export function deliveryQueue(config: {
 		requested = true
 		interrupt()
 		queueMicrotask(() => {
-			if (!closed && !purging && !held) void drain().catch(() => {})
+			if (!closed && !purging && (!held || hasSuccessfulWork())) void drain().catch(() => {})
 		})
 	}
 	function retire(item: RegistryItem, outcome: NativeOutcome) {
@@ -597,6 +644,21 @@ export function deliveryQueue(config: {
 			if (item && items.get(entry.id) === item && calls.get(entry.id)?.includes(call)) {
 				if (!item.outcome || !('result' in item.outcome))
 					item.outcome = { ...value, sender: call.sender, attempt: call.attempt }
+				if ('result' in value && !item.terminal && !closed && !purging) {
+					uncertain.delete(entry.id)
+					// Wake even without a native wait (for example a recovered uncertain
+					// peer attempt); interrupt an in-progress landed/host callback too.
+					const waiting = waitingCalls.get(entry.id)
+					if (
+						!waiting ||
+						waiting.call !== call ||
+						!active(entry.id, {
+							generation,
+							revision: waiting.revision,
+						})
+					)
+						interruptWrite(entry.id)
+				}
 				reconcile(new Set([entry.id]))
 			}
 		}
@@ -643,11 +705,18 @@ export function deliveryQueue(config: {
 		const epoch = generation
 		const currentRun = () => !closed && !purging && !held && epoch === generation
 		await ready
+		await saving
+		for (const item of items.values()) {
+			if (closed || purging) return
+			const success = calls.get(item.entry.id)?.find((call) => call.status === 'fulfilled')
+			if (!item.terminal && success) await acknowledgeSuccess(item, success)
+		}
 		if (!currentRun()) return
 		await saving
 		if (!currentRun() || !config.online()) return
 		await transact((state) => state.entries)
 		if (!currentRun()) return
+		if (cached.held && !held) schedule()
 		const blocked = new Set<string>()
 		for (const raw of cached.entries.slice()) {
 			if (!isDelivery(raw)) continue
@@ -683,7 +752,7 @@ export function deliveryQueue(config: {
 			)
 			if (!currentRun() || !active(entry.id, current)) return
 			if (!claim || cached.held) {
-				if (!closed && !held && !cached.held) schedule()
+				if (!closed && !held) schedule()
 				if (config.serverLedger || entry.engine) break
 				for (const target of entry.targets) blocked.add(target)
 				continue
@@ -738,6 +807,7 @@ export function deliveryQueue(config: {
 					}
 					if (!active(entry.id, current) || cached.held) return
 					if (landed !== true) {
+						schedule()
 						for (const target of entry.targets) blocked.add(target)
 						if (!uncertain.has(entry.id)) {
 							uncertain.set(entry.id, { sentBy: entry.sentBy, sentAttempt: entry.sentAttempt })
@@ -765,7 +835,8 @@ export function deliveryQueue(config: {
 						continue
 					}
 				}
-				if (uncertain.has(entry.id)) {
+				if (uncertain.has(entry.id) && knownCall(entry)?.status !== 'fulfilled') {
+					schedule()
 					if (config.serverLedger || entry.engine) break
 					for (const target of entry.targets) blocked.add(target)
 					continue
@@ -820,22 +891,7 @@ export function deliveryQueue(config: {
 				}
 				if (!active(entry.id, current)) return
 				// Retry storage independently from the already settled native call. Never resend on ack failure.
-				const acknowledged = await transact(
-					(state) => {
-						const row = state.entries.find((e) => e.id === entry.id)
-						// Successful native work proves this logical write, independently of who now claims it.
-						if (
-							!active(entry.id, current) ||
-							call.status !== 'fulfilled' ||
-							!row ||
-							row.fingerprint !== entry.fingerprint
-						)
-							return false
-						state.entries = state.entries.filter((e) => e.id !== entry.id)
-						return true
-					},
-					{ ids: [entry.id] },
-				)
+				const acknowledged = await acknowledgeSuccess(item, call)
 				if (!active(entry.id, current) || !acknowledged) return
 
 				attempt = 0
@@ -863,7 +919,8 @@ export function deliveryQueue(config: {
 				if (running !== task) return
 				running = undefined
 				notify()
-				if (requested && !closed && !held && config.online()) void drain().catch(() => {})
+				if (requested && !closed && (hasSuccessfulWork() || (!held && config.online())))
+					void drain().catch(() => {})
 			})
 		running = task
 		void running.catch(() => {})

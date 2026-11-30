@@ -14,6 +14,9 @@ export type SyncQueuedWrite = {
 	result?: string
 }
 export type SyncFailedWrite = {
+	/** Native attempt that produced this terminal rejection, when supplied by the engine. */
+	sentBy?: string
+	sentAttempt?: string
 	id: string
 	name: string
 	args: string

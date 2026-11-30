@@ -139,6 +139,7 @@ for (const kind of storageKinds) {
 	})
 	test(`${kind}: ledger uncertainty blocks disjoint sequences; discard permits a gap`, async () => {
 		const storage = await testStorage(kind)
+		const retried = deferred<null>()
 		let online = true,
 			first = true
 		const attempts: number[] = []
@@ -156,6 +157,7 @@ for (const kind of storageKinds) {
 					online = false
 					throw new Error('not committed')
 				}
+				if (seq === 1) return retried.promise
 				return null
 			},
 			ledger: (f) => f(),
@@ -173,12 +175,13 @@ for (const kind of storageKinds) {
 		const second = q.enqueue('b', 'x:run', {})
 		await q.flush()
 		online = true
-		await q.retry()
-		expect(attempts).toEqual([1])
+		void q.retry().catch(() => {})
+		await expect.poll(() => attempts).toEqual([1, 1])
 		await q.discardWrite(id)
 		await q.flush()
 		expect(await second).toBe(null)
-		expect(attempts).toEqual([1, 2])
+		expect(attempts).toEqual([1, 1, 2])
+		retried.resolve(null)
 		await q.close()
 		await storage.cleanup()
 	})

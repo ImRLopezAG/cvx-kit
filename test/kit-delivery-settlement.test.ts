@@ -106,10 +106,22 @@ for (const kind of storageKinds) {
 					await a.retry() // Observe the peer removal without resuming presentation.
 					await expect
 						.poll(() => result)
-						.toBe(outcome === 'success' ? 'own-result' : 'own-rejection')
+						.toBe(
+							outcome === 'success'
+								? 'own-result'
+								: peer
+									? 'Write retired without a local native result (peer acknowledgement, discard or purge)'
+									: 'own-rejection',
+						)
 					await a.resume()
 					await a.flush()
-					expect(result).toBe(outcome === 'success' ? 'own-result' : 'own-rejection')
+					expect(result).toBe(
+						outcome === 'success'
+							? 'own-result'
+							: peer
+								? 'Write retired without a local native result (peer acknowledgement, discard or purge)'
+								: 'own-rejection',
+					)
 					expect(a.state().pending).toEqual([])
 				} finally {
 					await a.close()
@@ -176,7 +188,11 @@ for (const kind of storageKinds) {
 			await a.retry()
 			await a.flush()
 			try {
-				expect(result).toBe(outcome === 'success' ? 'original-result' : 'original-rejection')
+				expect(result).toBe(
+					outcome === 'success'
+						? 'original-result'
+						: 'Write retired without a local native result (peer acknowledgement, discard or purge)',
+				)
 				expect(a.state().pending).toEqual([])
 				expect(await storage.store.outbox!('peer-terminal', (s) => s.entries)).toEqual([])
 			} finally {
@@ -223,7 +239,7 @@ for (const kind of storageKinds)
 		native.resolve('original-result')
 		await new Promise<void>((resolve) => setImmediate(resolve))
 		await storage.store.outbox!('reclaimed', (s) => {
-			s.entries[0].leaseUntil = 0
+			for (const entry of s.entries) entry.leaseUntil = 0
 		})
 		try {
 			await q.retry()

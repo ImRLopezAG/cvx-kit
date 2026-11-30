@@ -7,16 +7,19 @@
  * prepared sent   native handoff -> sent     handoff() alone; synchronous generation/revision/online/owner/sender check
  * prepared sent   offline/hold -> prepared   local no-handoff knowledge survives; resume under a new valid claim
  * sent (own call) native result -> known     record local outcome immediately, independently of drain/claim ownership
- * known result    ack/reject -> removed      same durable sender/claim + active run; atomic remove (rejection adds failed)
+ * known result    ack/reject -> removed      success proves logical write; rejection requires originating sender/attempt + current claim
  * known result    storage failure -> known  retain settled native call; retry persistence, never resend
- * sent (own call) offline rejection -> uncertain retain rejected call; explicit retry may replace only this rejected call
- * sent            lease expiry -> peer claim transfer claim, preserve original sender; original SDK call may remain pending
+ * sent (own call) offline rejection -> uncertain fallback holds; ledger retries rejected transport attempt with same envelope
+ * sent            lease expiry -> peer claim transfer claim, preserve original sender/attempt; original SDK call may remain pending
  * sent (ledger)   claim -> sent/handoff     replay same envelope in FIFO order; server high-water mark deduplicates
  * sent (fallback) fresh landed -> removed   even live owner; revalidate sender/claim; recovery runner
  * sent (fallback) absent/unknown -> uncertain no local native call; host retry/discard alone authorizes replay
  * uncertain       fresh landed -> removed   positive fresh evidence; revalidate sender/claim before retiring
  * uncertain       explicit retry -> queued  new revision; rejected calls only are retired; host owns replay decision
- * removed         reconcile -> settled      every authoritative read/commit; own known outcome or explicit retirement error
+ * removed         reconcile -> settled      every authoritative read/commit; own success, matching terminal rejection, or explicit retirement error; interrupt continuation
+ * sent            sender/attempt changes -> rebind interrupt obsolete local wait; pending caller follows logical write
+ * older success   newer attempt pending -> known interrupt newer wait; acknowledge logical success without waiting for transport
+ * stale rejection newer attempt pending -> pending never retires another attempt or releases FIFO predecessor
  * settled success hold -> presentation waits caller already settled; resume presentation only outside refusal/close/purge fence
  * settled success refresh -> complete       optimistic presentation finishes independently from caller settlement
  * any pending     discard -> discarded      synchronous revision/cancellation; durable removal; explicit retirement error
@@ -42,6 +45,8 @@ export type DeliveryWrite = SyncQueuedWrite & {
 	delivery: 'queued' | 'sent'
 	/** Session that performed the native handoff, preserved when a peer claims delivery work. */
 	sentBy?: string
+	/** Unique native attempt; legacy records without it remain recoverable. */
+	sentAttempt?: string
 	engine?: { clientId: string; seq: number }
 }
 export type UncertainWrite = Readonly<{
@@ -73,11 +78,16 @@ export type DeliveryDefinition = {
 	landed(entry: DeliveryWrite): Promise<boolean | undefined>
 	confirmed(entry: DeliveryWrite, result: Value): void
 }
-type NativeCall = { promise: Promise<Value>; status: 'pending' | 'fulfilled' | 'rejected' }
+type NativeAttempt = { sender: string; attempt: string }
+type NativeCall = NativeAttempt & {
+	promise: Promise<Value>
+	status: 'pending' | 'fulfilled' | 'rejected'
+	ambiguous?: boolean
+}
 type NativeOutcome = { result: Value } | { error: unknown }
 type RegistryItem = {
 	admitted: boolean
-	outcome?: NativeOutcome
+	outcome?: NativeOutcome & NativeAttempt
 	terminal?: NativeOutcome
 	confirmed?: boolean
 	presenting?: boolean
@@ -108,7 +118,7 @@ export function deliveryQueue(config: {
 	const definitions = new Map<string, DeliveryDefinition>(),
 		items = new Map<string, RegistryItem>()
 	const predictionErrors = new Map<string, string>()
-	const uncertain = new Set<string>(),
+	const uncertain = new Map<string, Pick<DeliveryWrite, 'sentBy' | 'sentAttempt'>>(),
 		listeners = new Set<() => void>()
 	const wakeups = new Set<() => void>()
 	const renewals = new Set<() => void>()
@@ -181,7 +191,35 @@ export function deliveryQueue(config: {
 		invalidate()
 		for (const item of items.values()) finish(item, { error: new Error('Writes purged') })
 	}
-	const calls = new Map<string, NativeCall>()
+	const calls = new Map<string, NativeCall[]>()
+	const waitingCalls = new Map<string, { call: NativeCall; revision: number }>()
+	function sameAttempt(row: DeliveryWrite, call: NativeAttempt) {
+		return row.sentBy === call.sender && row.sentAttempt === call.attempt
+	}
+	function knownCall(entry: DeliveryWrite) {
+		const local = calls.get(entry.id) ?? []
+		return (
+			local.find((call) => call.status === 'fulfilled') ??
+			local.find((call) => sameAttempt(entry, call))
+		)
+	}
+	function interruptWrite(id: string) {
+		revisions.set(id, (revisions.get(id) ?? 0) + 1)
+		prepared.delete(id)
+		requested = true
+		interrupt()
+		queueMicrotask(() => {
+			if (!closed && !purging && !held) void drain().catch(() => {})
+		})
+	}
+	function retire(item: RegistryItem, outcome: NativeOutcome) {
+		if (item.terminal) return
+		item.terminal = outcome
+		interruptWrite(item.entry.id)
+		uncertain.delete(item.entry.id)
+		if ('result' in outcome) item.reply.resolve(outcome.result)
+		else item.reply.reject(outcome.error)
+	}
 	const owner = crypto.randomUUID()
 	function renew(entry: DeliveryWrite, current: ReturnType<typeof token>) {
 		let stopped = false,
@@ -293,6 +331,7 @@ export function deliveryQueue(config: {
 	}
 	function finish(item: RegistryItem, outcome: { result: Value } | { error: unknown }) {
 		if (items.get(item.entry.id) !== item) return
+		retire(item, outcome)
 		items.delete(item.entry.id)
 		prepared.delete(item.entry.id)
 		calls.delete(item.entry.id)
@@ -307,18 +346,34 @@ export function deliveryQueue(config: {
 	function reconcile(touched?: Set<string>) {
 		for (const item of items.values()) {
 			if (!item.terminal && (!touched || touched.has(item.entry.id))) {
-				if (cached.entries.some((row) => row.id === item.entry.id)) item.admitted = true
-				else if (item.admitted) {
+				const row = cached.entries.find((row) => row.id === item.entry.id)
+				if (row && isDelivery(row)) {
+					item.admitted = true
+					const waiting = waitingCalls.get(row.id)
+					const success = calls.get(row.id)?.find((call) => call.status === 'fulfilled')
+					if (
+						waiting &&
+						waiting.revision === (revisions.get(row.id) ?? 0) &&
+						((success && success !== waiting.call) ||
+							(waiting.call.status !== 'fulfilled' && !sameAttempt(row, waiting.call)))
+					)
+						interruptWrite(row.id)
+				} else if (item.admitted) {
 					const failure = cached.failed.find((row) => row.id === item.entry.id)
-					item.terminal = item.outcome ?? {
-						error: new Error(
-							failure?.message ??
-								'Write retired without a local native result (peer acknowledgement, discard or purge)',
-						),
-					}
-					uncertain.delete(item.entry.id)
-					if ('result' in item.terminal) item.reply.resolve(item.terminal.result)
-					else item.reply.reject(item.terminal.error)
+					const own = item.outcome
+					retire(
+						item,
+						own &&
+							('result' in own ||
+								(failure?.sentBy === own.sender && failure?.sentAttempt === own.attempt))
+							? own
+							: {
+									error: new Error(
+										failure?.message ??
+											'Write retired without a local native result (peer acknowledgement, discard or purge)',
+									),
+								},
+					)
 				}
 			}
 			if (!item.terminal || item.presenting) continue
@@ -412,11 +467,17 @@ export function deliveryQueue(config: {
 			collectionId: entry.collectionId,
 		}
 	}
-	async function reject(entry: DeliveryWrite, cause: unknown, current: ReturnType<typeof token>) {
+	async function reject(
+		entry: DeliveryWrite,
+		call: NativeCall,
+		cause: unknown,
+		current: ReturnType<typeof token>,
+	) {
 		const applied = await transact(
 			(state) => {
 				if (
 					!active(entry.id, current) ||
+					!sameAttempt(entry, call) ||
 					!owns(
 						state.entries.find((e) => e.id === entry.id),
 						entry,
@@ -430,18 +491,19 @@ export function deliveryQueue(config: {
 					args: entry.originalArgs ?? entry.args,
 					createdAt: entry.createdAt,
 					message: String(cause instanceof Error ? cause.message : cause),
+					sentBy: call.sender,
+					sentAttempt: call.attempt,
 				})
 				return true
 			},
 			{ ids: [entry.id] },
 		)
-		if (!active(entry.id, current) || !applied) return
-		uncertain.delete(entry.id)
-		const item = items.get(entry.id)
-		if (item) finish(item, { error: cause })
+		if (applied) uncertain.delete(entry.id)
+		return applied
 	}
 	async function decide(id: string, retry: boolean) {
-		const native = calls.get(id)
+		const native =
+			(calls.get(id) ?? []).find((call) => call.status !== 'rejected') ?? calls.get(id)?.at(-1)
 		if (retry && native && native.status !== 'rejected') {
 			// A live call or a successful call awaiting durable acknowledgement must never be reissued.
 			void drain().catch(() => {})
@@ -455,10 +517,6 @@ export function deliveryQueue(config: {
 		revisions.set(id, (revisions.get(id) ?? 0) + 1)
 		prepared.delete(id)
 		interrupt()
-		const current = token(id)
-		// A refusal pauses sends, not the host's explicit decisions. Newer decisions still supersede older ones.
-		const decisionActive = () =>
-			!closed && !purging && current.revision === (revisions.get(id) ?? 0)
 		if (!retry) {
 			const item = items.get(id)
 			if (item)
@@ -466,6 +524,10 @@ export function deliveryQueue(config: {
 					error: new Error('Write discarded; a native call already sent cannot be undone'),
 				})
 		}
+		const current = token(id)
+		// A refusal pauses sends, not the host's explicit decisions. Newer decisions still supersede older ones.
+		const decisionActive = () =>
+			!closed && !purging && current.revision === (revisions.get(id) ?? 0)
 		const decision = await transact(
 			(state) => {
 				if (!decisionActive()) return
@@ -498,7 +560,7 @@ export function deliveryQueue(config: {
 	// This is the only native mutation handoff. Prepare all host-controlled inputs before
 	// the final synchronous check; register the native call before invoking the SDK.
 	function handoff(entry: DeliveryWrite, current: ReturnType<typeof token>) {
-		const existing = calls.get(entry.id)
+		const existing = knownCall(entry)
 		const ref = makeFunctionReference<'mutation'>(entry.name)
 		const args = entry.engine
 			? { ...decodeArgs(entry.args), _sync: entry.engine }
@@ -513,19 +575,26 @@ export function deliveryQueue(config: {
 			!isDelivery(row) ||
 			row.delivery !== 'sent' ||
 			row.owner !== owner ||
-			row.sentBy !== owner
+			row.sentBy !== owner ||
+			row.sentAttempt !== entry.sentAttempt
 		)
 			return
 		if (existing) return existing
 		const result = deferred<Value>()
-		const call: NativeCall = { promise: result.promise, status: 'pending' }
-		calls.set(entry.id, call)
+		const call: NativeCall = {
+			promise: result.promise,
+			status: 'pending',
+			sender: owner,
+			attempt: entry.sentAttempt!,
+		}
+		calls.set(entry.id, [...(calls.get(entry.id) ?? []), call])
 		prepared.delete(entry.id)
 		const item = items.get(entry.id)
 		const outcome = (value: NativeOutcome) => {
 			call.status = 'result' in value ? 'fulfilled' : 'rejected'
-			if (item && items.get(entry.id) === item && calls.get(entry.id) === call) {
-				item.outcome = value
+			if (item && items.get(entry.id) === item && calls.get(entry.id)?.includes(call)) {
+				if (!item.outcome || !('result' in item.outcome))
+					item.outcome = { ...value, sender: call.sender, attempt: call.attempt }
 				reconcile(new Set([entry.id]))
 			}
 		}
@@ -546,7 +615,8 @@ export function deliveryQueue(config: {
 			isDelivery(row) &&
 			row.owner === owner &&
 			row.delivery === 'sent' &&
-			row.sentBy === entry.sentBy
+			row.sentBy === entry.sentBy &&
+			row.sentAttempt === entry.sentAttempt
 		)
 	}
 
@@ -617,12 +687,31 @@ export function deliveryQueue(config: {
 				continue
 			}
 			entry = claim
+			const recovered = knownCall(entry)
+			if (entry.engine && recovered?.status === 'rejected' && recovered.ambiguous) {
+				// A transport rejection while offline is not a terminal server refusal.
+				// Ledger recovery can safely resend this envelope; never forget a live or successful attempt.
+				calls.set(
+					entry.id,
+					(calls.get(entry.id) ?? []).filter((call) => call !== recovered),
+				)
+				const item = items.get(entry.id)
+				if (item?.outcome && sameAttempt(entry, item.outcome)) item.outcome = undefined
+				uncertain.delete(entry.id)
+			}
+			const previousUncertainty = uncertain.get(entry.id)
+			if (
+				previousUncertainty &&
+				(previousUncertainty.sentBy !== entry.sentBy ||
+					previousUncertainty.sentAttempt !== entry.sentAttempt)
+			)
+				uncertain.delete(entry.id)
 			const stopRenewing = renew(entry, current)
 			try {
 				if (
 					!entry.engine &&
 					entry.delivery === 'sent' &&
-					!calls.has(entry.id) &&
+					!knownCall(entry) &&
 					!(entry.sentBy === owner && prepared.get(entry.id) === current.revision)
 				) {
 					let landed: boolean | undefined
@@ -649,7 +738,7 @@ export function deliveryQueue(config: {
 					if (landed !== true) {
 						for (const target of entry.targets) blocked.add(target)
 						if (!uncertain.has(entry.id)) {
-							uncertain.add(entry.id)
+							uncertain.set(entry.id, { sentBy: entry.sentBy, sentAttempt: entry.sentAttempt })
 							notify()
 							const decision = await wait(
 								Promise.resolve(config.onUncertain?.(publicWrite(entry))),
@@ -694,8 +783,9 @@ export function deliveryQueue(config: {
 						)
 							return false
 						row.delivery = 'sent'
-						if (!calls.has(entry.id)) {
+						if (!knownCall(entry)) {
 							row.sentBy = owner
+							row.sentAttempt = crypto.randomUUID()
 							prepared.set(entry.id, current.revision)
 						}
 						return structuredClone(row)
@@ -706,28 +796,44 @@ export function deliveryQueue(config: {
 				if (!sent || !active(entry.id, current) || cached.held || !config.online()) return
 				item.owner = 'send'
 				notify()
+				const call = knownCall(entry) ?? handoff(entry, current)
+				if (!call) return
+				const waiting = { call, revision: current.revision }
+				waitingCalls.set(entry.id, waiting)
 				try {
-					// A peer may have changed the durable sender. Reuse our known SDK outcome;
-					// only a new native call needs the sender check at the handoff gate.
-					const call = calls.get(entry.id) ?? handoff(entry, current)
-					if (!call) return
 					await wait(call.promise, entry.id, current)
 				} catch (cause) {
 					if (!active(entry.id, current)) return
 					if (!config.online()) {
+						call.ambiguous = true
 						error = cause
-						uncertain.add(entry.id)
+						uncertain.set(entry.id, { sentBy: entry.sentBy, sentAttempt: entry.sentAttempt })
 						notify()
 						throw cause
 					}
-					await reject(entry, cause, current)
+					if (!(await reject(entry, call, cause, current))) return
 					continue
+				} finally {
+					if (waitingCalls.get(entry.id) === waiting) waitingCalls.delete(entry.id)
 				}
 				if (!active(entry.id, current)) return
 				// Retry storage independently from the already settled native call. Never resend on ack failure.
-				const acknowledged = await updateOwned(entry, current, (state) => {
-					state.entries = state.entries.filter((e) => e.id !== entry.id)
-				})
+				const acknowledged = await transact(
+					(state) => {
+						const row = state.entries.find((e) => e.id === entry.id)
+						// Successful native work proves this logical write, independently of who now claims it.
+						if (
+							!active(entry.id, current) ||
+							call.status !== 'fulfilled' ||
+							!row ||
+							row.fingerprint !== entry.fingerprint
+						)
+							return false
+						state.entries = state.entries.filter((e) => e.id !== entry.id)
+						return true
+					},
+					{ ids: [entry.id] },
+				)
 				if (!active(entry.id, current) || !acknowledged) return
 
 				attempt = 0

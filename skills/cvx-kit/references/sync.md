@@ -821,3 +821,7 @@ backoff as sends schedules another confirmation; reconnect, explicit flush, resu
 retry it. If refresh never succeeds, pending/confirming remains visible until recovery or close.
 Close rejects the local caller and retires its local layer; the saved confirming entry survives and
 reopens with its saved result, so recovery never needs a fresh mutation key or server effect.
+
+Outbox admission reserves the measured JSON-serialized cost of a future `originalArgs` field,
+including string escaping and field overhead. Dependency rewriting consumes that reservation;
+quote, backslash and control-character payloads count toward the same configured byte cap.

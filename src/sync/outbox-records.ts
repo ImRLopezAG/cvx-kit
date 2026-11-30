@@ -18,8 +18,9 @@ export function outboxCharge(value: SyncQueuedWrite | SyncFailedWrite): number {
 	return (
 		new TextEncoder().encode(JSON.stringify(value)).byteLength +
 		('fingerprint' in value
-			? (value.originalArgs === undefined ? new TextEncoder().encode(value.args).byteLength : 0) +
-				2048
+			? (value.originalArgs === undefined
+					? new TextEncoder().encode(JSON.stringify({ originalArgs: value.args })).byteLength
+					: 0) + 2048
 			: 0)
 	)
 }

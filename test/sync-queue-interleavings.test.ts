@@ -1,4 +1,5 @@
 import { test, expect } from 'vite-plus/test'
+import { outboxCharge } from '../src/sync/outbox-records'
 import { storageKinds, testStorage } from './fixture-sync/stores'
 import { writeQueue, SyncRetryableWriteError } from '../src/sync/write-queue'
 import { unsafeTrustGeneratedSyncManifest } from '../src/filters'
@@ -40,6 +41,7 @@ for (const kind of storageKinds)
 					storageFault = false,
 					sendFault = 0,
 					refreshFault = false,
+					refreshRetries = 0,
 					gate: (() => void) | undefined
 				const base = fixture.store.outbox!
 				// SAFETY: the fault wrapper forwards the same generic atomic transaction and selection after injection.
@@ -50,7 +52,14 @@ for (const kind of storageKinds)
 							storageFault = false
 							throw Error('storage fault')
 						}
-						return base(...args)
+						const result = await base(...args)
+						await base(scope, (state) => {
+							expect(state.bytes, `seed ${seed} accounting`).toBe(
+								[...state.entries, ...state.failed].reduce((sum, e) => sum + outboxCharge(e), 0),
+							)
+							expect(state.bytes, `seed ${seed} capacity`).toBeLessThanOrEqual(16000)
+						})
+						return result
 					}) as typeof base,
 				}
 				const q = writeQueue({
@@ -58,7 +67,7 @@ for (const kind of storageKinds)
 					storage: store,
 					durable: false,
 					manifest,
-					options: { retryMs: 5 },
+					options: { retryMs: 5, maxBytes: 16000 },
 					online: () => online,
 					ledger: (f) => f(),
 					confirmed: () => {},
@@ -81,6 +90,10 @@ for (const kind of storageKinds)
 					},
 					activate: async (_e, a) => {
 						const result = await a()
+						if (refreshRetries > 0) {
+							refreshRetries--
+							throw new SyncRetryableWriteError('refresh retry')
+						}
 						if (refreshFault) {
 							refreshFault = false
 							throw Error('refresh terminal')
@@ -116,10 +129,13 @@ for (const kind of storageKinds)
 							check()
 							break
 						}
-						const action = Math.floor(rng() * 14)
+						const action = Math.floor(rng() * 15)
 						if (action < 4) {
 							const prior = new Set(q.ownership().map((o) => o.id))
-							const p = q.enqueue('patch', { id: 'row', name: `${seed}/${step}` })
+							const p = q.enqueue('patch', {
+								id: 'row',
+								name: `${seed}/${step}` + ['"', '\\', '\n'][step % 3].repeat(step * 10),
+							})
 							const id = q.ownership().find((o) => !prior.has(o.id))!.id
 							// SAFETY: the placeholder is replaced with this call's handled promise before observation.
 							const call = { id, settled: false, promise: Promise.resolve() as Promise<unknown> }
@@ -145,6 +161,8 @@ for (const kind of storageKinds)
 							sendFault = 1 + Math.floor(rng() * 3)
 						} else if (action === 8) {
 							refreshFault = true
+						} else if (action === 14) {
+							refreshRetries = 1 + Math.floor(rng() * 3)
 						} else if (action === 9) {
 							storageFault = true
 						} else if (action === 10) {
@@ -178,6 +196,7 @@ for (const kind of storageKinds)
 					storageFault = false
 					sendFault = 0
 					refreshFault = false
+					refreshRetries = 0
 					online = true
 					if (!closed) {
 						await q.resume()
@@ -201,3 +220,107 @@ for (const kind of storageKinds)
 			await fixture.cleanup()
 		}
 	})
+
+// These schedules guarantee the two confirming recovery branches instead of relying
+// on random command selection to reach a checkpoint with an outstanding refresh.
+for (const kind of storageKinds)
+	for (const restart of [false, true])
+		test(`confirming/dependency property: ${kind}, restart=${restart}, seeds 41..48`, async () => {
+			const fixture = await testStorage(kind)
+			const definitions = unsafeTrustGeneratedSyncManifest({
+				...manifest,
+				insert: { ...manifest.patch, operation: 'insert' as const },
+			})
+			try {
+				for (let seed = 41; seed <= 48; seed++) {
+					const rng = random(seed),
+						scope = `confirm-${restart}-${seed}`
+					const base = fixture.store.outbox!
+					let online = false,
+						failures = restart ? Infinity : 1 + Math.floor(rng() * 4),
+						sends = 0,
+						attempts = 0
+					// SAFETY: the wrapper forwards the atomic generic return value unchanged.
+					const storage = {
+						...fixture.store,
+						outbox: (async (...args: Parameters<typeof base>) => {
+							const result = await base(...args)
+							await base(scope, (state) => {
+								expect(state.bytes, `seed ${seed}`).toBe(
+									[...state.entries, ...state.failed].reduce((n, e) => n + outboxCharge(e), 0),
+								)
+								expect(state.bytes, `seed ${seed}`).toBeLessThanOrEqual(30000)
+							})
+							return result
+						}) as typeof base,
+					}
+					const open = () =>
+						writeQueue({
+							scope,
+							storage,
+							durable: false,
+							manifest: definitions,
+							options: { retryMs: 1, maxBytes: 30000 },
+							online: () => online,
+							ledger: (f) => f(),
+							confirmed: () => {},
+							execute: async (name) => {
+								sends++
+								return name === 'insert' ? 'real-id' : null
+							},
+							activate: async (_entry, answer) => {
+								const result = await answer()
+								attempts++
+								if (failures > 0) {
+									failures--
+									throw new SyncRetryableWriteError('refresh unavailable')
+								}
+								return result
+							},
+						})
+					let q = open()
+					const calls: Promise<unknown>[] = []
+					try {
+						await q.ready
+						calls.push(
+							q
+								.enqueue('insert', { name: 'parent' }, { clientKey: 'sync:local:parent' })
+								.catch((e) => e),
+						)
+						calls.push(
+							q
+								.enqueue('patch', {
+									id: 'sync:local:parent',
+									name: ['"', '\\', '\n'][seed % 3].repeat(100 + Math.floor(rng() * 800)),
+								})
+								.catch((e) => e),
+						)
+						await q.flush()
+						online = true
+						await q.flush().catch(() => {})
+						if (restart) {
+							expect(attempts).toBeGreaterThan(0)
+							expect(q.state().pending.some((e) => e.result !== undefined)).toBe(true)
+							q.close()
+							await Promise.all(calls)
+							failures = 0
+							q = open()
+							await q.ready
+						}
+						// Explicit flush retries and scheduled retry both use the saved checkpoint.
+						while (failures > 0) await q.flush().catch(() => {})
+						await q.flush()
+						await Promise.all(calls)
+						expect(q.state().pending).toEqual([])
+						expect(q.state().failed).toEqual([])
+						expect(q.ownership()).toEqual([])
+						expect(sends).toBe(2)
+					} finally {
+						q.close()
+						await Promise.all(calls)
+					}
+				}
+			} finally {
+				await fixture.cleanup()
+			}
+		})

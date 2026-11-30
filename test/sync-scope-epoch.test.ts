@@ -198,15 +198,51 @@ test.each(storageKinds)(
 	},
 )
 
-test.each(storageKinds)('%s failed epoch binding closes the session before rows can be displayed', async kind => {
- const fixture = await testStorage(kind)
- let fail = true
- const device = openedScopeRegistry({ deployment:'test', adapter:{...fixture.store, scopeRegistry:{...fixture.store.scopeRegistry!, async epoch(scope) { if(fail){fail=false; throw new Error('epoch storage failed')} return fixture.store.scopeRegistry!.epoch(scope) }}} })
- const kit = createKit({scope:'viewer',adapter:device.adapter,client:{onUpdate(_q,_a,yes){queueMicrotask(()=>yes([{_id:'private'}]));const stop=()=>{};return Object.assign(stop,{unsubscribe:stop,getCurrentValue:()=>undefined})}}})
- const rows=kit.collection({id:'rows',query:makeFunctionReference<'query', {}, {_id:string}[]>('scope:rows')})
- try {
-  await rows.preload().catch(()=>{})
-  await expect.poll(()=>rows.utils.getState().status).toBe('closed')
-  expect(rows.size).toBe(0)
- } finally { await kit.close().catch(()=>{});device.close();await fixture.cleanup() }
-})
+test.each(storageKinds)(
+	'%s failed epoch binding closes the session before rows can be displayed',
+	async (kind) => {
+		const fixture = await testStorage(kind)
+		let fail = true
+		const device = openedScopeRegistry({
+			deployment: 'test',
+			adapter: {
+				...fixture.store,
+				scopeRegistry: {
+					...fixture.store.scopeRegistry!,
+					async epoch(scope) {
+						if (fail) {
+							fail = false
+							throw new Error('epoch storage failed')
+						}
+						return fixture.store.scopeRegistry!.epoch(scope)
+					},
+				},
+			},
+		})
+		const kit = createKit({
+			scope: 'viewer',
+			adapter: device.adapter,
+			client: {
+				onUpdate(_q, _a, yes) {
+					queueMicrotask(() => yes([{ _id: 'private' }]))
+					const stop = () => {}
+					return Object.assign(stop, { unsubscribe: stop, getCurrentValue: () => undefined })
+				},
+			},
+		})
+		const rows = kit.collection({
+			id: 'rows',
+			query: makeFunctionReference<'query', {}, { _id: string }[]>('scope:rows'),
+		})
+		try {
+			await rows.preload().catch(() => {})
+			await expect.poll(() => rows.utils.getState().status).toBe('closed')
+			expect(rows.size).toBe(0)
+			await expect(device.adapter.write('viewer', 'late', 'private')).rejects.toThrow('retired')
+		} finally {
+			await kit.close().catch(() => {})
+			device.close()
+			await fixture.cleanup()
+		}
+	},
+)

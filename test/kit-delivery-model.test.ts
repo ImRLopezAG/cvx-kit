@@ -219,7 +219,18 @@ for (const kind of storageKinds)
 								const args = JSON.parse(entry.args) as { id: number }
 								const answer = deferred<boolean | undefined>(),
 									value = !progress && choose(4) === 0 ? undefined : rows.has(args.id)
-								if(!serverLedger && value===false && native.some(c=>c.id===args.id && !c.done && sessions[c.session].dead && sessions[c.session].death)) allowedLateReplay.add(args.id)
+								if (
+									!serverLedger &&
+									value === false &&
+									native.some(
+										(c) =>
+											c.id === args.id &&
+											!c.done &&
+											sessions[c.session].dead &&
+											sessions[c.session].death,
+									)
+								)
+									allowedLateReplay.add(args.id)
 								coverage.queries++
 								queries.push({ value, answer })
 								return answer.promise
@@ -413,7 +424,7 @@ for (const kind of storageKinds)
 						} else if (event === 16 && !session.closed) {
 							acted = true
 							spawn(q.flush())
-						} else if (event === 17 && native.some((c) => !c.done)) acted = true // actual suspended server work
+						} // Event 17 leaves transports unresolved; it is a no-op, never counted as coverage.
 						if (acted) coverage.events[event]++
 						for (let turn = 0; turn < (kind === 'indexeddb' ? 12 : 2); turn++) await pump()
 						expect(violations).toEqual([])
@@ -480,10 +491,22 @@ for (const kind of storageKinds)
 						if (!session.closed)
 							for (const row of session.q.state().pending) {
 								if (row.status !== 'uncertain') {
- const uncertainRows=sessions.filter(s=>!s.closed).flatMap(s=>s.q.state().pending).filter(p=>p.status==='uncertain' && p.args.scope===row.args.scope)
- expect(uncertainRows.some(p=>p.id===row.id || row.status==='queued'),`non-progressing pending ${row.args.id}: ${row.status}`).toBe(true)
- }
- // SAFETY: only model-created records and arguments enter this fixture.
+									const uncertainRows = sessions
+										.filter((s) => !s.closed)
+										.flatMap((s) => s.q.state().pending)
+										.filter((p) => p.status === 'uncertain' && p.args.scope === row.args.scope)
+									expect(
+										uncertainRows.some(
+											(p) =>
+												p.id === row.id ||
+												(row.status === 'queued' &&
+													Number(p.args.id) < Number(row.args.id) &&
+													(serverLedger || p.collectionId === row.collectionId)),
+										),
+										`non-progressing pending ${row.args.id}: ${row.status}`,
+									).toBe(true)
+								}
+								// SAFETY: only model-created records and arguments enter this fixture.
 								const durable = await storage.store.outbox!(row.args.scope as string, (state) =>
 									state.entries.find((e) => e.id === row.id),
 								)

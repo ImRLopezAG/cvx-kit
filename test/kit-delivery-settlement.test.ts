@@ -103,6 +103,10 @@ for (const kind of storageKinds) {
 				}
 				try {
 					await expect.poll(() => held).toBe(true)
+					await a.retry() // Observe the peer removal without resuming presentation.
+					await expect
+						.poll(() => result)
+						.toBe(outcome === 'success' ? 'own-result' : 'own-rejection')
 					await a.resume()
 					await a.flush()
 					expect(result).toBe(outcome === 'success' ? 'own-result' : 'own-rejection')

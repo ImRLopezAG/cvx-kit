@@ -88,6 +88,37 @@ try {
 	  await c.utils.close();await adapter.close();return good
 	 })
 	})
+	await proof('Web Lock holds a suspended sent owner; tab death permits one lost-write replay', async () => {
+  const ownerTab = await context.newPage()
+  await ready(ownerTab)
+  await page.evaluate(async () => {
+   globalThis.liveDriver = await syncTest.indexedDbAdapter({name:'liveness-reload'})
+   globalThis.peerCalls = 0
+   const client = {onUpdate(_r,_a,cb){queueMicrotask(()=>cb([]));return()=>{}},query:async()=>[],mutation:async()=>{peerCalls++;return 'ok'}}
+   globalThis.peerCollection = syncTest.kitCollection({id:'rows',query:syncTest.makeFunctionReference('x:list'),scope:'Alice',adapter:liveDriver,client,mutations:{write:{mutation:syncTest.makeFunctionReference('x:write'),landed:()=>false}}})
+   await peerCollection.preload();await peerCollection.utils.flushWrites()
+  })
+  await ownerTab.evaluate(async () => {
+   globalThis.ownerDriver=await syncTest.indexedDbAdapter({name:'liveness-reload'})
+   globalThis.ownerCalls=0
+   const client={onUpdate(_r,_a,cb){queueMicrotask(()=>cb([]));return()=>{}},mutation:async()=>{ownerCalls++;return new Promise(()=>{})}}
+   globalThis.ownerCollection=syncTest.kitCollection({id:'rows',query:syncTest.makeFunctionReference('x:list'),scope:'Alice',adapter:ownerDriver,client,mutations:{write:syncTest.makeFunctionReference('x:write')}})
+   await ownerCollection.preload();void ownerCollection.mutations.write({}).catch(()=>{})
+   while(!ownerCalls) await new Promise(r=>setTimeout(r,1))
+  })
+  const held=await page.evaluate(async()=>{
+   await liveDriver.outbox('Alice',s=>{for(const e of s.entries)e.leaseUntil=0})
+   await peerCollection.utils.flushWrites()
+   return peerCalls===0 && peerCollection.utils.getWriteState().pending[0]?.status==='uncertain'
+  })
+  assert.equal(held,true,'expiry without tab death must hold the sent write')
+  await ownerTab.close() // Browser releases its lifetime Web Lock without an engine cleanup callback.
+  return page.evaluate(async()=>{
+   await peerCollection.utils.flushWrites()
+   const good=peerCalls===1 && peerCollection.utils.getWriteState().pendingCount===0
+   await peerCollection.utils.close();await liveDriver.close();return good
+  })
+ })
 	await proof('real IndexedDB full conformance', () =>
 		page.evaluate(async () => {
 			const d = await syncTest.indexedDbAdapter({ name: 'conformance' })

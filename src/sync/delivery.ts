@@ -9,6 +9,9 @@ export type DeliveryWrite = SyncQueuedWrite & {
 	collectionId: string
 	targets: string[]
 	delivery: 'queued' | 'sent'
+	/** Session that performed the native handoff, preserved when a peer claims delivery work. */
+	sentBy?: string
+	sentProof?: string
 	engine?: { clientId: string; seq: number }
 }
 export type UncertainWrite = Readonly<{
@@ -66,9 +69,9 @@ export function deliveryQueue(config: {
 	const definitions = new Map<string, DeliveryDefinition>(),
 		items = new Map<string, RegistryItem>()
 	const uncertain = new Set<string>(),
-		listeners = new Set<() => void>(),
-		fresh = new Set<string>()
+		listeners = new Set<() => void>()
 	const wakeups = new Set<() => void>()
+	const renewals = new Set<() => void>()
 	let cached: SyncOutboxState = { entries: [], failed: [], held: false },
 		saving = Promise.resolve(),
 		running: Promise<void> | undefined,
@@ -91,6 +94,7 @@ export function deliveryQueue(config: {
 		!closed && !purging && !held && value.generation === generation && value.revision === (revisions.get(id) ?? 0)
 	function invalidate() {
 		generation++
+		for (const stop of renewals) stop()
 		running = undefined
 		requested = false
 		if (timer) clearTimeout(timer)
@@ -105,6 +109,29 @@ export function deliveryQueue(config: {
 	}
 	const calls = new Map<string, Promise<Value>>()
 	const owner = crypto.randomUUID()
+	const sessionReady = Promise.resolve().then(() => config.storage.openSession?.(config.scope, owner))
+	void sessionReady.catch(() => {})
+	function renew(entry: DeliveryWrite, current: ReturnType<typeof token>) {
+		let stopped = false, handle: ReturnType<typeof setTimeout>
+		const stop = () => { stopped = true; clearTimeout(handle); renewals.delete(stop) }
+		function arm() {
+			handle = setTimeout(() => {
+				if (!active(entry.id, current)) { stop(); return }
+				void transact(state => {
+					const row = state.entries.find(e => e.id === entry.id)
+					if (!active(entry.id, current) || !row || row.owner !== owner) return false
+					row.leaseUntil = Date.now() + 30000
+					return true
+				}, {ids:[entry.id]}).then(owned => { if (!owned) stop() }, () => stop()).finally(() => {
+					if (!stopped && active(entry.id, current)) arm()
+				})
+			}, 10000)
+			handle.unref?.()
+		}
+		renewals.add(stop)
+		arm()
+		return stop
+	}
 	function notify() {
 		for (const listener of listeners) listener()
 		for (const wake of wakeups) wake()
@@ -213,8 +240,7 @@ export function deliveryQueue(config: {
 		return transact(state => {
 			if (config.serverLedger && !state.engine) state.engine = {clientId:crypto.randomUUID(),next:1}
 			return state.entries
-		}).then(entries => {
-			for (const raw of entries) if (isDelivery(raw)) fresh.add(raw.id)
+		}).then(() => {
 			loaded = true
 		})
 	}
@@ -267,7 +293,6 @@ export function deliveryQueue(config: {
 			{ ids: [id] },
 		)
 		if (!active(id, current)) return
-		fresh.delete(id)
 		uncertain.delete(id)
 		const item = items.get(id)
 		if (!retry && item) {
@@ -282,6 +307,8 @@ export function deliveryQueue(config: {
 		const currentRun = () => !closed && !purging && !held && epoch === generation
 		await ready
 		if (!currentRun()) return
+		const liveness = await sessionReady
+		if (!currentRun()) return
 		await saving
 		if (!currentRun() || !config.online()) return
 		await transact((state) => state.entries)
@@ -290,8 +317,8 @@ export function deliveryQueue(config: {
 		for (const raw of cached.entries.slice()) {
 			if (!isDelivery(raw)) continue
 			const current = token(raw.id)
-			const entry = raw,
-				definition = definitions.get(entry.fingerprint)
+			let entry = raw
+			const definition = definitions.get(entry.fingerprint)
 			if (!definition || entry.targets.some((target) => blocked.has(target))) {
 				if (config.serverLedger || entry.engine) { schedule(); break }
 				for (const target of entry.targets) blocked.add(target)
@@ -301,16 +328,17 @@ export function deliveryQueue(config: {
 			const claim = await transact(
 				(state) => {
 					const candidate = state.entries.find((e) => e.id === entry.id)
-					if (!active(entry.id, current) || !candidate || state.held) return false
+					if (!active(entry.id, current) || !candidate || !isDelivery(candidate) || state.held) return false
 					if (
 						candidate.owner &&
 						candidate.owner !== owner &&
 						(candidate.leaseUntil ?? 0) > Date.now()
 					)
 						return false
+					if (candidate.delivery === 'sent') candidate.sentBy ??= candidate.owner
 					candidate.owner = owner
 					candidate.leaseUntil = Date.now() + 30000
-					return true
+					return structuredClone(candidate)
 				},
 				{ ids: [entry.id] },
 			)
@@ -321,12 +349,21 @@ export function deliveryQueue(config: {
 				for (const target of entry.targets) blocked.add(target)
 				continue
 			}
-			if (!entry.engine && entry.delivery === 'sent' && fresh.has(entry.id)) {
+			entry = claim
+			const stopRenewing = renew(entry, current)
+			try {
+			if (!entry.engine && entry.delivery === 'sent' && !calls.has(entry.id)) {
 				let landed: boolean | undefined
 				try {
 					landed = await definition.landed(entry)
 					if (!active(entry.id, current)) return
+					if (landed === false) {
+						const alive = entry.sentBy && liveness && entry.sentProof === liveness.proof ? await liveness.isAlive(entry.sentBy) : undefined
+						if (!active(entry.id, current)) return
+						if (alive !== false) landed = undefined
+					}
 				} catch (cause) {
+					if (!active(entry.id, current)) return
 					error = cause
 					schedule()
 					throw cause
@@ -346,6 +383,7 @@ export function deliveryQueue(config: {
 					continue
 				}
 				if (landed) {
+					uncertain.delete(entry.id)
 					await transact(
 						(state) => {
 							if (active(entry.id, current)) state.entries = state.entries.filter((e) => e.id !== entry.id)
@@ -353,7 +391,6 @@ export function deliveryQueue(config: {
 						{ ids: [entry.id] },
 					)
 					if (!active(entry.id, current)) return
-					fresh.delete(entry.id)
 					const item = items.get(entry.id)
 					if (item) {
 						item.answer.resolve(null)
@@ -361,6 +398,7 @@ export function deliveryQueue(config: {
 					}
 					continue
 				}
+				uncertain.delete(entry.id)
 				await transact(
 					(state) => {
 						const row = state.entries.find((e) => e.id === entry.id)
@@ -369,7 +407,6 @@ export function deliveryQueue(config: {
 					{ ids: [entry.id] },
 				)
 				if (!active(entry.id, current)) return
-				fresh.delete(entry.id)
 			}
 			if (uncertain.has(entry.id)) {
 				for (const target of entry.targets) blocked.add(target)
@@ -383,6 +420,10 @@ export function deliveryQueue(config: {
 					const row = state.entries.find((e) => e.id === entry.id)
 					if (!active(entry.id, current) || state.held || !row || !isDelivery(row) || row.owner !== owner) return false
 					row.delivery = 'sent'
+					if (!calls.has(entry.id)) {
+						row.sentBy = owner
+						row.sentProof = liveness?.proof
+					}
 					return true
 				},
 				{ ids: [entry.id] },
@@ -420,6 +461,7 @@ export function deliveryQueue(config: {
 			notify()
 			void item.presentation.then(() => finish(item, {result}), cause => finish(item, {error:cause}))
 			attempt = 0
+			} finally { stopRenewing() }
 		}
 	}
 	function drain() {
@@ -568,6 +610,7 @@ export function deliveryQueue(config: {
 			if (timer) clearTimeout(timer)
 			for (const item of items.values()) finish(item, { error: new Error('Collection is closed') })
 			await saving
+			await (await sessionReady)?.close()
 		},
 		state(): KitWriteState {
 			const rows = new Map<string, KitWriteState['pending'][number]>(

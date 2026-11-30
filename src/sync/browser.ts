@@ -1,3 +1,4 @@
+import { webSession } from './liveness'
 import {
 	emptyOutboxMeta,
 	planOutbox,
@@ -15,6 +16,8 @@ export { PersistenceUnavailableError } from './unavailable'
 import { PersistenceUnavailableError } from './unavailable'
 export type BrowserPersistenceOptions = {
 	name?: string
+	/** Defaults to navigator.locks. Null disables liveness proof; absence never implies death. */
+	locks?: Pick<LockManager, 'request'> | null
 	indexedDB?: IDBFactory
 	channel?: SyncInvalidationChannel
 	openTimeoutMs?: number
@@ -303,8 +306,10 @@ export async function indexedDbAdapter(
 		database.close()
 		throw error
 	}
+	const locks = options.locks === null ? undefined : options.locks ?? globalThis.navigator?.locks
 	return {
 		...driver,
+		openSession: locks ? (scope, owner) => webSession(locks, name, scope, owner) : undefined,
 		outbox,
 		channel,
 		async close() {

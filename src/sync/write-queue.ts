@@ -584,11 +584,6 @@ export function writeQueue(config: QueueConfiguration) {
 								throw new Error(
 									'Write queue is held after grant loss; resume or purge it explicitly',
 								)
-							if (
-								(next.count ?? next.entries.length + next.failed.length) >= maxEntries ||
-								(next.bytes ?? 0) + outboxCharge(entry) > maxBytes
-							)
-								throw new Error('Write queue bounds exceeded')
 							const target = args[definition.idArg]
 							if (typeof target === 'string' && target.startsWith('sync:local:')) {
 								const parent = next.entries.find((parent) => parent.clientKey === target)
@@ -607,6 +602,11 @@ export function writeQueue(config: QueueConfiguration) {
 										'Unsupported queued dependency: expected a known insert client key',
 									)
 							}
+							if (
+								(next.count ?? next.entries.length + next.failed.length) >= maxEntries ||
+								(next.bytes ?? 0) + outboxCharge(entry) > maxBytes
+							)
+								throw new Error('Write queue bounds exceeded')
 							next.entries.push(entry)
 						},
 						{

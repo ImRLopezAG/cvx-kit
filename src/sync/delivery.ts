@@ -76,6 +76,17 @@ export function deliveryQueue(config: {
 		listeners = new Set<() => void>()
 	const wakeups = new Set<() => void>()
 	const renewals = new Set<() => void>()
+	const interruptions = new Set<() => void>()
+	const presentations = new Set<() => void>()
+	const prepared = new Map<string, number>()
+	const cancelled = Symbol('delivery interrupted')
+	function interrupt() { for (const wake of interruptions) wake() }
+	async function wait<T>(promise: Promise<T>, id: string, current: ReturnType<typeof token>): Promise<T> {
+		if (!active(id, current)) throw cancelled
+		let wake!: () => void
+		const stopped = new Promise<never>((_resolve, reject) => { wake = () => { if (!active(id, current)) reject(cancelled) }; interruptions.add(wake) })
+		try { return await Promise.race([promise, stopped]) } finally { interruptions.delete(wake) }
+	}
 	let cached: SyncOutboxState = { entries: [], failed: [], held: false },
 		saving = Promise.resolve(),
 		running: Promise<void> | undefined,
@@ -98,6 +109,7 @@ export function deliveryQueue(config: {
 		!closed && !purging && !held && value.generation === generation && value.revision === (revisions.get(id) ?? 0)
 	function invalidate() {
 		generation++
+		interrupt()
 		for (const stop of renewals) stop()
 		running = undefined
 		requested = false
@@ -207,6 +219,7 @@ export function deliveryQueue(config: {
 	function finish(item: RegistryItem, outcome: { result: Value } | { error: unknown }) {
 		if (items.get(item.entry.id) !== item) return
 		items.delete(item.entry.id)
+		prepared.delete(item.entry.id)
 		calls.delete(item.entry.id)
 		if ('error' in outcome) {
 			item.answer.reject(outcome.error)
@@ -238,7 +251,9 @@ export function deliveryQueue(config: {
 						reject(new Error('Collection is closed'))
 						return
 					}
-					const handle = setTimeout(resolve, config.retryMs ?? 250)
+					const stop = () => { clearTimeout(handle); presentations.delete(stop); reject(new Error('Collection is closed')) }
+					const handle = setTimeout(() => { presentations.delete(stop); resolve() }, config.retryMs ?? 250)
+					presentations.add(stop)
 					handle.unref?.()
 				})
 				if (closed) throw new Error('Collection is closed')
@@ -273,9 +288,9 @@ export function deliveryQueue(config: {
 		}
 	}
 	async function reject(entry: DeliveryWrite, cause: unknown, current: ReturnType<typeof token>) {
-		await transact(
+		const applied = await transact(
 			(state) => {
-				if (!active(entry.id, current) || !state.entries.some(e => e.id === entry.id)) return
+				if (!active(entry.id, current) || !owns(state.entries.find(e => e.id === entry.id), entry)) return false
 				state.entries = state.entries.filter((e) => e.id !== entry.id)
 				state.failed.push({
 					id: entry.id,
@@ -284,10 +299,11 @@ export function deliveryQueue(config: {
 					createdAt: entry.createdAt,
 					message: String(cause instanceof Error ? cause.message : cause),
 				})
+				return true
 			},
 			{ ids: [entry.id] },
 		)
-		if (!active(entry.id, current)) return
+		if (!active(entry.id, current) || !applied) return
 		uncertain.delete(entry.id)
 		const item = items.get(entry.id)
 		if (item) finish(item, { error: cause })
@@ -301,6 +317,8 @@ export function deliveryQueue(config: {
 		}
 		if (retry && native?.status === 'rejected') calls.delete(id)
 		revisions.set(id, (revisions.get(id) ?? 0) + 1)
+		prepared.delete(id)
+		interrupt()
 		const current = token(id)
 		// A refusal pauses sends, not the host's explicit decisions. Newer decisions still supersede older ones.
 		const decisionActive = () => !closed && !purging && current.revision === (revisions.get(id) ?? 0)
@@ -334,6 +352,41 @@ export function deliveryQueue(config: {
 		notify()
 		void drain().catch(() => {})
 	}
+	// This is the only native mutation handoff. Prepare all host-controlled inputs before
+	// the final synchronous check; register lifetime ownership before invoking the SDK.
+	function handoff(entry: DeliveryWrite, current: ReturnType<typeof token>) {
+		const existing = calls.get(entry.id)
+		const ref = makeFunctionReference<'mutation'>(entry.name)
+		const args = entry.engine ? {...decodeArgs(entry.args), _sync: entry.engine} : decodeArgs(entry.args)
+		const online = config.online()
+		const row = cached.entries.find(e => e.id === entry.id)
+		if (!online || !active(entry.id, current) || cached.held || !row || !isDelivery(row) ||
+			row.delivery !== 'sent' || row.owner !== owner || row.sentBy !== owner ||
+			row.sentProof !== entry.sentProof) return
+		if (existing) return existing
+		const result = deferred<Value>()
+		const call: NativeCall = {promise: result.promise, status: 'pending'}
+		calls.set(entry.id, call)
+		nativePending.add(call.promise)
+		prepared.delete(entry.id)
+		void call.promise.then(() => {call.status = 'fulfilled'; nativePending.delete(call.promise)}, () => {call.status = 'rejected'; nativePending.delete(call.promise)})
+		try { result.resolve(config.execute(ref, args)) } catch (cause) { result.reject(cause) }
+		return call
+	}
+	function owns(row: SyncQueuedWrite | undefined, entry: DeliveryWrite) {
+		return row && isDelivery(row) && row.owner === owner && row.delivery === 'sent' &&
+			row.sentBy === entry.sentBy && row.sentProof === entry.sentProof
+	}
+
+	function updateOwned(entry: DeliveryWrite, current: ReturnType<typeof token>, update: (state: SyncOutboxState, row: DeliveryWrite) => void) {
+		return transact(state => {
+			const row = state.entries.find(e => e.id === entry.id)
+			if (!active(entry.id, current) || !owns(row, entry) || !row || !isDelivery(row)) return false
+			update(state, row)
+			return true
+		}, {ids: [entry.id]})
+	}
+
 	async function run() {
 		const epoch = generation
 		const currentRun = () => !closed && !purging && !held && epoch === generation
@@ -384,16 +437,19 @@ export function deliveryQueue(config: {
 			entry = claim
 			const stopRenewing = renew(entry, current)
 			try {
-			if (!entry.engine && entry.delivery === 'sent' && !calls.has(entry.id)) {
+			if (!entry.engine && entry.delivery === 'sent' && !calls.has(entry.id) &&
+				!(entry.sentBy === owner && prepared.get(entry.id) === current.revision)) {
 				let landed: boolean | undefined
 				try {
-					landed = await definition.landed(entry)
+					// A negative observation is usable only when its query starts AFTER death.
+					const alive = entry.sentBy && liveness && entry.sentProof === liveness.proof
+						? await wait(liveness.isAlive(entry.sentBy), entry.id, current) : undefined
 					if (!active(entry.id, current)) return
-					if (landed === false) {
-						const alive = entry.sentBy && liveness && entry.sentProof === liveness.proof ? await liveness.isAlive(entry.sentBy) : undefined
-						if (!active(entry.id, current)) return
-						if (alive !== false) landed = undefined
-					}
+					landed = await wait(definition.landed(entry), entry.id, current)
+					if (!active(entry.id, current)) return
+					if (landed === false && alive !== false) landed = undefined
+					const owned = await transact(state => active(entry.id, current) && !!owns(state.entries.find(e => e.id === entry.id), entry), {ids:[entry.id]})
+					if (!active(entry.id, current) || !owned) return
 				} catch (cause) {
 					if (!active(entry.id, current)) return
 					error = cause
@@ -406,23 +462,19 @@ export function deliveryQueue(config: {
 					if (!uncertain.has(entry.id)) {
 						uncertain.add(entry.id)
 						notify()
-						const decision = await config.onUncertain?.(publicWrite(entry))
+						const decision = await wait(Promise.resolve(config.onUncertain?.(publicWrite(entry))), entry.id, current)
 						if (!active(entry.id, current)) return
 						if (decision === 'retry' || decision === 'discard')
 							await decide(entry.id, decision === 'retry')
 						if (decision === 'retry') schedule()
 					}
+					if (config.serverLedger || entry.engine) break
 					continue
 				}
 				if (landed) {
 					uncertain.delete(entry.id)
-					await transact(
-						(state) => {
-							if (active(entry.id, current)) state.entries = state.entries.filter((e) => e.id !== entry.id)
-						},
-						{ ids: [entry.id] },
-					)
-					if (!active(entry.id, current)) return
+					const removed = await updateOwned(entry, current, state => { state.entries = state.entries.filter(e => e.id !== entry.id) })
+					if (!active(entry.id, current) || !removed) return
 					const item = items.get(entry.id)
 					if (item) {
 						item.answer.resolve(null)
@@ -431,16 +483,11 @@ export function deliveryQueue(config: {
 					continue
 				}
 				uncertain.delete(entry.id)
-				await transact(
-					(state) => {
-						const row = state.entries.find((e) => e.id === entry.id)
-						if (active(entry.id, current) && row && isDelivery(row) && row.owner === owner) row.delivery = 'queued'
-					},
-					{ ids: [entry.id] },
-				)
-				if (!active(entry.id, current)) return
+				const requeued = await updateOwned(entry, current, (_state, row) => { row.delivery = 'queued' })
+				if (!active(entry.id, current) || !requeued) return
 			}
 			if (uncertain.has(entry.id)) {
+				if (config.serverLedger || entry.engine) break
 				for (const target of entry.targets) blocked.add(target)
 				continue
 			}
@@ -455,28 +502,21 @@ export function deliveryQueue(config: {
 					if (!calls.has(entry.id)) {
 						row.sentBy = owner
 						row.sentProof = liveness?.proof
+						prepared.set(entry.id, current.revision)
 					}
-					return true
+					return structuredClone(row)
 				},
 				{ ids: [entry.id] },
 			)
+			if (sent) entry = sent
 			if (!sent || !active(entry.id, current) || cached.held || !config.online()) return
 			item.owner = 'send'
 			notify()
 			let result: Value
 			try {
-				let call = calls.get(entry.id)
-				if (!call) {
-					const started: NativeCall = {
-						promise: Promise.resolve(config.execute(makeFunctionReference<'mutation'>(entry.name), entry.engine ? {...decodeArgs(entry.args), _sync: entry.engine} : decodeArgs(entry.args))),
-						status: 'pending',
-					}
-					nativePending.add(started.promise)
-					void started.promise.then(() => { started.status = 'fulfilled'; nativePending.delete(started.promise) }, () => { started.status = 'rejected'; nativePending.delete(started.promise) })
-					call = started
-					if (active(entry.id, current)) calls.set(entry.id, call)
-				}
-				result = await call.promise
+				const call = handoff(entry, current)
+				if (!call) return
+				result = await wait(call.promise, entry.id, current)
 			} catch (cause) {
 				if (!active(entry.id, current)) return
 				if (!config.online()) {
@@ -490,8 +530,8 @@ export function deliveryQueue(config: {
 			}
 			if (!active(entry.id, current)) return
 			// Retry storage independently from the already settled native call. Never resend on ack failure.
-			await transact(state => { if (active(entry.id, current)) state.entries = state.entries.filter(e => e.id !== entry.id) }, {ids:[entry.id]})
-			if (!active(entry.id, current)) return
+			const acknowledged = await updateOwned(entry, current, state => { state.entries = state.entries.filter(e => e.id !== entry.id) })
+			if (!active(entry.id, current) || !acknowledged) return
 			definition.confirmed(entry, result)
 			item.owner = 'confirmation'
 			item.answer.resolve(result)
@@ -512,7 +552,7 @@ export function deliveryQueue(config: {
 		const runGeneration = generation
 		const task = run()
 			.catch((cause) => {
-				if (runGeneration !== generation) return
+				if (cause === cancelled || runGeneration !== generation) return
 				error = cause
 				schedule()
 				throw cause
@@ -579,7 +619,6 @@ export function deliveryQueue(config: {
 						if (!admitted) { finish(item, {error: new Error('Write admission cancelled')}); return }
 						item.owner = 'queue'
 						if (!active(id, current)) return
-						item.owner = 'queue'
 						void drain().catch(() => {})
 					},
 					(cause) => finish(item, { error: cause }),
@@ -649,6 +688,7 @@ export function deliveryQueue(config: {
 		},
 		async close() {
 			closed = true
+			for (const stop of presentations) stop()
 			invalidate()
 			if (timer) clearTimeout(timer)
 			const inFlight = [...nativePending]
@@ -713,7 +753,7 @@ function encode(value: unknown) {
 }
 
 function deferred<T>() {
-	let resolve!: (value: T) => void, reject!: (error: unknown) => void
+	let resolve!: (value: T | PromiseLike<T>) => void, reject!: (error: unknown) => void
 	const promise = new Promise<T>((yes, no) => {
 		resolve = yes
 		reject = no

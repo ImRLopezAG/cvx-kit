@@ -1,6 +1,7 @@
 import { Cause, Context, Effect, Exit } from 'effect'
 import type { Scope } from 'effect'
 import { ConvexError, type Value } from 'convex/values'
+import { isSyncEngineAcknowledgement } from '../../sync/protocol'
 import type { ErrorContract, ErrorDefinitions } from '../contracts/errors'
 import { memoize } from '../contracts/lazy'
 import { getArgumentRejection, projectErrorCause } from './errors'
@@ -27,18 +28,18 @@ export type EffectApiContext = EffectApiHandlerValue<Record<string, unknown>>
 type KeysOfUnion<Value> = Value extends object ? keyof Value : never
 export type CheckedContext<Ctx, Added> =
 	Extract<KeysOfUnion<EffectValue<Added>>, keyof Ctx> extends never ? unknown : never
-export type EffectApiOptions<Ctx, Provider extends EffectApiServices, Added = {}> = (
-	[ProvidedServices<Provider>] extends [never]
-		? { services?: (ctx: Ctx) => Provider }
-		: { services: (ctx: Ctx) => Provider }
-) & (
-	[KeysOfUnion<EffectValue<Added>>] extends [never]
+export type EffectApiOptions<Ctx, Provider extends EffectApiServices, Added = {}> = ([
+	ProvidedServices<Provider>,
+] extends [never]
+	? { services?: (ctx: Ctx) => Provider }
+	: { services: (ctx: Ctx) => Provider }) &
+	([KeysOfUnion<EffectValue<Added>>] extends [never]
 		? { context?: (ctx: Ctx) => Added & CheckedContext<Ctx, Added> }
-		: { context: (ctx: Ctx) => Added & CheckedContext<Ctx, Added> }
-) & (
-	| { errors: EffectApiErrorContract; mapError?: never }
-	| { errors?: never; mapError?: EffectApiErrorProjection }
-)
+		: { context: (ctx: Ctx) => Added & CheckedContext<Ctx, Added> }) &
+	(
+		| { errors: EffectApiErrorContract; mapError?: never }
+		| { errors?: never; mapError?: EffectApiErrorProjection }
+	)
 export type CheckedApiRequirements<Returned, Provider> = [
 	Exclude<CallbackRequirements<NoInfer<Returned>>, ProvidedServices<Provider> | Scope.Scope>,
 ] extends [never]
@@ -100,6 +101,9 @@ export function wrapEffectBuilder(
 			if (Exit.isSuccess(exit)) return exit.value
 			const reason = exit.cause.reasons.length === 1 ? exit.cause.reasons[0] : undefined
 			if (reason && Cause.isDieReason(reason) && getArgumentRejection(exit.cause))
+				throw reason.defect
+			// Engine acknowledgements are transport control, outside the app error contract.
+			if (reason && Cause.isDieReason(reason) && isSyncEngineAcknowledgement(reason.defect))
 				throw reason.defect
 			if (options.errors) {
 				// SAFETY: declared projection copies validated JSON-safe fields; all other Causes have a fixed safe envelope.

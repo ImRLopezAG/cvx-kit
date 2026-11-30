@@ -106,7 +106,7 @@ export function clientBoundary(client: KitClient): KitClient {
 		client.close = function (this: unknown, ...args: unknown[]) {
 			// Preserve server outcomes received before close while validating after any
 			// synchronous app callback has registered its native mutation.
-			for (const deliver of [...deliveries]) {
+			for (const deliver of sync && stamp() !== transitionStamp ? [] : [...deliveries]) {
 				try {
 					deliver()
 				} catch {
@@ -172,7 +172,14 @@ export function clientBoundary(client: KitClient): KitClient {
 				const deliver = () => {
 					if (sync && !failed && !pending.delete(deliver)) return
 					deliveries.delete(deliver)
-					if (revision !== sequence) return
+					if (closed || revision !== sequence) return
+					if (sync && !failed) {
+						try {
+							if (!sameOutcome(value, current?.())) return
+						} catch {
+							return
+						}
+					}
 					const accepted = safe && !mutationsInFlight(client)
 					const observed = observations.get(key)
 					if (observed && sameOutcome(observed.value, value)) observed.safe = accepted

@@ -6,13 +6,62 @@ import { ConvexProvider, useMutation } from 'convex/react'
 import { makeFunctionReference } from 'convex/server'
 import { kitCollection } from '../src/sync'
 import { refusalIdentity } from '../src/sync/refusal'
-import { clientBoundary } from '../src/sync/client'
+import { clientBoundary, LocalClientError } from '../src/sync/client'
 import type { DeliveryWrite } from '../src/sync/delivery'
 import { nativeClient } from './fixture-sync/native-client'
 import { storageKinds, testStorage } from './fixture-sync/stores'
 
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('rows:optimistic')
 const mutation = makeFunctionReference<'mutation', {}, null>('rows:write')
+
+test('close inside nested optimistic dispatch cancels tentative positive evidence', async () => {
+	const net = nativeClient('react')
+	if (!('watchQuery' in net.client)) throw new Error('Expected React client')
+	const boundary = clientBoundary(net.client)
+	const other = makeFunctionReference<'query', {}, number>('other:close-reentrant')
+	const stop = 'onUpdate' in boundary ? boundary.onUpdate(query, {}, () => {}) : () => {}
+	let armed = false,
+		closeArmed = false
+	const stopOther = net.client.watchQuery(other, {}).onUpdate(() => {
+		if (!armed) return
+		armed = false
+		void net.client
+			.mutation(
+				mutation,
+				{},
+				{
+					optimisticUpdate(store) {
+						store.setQuery(query, {}, [{ _id: 'local-only' }])
+					},
+				},
+			)
+			.catch(() => {})
+	})
+	let stopClose = () => {}
+	try {
+		net.open()
+		const [id, otherId] = net.adds().map((add) => add.queryId)
+		net.transition(id!, 'success', [])
+		net.transition(otherId!, 'success', 0)
+		net.disconnect()
+		const answer = boundary.query!(query, {}).catch((error) => error)
+		stopClose = net.client.watchQuery(query, {}).onUpdate(() => {
+			if (closeArmed) {
+				closeArmed = false
+				void net.client.close()
+			}
+		})
+		await net.reconnect()
+		armed = closeArmed = true
+		net.transition(otherId!, 'success', 1)
+		expect(await answer).toBeInstanceOf(LocalClientError)
+	} finally {
+		stop()
+		stopOther()
+		stopClose()
+		await net.client.close()
+	}
+})
 
 test('a reentrant optimistic callback cannot borrow its enclosing server transition evidence', async () => {
 	const net = nativeClient('react')

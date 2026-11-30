@@ -22,6 +22,8 @@ export type SyncFailedWrite = {
 	args: string
 	message: string
 	createdAt: number
+	/** Terminal rejection time. Legacy failures expire from createdAt. */
+	failedAt?: number
 }
 export type SyncOutboxState = {
 	entries: SyncQueuedWrite[]

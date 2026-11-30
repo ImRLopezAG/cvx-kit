@@ -247,6 +247,8 @@ export async function indexedDbAdapter(
 				if (!select) {
 					for (const row of await request(rows.index('scope').getAll(scope))) add(row)
 				} else {
+					if (select.failed)
+						for (const row of await request(rows.index('head').getAll([scope, 'failed']))) add(row)
 					if (select.head) {
 						const cursor = await request(rows.index('head').openCursor([scope, 'pending']))
 						if (cursor) add(cursor.value)

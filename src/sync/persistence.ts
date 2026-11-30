@@ -1,4 +1,4 @@
-import { MemoryOutbox, type OutboxSelection } from './outbox-records'
+import { MemoryOutbox, outboxCharge, type OutboxSelection } from './outbox-records'
 import { type SyncOutboxState } from './outbox-state'
 import type { SyncInvalidationChannel } from './channel'
 import { refusalForStorage, refusalIdentity } from './refusal'
@@ -265,6 +265,33 @@ export async function persistenceCheck(
 			const remaining = await driver.outbox(scope, (state) => state.entries)
 			if (remaining.length !== 1 || remaining[0].id !== 'second')
 				throw new Error('Persistence outbox selected removal erased a peer record')
+			await driver.outbox(scope, (state) => {
+				state.failed.push({
+					id: 'failed',
+					name: item.name,
+					args: item.args,
+					message: 'rejected',
+					createdAt: 1,
+				})
+			})
+			await driver.outbox(
+				scope,
+				(state) => {
+					if (state.entries.length || state.failed.length !== 1 || state.failed[0].id !== 'failed')
+						throw new Error('Persistence outbox failed selection contract failed')
+					state.failed = []
+				},
+				{ failed: true },
+			)
+			const afterFailed = await driver.outbox(scope, (state) => state)
+			if (
+				afterFailed.failed.length ||
+				afterFailed.entries.length !== 1 ||
+				afterFailed.entries[0].id !== 'second' ||
+				afterFailed.count !== 1 ||
+				afterFailed.bytes !== outboxCharge(remaining[0])
+			)
+				throw new Error('Persistence outbox failed removal/accounting contract failed')
 		}
 		equal(await driver.read(scope, 'page'), undefined)
 		await driver.write(scope, 'page', envelope)

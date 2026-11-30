@@ -132,10 +132,68 @@ export function deliveryQueue(config: {
 	): void | 'retry' | 'discard' | Promise<void | 'retry' | 'discard'>
 	maxEntries?: number
 	maxBytes?: number
+	/** Retain rejected arguments for at most seven days by default. Zero disables retention. */
+	failedMaxAgeMs?: number
+	/** Retain at most 100 terminal failures by default, keeping the newest rejections. */
+	failedMaxEntries?: number
 	retryMs?: number
 	onRejected?(error: unknown): void
 	canPrepare?(targets: readonly string[]): boolean
 }) {
+	const failedMaxAgeMs = config.failedMaxAgeMs ?? 7 * 86400000
+	const failedMaxEntries = config.failedMaxEntries ?? 100
+	if (!Number.isFinite(failedMaxAgeMs) || failedMaxAgeMs < 0)
+		throw new RangeError('failedMaxAgeMs must be finite and nonnegative')
+	if (!Number.isSafeInteger(failedMaxEntries) || failedMaxEntries < 0)
+		throw new RangeError('failedMaxEntries must be a nonnegative safe integer')
+	let failedTimer: ReturnType<typeof setTimeout> | undefined
+	function retainedFailures(failed: readonly SyncFailedWrite[]) {
+		if (failedMaxAgeMs === 0 || failedMaxEntries === 0) return []
+		const now = Date.now()
+		const newest = failed
+			.map((row, index) => ({ row, index }))
+			.filter(({ row }) => now - (row.failedAt ?? row.createdAt) < failedMaxAgeMs)
+			.sort(
+				(a, b) =>
+					(b.row.failedAt ?? b.row.createdAt) - (a.row.failedAt ?? a.row.createdAt) ||
+					b.index - a.index,
+			)
+			.slice(0, failedMaxEntries)
+		const keep = new Set(newest.map(({ row }) => row.id))
+		return failed.filter((row) => keep.has(row.id))
+	}
+	function pruneFailed(state: SyncOutboxState) {
+		const retained = retainedFailures(state.failed)
+		const keep = new Set(retained.map((row) => row.id))
+		for (const row of state.failed) {
+			if (keep.has(row.id)) continue
+			// Admission reads these totals inside the same callback. The adapter updates
+			// its authoritative metadata from the final record diff at commit.
+			if (state.count !== undefined) state.count--
+			if (state.bytes !== undefined) state.bytes -= outboxCharge(row)
+		}
+		state.failed = retained
+	}
+	function armFailedExpiry(retry = false) {
+		if (failedTimer) clearTimeout(failedTimer)
+		failedTimer = undefined
+		if (closed || !cached.failed.length) return
+		const expiresAt = cached.failed.reduce(
+			(soonest, row) => Math.min(soonest, (row.failedAt ?? row.createdAt) + failedMaxAgeMs),
+			Infinity,
+		)
+		failedTimer = setTimeout(
+			() => {
+				failedTimer = undefined
+				void transact(() => {}, { failed: true }).catch(() => armFailedExpiry(true))
+			},
+			Math.min(
+				2147483647,
+				retry ? Math.max(1000, config.retryMs ?? 250) : Math.max(1, expiresAt - Date.now()),
+			),
+		)
+		failedTimer.unref?.()
+	}
 	const definitions = new Map<string, DeliveryDefinition>(),
 		items = new Map<string, RegistryItem>()
 	const predictionErrors = new Map<string, string>()
@@ -339,19 +397,31 @@ export function deliveryQueue(config: {
 		change: (state: SyncOutboxState) => T,
 		select?: OutboxSelection,
 	): Promise<T> {
+		// Include the bounded failed partition in point transactions so rejection and
+		// admission prune atomically, including failures written by another session.
+		if (select) select = { ...select, failed: true }
 		const next = config.ledger(() =>
 			saving.then(async () => {
 				if (!config.storage.outbox)
 					throw new Error('The adapter must support atomic outbox records')
 				const answer = await config.storage.outbox(
 					config.scope,
-					(state) => ({ value: change(state), state }),
+					(state) => {
+						pruneFailed(state)
+						const value = change(state)
+						// Retain terminal evidence for this reconciliation even when the host
+						// configured zero retention; callers still receive the native error.
+						const failures = state.failed
+						pruneFailed(state)
+						return { value, state, failures }
+					},
 					select,
 				)
 				if (!select) cached = answer.state
 				else {
 					const touched = new Set([
 						...(select.ids ?? []),
+						...cached.failed.map((e) => e.id),
 						...answer.state.entries.map((e) => e.id),
 						...answer.state.failed.map((e) => e.id),
 					])
@@ -374,7 +444,9 @@ export function deliveryQueue(config: {
 								...answer.state.failed.map((e) => e.id),
 							])
 						: undefined,
+					answer.failures,
 				)
+				armFailedExpiry()
 				notify()
 				return answer.value
 			}),
@@ -417,7 +489,7 @@ export function deliveryQueue(config: {
 	}
 	// Settlement follows durable terminal evidence and the local native outcome, never
 	// the drain generation or lease owner. Presentation has its own refusal/run fence.
-	function reconcile(touched?: Set<string>) {
+	function reconcile(touched?: Set<string>, failures = cached.failed) {
 		for (const item of items.values()) {
 			if (!item.terminal && (!touched || touched.has(item.entry.id))) {
 				const row = cached.entries.find((row) => row.id === item.entry.id)
@@ -433,7 +505,7 @@ export function deliveryQueue(config: {
 					)
 						interruptWrite(row.id)
 				} else if (item.admitted) {
-					const failure = cached.failed.find((row) => row.id === item.entry.id)
+					const failure = failures.find((row) => row.id === item.entry.id)
 					const own = item.outcome
 					retire(
 						item,
@@ -571,6 +643,7 @@ export function deliveryQueue(config: {
 					name: entry.name,
 					args: entry.originalArgs ?? entry.args,
 					createdAt: entry.createdAt,
+					failedAt: Date.now(),
 					message: String(cause instanceof Error ? cause.message : cause),
 					sentBy: call.sender,
 					sentAttempt: call.attempt,
@@ -615,6 +688,7 @@ export function deliveryQueue(config: {
 		const decision = await transact(
 			(state) => {
 				if (!decisionActive()) return
+				if (!retry) state.failed = state.failed.filter((e) => e.id !== id)
 				const entry = state.entries.find((e) => e.id === id)
 				if (!entry) return state.failed.some((e) => e.id === id) ? 'failed' : 'missing'
 				if (retry && isDelivery(entry)) {
@@ -992,6 +1066,9 @@ export function deliveryQueue(config: {
 			definitions.set(key, definition)
 			void ready.then(() => drain()).catch(() => {})
 		},
+		unregister(key: string) {
+			definitions.delete(key)
+		},
 		enqueue(key: string, name: string, args: DefaultFunctionArgs) {
 			if (closed || purging) return Promise.reject(new Error('Collection is closed or purging'))
 			const definition = definitions.get(key)
@@ -1102,6 +1179,14 @@ export function deliveryQueue(config: {
 		},
 		retryWrite: (id: string) => decide(id, true),
 		discardWrite: (id: string) => decide(id, false),
+		async clearFailed() {
+			await transact(
+				(state) => {
+					state.failed = []
+				},
+				{ failed: true },
+			)
+		},
 		beginPurge,
 		async purge() {
 			beginPurge()
@@ -1119,6 +1204,7 @@ export function deliveryQueue(config: {
 		},
 		async close() {
 			closed = true
+			if (failedTimer) clearTimeout(failedTimer)
 			for (const stop of presentations) stop()
 			invalidate()
 			if (timer) clearTimeout(timer)
@@ -1147,7 +1233,7 @@ export function deliveryQueue(config: {
 				pendingCount: rows.size,
 				pending: [...rows.values()],
 				predictionErrors: [...predictionErrors].map(([id, message]) => ({ id, message })),
-				failed: cached.failed,
+				failed: retainedFailures(cached.failed),
 				error,
 			}
 			const key = JSON.stringify({ ...value, error: undefined })

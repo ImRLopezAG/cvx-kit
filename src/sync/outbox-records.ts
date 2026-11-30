@@ -2,11 +2,19 @@ import { type SyncOutboxState, type SyncQueuedWrite, type SyncFailedWrite } from
 /** Omitted selection enumerates the scope. A selection touches only the requested records. */
 export type OutboxSelection = {
 	head?: boolean
+	/** Include every terminal failure, without enumerating pending records. */
+	failed?: boolean
 	ids?: readonly string[]
 	clientKeys?: readonly string[]
 	dependsOn?: string
 }
-export type OutboxMeta = { held: boolean; next: number; count: number; bytes: number; engine?: { clientId: string; next: number } }
+export type OutboxMeta = {
+	held: boolean
+	next: number
+	count: number
+	bytes: number
+	engine?: { clientId: string; next: number }
+}
 export type OutboxRecord = {
 	sequence: number
 	kind: 'pending' | 'confirming' | 'failed'
@@ -102,6 +110,7 @@ export function outboxWhere(select?: OutboxSelection): OutboxPredicate {
 	if (!select) return { sql: '', params: [] }
 	const clauses: string[] = [],
 		params: string[] = []
+	if (select.failed) clauses.push("kind='failed'")
 	if (select.head)
 		clauses.push(
 			"id=(SELECT id FROM cvx_sync_writes WHERE scope=? AND kind='pending' ORDER BY sequence LIMIT 1)",
@@ -148,6 +157,7 @@ export class MemoryOutbox {
 	meta = emptyOutboxMeta()
 	private records = new Map<string, OutboxRecord>()
 	private pending = new Map<string, OutboxRecord>()
+	private failed = new Map<string, OutboxRecord>()
 	private clients = new Map<string, string>()
 	private dependencies = new Map<string, Set<string>>()
 	run<T>(select: OutboxSelection | undefined, change: (state: SyncOutboxState) => T): T {
@@ -159,6 +169,7 @@ export class MemoryOutbox {
 		if (!select) for (const r of this.records.values()) selected.set(r.value.id, r)
 		else {
 			if (select.head) add(this.pending.keys().next().value)
+			if (select.failed) for (const id of this.failed.keys()) add(id)
 			for (const id of select.ids ?? []) add(id)
 			for (const key of select.clientKeys ?? []) add(this.clients.get(key))
 			if (select.dependsOn !== undefined)
@@ -174,6 +185,7 @@ export class MemoryOutbox {
 			if (!r) return
 			this.records.delete(id)
 			this.pending.delete(id)
+			this.failed.delete(id)
 			if ('clientKey' in r.value && r.value.clientKey) this.clients.delete(r.value.clientKey)
 			if ('dependsOn' in r.value && r.value.dependsOn) {
 				const set = this.dependencies.get(r.value.dependsOn)
@@ -195,6 +207,8 @@ export class MemoryOutbox {
 			this.records.set(id, r)
 			if (r.kind === 'pending') this.pending.set(id, r)
 			else if (wasPending) this.pending.delete(id)
+			if (r.kind === 'failed') this.failed.set(id, r)
+			else this.failed.delete(id)
 			if ('clientKey' in r.value && r.value.clientKey) this.clients.set(r.value.clientKey, id)
 			if ('dependsOn' in r.value && r.value.dependsOn) {
 				let set = this.dependencies.get(r.value.dependsOn)

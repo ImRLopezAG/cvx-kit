@@ -113,3 +113,32 @@ for (const kind of storageKinds) for (const landed of [true, false]) test(`${kin
 	await resumed.utils.close()
 	await storage.cleanup()
 })
+
+for (const kind of storageKinds) test(`${kind}: server ledger serialises sequences across peer collections`, async () => {
+ const storage=await testStorage(kind),db=convexTest(schema,{'./_generated/api.ts':async()=>({}),'./engine.ts':async()=>({increment,list})}),reader=db.withIdentity({subject:'Alice'})
+ const id=await db.run(ctx=>ctx.db.insert('counts',{count:0}))
+ let release!:()=>void,firstSent=false,secondSent=false
+ const gate=new Promise<void>(resolve=>{release=resolve})
+ const base={query:listRef,scope:'Alice',serverLedger:true,adapter:storage.store,mutations:{increment:incrementRef},writes:{retryMs:1}}
+ const a=kitCollection({...base,id:'a',client:{...transport(reader).client,
+ // SAFETY: the fixture gates only native transport delivery, preserving references and args.
+ mutation:(async(ref,args)=>{firstSent=true;await gate;
+ // SAFETY: convex-test executes native mutation references and args.
+ return (reader.mutation as NonNullable<KitClient['mutation']>)(ref,args)}) as NonNullable<KitClient['mutation']>}})
+ await a.preload()
+ const first=a.mutations.increment({id})
+ await expect.poll(()=>firstSent).toBe(true)
+ const b=kitCollection({...base,id:'b',client:{...transport(reader).client,
+ // SAFETY: the fixture gates only native transport delivery, preserving references and args.
+ mutation:(async(ref,args)=>{secondSent=true;
+ // SAFETY: convex-test executes native mutation references and args.
+ return (reader.mutation as NonNullable<KitClient['mutation']>)(ref,args)}) as NonNullable<KitClient['mutation']>}})
+ await b.preload()
+ const second=b.mutations.increment({id})
+ try {
+  await new Promise(resolve=>setTimeout(resolve,20))
+  expect(secondSent).toBe(false)
+ } finally {release();await Promise.all([first,second]);await a.utils.close();await b.utils.close()}
+ expect(await db.run(ctx=>ctx.db.get(id))).toMatchObject({count:2})
+ await storage.cleanup()
+})

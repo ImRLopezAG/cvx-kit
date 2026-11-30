@@ -259,6 +259,7 @@ export function deliveryQueue(config: {
 			const entry = raw,
 				definition = definitions.get(entry.fingerprint)
 			if (!definition || entry.targets.some((target) => blocked.has(target))) {
+				if (config.serverLedger || entry.engine) { schedule(); break }
 				for (const target of entry.targets) blocked.add(target)
 				continue
 			}
@@ -281,6 +282,7 @@ export function deliveryQueue(config: {
 			)
 			if (!claim || closed || held || cached.held) {
 				if (!closed && !held && !cached.held) schedule()
+				if (config.serverLedger || entry.engine) break
 				for (const target of entry.targets) blocked.add(target)
 				continue
 			}

@@ -380,3 +380,95 @@ test('close marks unstarted collections closed', async () => {
 	await sync.close()
 	expect(source.utils.getState().status).toBe('closed')
 })
+
+test('subscription getters retain their snapshot until observable state changes', async () => {
+	const { reader, id } = await setup()
+	const sync = createSync({ client: transport(reader).client, scope: 'snapshots' })
+	expect(sync.getWriteState()).toBe(sync.getWriteState())
+	const sources = [
+		sync.one(api.projects.byId, { id }),
+		sync.list(api.projects.list, status),
+		sync.paginated(api.projects.page, status),
+	]
+	for (const source of sources) {
+		expect(source.utils.getState()).toBe(source.utils.getState())
+		await source.preload()
+		await source.utils.awaitSync()
+		expect(source.utils.getState()).toBe(source.utils.getState())
+	}
+	const grid = sync.grid(api.projects.page, status)
+	await grid.awaitSync()
+	expect(grid.getState()).toBe(grid.getState())
+	const frame = grid.getFrame()
+	await grid.awaitSync()
+	expect(grid.getFrame()).toBe(frame)
+	await sync.close()
+})
+
+test('state subscribers observe saved rows and their historical badge together', async () => {
+	const { reader } = await setup()
+	const persistence = createMemoryPersistence()
+	const first = createSync({ client: transport(reader).client, scope: 'state-events', persistence })
+	await first.list(api.projects.list, status).utils.awaitSync()
+	await first.close()
+	const net = transport(reader, true)
+	const sync = createSync({ client: net.client, scope: 'state-events', persistence })
+	const list = sync.list(api.projects.list, status)
+	const seen: { state: string; rows: number }[] = []
+	const release = list.utils.subscribeState(() =>
+		seen.push({ state: list.utils.getState().status, rows: list.toArray.length }),
+	)
+	await list.preload()
+	expect(seen).toContainEqual({ state: 'historical', rows: 1 })
+	await net.deliver()
+	await list.utils.awaitSync()
+	expect(seen).toContainEqual({ state: 'live', rows: 1 })
+	expect(seen.some(({ state, rows }) => state === 'loading' && rows > 0)).toBe(false)
+	release()
+	await sync.close()
+})
+
+test('connection loss makes server rows stale until another authoritative delivery, for sources and grids', async () => {
+	const { reader } = await setup()
+	const net = transport(reader)
+	let connected = true
+	const listeners = new Set<() => void>()
+	const sync = createSync({
+		client: {
+			...net.client,
+			connectionState: () => ({ isWebSocketConnected: connected }),
+			subscribeToConnectionState: (listener) => {
+				listeners.add(listener)
+				return () => {
+					listeners.delete(listener)
+				}
+			},
+		},
+		scope: 'connectivity',
+	})
+	const list = sync.list(api.projects.list, status)
+	const grid = sync.grid(api.projects.page, status)
+	await list.utils.awaitSync()
+	await grid.awaitSync()
+	const states: string[] = []
+	list.utils.subscribeState(() => states.push(list.utils.getState().status))
+	const gridStates: string[] = []
+	grid.subscribeState(() => gridStates.push(grid.getState().status))
+	connected = false
+	for (const listener of listeners) listener()
+	expect(list.utils.getState().status).toBe('stale')
+	expect(grid.getState().status).toBe('stale')
+	expect(list.toArray).toHaveLength(1)
+	expect(grid.getFrame()?.page).toHaveLength(1)
+	connected = true
+	for (const listener of listeners) listener()
+	expect(list.utils.getState().status).toBe('stale')
+	expect(grid.getState().status).toBe('stale')
+	await net.deliver()
+	expect(list.utils.getState().status).toBe('live')
+	expect(grid.getState().status).toBe('live')
+	expect(states).toContain('stale')
+	expect(gridStates).toContain('stale')
+	await sync.close()
+	expect(listeners.size).toBe(0)
+})

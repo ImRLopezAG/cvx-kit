@@ -86,6 +86,9 @@ export function writeQueue(config: QueueConfiguration) {
 	let issued = 0
 	let paused: unknown
 	const completedIds = new Map<string, string>()
+	let snapshot: SyncWriteState | undefined
+	let snapshotKey: string | undefined
+	let snapshotError: unknown
 	const listeners = new Set<() => void>()
 	function notify() {
 		for (const listener of listeners) listener()
@@ -712,7 +715,16 @@ export function writeQueue(config: QueueConfiguration) {
 						status: item.saved ? ('confirming' as const) : ('saving' as const),
 					})),
 			]
-			return structuredClone({
+			const key = JSON.stringify({
+				online: config.online(),
+				held: state.held || heldNow,
+				pending,
+				failed: state.failed,
+			})
+			if (snapshot && key === snapshotKey && failure === snapshotError) return snapshot
+			snapshotKey = key
+			snapshotError = failure
+			snapshot = structuredClone({
 				online: config.online(),
 				durable: config.durable,
 				held: state.held || heldNow,
@@ -724,6 +736,7 @@ export function writeQueue(config: QueueConfiguration) {
 				})),
 				error: failure,
 			})
+			return snapshot
 		},
 		subscribe(listener: () => void) {
 			listeners.add(listener)

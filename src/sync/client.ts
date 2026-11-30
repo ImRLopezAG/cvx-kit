@@ -1,3 +1,4 @@
+import { observableSnapshot } from './observable'
 /* oxlint-disable anti-slop/no-unknown-returns, anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- Convex subscriptions deliver opaque errors; cursor recovery inspects their public transport code. */
 import {
 	createCollection,
@@ -47,7 +48,7 @@ import {
 } from '../querying/shared/coverage'
 
 export type SyncState = Readonly<{
-	status: 'loading' | 'historical' | 'live' | 'error' | 'closed'
+	status: 'loading' | 'historical' | 'live' | 'stale' | 'error' | 'closed'
 	empty: boolean | undefined
 	error?: unknown
 	persistenceError?: unknown
@@ -74,6 +75,7 @@ export type SyncPageFrame<R extends object> =
 	  }>
 export interface SyncUtils extends UtilsRecord {
 	getState(): SyncState
+	subscribeState(listener: () => void): () => void
 	/** Wait for a server answer and all writes accepted before this call settles. */
 	awaitSync(): Promise<void>
 	getSyncError(): unknown
@@ -186,7 +188,7 @@ export function createSync({
 		},
 		ledger: (action) => durable.run('outbox', 'queue', undefined, action),
 	})
-	const unsubscribeConnection = client.subscribeToConnectionState?.(() => outbox.changed())
+
 	const retiredGrids = new Set<() => Promise<void>>()
 	const acknowledgements = new Map<
 		string,
@@ -198,6 +200,7 @@ export function createSync({
 			collection: object
 			refusal: string
 			touch(): void
+			connectionChanged(): void
 			evict(): void
 			discardPreview(): void
 			stop(error?: unknown): void
@@ -215,6 +218,13 @@ export function createSync({
 			close(): Promise<void>
 		}
 	>()
+	const unsubscribeConnection = client.subscribeToConnectionState?.(() => {
+		outbox.changed()
+		for (const source of sources.values()) source.connectionChanged()
+		for (const grid of grids.values())
+			(grid.family as ReturnType<typeof gridFamily>).connectionChanged()
+	})
+
 	function enqueue<T>(
 		id: string,
 		kind: Parameters<typeof durable.run>[1],
@@ -475,6 +485,11 @@ export function createSync({
 			const cached = sources.get(key)
 			let lifetime: ReturnType<typeof idleLease>
 			let state: SyncState = { status: 'loading', empty: undefined, restarted: false }
+			const stateStore = observableSnapshot(() => ({
+				...state,
+				persistenceError: durable.error([key, permit.key]),
+			}))
+			let unobserveDurable = () => {}
 			let run = readiness()
 			const saved = snapshotLease()
 			let discardHistorical = () => {}
@@ -503,10 +518,12 @@ export function createSync({
 					empty: undefined,
 					coverage: undefined,
 				}
+				stateStore.notify()
 				run.reject(error ?? new Error('Sync session is closed'))
 			}
 			const utils: SyncUtils = {
-				getState: () => ({ ...state, persistenceError: durable.error([key, permit.key]) }),
+				getState: stateStore.get,
+				subscribeState: stateStore.subscribe,
 				getSyncError: () => state.error,
 				getRowKey: (row) => stableId(row._id),
 				retain: () => lifetime.retain(),
@@ -563,17 +580,22 @@ export function createSync({
 						for (const row of rows) params.write({ type: 'insert', value: row })
 						state = {
 							...state,
-							status,
+							status: status === 'live' && !online() ? 'stale' : status,
 							empty,
 							error: undefined,
 							coverage,
 						}
 						const accepted = whenSyncAccepted(optimistic.publish(collection, () => params.commit()))
 						acceptedSync = accepted === true ? Promise.resolve() : accepted.then(() => {})
-						if (accepted === true) params.markReady()
-						else
+						if (accepted === true) {
+							params.markReady()
+							stateStore.notify()
+						} else
 							void accepted.then(() => {
-								if (valid() && permit.allows()) params.markReady()
+								if (valid() && permit.allows()) {
+									params.markReady()
+									stateStore.notify()
+								}
 							})
 					}
 					discardHistorical = () => {
@@ -585,6 +607,7 @@ export function createSync({
 						params.begin()
 						params.truncate({ markReady: false })
 						params.commit()
+						stateStore.notify()
 					}
 					function failed(error: unknown, args: A, epochId: number) {
 						if (!valid() || epochId !== epoch) return
@@ -761,7 +784,7 @@ export function createSync({
 					? createCollection<Row, Key, SyncUtils>({ ...config, singleResult: true })
 					: createCollection<Row, Key, SyncUtils>(config)
 			) as Collection<Row, Key, SyncUtils, never> &
-				(Single extends true ? { singleResult: true } : object)
+				(Single extends true ? { singleResult: true } : { singleResult?: never })
 			if (cached) {
 				cached.touch()
 				// SAFETY: the identity includes resource kind and projection version, so matching sources share their shape.
@@ -771,16 +794,24 @@ export function createSync({
 				if (sources.get(key)?.collection !== collection) return
 				sources.delete(key)
 				unlisten()
+				unobserveDurable()
 				stop()
 				retire(collection.cleanup({ dependents: true }))
 			})
 			const unlisten = collection.on('subscribers:change', (event) =>
 				lifetime.consumers(event.subscriberCount),
 			)
+			unobserveDurable = durable.subscribe(stateStore.notify)
 			sources.set(key, {
 				collection,
 				refusal: permit.key,
 				touch: lifetime.touch,
+				connectionChanged() {
+					if (!online() && state.status === 'live') {
+						state = { ...state, status: 'stale' }
+						stateStore.notify()
+					}
+				},
 				discardPreview: () => {
 					if (state.coverage === 'complete' || state.coverage === 'partial') discardHistorical()
 				},
@@ -791,6 +822,7 @@ export function createSync({
 				stop: (error) => {
 					lifetime.stop()
 					unlisten()
+					unobserveDurable()
 					stop(error)
 				},
 				cleanup: () => collection.cleanup({ dependents: true }),
@@ -1016,6 +1048,8 @@ export function createSync({
 						},
 						flush: () => durable.wait([headKey, exactKey, permit.key]),
 						getError: () => durable.error([headKey, exactKey, permit.key]),
+						subscribe: durable.subscribe,
+						online,
 					},
 					viewOptions.getKey,
 					invalidCursor,

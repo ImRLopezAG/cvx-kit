@@ -1,3 +1,4 @@
+import { useLiveQuery } from '@tanstack/react-db'
 import { makeFunctionReference } from 'convex/server'
 import { createSync, type SyncPageFrame } from '../src/sync'
 import { writeApi } from './fixture-sync/writes'
@@ -164,4 +165,15 @@ function importRef<R extends import('convex/server').FunctionReference<'mutation
 ): R {
 	// SAFETY: typed fixture names the exported native constructor above; no runtime use.
 	return makeFunctionReference(name) as R
+}
+
+export function useReactReads(
+	sync: ReturnType<typeof createSync>,
+	id: FunctionArgs<typeof api.projects.byId>['id'],
+) {
+	const one = useLiveQuery(sync.one(api.projects.byId, { id }))
+	const list = useLiveQuery(sync.list(api.projects.list, { status: 'active' }))
+	const page = useLiveQuery(sync.paginated(api.projects.page, { status: 'active' }))
+	const grid = useLiveQuery(sync.grid(api.projects.page, { status: 'active' }).collection)
+	return { one, list, page, grid }
 }

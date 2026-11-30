@@ -11,6 +11,10 @@ type Work = {
 
 /** Session durability status. Ordering queues and retry intents do not own error state. */
 export function durabilityLedger() {
+	const listeners = new Set<() => void>()
+	const notify = () => {
+		for (const listener of listeners) listener()
+	}
 	let sequence = 0
 	let recoveredThrough = 0
 	const latest = new Map<string, Work>()
@@ -24,6 +28,12 @@ export function durabilityLedger() {
 	}
 	return {
 		checkpoint: () => sequence,
+		subscribe(listener: () => void) {
+			listeners.add(listener)
+			return () => {
+				listeners.delete(listener)
+			}
+		},
 		error,
 		run<T>(
 			id: string,
@@ -64,6 +74,7 @@ export function durabilityLedger() {
 					throw work.error
 				} finally {
 					pending.delete(work)
+					notify()
 				}
 			})()
 			work.pending = promise
@@ -79,12 +90,14 @@ export function durabilityLedger() {
 				fatal: false,
 				barrier: false,
 			})
+			notify()
 		},
 		recovered(through: number) {
 			recoveredThrough = Math.max(recoveredThrough, through)
 			for (const [id, work] of latest)
 				if (work.sequence <= through && !pending.has(work) && work.kind !== 'cleanup')
 					latest.delete(id)
+			notify()
 		},
 		async wait(keys?: readonly string[]) {
 			// Recheck after every await: a completion can enqueue more durable work.

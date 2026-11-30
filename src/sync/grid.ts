@@ -1,3 +1,4 @@
+import { observableSnapshot } from './observable'
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns -- Subscription failures are opaque transport values. */
 import { createCollection, type Collection, type SyncConfig, type UtilsRecord } from '@tanstack/db'
 import type { PaginationResult } from 'convex/server'
@@ -13,9 +14,10 @@ export type GridFrame<R extends object> = PaginationResult<R> & {
 	readonly navigationId: number
 }
 export type GridView<R extends object> = {
-	readonly collection: Collection<GridFrame<R>, string, UtilsRecord, never>
+	readonly collection: Collection<GridFrame<R>, string, UtilsRecord, never> & { singleResult: true }
 	getFrame(): GridFrame<R> | undefined
 	getState(): SyncState
+	subscribeState(listener: () => void): () => void
 	preload(): Promise<void>
 	awaitSync(): Promise<void>
 	nextPage(): Promise<boolean>
@@ -47,6 +49,8 @@ export function gridFamily<R extends object>(
 		invalidate(error?: unknown): void
 		flush(): Promise<void>
 		getError(): unknown
+		subscribe(listener: () => void): () => void
+		online(): boolean
 	},
 	keyOf: (row: R) => Key = defaultKey,
 	isCursorError: (error: unknown) => boolean = () => false,
@@ -58,6 +62,8 @@ export function gridFamily<R extends object>(
 	let familyError: unknown
 	let ended = false
 	const events = new Set<() => void>()
+	const connectionEvents = new Set<() => void>()
+	const staleFrames = new WeakSet<object>()
 	const views = new Set<GridView<R>>()
 	const failure = deferred()
 	function failFamily(cause: unknown, invalidate = true) {
@@ -166,6 +172,18 @@ export function gridFamily<R extends object>(
 		let params: Parameters<SyncConfig<GridFrame<R>, string>['sync']>[0] | undefined
 		let state: SyncState = { status: 'loading', empty: undefined, restarted: false }
 		let unsubscribe = () => {}
+		const stateStore = observableSnapshot(() => ({
+			...state,
+			persistenceError: storage.getError(),
+		}))
+		const unobserveDurable = storage.subscribe(stateStore.notify)
+		let displayed: Frame<R> | undefined
+		let displayedNavigation = -1
+		function connectionChanged() {
+			if (!storage.online() && current.frame) staleFrames.add(current.frame)
+			publish()
+		}
+		connectionEvents.add(connectionChanged)
 		function publish() {
 			if (disposed || !params) return
 			if (!permit.allows() && familyError === undefined) return
@@ -175,6 +193,7 @@ export function gridFamily<R extends object>(
 				params.begin()
 				params.truncate({ markReady: false })
 				params.commit()
+				stateStore.notify()
 				return
 			}
 			const visible = current.frame
@@ -185,6 +204,7 @@ export function gridFamily<R extends object>(
 					params.begin()
 					params.truncate({ markReady: false })
 					params.commit()
+					stateStore.notify()
 				}
 				return
 			}
@@ -192,23 +212,36 @@ export function gridFamily<R extends object>(
 				if (current !== head) remember(observedStart)
 				observedStart = visible.range.start
 			}
-			frame = {
-				...visible.result,
-				startCursor: visible.range.start.token,
-				revision: visible.revision,
-				navigationId,
-			}
+			if (visible !== displayed || displayedNavigation !== navigationId || !frame)
+				frame = {
+					...visible.result,
+					startCursor: visible.range.start.token,
+					revision: visible.revision,
+					navigationId,
+				}
 			state = {
 				...state,
-				status: visible.historical ? 'historical' : 'live',
+				status: visible.historical
+					? 'historical'
+					: !storage.online() || staleFrames.has(visible)
+						? 'stale'
+						: 'live',
 				empty: frame.page.length === 0,
 				restarted: navigationId > 0,
 				persistenceError: storage.getError(),
 			}
+			if (!storage.online()) staleFrames.add(visible)
+			if (displayed === visible && displayedNavigation === navigationId) {
+				stateStore.notify()
+				return
+			}
+			displayed = visible
+			displayedNavigation = navigationId
 			params.begin({ snapshot: true })
 			params.write({ type: 'insert', value: frame })
 			params.commit()
 			params.markReady()
+			stateStore.notify()
 		}
 		function listen() {
 			unsubscribe()
@@ -223,6 +256,7 @@ export function gridFamily<R extends object>(
 			sync: {
 				sync(next) {
 					params = next
+					displayed = undefined
 					listen()
 					return () => {
 						params = undefined
@@ -332,6 +366,7 @@ export function gridFamily<R extends object>(
 			history = []
 			sparse = []
 			observedStart = root
+			displayed = undefined
 			frame = undefined
 			state = {
 				...state,
@@ -352,7 +387,8 @@ export function gridFamily<R extends object>(
 		const result: GridView<R> = {
 			collection,
 			getFrame: () => frame,
-			getState: () => ({ ...state, persistenceError: storage.getError() }),
+			getState: stateStore.get,
+			subscribeState: stateStore.subscribe,
 			preload: async () => {
 				assertOpen()
 				if (familyError !== undefined) throw familyError
@@ -371,6 +407,8 @@ export function gridFamily<R extends object>(
 				for (const cancel of cancellations) cancel()
 				cancellations.clear()
 				events.delete(reset)
+				connectionEvents.delete(connectionChanged)
+				unobserveDurable()
 				unsubscribe()
 				scratch?.stop()
 				if (current !== head) current.stop()
@@ -379,6 +417,7 @@ export function gridFamily<R extends object>(
 				sparse = []
 				state = { ...state, status: 'closed', empty: undefined }
 				await collection.cleanup({ dependents: true })
+				stateStore.notify()
 				views.delete(result)
 				consumers(views.size)
 			},
@@ -389,6 +428,10 @@ export function gridFamily<R extends object>(
 	}
 	return {
 		view,
+		connectionChanged() {
+			if (!storage.online() && head.frame) staleFrames.add(head.frame)
+			for (const event of connectionEvents) event()
+		},
 		deny: (cause: unknown) => failFamily(cause, false),
 		evictHistorical: () => head.evictHistorical(),
 		async close() {

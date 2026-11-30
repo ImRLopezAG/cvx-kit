@@ -85,10 +85,37 @@ export function authorizationRefusal(error: unknown): boolean {
 	if ('data' in error && authorizationRefusal(error.data)) return true
 	if (
 		'code' in error &&
-		['FORBIDDEN', 'UNAUTHORIZED', 'access-denied', 'authorization-refused'].includes(
-			String(error.code),
-		)
+		[
+			'UNAUTHENTICATED',
+			'FORBIDDEN',
+			'UNAUTHORIZED',
+			'access-denied',
+			'authorization-refused',
+		].includes(String(error.code))
 	)
 		return true
 	return 'message' in error && /\bAccess refused\b|^denied$/.test(String(error.message))
+}
+
+/** Subscription errors are server answers unless explicitly identified as local transport failures. */
+export function queryRefusal(error: unknown): boolean {
+	if (error instanceof Object) {
+		// ConvexError data (including arbitrary app data) is always a server answer.
+		if ('data' in error) return true
+		if (
+			'name' in error &&
+			['AbortError', 'TimeoutError', 'NetworkError', 'ClientClosedError'].includes(
+				String(error.name),
+			)
+		)
+			return false
+		if (
+			'code' in error &&
+			['ECONNRESET', 'ECONNREFUSED', 'ENETDOWN', 'ETIMEDOUT', 'CLIENT_CLOSED'].includes(
+				String(error.code),
+			)
+		)
+			return false
+	}
+	return true
 }

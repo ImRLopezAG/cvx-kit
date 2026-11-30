@@ -22,6 +22,7 @@ import {
 	refusalForStorage,
 	isRefusalMarker,
 	authorizationRefusal,
+	queryRefusal,
 } from './refusal'
 import { validInvalidation, type SyncInvalidationChannel } from './channel'
 import { observableSnapshot } from './observable'
@@ -83,7 +84,9 @@ type Row<Q extends Query> =
 		: NonNullable<FunctionReturnType<Q>> extends readonly (infer R)[]
 			? R
 			: NonNullable<FunctionReturnType<Q>>
-type CallerArgs<Q extends Query> = Omit<FunctionArgs<Q>, 'paginationOpts'> & { paginationOpts?: never }
+type CallerArgs<Q extends Query> = Omit<FunctionArgs<Q>, 'paginationOpts'> & {
+	paginationOpts?: never
+}
 type ArgsOption<Q extends Query> =
 	{} extends CallerArgs<Q>
 		? { args?: CallerArgs<Q> | (() => CallerArgs<Q>) }
@@ -91,6 +94,8 @@ type ArgsOption<Q extends Query> =
 export type KitOptions = {
 	client: KitClient
 	scope: string
+	/** Undefined uses fail-closed server-error classification; returning false keeps saved rows. */
+	isRefusal?: (error: unknown) => boolean | undefined
 	/** All declared mutations use the server wrapper; sent writes can then be safely resent. */
 	serverLedger?: boolean
 	adapter?: SyncPersistence
@@ -112,7 +117,9 @@ export type KitCollectionOptions<
 		mutations?: { [K in keyof M]: M[K] | KitMutationOptions<M[K], Extract<Row<Q>, object>> }
 		queries?: P
 		getKey?: (row: Row<Q>) => Key
-	} & (FunctionArgs<Q> extends { paginationOpts: object } ? { pageSize: number } : { pageSize?: never })
+	} & (FunctionArgs<Q> extends { paginationOpts: object }
+		? { pageSize: number }
+		: { pageSize?: never })
 export type KitCollection<
 	R extends object,
 	M extends MutationRefs = {},
@@ -303,10 +310,10 @@ export function kitCollection<
 		},
 	}) as KitCollection<R, M, P>
 	function fail(cause: unknown) {
-		if (authorizationRefusal(cause)) runtime.deny(refusal, cause)
+		if (options.isRefusal?.(cause) ?? queryRefusal(cause)) runtime.deny(refusal, cause)
 		else {
 			error = cause
-			status = 'error'
+			status = 'stale'
 			first.reject(cause)
 			state.notify()
 		}
@@ -476,7 +483,11 @@ export function kitCollection<
 				const draft: T = structuredClone(before)
 				change(draft)
 				const previous = new Map(Object.entries(before))
-				const fields = Object.fromEntries(Object.entries(draft).filter(([field, value]) => encode(value) !== encode(previous.get(field))))
+				const fields = Object.fromEntries(
+					Object.entries(draft).filter(
+						([field, value]) => encode(value) !== encode(previous.get(field)),
+					),
+				)
 				// SAFETY: fields are the changed own properties of this collection's typed row.
 				edit.patch(source as { id: string; toArray: T[] }, key, fields as Partial<T>)
 			},
@@ -507,7 +518,7 @@ export function kitCollection<
 				if (isRow(rows)) return [rows]
 				throw new Error('Invalid fresh query result')
 			} catch (cause) {
-				if (authorizationRefusal(cause)) fail(cause)
+				fail(cause)
 				throw cause
 			}
 		}
@@ -604,7 +615,7 @@ export function kitCollection<
 					if (rows!.delete(key)) changed = true
 				},
 				// SAFETY: temporary ids deliberately inhabit the query id slot until confirmation.
-			localId: () => localId as T extends { _id: infer I } ? I : string,
+				localId: () => localId as T extends { _id: infer I } ? I : string,
 				in: (other) => simulated(other),
 			}
 		}
@@ -681,7 +692,8 @@ function shared(options: KitOptions) {
 		current = session({ ...options, adapter })
 		scopes.set(options.scope, current)
 	}
-	if (current.serverLedger !== !!options.serverLedger) throw new Error('Collections sharing a session must use the same serverLedger mode')
+	if (current.serverLedger !== !!options.serverLedger)
+		throw new Error('Collections sharing a session must use the same serverLedger mode')
 	return current
 }
 function session(options: KitOptions & { adapter: SyncPersistence }) {
@@ -737,6 +749,9 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 			return client.mutation(ref, args)
 		},
 		ledger: (action) => ledger.run('queue', 'queue', undefined, action),
+		onRejected: (cause) => {
+			if (authorizationRefusal(cause)) queue.hold()
+		},
 		onUncertain: options.onUncertain,
 		...options.writes,
 	})
@@ -890,7 +905,9 @@ function subscribe(
 	return release
 }
 
-function eraseCollection<R extends object>(collection: Collection<R, Key, KitUtils, never>): Collection<object, Key> {
+function eraseCollection<R extends object>(
+	collection: Collection<R, Key, KitUtils, never>,
+): Collection<object, Key> {
 	const source: object = collection
 	// SAFETY: the session invokes only row-independent lifecycle methods; getKey receives this collection's own validated rows.
 	return source as Collection<object, Key>

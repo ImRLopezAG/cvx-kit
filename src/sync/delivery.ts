@@ -128,6 +128,7 @@ export function deliveryQueue(config: {
 	maxEntries?: number
 	maxBytes?: number
 	retryMs?: number
+	onRejected?(error: unknown): void
 }) {
 	const definitions = new Map<string, DeliveryDefinition>(),
 		items = new Map<string, RegistryItem>()
@@ -558,7 +559,10 @@ export function deliveryQueue(config: {
 			},
 			{ ids: [entry.id] },
 		)
-		if (applied) uncertain.delete(entry.id)
+		if (applied) {
+			uncertain.delete(entry.id)
+			config.onRejected?.(cause)
+		}
 		return applied
 	}
 	async function decide(id: string, retry: boolean) {

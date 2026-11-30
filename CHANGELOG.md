@@ -12,14 +12,30 @@ are this file's matching section.
 
 ## [Unreleased]
 
+## [2.0.0-rc.7]
+
+Rebuilds the experimental local-first module around one constructor, `kitCollection`. This breaks the rc.6 `cvx-kit/sync` API. Nothing outside the sync module changes, except that three rc.6 exports of `cvx-kit/querying` are removed.
+
 ### Breaking (experimental sync)
 
-- Without the optional server ledger, interrupted sent writes now stay uncertain until fresh evidence proves they landed or the app explicitly retries/discards them. Remove adapter owner-liveness inference; a client crash cannot prove a server mutation stopped. Queued writes still resume automatically.
+- `kitCollection({ id, client, query, mutations, queries, adapter, scope })` replaces `createSync` and `sync.one`, `sync.list`, `sync.paginated`, `sync.grid` and `sync.mutation`. It returns a real TanStack DB collection fed by an ordinary Convex query, with typed `mutations`, `queries` and `loadMore()`. `createKit({ client, adapter, scope })` sets the shared options once.
+- Mutations are the app's ordinary Convex mutations, declared on the collection. A prediction is written on the collection as `optimistic(args, tx)`. The kit adds nothing on the server for this.
+- `browseQuery`, `tableMutation`, `syncReceipts`, the generated manifest and the `cvx-kit-sync-manifest` CLI are removed.
+- Adapters are renamed `memoryAdapter`, `indexedDbAdapter`, `nodeAdapter` and `expoAdapter`.
+- The grid is removed. A paginated query takes `pageSize` and grows with `loadMore()`.
 
-- Replace `createSync` and its read/write methods with `kitCollection` and optional `createKit` shared options. Collections consume ordinary Convex queries and mutations; predictions live on the collection.
-- Remove `browseQuery`, `tableMutation`, `syncReceipts`, generated manifests and the manifest CLI. Existing native query/filter primitives remain.
-- Rename adapters to `memoryAdapter`, `indexedDbAdapter`, `nodeAdapter` and `expoAdapter`. Every declared mutation queues by default with a client-owned delivery ledger and observable uncertainty after an interrupted send.
-- Add optional `cvx-kit/sync/server` helpers for a subject-owned `sync_engine` high-water mark, composing with ordinary app mutation builders. This mode safely deduplicates interrupted deliveries while its rows are retained.
+### Added (experimental)
+
+- Every declared mutation is queued on the device. A write that was never sent is replayed after a reload or reconnect.
+- `cvx-kit/sync/server`: an optional `sync_engine` table and a wrapper for the app's own mutation builder. With `serverLedger: true` the client numbers each write and the server skips the ones it already applied, so a write runs exactly once across a reload. It costs one read and one write per mutation.
+- Write state is observable (`getWriteState`, `subscribeWrites`), with `retryWrite`, `discardWrite` and an `onUncertain` callback.
+
+### Limits
+
+- Without the `sync_engine` table, a write that was in flight at a crash or reload is not re-sent on its own. It is dropped if fresh data shows it landed; otherwise it is held as uncertain for the app to retry or discard.
+- With the table, exactly-once holds while the device's row exists. Its cleanup age must exceed the longest offline period the app supports.
+- If a mutation's arguments change while old writes are queued on devices, the app must purge or migrate them.
+- Experimental. Proven in headless Chromium and Node. The Expo adapter is tested against a stand-in for `expo-sqlite`, not on a device. Firefox and Safari were not run.
 
 ## [2.0.0-rc.6]
 

@@ -914,7 +914,10 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 		.then((epoch) => {
 			boundEpoch = epoch
 		})
-		.catch(() => {})
+		.catch(() => {
+			// A lifetime without a bound epoch cannot safely accept retirement messages.
+			void close().catch(() => {})
+		})
 	let closed = false,
 		retired = false,
 		writes = Promise.resolve()

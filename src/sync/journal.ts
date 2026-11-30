@@ -88,6 +88,22 @@ export function optimisticWrites() {
 		// Roll back all local layers before replaying in call order; page edits must not retain old arrays.
 		const ordered = [...works].sort((a, b) => a.sequence - b.sequence)
 		for (const work of ordered) if (work.layered) rollback(work)
+		// Transfer surviving dependents to the authoritative identity before the creator retires.
+		// Store the resolved key on each operation so its overlay survives creator cleanup.
+		const identities = new Map<Key, Key>()
+		for (const creator of pending)
+			if (creator.clientKey !== undefined && creator.serverKey !== undefined)
+				identities.set(creator.clientKey, creator.serverKey)
+		for (const work of ordered)
+			for (const op of work.operations) {
+				if (op.kind === 'insert' || op.key === work.clientKey) continue
+				const key = identities.get(op.key)
+				if (key === undefined) continue
+				const authoritative = collectionOf(op.source).get(key)
+				if (!authoritative) continue
+				op.key = key
+				op.fallback = { ...authoritative }
+			}
 		for (const work of ordered) {
 			if (!work.layered) continue
 			work.tx = transaction()

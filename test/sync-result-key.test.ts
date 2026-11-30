@@ -8,6 +8,7 @@ import {
 	queryGeneric,
 	mutationGeneric,
 	makeFunctionReference,
+	getFunctionName,
 	paginationOptsValidator,
 	type PaginationResult,
 } from 'convex/server'
@@ -218,3 +219,110 @@ for (const kind of storageKinds)
 			await storage.cleanup()
 		}
 	})
+
+for (const kind of storageKinds)
+	for (const order of ['subscription-first', 'result-first'] as const)
+		test(`${kind}: ${order} rebases a surviving dependent onto the confirmed server identity`, async () => {
+			const storage = await testStorage(kind)
+			const net = transport(
+				convexTest(schema, {
+					'./_generated/api.ts': async () => ({}),
+					'./rows.ts': async () => ({ list }),
+				}),
+			)
+			let serverRows: Row[] = []
+			let releaseCreate!: () => void
+			let releaseChange!: () => void
+			const createGate = new Promise<void>((resolve) => {
+				releaseCreate = resolve
+			})
+			const changeGate = new Promise<void>((resolve) => {
+				releaseChange = resolve
+			})
+			const changeRef = makeFunctionReference<'mutation', { id: string }, null>('rows:change')
+			const client: KitClient = {
+				...net.client,
+				// SAFETY: this fixture query returns only the declared Row list.
+				query: (async () => serverRows) as NonNullable<KitClient['query']>,
+				// SAFETY: these are the two declared mutation fixtures, gated independently.
+				mutation: (async (ref) => {
+					if (getFunctionName(ref) === getFunctionName(createRef)) {
+						await createGate
+						return { id: 'server' }
+					}
+					await changeGate
+					return null
+				}) as NonNullable<KitClient['mutation']>,
+			}
+			const sibling = kitCollection({
+				id: 'sibling',
+				client,
+				scope: 'Alice',
+				adapter: storage.store,
+				query: listRef,
+			})
+			const rows = kitCollection({
+				id: 'dependent',
+				client,
+				scope: 'Alice',
+				adapter: storage.store,
+				query: listRef,
+				mutations: {
+					create: {
+						mutation: createRef,
+						key: (result) => result.id,
+						optimistic: (args, tx) => {
+							const row = { _id: tx.localId(), name: args.name }
+							tx.insert(row)
+							tx.in(sibling).insert(row)
+						},
+					},
+					change: {
+						mutation: changeRef,
+						optimistic: (args, tx) => {
+							tx.update(args.id, (draft) => {
+								draft.name = 'dependent'
+							})
+							tx.in(sibling).update(args.id, (draft) => {
+								draft.name = 'dependent'
+							})
+						},
+					},
+				},
+			})
+			const observed: number[] = []
+			const subscriptions = [rows, sibling].map((source) =>
+				source.subscribeChanges(() => {
+					observed.push(source.size)
+				}),
+			)
+			try {
+				await Promise.all([rows.preload(), sibling.preload()])
+				await rows.utils.awaitSync()
+				const created = rows.mutations.create({ name: 'created' })
+				const local = rows.toArray[0]!._id
+				const changed = rows.mutations.change({ id: local })
+				serverRows = [{ _id: 'server', name: 'created' }]
+				if (order === 'subscription-first') await rows.utils.refresh()
+				releaseCreate()
+				await created
+				await expect.poll(() => rows.has('server') && sibling.has('server')).toBe(true)
+				for (const source of [rows, sibling])
+					expect(source.toArray.map((row) => ({ _id: row._id, name: row.name }))).toEqual([
+						{ _id: 'server', name: 'dependent' },
+					])
+				expect(observed).not.toContain(2)
+				serverRows = [{ _id: 'server', name: 'dependent' }]
+				releaseChange()
+				await changed
+				for (const source of [rows, sibling])
+					expect(source.toArray.map((row) => row._id)).toEqual(['server'])
+			} finally {
+				releaseCreate()
+				releaseChange()
+				for (const subscription of subscriptions) subscription.unsubscribe()
+				await rows.utils.close()
+				await sibling.utils.close()
+				await storage.cleanup()
+			}
+		})

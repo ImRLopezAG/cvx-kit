@@ -8,6 +8,7 @@ import {
 	type MutationBuilder,
 	type FunctionVisibility,
 	type GenericDatabaseWriter,
+	type IndexRangeBuilder,
 } from 'convex/server'
 import { convexToJson, v, type PropertyValidators, type Value } from 'convex/values'
 import { NoOp } from 'convex-helpers/server/customFunctions'
@@ -18,7 +19,12 @@ import { completeBuilderResult } from '../registration-completion'
 import { k, type KFields } from '../k'
 import { kTable } from '../table'
 
-import { SYNC_ENGINE_TABLE as ENGINE_TABLE, prepare, scopeKeys, type EngineModel } from './server-ledger'
+import {
+	SYNC_ENGINE_TABLE as ENGINE_TABLE,
+	prepare,
+	scopeKeys,
+	type EngineModel,
+} from './server-ledger'
 
 /** Convex reserves every leading-underscore table name, including __sync_engine. */
 export const SYNC_ENGINE_TABLE = ENGINE_TABLE
@@ -28,12 +34,21 @@ export const syncEngineArgs = {
 export type SyncEngineEnvelope = { clientId: string; seq: number }
 export type SyncEngineContext = Pick<GenericMutationCtx<GenericDataModel>, 'db' | 'auth'>
 export type SyncEngineScope = Readonly<Record<string, Value>>
-type EngineOptions<Ctx> = { scope?: (ctx: Ctx) => SyncEngineScope | Promise<SyncEngineScope> }
+type EngineOptions<Ctx> = {
+	scope?: (ctx: Ctx) => SyncEngineScope | Promise<SyncEngineScope>
+	/** Match the schema helper's scope-first index order. */
+	scopeFirst?: boolean
+}
 /** Extra ownership columns must also be supplied by the wrapper's trusted scope callback. */
-export function syncEngineTable<F extends PropertyValidators = {}>(options: { fields?: F } = {}) {
+export function syncEngineTable<F extends PropertyValidators = {}>(
+	options: { fields?: F; scopeFirst?: boolean } = {},
+) {
 	// SAFETY: omitted extra fields are the empty declaration; supplied fields retain their F.
 	const fields = options.fields ?? ({} as F)
-	const keys = scopeKeys(fields)
+	const keys = scopeKeys(fields, options.scopeFirst)
+	const lookup = options.scopeFirst
+		? [...keys, 'subject', 'clientId']
+		: ['subject', 'clientId', ...keys]
 	// SAFETY: these index columns are declared above plus the checked host field names.
 	return (
 		defineTable({
@@ -44,17 +59,22 @@ export function syncEngineTable<F extends PropertyValidators = {}>(options: { fi
 			updatedAt: v.number(),
 		})
 			// SAFETY: keys came from this table's checked field declaration.
-			.index('by_subject_and_clientId', ['subject', 'clientId', ...keys] as never)
+			.index('by_subject_and_clientId', lookup as never)
 			// SAFETY: both table forms declare the updatedAt lifecycle field.
-			.index('by_updatedAt', ['updatedAt'] as never)
+			.index('by_updatedAt', [...(options.scopeFirst ? keys : []), 'updatedAt'] as never)
 	)
 }
 
 /** Register this boundary in defineRelations, and use its .table in defineSchema. */
-export function syncEngineKTable<F extends KFields = {}>(options: { fields?: F } = {}) {
+export function syncEngineKTable<F extends KFields = {}>(
+	options: { fields?: F; scopeFirst?: boolean } = {},
+) {
 	// SAFETY: omitted extra fields are the empty declaration; supplied fields retain their F.
 	const fields = options.fields ?? ({} as F)
-	const keys = scopeKeys(fields)
+	const keys = scopeKeys(fields, options.scopeFirst)
+	const lookup = options.scopeFirst
+		? [...keys, 'subject', 'clientId']
+		: ['subject', 'clientId', ...keys]
 	const engineFields = { ...fields, subject: k.string(), clientId: k.string(), lastSeq: k.number() }
 	// SAFETY: reserved host fields were rejected above, before declaring the boundary.
 	const table = kTable<typeof SYNC_ENGINE_TABLE, typeof engineFields>(
@@ -64,9 +84,9 @@ export function syncEngineKTable<F extends KFields = {}>(options: { fields?: F }
 	// SAFETY: the k boundary declares the lifecycle column and all checked host columns.
 	table.table
 		// SAFETY: keys came from this table's checked field declaration.
-		.index('by_subject_and_clientId', ['subject', 'clientId', ...keys] as never)
+		.index('by_subject_and_clientId', lookup as never)
 		// SAFETY: both table forms declare the updatedAt lifecycle field.
-		.index('by_updatedAt', ['updatedAt'] as never)
+		.index('by_updatedAt', [...(options.scopeFirst ? keys : []), 'updatedAt'] as never)
 	return table
 }
 
@@ -87,9 +107,9 @@ export async function applySyncEngine<Result>(
 	ctx: SyncEngineContext,
 	envelope: SyncEngineEnvelope | undefined,
 	handler: () => Result | PromiseLike<Result>,
-	options: { scope?: SyncEngineScope } = {},
+	options: { scope?: SyncEngineScope; scopeFirst?: boolean } = {},
 ): Promise<Result> {
-	const commit = await prepare(ctx, envelope, options.scope ?? {})
+	const commit = await prepare(ctx, envelope, options.scope ?? {}, options.scopeFirst)
 	const result = await handler()
 	await commit()
 	return result
@@ -166,7 +186,12 @@ export function syncEngineMutation(builder: Function, options: EngineOptions<any
 				wire: { _sync?: SyncEngineEnvelope; [key: string]: unknown },
 			) => {
 				const { _sync, ...caller } = wire
-				const commit = await prepare(ctx, _sync, _sync ? ((await options.scope?.(ctx)) ?? {}) : {})
+				const commit = await prepare(
+					ctx,
+					_sync,
+					_sync ? ((await options.scope?.(ctx)) ?? {}) : {},
+					options.scopeFirst,
+				)
 				const result = await definition.handler(ctx, caller)
 				return completeBuilderResult(builder, result, commit)
 			},
@@ -177,16 +202,30 @@ export function syncEngineMutation(builder: Function, options: EngineOptions<any
 /** Run only from an internal maintenance mutation. Cleanup ends deduplication for these devices: keep rows longer than any supported offline interval. */
 export async function cleanupSyncEngine(
 	ctx: { db: GenericDatabaseWriter<GenericDataModel> },
-	options: { olderThan: number; limit?: number },
+	options: { olderThan: number; limit?: number; scope?: SyncEngineScope; scopeFirst?: boolean },
 ): Promise<number> {
 	const limit = options.limit ?? 100
 	if (!Number.isFinite(options.olderThan) || !Number.isInteger(limit) || limit < 1 || limit > 1000)
 		throw new Error('sync_engine cleanup requires finite olderThan and limit 1..1000')
+	const scope = options.scope ?? {}
+	const keys = scopeKeys(scope, options.scopeFirst)
+	if (keys.length && !options.scopeFirst)
+		throw new Error(
+			'sync_engine scoped cleanup requires scopeFirst: true and the matching schema index',
+		)
 	// SAFETY: cleanup accesses only the table supplied by syncEngineTable.
 	const db = ctx.db as GenericDatabaseWriter<EngineModel>
 	const rows = await db
 		.query(SYNC_ENGINE_TABLE)
-		.withIndex('by_updatedAt', (q) => q.lt('updatedAt', options.olderThan))
+		.withIndex('by_updatedAt', (q) => {
+			// SAFETY: checked trusted scope keys precede updatedAt in the matching schema index.
+			let range = q as IndexRangeBuilder<any, any>
+			for (const key of keys) {
+				// SAFETY: runtime and schema helpers use the same scope ordering.
+				range = range.eq(key, scope[key]) as typeof range
+			}
+			return range.lt('updatedAt', options.olderThan)
+		})
 		.take(limit)
 	for (const row of rows) await db.delete(row._id)
 	return rows.length

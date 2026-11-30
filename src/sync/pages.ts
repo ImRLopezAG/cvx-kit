@@ -316,7 +316,9 @@ export function cursorPages<R extends object>(config: {
 				restoring = true
 				hydrating = true
 				try {
-					for (const page of restored) {
+					// Synchronous split completion splices pages (and therefore restored).
+					// Only install the original intervals; children install themselves.
+					for (const page of [...restored]) {
 						if (pages !== restored) break // A synchronous InvalidCursor reset won.
 						subscribe(page)
 					}

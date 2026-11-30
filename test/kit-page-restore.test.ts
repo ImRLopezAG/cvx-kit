@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
+import { cursorPages } from '../src/sync/pages'
 import { kitCollection } from '../src/sync'
 import { storageKinds, testStorage } from './fixture-sync/stores'
 import { restoreTransport, type RestoreRow } from './fixture-sync/restore'
@@ -141,4 +142,61 @@ for (const kind of storageKinds)
 			await c.utils.close()
 			await storage.cleanup()
 		}
+	})
+
+for (const mode of ['split', 'nested', 'reset', 'refusal'] as const)
+	test(`synchronous ${mode} during restore releases every watcher`, async () => {
+		const active = new Set<number>()
+		let serial = 0
+		const c = cursorPages<{ _id: string }>({
+			size: 2,
+			key: (row) => row._id,
+			maxBytes: 100000,
+			publish: () => {},
+			reset: () => {},
+			fail: () => {
+				c.stop()
+			},
+			subscribe(args, yes, no) {
+				const id = ++serial
+				active.add(id)
+				// SAFETY: the cursor controller constructs these pagination options.
+				const p = args.paginationOpts as { cursor: string | null; endCursor?: string }
+				if (p.cursor === null && p.endCursor === 'b')
+					yes({
+						page: [],
+						continueCursor: 'b',
+						isDone: false,
+						pageStatus: 'SplitRecommended',
+						splitCursor: 'a',
+					})
+				else if (p.cursor === null && p.endCursor === 'a' && mode === 'nested')
+					yes({
+						page: [],
+						continueCursor: 'a',
+						isDone: false,
+						pageStatus: 'SplitRequired',
+						splitCursor: '0',
+					})
+				else if (p.endCursor === 'a' && (mode === 'reset' || mode === 'refusal'))
+					no(new Error(mode === 'reset' ? 'InvalidCursor' : 'Unauthorized'))
+				else yes({ page: [], continueCursor: p.endCursor ?? 'z', isDone: true })
+				return () => {
+					active.delete(id)
+				}
+			},
+		})
+		c.restore({
+			version: 2,
+			pages: [
+				{ cursor: null, endCursor: 'b', continueCursor: 'b', rows: [], isDone: false },
+				{ cursor: 'b', continueCursor: 'z', rows: [], isDone: true },
+			],
+		})
+		await Promise.resolve()
+		expect(active.size).toBe(
+			mode === 'split' ? 3 : mode === 'nested' ? 4 : mode === 'reset' ? 1 : 0,
+		)
+		c.stop()
+		expect(active.size).toBe(0)
 	})

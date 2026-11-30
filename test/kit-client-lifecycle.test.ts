@@ -4,6 +4,7 @@ import { ConvexClient } from 'convex/browser'
 import { ConvexReactClient } from 'convex/react'
 import { makeFunctionReference } from 'convex/server'
 import { ConvexError } from 'convex/values'
+import { LocalClientError } from '../src/sync/client'
 import { kitCollection, type KitClient } from '../src/sync'
 import { storageKinds, testStorage } from './fixture-sync/stores'
 
@@ -114,7 +115,7 @@ for (const kind of storageKinds)
 			void refresh.catch(() => {})
 			await c.utils.close()
 			reject(new Error('late plain handler failure'))
-			await expect(refresh).rejects.toThrow('late plain handler failure')
+			expect(await refresh.catch((cause) => cause)).toBeInstanceOf(LocalClientError)
 			expect(c.utils.getState().status).toBe('closed')
 			await c.utils.close()
 			expect(await storage.store.entries('late-query')).toHaveLength(1)

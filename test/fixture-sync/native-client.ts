@@ -1,10 +1,12 @@
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-chained-type-assertions, typescript/no-this-alias -- The inert wire intentionally erases the WebSocket constructor while retaining real SDK query state. */
 import { ConvexClient } from 'convex/browser'
 import { ConvexReactClient } from 'convex/react'
+import { convexToJson, type Value } from 'convex/values'
 
 /** Real SDK state machine with only WebSocket delivery controlled. */
 export function nativeClient(kind: 'simple' | 'react') {
 	let socket!: Socket
+	let disconnected: Socket | undefined
 	type Add = {
 		type: string
 		queryId: number
@@ -16,7 +18,7 @@ export function nativeClient(kind: 'simple' | 'react') {
 	class Socket {
 		onopen?: () => void
 		onmessage?: (event: { data: string }) => void
-		onclose?: () => void
+		onclose?: (event: { reason: string; code: number }) => void
 		readyState = 1
 		sent: Message[] = []
 		constructor() {
@@ -27,7 +29,7 @@ export function nativeClient(kind: 'simple' | 'react') {
 		}
 		close() {
 			this.readyState = 3
-			queueMicrotask(() => this.onclose?.())
+			queueMicrotask(() => this.onclose?.({ reason: '', code: 1000 }))
 		}
 	}
 	// SAFETY: the fixture implements the WebSocket methods used by the SDK.
@@ -45,17 +47,35 @@ export function nativeClient(kind: 'simple' | 'react') {
 	return {
 		client,
 		open: () => socket?.onopen?.(),
+		disconnect() {
+			disconnected = socket
+			socket.readyState = 3
+			socket.onclose?.({ reason: '', code: 1006 })
+		},
+		async reconnect() {
+			for (let i = 0; socket === disconnected && i < 500; i++)
+				await new Promise((resolve) => setTimeout(resolve, 10))
+			if (socket === disconnected) throw new Error('Native SDK did not reconnect')
+			version = { querySet: 0, identity: 0, ts: timestamp(0) }
+			socket.onopen?.()
+		},
 		adds: () =>
 			socket.sent
 				.filter((m) => m.type === 'ModifyQuerySet')
 				.flatMap((m) => m.modifications)
 				.filter((m) => m.type === 'Add'),
+		mutations: () => socket.sent.filter((m) => m.type === 'Mutation'),
 		removes: () =>
 			socket.sent
 				.filter((m) => m.type === 'ModifyQuerySet')
 				.flatMap((m) => m.modifications)
 				.filter((m) => m.type === 'Remove'),
-		transition(queryId: number, outcome: 'failure' | 'success', value: unknown = []) {
+		transition(
+			queryId: number,
+			outcome: 'failure' | 'success',
+			value: unknown = [],
+			errorData: Value = { code: 'FORBIDDEN' },
+		) {
 			const endVersion = {
 				querySet: socket.sent.filter((m) => m.type === 'ModifyQuerySet').at(-1)!.newVersion,
 				identity: 0,
@@ -72,7 +92,7 @@ export function nativeClient(kind: 'simple' | 'react') {
 									type: 'QueryFailed',
 									queryId,
 									errorMessage: 'server refused',
-									errorData: { code: 'FORBIDDEN' },
+									errorData: convexToJson(errorData),
 									logLines: [],
 									journal: null,
 								}

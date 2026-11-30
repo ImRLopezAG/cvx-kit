@@ -1,6 +1,6 @@
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- Convex callbacks, stored JSON and function-or-args options are parsed at this I/O boundary. */
 import { ScopeRetiredError } from './opened-scopes'
-import { clientBoundary } from './client'
+import { clientBoundary, ownedQuery } from './client'
 import { deliveryQueue, type KitWriteState, type UncertainWrite, decodeArgs } from './delivery'
 import { optimisticWrites, type SyncOptimisticEditor, type PredictionMatch } from './journal'
 import { createCollection, whenSyncAccepted, type Collection, type UtilsRecord } from '@tanstack/db'
@@ -63,7 +63,11 @@ type Functions<M extends Record<string, FunctionReference<'query' | 'mutation'>>
 
 export type KitClient = (Pick<ConvexClient, 'onUpdate'> | Pick<ConvexReactClient, 'watchQuery'>) &
 	Partial<Pick<ConvexClient, 'query' | 'mutation' | 'subscribeToConnectionState'>> & {
-		connectionState?(): { isWebSocketConnected: boolean }
+		connectionState?(): {
+			isWebSocketConnected: boolean
+			connectionCount?: number
+			connectionRetries?: number
+		}
 	}
 export type KitState = Readonly<{
 	status: 'loading' | 'historical' | 'live' | 'stale' | 'error' | 'closed'
@@ -210,6 +214,12 @@ export function kitCollection<
 		refused = false,
 		evicted = false,
 		lastSnapshot: string | undefined
+	let readOwner = new AbortController()
+	const replaceRead = () => {
+		readOwner.abort()
+		readOwner = new AbortController()
+		return readOwner.signal
+	}
 	let clear = () => {}
 	let stop = () => {},
 		publish: (rows: R[], historical?: boolean) => void = () => {}
@@ -322,6 +332,7 @@ export function kitCollection<
 				throw new Error('Finish or discard pending session writes before releasing a collection')
 			if (stopped) return
 			stopped = true
+			readOwner.abort()
 			status = 'closed'
 			// oxlint-disable-next-line anti-slop/no-known-value-widening -- One state error slot holds either server failures or this local lifecycle failure.
 			error = new Error('Collection was released')
@@ -402,6 +413,7 @@ export function kitCollection<
 					void accepted.catch(() => {})
 				}
 				stop = () => {
+					readOwner.abort()
 					active = false
 					paginated?.stop()
 					for (const page of pages) page.release()
@@ -529,6 +541,7 @@ export function kitCollection<
 		}
 	}
 	async function refresh() {
+		const signal = replaceRead()
 		const nextArgs = args()
 		if (encode(nextArgs) !== encode(initialArgs)) {
 			++refreshEpoch
@@ -569,10 +582,10 @@ export function kitCollection<
 		if (paginated && client.query) {
 			try {
 				await paginated.refresh((input) =>
-					client.query!(options.query, { ...initialArgs, ...input }),
+					ownedQuery(client, options.query, { ...initialArgs, ...input }, signal),
 				)
 			} catch (cause) {
-				fail(cause)
+				if (!signal.aborted) fail(cause)
 				throw cause
 			}
 			await accepted
@@ -581,10 +594,12 @@ export function kitCollection<
 		if (client.query && pages.length) {
 			try {
 				await Promise.all(
-					pages.map(async (page) => page.accept(await client.query!(options.query, page.args))),
+					pages.map(async (page) =>
+						page.accept(await ownedQuery(client, options.query, page.args, signal)),
+					),
 				)
 			} catch (cause) {
-				fail(cause)
+				if (!signal.aborted) fail(cause)
 				throw cause
 			}
 			if (stopped) throw error
@@ -664,17 +679,20 @@ export function kitCollection<
 	}
 	freshReaders.set(collection, async () => {
 		if (stopped || runtime.closed) throw error ?? new Error('Collection is closed')
+		const signal = replaceRead()
 		if (client.query) {
 			try {
 				if (paginated)
 					return await paginated.fresh((input) =>
-						client.query!(options.query, { ...args(), ...input }),
+						ownedQuery(client, options.query, { ...args(), ...input }, signal),
 					)
-				const result = await client.query(
+				const result = await ownedQuery(
+					client,
 					options.query,
 					pageSize === undefined
 						? args()
 						: { ...args(), paginationOpts: { numItems: requestedItems!, cursor: null } },
+					signal,
 				)
 				const rows = pageSize !== undefined && isRow(result) ? result.page : result
 				if (Array.isArray(rows) && rows.every(isRow)) return rows
@@ -682,7 +700,7 @@ export function kitCollection<
 				if (isRow(rows)) return [rows]
 				throw new Error('Invalid fresh query result')
 			} catch (cause) {
-				fail(cause)
+				if (!signal.aborted) fail(cause)
 				throw cause
 			}
 		}
@@ -822,7 +840,8 @@ export function kitCollection<
 			(args: DefaultFunctionArgs = {}) => {
 				if (!client.query)
 					return Promise.reject(new Error('This Convex client has no query method'))
-				return client.query(ref, args)
+				if (stopped || runtime.closed) return Promise.reject(new Error('Collection is closed'))
+				return ownedQuery(client, ref, args, replaceRead())
 			},
 		]),
 	) as Functions<P>
@@ -854,6 +873,7 @@ export function kitCollection<
 					cause instanceof Error ? cause : new Error(String(cause)),
 				)
 			stopped = true
+			readOwner.abort()
 			runtime.collections.delete(options.id)
 			error = cause
 			status = runtime.closed ? 'closed' : 'error'

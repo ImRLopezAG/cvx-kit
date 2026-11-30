@@ -11,20 +11,24 @@ const one = makeFunctionReference<'query', {}, Row | null>('atomic:one')
 const page = makeFunctionReference<'query', {}, { page: Row[]; continueCursor: string; isDone: boolean }>('atomic:page')
 const rows = [{ _id: 'saved', name: 'saved' }]
 for (const kind of storageKinds)
-	for (const shape of ['list', 'object', 'paginated'] as const)
+	for (const responseKind of ['list', 'object', 'paginated'] as const)
 		for (const warm of [false, true])
-			test(`${kind}: ${shape} ${warm ? 'warm' : 'cold'} publishes final status with rows`, async () => {
+			test(`${kind}: ${responseKind} ${warm ? 'warm' : 'cold'} publishes final status with rows`, async () => {
 				const storage = await testStorage(kind)
-				const result = shape === 'object' ? rows[0] : shape === 'paginated' ? { page: rows, continueCursor: '', isDone: true } : rows
+				const result = responseKind === 'object' ? rows[0] : responseKind === 'paginated' ? { page: rows, continueCursor: '', isDone: true } : rows
 				let receive = () => {}
 				const client: KitClient = { onUpdate(_ref, _args, yes) {
+					// SAFETY: this controlled transport sends only the declared fixture query's result.
 					receive = () => yes(result as never)
-					return () => {}
+					const release = () => {}
+					return Object.assign(release, { unsubscribe: release, getCurrentValue: () => undefined })
 				} }
-				const open = () => kitCollection({ id: 'atomic', scope: 'viewer', adapter: storage.store, client,
-					query: shape === 'object' ? one : shape === 'paginated' ? page : list,
-					...(shape === 'paginated' ? { pageSize: 2 } : {}),
-				})
+				const open = () => {
+					const options = { id: 'atomic', scope: 'viewer', adapter: storage.store, client }
+					if (responseKind === 'paginated') return kitCollection({ ...options, query: page, pageSize: 2 })
+					if (responseKind === 'object') return kitCollection({ ...options, query: one })
+					return kitCollection({ ...options, query: list })
+				}
 				if (warm) {
 					const seed = open()
 					void seed.preload()

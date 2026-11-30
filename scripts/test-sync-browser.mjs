@@ -8,7 +8,7 @@ const { build } = createRequire(import.meta.url)('esbuild')
 const bundle = await build({
 	stdin: {
 		contents:
-			"import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
+			"import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
 		resolveDir: process.cwd(),
 	},
 	bundle: true,
@@ -65,6 +65,27 @@ try {
 		results.push(name)
 		console.log('PASS ' + name)
 	}
+ await proof('cold and warm list/object/pages publish rows before final readiness', async () => page.evaluate(async () => {
+  const {kitCollection,indexedDbAdapter,makeFunctionReference,createLiveQueryCollection}=syncTest
+  for(const kind of ['list','object','pages']) for(const warm of [false,true]) {
+   const store=await indexedDbAdapter({name:crypto.randomUUID()});let receive
+   const result=kind==='object'?{_id:'row'}:kind==='pages'?{page:[{_id:'row'}],continueCursor:'',isDone:true}:[{_id:'row'}]
+   const client={onUpdate(_r,_a,yes){receive=()=>yes(result);return()=>{}}}
+   const options={id:'atomic',scope:'atomic',query:makeFunctionReference('atomic:'+kind),adapter:store,client}
+   if(kind==='pages') options.pageSize=2
+   if(warm){const seed=kitCollection(options);void seed.preload();receive();await seed.utils.awaitSync();await seed.utils.close()}
+   const c=kitCollection(options),q=createLiveQueryCollection(q=>q.from({row:c})),frames=[]
+   const record=(source,count)=>frames.push({source,count,status:c.utils.getState().status})
+   const off=c.utils.subscribeState(()=>record('state',c.toArray.length))
+   const rows=c.subscribeChanges(()=>record('rows',c.toArray.length))
+   const live=q.subscribeChanges(()=>record('query',q.toArray.length))
+   void q.preload();if(!warm)receive();await q.preload()
+   const bad=frames.filter(f=>['historical','live'].includes(f.status)&&f.count!==1)
+   off();rows.unsubscribe();live.unsubscribe();await q.cleanup();await c.utils.close();await store.close()
+   if(bad.length) return {kind,warm,bad}
+  }
+  return true
+ }))
  await proof('closed real SDK queries retain IndexedDB snapshots before and during close', async () => page.evaluate(async () => {
   const {kitCollection,indexedDbAdapter,makeFunctionReference,ConvexClient,ConvexReactClient}=syncTest
   class Socket {constructor(){queueMicrotask(()=>this.onopen?.())} send(){} close(){queueMicrotask(()=>this.onclose?.())}}

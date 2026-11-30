@@ -298,13 +298,22 @@ export function writeQueue(config: QueueConfiguration) {
 	async function run() {
 		await ready
 		const completed = new Map<string, { head: SyncQueuedWrite; item: Work; result: Value }>()
-		for (const head of cachedEntries.values())
-			if (head.result !== undefined)
-				completed.set(head.id, {
+		for (const head of [...cachedEntries.values()]) {
+			if (head.result === undefined) continue
+			const definition = config.manifest[head.name]
+			if (
+				!isTrustedSyncManifest(config.manifest) ||
+				definition?.eligibility !== 'write' ||
+				definition.fingerprint !== head.fingerprint
+			) {
+				await reject(
 					head,
-					item: activate(head),
-					result: decodeWriteValue(head.result),
-				})
+					new Error('Queued mutation definition changed or is no longer replayable'),
+				)
+				continue
+			}
+			completed.set(head.id, { head, item: activate(head), result: decodeWriteValue(head.result) })
+		}
 		try {
 			while (!closed && config.online() && !state.held && !heldNow) {
 				const head = await transact(

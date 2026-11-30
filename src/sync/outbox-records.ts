@@ -17,7 +17,10 @@ export const emptyOutboxMeta = (): OutboxMeta => ({ held: false, next: 0, count:
 export function outboxCharge(value: SyncQueuedWrite | SyncFailedWrite): number {
 	return (
 		new TextEncoder().encode(JSON.stringify(value)).byteLength +
-		('fingerprint' in value ? new TextEncoder().encode(value.args).byteLength + 2048 : 0)
+		('fingerprint' in value
+			? (value.originalArgs === undefined ? new TextEncoder().encode(value.args).byteLength : 0) +
+				2048
+			: 0)
 	)
 }
 /** Callback exceptions escape before any writes, keeping admission/rejection atomic. */

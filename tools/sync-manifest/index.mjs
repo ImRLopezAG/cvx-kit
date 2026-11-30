@@ -1,24 +1,82 @@
 #!/usr/bin/env bun
 // Import trusted app definition modules at build time. Never invokes query handlers.
 import { readdir, readFile, writeFile } from 'node:fs/promises'
-import { resolve, relative, extname } from 'node:path'
+import { resolve, relative, extname, dirname, isAbsolute } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { getFunctionName } from 'convex/server'
 
 async function main() {
 	const argv = process.argv.slice(2)
 	const directory = resolve(argv.shift() ?? 'convex')
 	let output,
 		querying = 'cvx-kit/querying',
-		check = false
+		check = false,
+		root
+	const ignores = []
+	const value = (option) => {
+		const next = argv.shift()
+		if (!next || next.startsWith('--')) throw Error(`Missing value for ${option}`)
+		return next
+	}
 	while (argv.length) {
 		const arg = argv.shift()
-		if (arg === '--out') output = resolve(argv.shift())
-		else if (arg === '--querying') querying = pathToFileURL(resolve(argv.shift())).href
+		if (arg === '--out') output = resolve(value(arg))
+		else if (arg === '--querying') querying = pathToFileURL(resolve(value(arg))).href
+		else if (arg === '--root') root = resolve(value(arg))
+		else if (arg === '--ignore') ignores.push(new Bun.Glob(value(arg)))
 		else if (arg === '--check') check = true
 		else throw Error(`Unknown option ${arg}`)
 	}
 	if (!output)
-		throw Error('Usage: cvx-kit-sync-manifest <convex-directory> --out <manifest.ts> [--check]')
+		throw Error(
+			'Usage: cvx-kit-sync-manifest <convex-directory> --out <manifest.ts> [--root <functions-directory>] [--ignore <glob> ...] [--check]',
+		)
+	const contains = (parent, child) => {
+		const path = relative(parent, child)
+		return path !== '..' && !path.startsWith('../') && !isAbsolute(path)
+	}
+	if (!root) {
+		for (let candidate = directory; ; candidate = dirname(candidate)) {
+			const config = await readFile(resolve(candidate, 'convex.json'), 'utf8').catch((error) => {
+				if (error.code === 'ENOENT') return undefined
+				throw error
+			})
+			if (config !== undefined) {
+				root = resolve(candidate, JSON.parse(config).functions ?? 'convex')
+				break
+			}
+			if (candidate.split(/[\\/]/).at(-1) === 'convex') {
+				root = candidate
+				break
+			}
+			if (dirname(candidate) === candidate) break
+		}
+	}
+	root ??= directory
+	if (!contains(root, directory))
+		throw Error(`Scan directory ${directory} is outside Convex functions root ${root}; use --root`)
+	async function importModule(file) {
+		try {
+			return await import(pathToFileURL(file).href)
+		} catch (error) {
+			throw Error(
+				`Cannot import sync manifest module ${file}: ${error.message}. Generation imports app modules; provide their required environment variables in this process.`,
+				{ cause: error },
+			)
+		}
+	}
+	let api
+	for (const extension of ['js', 'ts', 'mjs', 'mts']) {
+		const file = resolve(root, '_generated/api.' + extension)
+		try {
+			await readFile(file)
+		} catch (error) {
+			if (error.code === 'ENOENT') continue
+			throw error
+		}
+		api = (await importModule(file)).api
+		break
+	}
 	const { browseQueryMetadata, tableMutationMetadata } = await import(querying)
 	const files = []
 	async function visit(dir) {
@@ -28,15 +86,24 @@ async function main() {
 			if (
 				entry.name.startsWith('.') ||
 				entry.name === '_generated' ||
+				entry.name === '__tests__' ||
 				entry.name === 'node_modules'
 			)
 				continue
 			const path = resolve(dir, entry.name)
+			if (
+				ignores.some(
+					(glob) =>
+						glob.match(relative(root, path).replaceAll('\\', '/')) ||
+						glob.match(relative(directory, path).replaceAll('\\', '/')),
+				)
+			)
+				continue
 			if (entry.isDirectory()) await visit(path)
 			else if (
 				path !== output &&
 				/\.(ts|js|mts|mjs)$/.test(entry.name) &&
-				!/(?:\.d\.ts|\.test\.|\.spec\.|^schema\.|^convex\.config\.)/.test(entry.name)
+				!/(?:\.d\.ts|\.fixture\.|\.test\.|\.spec\.|^schema\.|^convex\.config\.)/.test(entry.name)
 			)
 				files.push(path)
 		}
@@ -44,11 +111,21 @@ async function main() {
 	await visit(directory)
 	const entries = {}
 	for (const file of files) {
-		const exports = await import(pathToFileURL(file).href)
+		const exports = await importModule(file)
 		for (const [name, endpoint] of Object.entries(exports).sort(([a], [b]) => a.localeCompare(b))) {
 			if ((!endpoint?.isQuery && !endpoint?.isMutation) || !endpoint?.isPublic) continue
 			const id =
-				relative(directory, file).slice(0, -extname(file).length).replaceAll('\\', '/') + ':' + name
+				relative(root, file).slice(0, -extname(file).length).replaceAll('\\', '/') + ':' + name
+			if (api) {
+				const [module] = id.split(':')
+				let ref = api
+				for (const segment of module.split('/')) ref = ref?.[segment]
+				const actual = getFunctionName(ref?.[name])
+				if (actual !== id)
+					throw Error(
+						`Sync manifest name ${id} does not match generated API reference ${actual}; check --root`,
+					)
+			}
 			entries[id] = (await (endpoint.isQuery
 				? browseQueryMetadata(endpoint)
 				: tableMutationMetadata(endpoint))) ?? {

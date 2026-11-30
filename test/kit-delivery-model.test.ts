@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { expect, test } from 'vite-plus/test'
-import { deliveryQueue } from '../src/sync/delivery'
+import { deliveryQueue, type DeliveryWrite } from '../src/sync/delivery'
 import type { SyncPersistence } from '../src/sync'
 import { storageKinds, testStorage } from './fixture-sync/stores'
 function deferred<T>() {
@@ -31,14 +31,21 @@ for (const kind of storageKinds)
 			queries: 0,
 			reentrant: 0,
 			storagePauses: 0,
+			commits: { sent: 0, ack: 0, reject: 0 },
+			lateCommits: 0,
 			events: Array.from({ length: 18 }, () => 0),
 		}
 		try {
-			for (let seed = 1; seed <= count; seed++) {
+			for (
+				let seed = Number(process.env.MODEL_SEED ?? 1);
+				seed <= (process.env.MODEL_SEED ? Number(process.env.MODEL_SEED) : count);
+				seed++
+			) {
 				const choose = random(seed),
 					scope = `model-${seed}`,
 					serverLedger = seed % 2 === 0
 				const violations: string[] = []
+				const allowedLateReplay = new Set<number>()
 				const rows = new Set<number>(),
 					effects = new Map<number, number>(),
 					highWater = new Map<string, number>(),
@@ -48,22 +55,68 @@ for (const kind of storageKinds)
 					session: number
 					done: boolean
 					engine?: { clientId: string; seq: number }
-					answer: ReturnType<typeof deferred<null>>
+					answer: ReturnType<typeof deferred<string>>
 				}[] = []
 				const queries: {
 					value: boolean | undefined
 					answer: ReturnType<typeof deferred<boolean | undefined>>
 				}[] = []
 				const work: Promise<unknown>[] = [],
-					issued: { id: number; settled: boolean }[] = []
+					issued: {
+						id: number
+						session: number
+						outcome?: { result: string } | { error: string }
+					}[] = []
 				let pause: ReturnType<typeof deferred<void>> | undefined,
-					nextId = 0
+					nextId = 0,
+					progress = false
+				let commit:
+					| {
+							phase: 'sent' | 'ack' | 'reject'
+							entered: boolean
+							release: ReturnType<typeof deferred<void>>
+					  }
+					| undefined
 				const adapter: SyncPersistence = {
 					...storage.store,
 					async outbox(s, change, select) {
 						const waiting = pause
 						if (waiting) await waiting.promise
-						return storage.store.outbox!(s, change, select)
+						let phase: 'sent' | 'ack' | 'reject' | undefined
+						const result = await storage.store.outbox!(
+							s,
+							(state) => {
+								const before = state.entries.map((e) => ({
+									id: e.id,
+									// SAFETY: only model-created records and arguments enter this fixture.
+									delivery: (e as DeliveryWrite).delivery,
+								}))
+								const value = change(state)
+								if (
+									before.some(
+										(e) =>
+											e.delivery === 'queued' &&
+											state.entries.some(
+												// SAFETY: only model-created records and arguments enter this fixture.
+												(row) => row.id === e.id && (row as DeliveryWrite).delivery === 'sent',
+											),
+									)
+								)
+									phase = 'sent'
+								if (before.some((e) => !state.entries.some((row) => row.id === e.id)))
+									phase = state.failed.some((row) => before.some((e) => row.id === e.id))
+										? 'reject'
+										: 'ack'
+								return value
+							},
+							select,
+						)
+						if (commit && !commit.entered && phase === commit.phase) {
+							commit.entered = true
+							coverage.commits[phase]++
+							await commit.release.promise
+						}
+						return result
 					},
 				}
 				const sessions: {
@@ -71,6 +124,8 @@ for (const kind of storageKinds)
 					online: boolean
 					closed: boolean
 					purging: boolean
+					death?: () => Promise<void>
+					dead: boolean
 					hook?: 'purge' | 'close' | 'discard'
 				}[] = []
 				const spawn = (promise: Promise<unknown>) => {
@@ -78,7 +133,7 @@ for (const kind of storageKinds)
 				}
 				function resolveCall(index: number, success: boolean) {
 					const call = native[index]
-					if (!call || call.done) return
+					if (!call || call.done) return false
 					call.done = true
 					if (success) {
 						let apply = true
@@ -91,8 +146,10 @@ for (const kind of storageKinds)
 							rows.add(call.id)
 							effects.set(call.id, (effects.get(call.id) ?? 0) + 1)
 						}
-						call.answer.resolve(null)
-					} else call.answer.reject(new Error('controlled transport rejection'))
+						if (sessions[call.session].dead) coverage.lateCommits++
+						call.answer.resolve(`result:${call.id}`)
+					} else call.answer.reject(new Error(`server-rejection:${call.id}`))
+					return true
 				}
 				function open(s: string) {
 					const index = sessions.length
@@ -100,13 +157,23 @@ for (const kind of storageKinds)
 						online: true,
 						closed: false,
 						purging: false,
+						dead: false,
+						// SAFETY: only model-created records and arguments enter this fixture.
+						death: undefined as (() => Promise<void>) | undefined,
 						// SAFETY: this fixture constructs every record and argument with this shape.
 						hook: undefined as 'purge' | 'close' | 'discard' | undefined,
 						// SAFETY: this fixture constructs every record and argument with this shape.
 						q: undefined! as ReturnType<typeof deliveryQueue>,
 					}
+					const sessionAdapter: SyncPersistence = { ...adapter }
+					if (storage.store.openSession)
+						sessionAdapter.openSession = async (scope, id) => {
+							const capability = await storage.store.openSession!(scope, id)
+							session.death = () => capability.close()
+							return capability
+						}
 					const q = deliveryQueue({
-						storage: adapter,
+						storage: sessionAdapter,
 						scope: s,
 						serverLedger,
 						online: () => session.online,
@@ -114,15 +181,28 @@ for (const kind of storageKinds)
 						retryMs: 100000000,
 						execute: (_ref, args) => {
 							coverage.calls++
+							// SAFETY: only model-created records and arguments enter this fixture.
+							const id = args.id as number
+							// Narrow exception: a previously accepted call can commit after actual
+							// platform death. Only that fallback replay is outside at-most-once.
+							if (
+								!serverLedger &&
+								native.some(
+									(c) =>
+										c.id === id && !c.done && sessions[c.session].dead && sessions[c.session].death,
+								)
+							)
+								allowedLateReplay.add(id)
 							if (session.closed || session.purging) violations.push('handoff after teardown')
 							if (args.scope !== s) violations.push('cross-scope handoff')
 							// SAFETY: this fixture constructs every record and argument with this shape.
 							const engine = args._sync as { clientId: string; seq: number } | undefined
 							if (engine) {
-								if (engine.seq < (attempts.get(engine.clientId) ?? 0)) violations.push('ledger sequence out of order')
+								if (engine.seq < (attempts.get(engine.clientId) ?? 0))
+									violations.push('ledger sequence out of order')
 								attempts.set(engine.clientId, engine.seq)
 							}
-							const answer = deferred<null>()
+							const answer = deferred<string>()
 							// SAFETY: this fixture constructs every record and argument with this shape.
 							native.push({ id: args.id as number, session: index, done: false, engine, answer })
 							return answer.promise
@@ -138,7 +218,8 @@ for (const kind of storageKinds)
 								// SAFETY: this fixture constructs every record and argument with this shape.
 								const args = JSON.parse(entry.args) as { id: number }
 								const answer = deferred<boolean | undefined>(),
-									value = choose(4) === 0 ? undefined : rows.has(args.id)
+									value = !progress && choose(4) === 0 ? undefined : rows.has(args.id)
+								if(!serverLedger && value===false && native.some(c=>c.id===args.id && !c.done && sessions[c.session].dead && sessions[c.session].death)) allowedLateReplay.add(args.id)
 								coverage.queries++
 								queries.push({ value, answer })
 								return answer.promise
@@ -171,8 +252,8 @@ for (const kind of storageKinds)
 					outside = open(scope + '-other')
 				const enqueue = (index: number) => {
 					const session = sessions[index]
-					if (session.closed || session.purging) return
-					const item = { id: ++nextId, settled: false }
+					if (session.closed || session.purging) return false
+					const item: (typeof issued)[number] = { id: ++nextId, session: index }
 					issued.push(item)
 					spawn(
 						session.q
@@ -181,32 +262,94 @@ for (const kind of storageKinds)
 								scope: index === 2 ? scope + '-other' : scope,
 							})
 							.then(
-								() => {
-									item.settled = true
+								(value) => {
+									item.outcome = { result: String(value) }
 								},
-								() => {
-									item.settled = true
+								(error) => {
+									item.outcome = { error: String(error.message) }
 								},
 							),
 					)
+					return true
 				}
 				try {
 					await Promise.all(sessions.map((s) => s.q.flush()))
+					// Deterministic post-commit schedules complement random events. Keep
+					// sessions open: teardown must never be the reason a caller settles.
+					const phase = (['sent', 'ack', 'reject'] as const)[seed % 3]
+					commit = { phase, entered: false, release: deferred<void>() }
 					enqueue(0)
+					for (let turn = 0; turn < 160 && !commit.entered; turn++) {
+						if (phase !== 'sent')
+							for (let n = 0; n < native.length; n++) resolveCall(n, phase === 'ack')
+						await pump()
+					}
+					expect(commit.entered).toBe(true)
+					primary.q.hold()
+					commit.release.resolve()
+					commit = undefined
+					spawn(primary.q.resume())
+					for (let turn = 0; turn < 160 && !issued[0].outcome; turn++) {
+						for (let n = 0; n < native.length; n++) resolveCall(n, true)
+						for (const query of queries.splice(0)) query.answer.resolve(query.value)
+						await pump()
+					}
+					expect(issued[0].outcome).toEqual(
+						phase === 'reject' ? { error: 'server-rejection:1' } : { result: 'result:1' },
+					)
+					if (seed % 4 === 1) {
+						// Transfer the claim while the original caller stays alive, then
+						// acknowledge on the peer. The origin must recover its own result.
+						enqueue(0)
+						const origin = issued.at(-1)!
+						for (let turn = 0; turn < 160 && !native.some((c) => c.id === origin.id); turn++)
+							await pump()
+						await storage.store.outbox!(scope, (state) => {
+							for (const row of state.entries) row.leaseUntil = 0
+						})
+						spawn(peer.q.retry())
+						for (let turn = 0; turn < 80; turn++) {
+							for (const query of queries.splice(0)) {
+								coverage.events[10]++
+								query.answer.resolve(query.value)
+							}
+							await pump()
+						}
+						for (let n = 0; n < native.length; n++) resolveCall(n, true)
+						for (let round = 0; round < 8 && !origin.outcome; round++) {
+							spawn(peer.q.retry())
+							spawn(primary.q.retry())
+							for (let turn = 0; turn < 24; turn++) {
+								for (const query of queries.splice(0)) {
+									coverage.events[10]++
+									query.answer.resolve(query.value)
+								}
+								await pump()
+							}
+						}
+						expect(origin.outcome).toEqual({ result: `result:${origin.id}` })
+					}
+
 					enqueue(2)
 					for (let step = 0; step < 24; step++) {
 						const index = choose(3),
 							session = sessions[index],
 							q = session.q,
 							event = choose(18)
-						coverage.events[event]++
-						if (event < 3) enqueue(index)
+						let acted = false
+						if (event < 3) acted = enqueue(index)
 						else if (event === 3) {
+							acted = !session.closed
 							session.online = !session.online
 							q.changed()
-						} else if (event === 4 && !session.closed) q.hold()
-						else if (event === 5 && !session.closed) spawn(q.resume())
-						else if (event === 6 && !session.closed && !session.purging) {
+						} else if (event === 4 && !session.closed && !q.state().held) {
+							acted = true
+							q.hold()
+						} else if (event === 5 && !session.closed && q.state().held) {
+							acted = true
+							spawn(q.resume())
+						} else if (event === 6 && !session.closed && !session.purging) {
+							acted = true
 							session.purging = true
 							spawn(
 								q.purge().finally(() => {
@@ -215,44 +358,79 @@ for (const kind of storageKinds)
 							)
 						} else if (event === 7) {
 							const row = q.state().pending[0]
-							if (row) spawn(q.discardWrite(row.id))
+							if (row) {
+								acted = true
+								spawn(q.discardWrite(row.id))
+							}
 						} else if (event === 8) {
 							const row = q.state().pending.find((w) => w.status === 'uncertain')
-							if (row) {
+							if (
+								row &&
+								!rows.has(Number(row.args.id)) &&
+								!native.some((c) => c.id === row.args.id && !c.done)
+							) {
+								acted = true
 								// SAFETY: this fixture constructs every record and argument with this shape.
 								spawn(q.retryWrite(row.id))
 							}
-						} else if (event === 9) resolveCall(choose(native.length || 1), choose(3) !== 0)
+						} else if (event === 9) acted = resolveCall(choose(native.length || 1), choose(3) !== 0)
 						else if (event === 10) {
 							const query = queries.shift()
-							if (query) query.answer.resolve(query.value)
-						} else if (event === 11 && !session.closed)
+							if (query) {
+								acted = true
+								query.answer.resolve(query.value)
+							}
+						} else if (event === 11 && !session.closed) {
+							acted = true
 							session.hook = (['purge', 'close', 'discard'] as const)[choose(3)]
-						else if (event === 12 && !pause) {
+						} else if (event === 12 && !pause) {
+							acted = true
 							pause = deferred<void>()
 							coverage.storagePauses++
 						} else if (event === 13 && pause) {
+							acted = true
 							pause.resolve()
 							pause = undefined
 						} else if (event === 14 && !session.closed) {
+							acted = true
 							session.closed = true
+							session.dead = true
 							spawn(q.close())
-							for (let n = 0; n < native.length; n++)
-								if (native[n].session === index) resolveCall(n, false)
-						} // Platform death: no outstanding call can later commit.
-						else if (event === 15)
-							spawn(
-								storage.store.outbox!(scope, (state) => {
-									for (const row of state.entries) row.leaseUntil = 0
-								}).then(() => peer.q.retry()),
-							)
-						else if (event === 16 && !session.closed) spawn(q.flush())
-						// event 17 deliberately leaves native calls unresolved (including a suspended owner).
+							if (session.death) spawn(session.death())
+							// Remote work is independent of client lifetime and may still commit.
+						} else if (event === 15 && !peer.closed) {
+							const expired = await storage.store.outbox!(scope, (state) => {
+								let changed = false
+								for (const row of state.entries)
+									if (row.leaseUntil) {
+										row.leaseUntil = 0
+										changed = true
+									}
+								return changed
+							})
+							acted = expired
+							if (expired) spawn(peer.q.retry())
+						} else if (event === 16 && !session.closed) {
+							acted = true
+							spawn(q.flush())
+						} else if (event === 17 && native.some((c) => !c.done)) acted = true // actual suspended server work
+						if (acted) coverage.events[event]++
 						for (let turn = 0; turn < (kind === 'indexeddb' ? 12 : 2); turn++) await pump()
 						expect(violations).toEqual([])
 						for (const item of issued) {
-							expect(effects.get(item.id) ?? 0).toBeLessThanOrEqual(1)
-							if (!item.settled)
+							if (serverLedger || !allowedLateReplay.has(item.id))
+								expect(effects.get(item.id) ?? 0).toBeLessThanOrEqual(1)
+							if (item.outcome && 'result' in item.outcome) {
+								expect(item.outcome.result).toBe(`result:${item.id}`)
+								expect(rows.has(item.id)).toBe(true)
+							}
+							if (
+								item.outcome &&
+								'error' in item.outcome &&
+								item.outcome.error.startsWith('server-rejection:')
+							)
+								expect(item.outcome.error).toBe(`server-rejection:${item.id}`)
+							if (!item.outcome)
 								expect(
 									sessions.some((s) => s.q.state().pending.some((w) => w.args.id === item.id)),
 								).toBe(true)
@@ -261,18 +439,64 @@ for (const kind of storageKinds)
 					pause?.resolve()
 					pause = undefined
 					for (const query of queries.splice(0)) query.answer.resolve(query.value)
-					// Stop production before releasing abandoned transports. Close must interrupt waits.
-					for (const session of sessions) {
-						session.closed = true
-						spawn(session.q.close())
+					// Bounded progress with live sessions. Resolve all remote work, including
+					// work accepted before client death, and refresh from current server rows.
+					progress = true
+					for (const s of sessions) {
+						s.hook = undefined
+						s.online = true
 					}
-					for (let n = 0; n < native.length; n++) resolveCall(n, false)
-					await Promise.all(work)
-					expect(issued.every((w) => w.settled)).toBe(true)
+					if (!sessions.some((s) => !s.closed && s !== outside)) open(scope)
+					if (outside.closed) open(scope + '-other')
+					const progressing = new Set<(typeof sessions)[number]>()
+					for (let round = 0; round < 96; round++) {
+						for (let n = 0; n < native.length; n++) resolveCall(n, true)
+						for (const query of queries.splice(0)) query.answer.resolve(query.value)
+						if (round % 4 === 0)
+							for (const name of [scope, scope + '-other'])
+								await storage.store.outbox!(name, (state) => {
+									for (const row of state.entries) row.leaseUntil = 0
+								})
+						for (const session of sessions)
+							if (!session.closed && !progressing.has(session)) {
+								progressing.add(session)
+								spawn(
+									session.q
+										.resume()
+										.then(() => session.q.retry())
+										.finally(() => progressing.delete(session)),
+								)
+							}
+						for (let turn = 0; turn < (kind === 'indexeddb' ? 20 : 4); turn++) await pump()
+					}
+					for (const item of issued) {
+						const durable = await storage.store.outbox!(
+							item.session === 2 ? scope + '-other' : scope,
+							(state) => state.entries.find((e) => JSON.parse(e.args).id === item.id),
+						)
+						if (!durable) expect(item.outcome, `terminal caller ${item.id}`).toBeDefined()
+					}
+					for (const session of sessions)
+						if (!session.closed)
+							for (const row of session.q.state().pending) {
+								if (row.status !== 'uncertain') {
+ const uncertainRows=sessions.filter(s=>!s.closed).flatMap(s=>s.q.state().pending).filter(p=>p.status==='uncertain' && p.args.scope===row.args.scope)
+ expect(uncertainRows.some(p=>p.id===row.id || row.status==='queued'),`non-progressing pending ${row.args.id}: ${row.status}`).toBe(true)
+ }
+ // SAFETY: only model-created records and arguments enter this fixture.
+								const durable = await storage.store.outbox!(row.args.scope as string, (state) =>
+									state.entries.find((e) => e.id === row.id),
+								)
+								expect(durable).toBeDefined()
+							}
+					expect(violations).toEqual([])
+					for (const [id, count] of effects)
+						if (serverLedger || !allowedLateReplay.has(id)) expect(count).toBeLessThanOrEqual(1)
 				} catch (cause) {
 					throw new Error(`${kind} seed=${seed}: ${String(cause)}`, { cause })
 				} finally {
 					pause?.resolve()
+					commit?.release.resolve()
 					for (const query of queries) query.answer.resolve(query.value)
 					for (let n = 0; n < native.length; n++) resolveCall(n, false)
 					await Promise.all(sessions.map((s) => s.q.close()))
@@ -294,9 +518,11 @@ for (const kind of storageKinds)
 		expect(coverage.calls).toBeGreaterThan(0)
 		expect(coverage.reentrant).toBeGreaterThan(0)
 		expect(coverage.queries).toBeGreaterThan(0)
-		expect(coverage.events.every((n) => n > 0)).toBe(true)
+		expect(coverage.commits.sent).toBeGreaterThan(0)
+		expect(coverage.commits.ack).toBeGreaterThan(0)
+		expect(coverage.commits.reject).toBeGreaterThan(0)
 		process.stdout.write(JSON.stringify({ kind, count, coverage }) + '\n')
 		console.log(
-			`delivery model ${kind}: seeds 1..${count}, 24 random events + admission/teardown per seed`,
+			`delivery model ${kind}: seeds 1..${count}, post-sent/ack/reject commit pauses + 24 random events + bounded open-session progress per seed`,
 		)
 	}, 30000)

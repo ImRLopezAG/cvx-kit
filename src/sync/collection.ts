@@ -385,15 +385,14 @@ export function kitCollection<
 							if (!valid()) return
 							baseReady = true
 							base.resolve()
-							try {
-								await runtime.queue.prepare()
-							} finally {
-								if (valid() && (!historical || !runtime.ledger.error())) params.markReady()
-							}
+							await runtime.queue.prepare()
 						})
 						.finally(() => {
 							publications--
 							publication.publish()
+							// Readiness wakes dependent live queries. Deliver their source rows
+							// first so their initial ready frame cannot contain an empty range.
+							if (valid() && (!historical || !runtime.ledger.error())) params.markReady()
 							notifyState()
 						})
 					void accepted.catch(() => {})

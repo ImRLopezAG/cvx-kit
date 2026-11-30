@@ -38,7 +38,7 @@ for (const delivered of [false, true])
 						id,
 						(state) => {
 							const value = change(state)
-							sent = state.entries.some((entry) => entry.delivery === 'sent')
+							sent = state.entries.some((entry) => 'delivery' in entry && entry.delivery === 'sent')
 							return value
 						},
 						selection,

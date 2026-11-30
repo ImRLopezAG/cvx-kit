@@ -153,6 +153,26 @@ try {
   answer(active[0]);await c.utils.awaitSync();const ok=c.toArray.length===11&&new Set(c.toArray.map(r=>r._id)).size===11&&c.utils.getState().status==='live'
   await c.utils.close();await store.close();return ok
  }))
+ await proof('closing collections releases unanswered native reads while shared SDK clients stay open', async () => page.evaluate(async () => {
+  const {kitCollection,makeFunctionReference,ConvexClient,ConvexReactClient}=syncTest
+  for(const SDK of [ConvexClient,ConvexReactClient]){
+   const messages=[]
+   class Socket {constructor(){queueMicrotask(()=>this.onopen?.())}send(value){messages.push(JSON.parse(value))}close(){queueMicrotask(()=>this.onclose?.())}}
+   const sdk=new SDK('https://example.convex.cloud',{webSocketConstructor:Socket,logger:false,unsavedChangesWarning:false})
+   try{
+    for(let i=0;i<3;i++){
+     const c=kitCollection({id:'abandoned-'+i,scope:'abandoned',client:sdk,query:makeFunctionReference('abandoned:list'+i)})
+     void c.preload().catch(()=>{})
+     let settled=false
+     const refresh=c.utils.refresh().then(()=>{settled=true},()=>{settled=true})
+     await new Promise(r=>setTimeout(r,0));await c.utils.close();await refresh
+     const changes=messages.filter(m=>m.type==='ModifyQuerySet').flatMap(m=>m.modifications)
+     if(!settled||changes.filter(m=>m.type==='Add').length!==changes.filter(m=>m.type==='Remove').length)return false
+    }
+   }finally{await sdk.close()}
+  }
+  return true
+ }))
  await proof('closed real SDK queries retain IndexedDB snapshots before and during close', async () => page.evaluate(async () => {
   const {kitCollection,indexedDbAdapter,makeFunctionReference,ConvexClient,ConvexReactClient}=syncTest
   class Socket {constructor(){queueMicrotask(()=>this.onopen?.())} send(){} close(){queueMicrotask(()=>this.onclose?.())}}

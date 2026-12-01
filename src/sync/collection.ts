@@ -155,6 +155,7 @@ type SessionOptions = Omit<KitOptions, 'scope'> & {
 	pending: boolean
 	hidePendingRows?: boolean
 	waitForEvidence?: boolean
+	requireEvidence?: boolean
 	subscriptions?: ReturnType<typeof retainedSubscriptions>
 }
 export type KitCollectionOptions<
@@ -200,7 +201,11 @@ export function createKit(inputOptions: KitOptions) {
 	if (inputOptions.adapter instanceof Promise) void inputOptions.adapter.catch(() => {})
 	const initialScope =
 		inputOptions.scope !== null && freshClient(inputOptions.client) ? inputOptions.scope : null
-	let options = { ...sessionOptions(inputOptions), waitForEvidence: initialScope !== null }
+	let options = {
+		...sessionOptions(inputOptions),
+		waitForEvidence: initialScope !== null,
+		requireEvidence: initialScope === null,
+	}
 	let requested = inputOptions.scope
 	let hadScope = requested !== null
 	let switching = false
@@ -299,7 +304,7 @@ function sessionOptions(options: KitOptions): SessionOptions {
 				channel: undefined,
 				beforeScope: undefined,
 			}
-		: { ...options, scope: options.scope, pending: false }
+		: { ...options, scope: options.scope, pending: false, requireEvidence: true }
 }
 
 /** Keep the public handle and its subscriptions while replacing all scope-owned closures. */
@@ -1480,6 +1485,7 @@ function session(
 		},
 		grant(permit: ReturnType<typeof fence.acquire>) {
 			if (options.pending && options.hidePendingRows) return false
+			if (options.requireEvidence && !canAcknowledge(client)) return false
 			if (!evidenceReady) {
 				if (!canAcknowledge(client)) return false
 				evidenceReady = true

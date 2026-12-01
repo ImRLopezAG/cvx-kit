@@ -12,6 +12,29 @@ are this file's matching section.
 
 ## [Unreleased]
 
+## [2.0.0-rc.11]
+
+Fixes what one application found on rc.10 when its scope changes while the user stays signed in, and a cross-tab gap two reviews found. All changes are in the experimental sync module.
+
+### Security
+
+- After another tab purges a scope and activates it again, an older tab can no longer write into it. Every durable effect of a session opened through `openedScopeRegistry` checks, inside its storage transaction, that the scope has not been retired since the session opened; a write is handed to Convex only under that check. rc.10 relied on the cross-tab message, which can arrive late.
+
+### Changed (experimental sync)
+
+- A custom adapter used with `openedScopeRegistry` must provide `withScopeEpoch(scope, epoch)`. The four built-in adapters do.
+- `KitScope` no longer throws a failed open into render. It takes `onError`; without it the failure is logged in development only and the scope stays pending until a prop or auth change. Pass `onError` in production and retry with `kit.setScope(scope)`.
+- `beforeScope` is called a second time with `confirmed: true` when a fresh-load scope becomes confirmed, so one callback is enough for cleanup. Saved rows and queued predictions stay shown while it runs.
+- A session opened through the registry stops for good when its database is deleted or upgraded under the page. `registry.activate(scope)` then `kit.setScope(scope)`, or a `setScope` whose `beforeScope` activates, reopens the same kit without a reload. `retryPersistence()` does not.
+
+### Fixed (experimental sync)
+
+- A scope that was purged can be opened again in the same page after `activate(scope)`. rc.10 rejected with `ScopeRetiredError`, which broke grants that change and change back.
+- A fresh-load scope that was purged in an earlier page load reopens once confirmed. rc.10 left its collections closed or loading.
+- With `serverLedger`, a deleted database no longer fails every write with `Server ledger sequence exhausted`; the scope gets a new client id.
+- A `setScope` issued after Convex had confirmed passed `confirmed: false` to `beforeScope`.
+- Sign-out no longer shows one `error` state before `loading`.
+
 ## [2.0.0-rc.10]
 
 Fixes what two applications found on rc.9: the sign-in gate removed the faster reload, and a pending kit could show the previous viewer's rows. All changes are in the experimental sync module.

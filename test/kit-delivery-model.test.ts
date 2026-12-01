@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { ConvexError } from 'convex/values'
 import { expect, test } from 'vite-plus/test'
 import { deliveryQueue, type DeliveryWrite } from '../src/sync/delivery'
 import type { SyncPersistence } from '../src/sync'
@@ -74,7 +75,7 @@ for (const kind of storageKinds)
 					issued: {
 						id: number
 						session: number
-						outcome?: { result: string } | { error: string }
+						outcome?: { result: string } | { error: string; code?: string }
 					}[] = []
 				let pause: ReturnType<typeof deferred<void>> | undefined,
 					nextId = 0,
@@ -155,7 +156,9 @@ for (const kind of storageKinds)
 							effects.set(call.id, (effects.get(call.id) ?? 0) + 1)
 						}
 						if (sessions[call.session].dead) coverage.lateCommits++
-						call.answer.resolve(`result:${call.id}`)
+						if (!apply && call.engine)
+							call.answer.reject(new ConvexError({ _sync: 'already-applied', ...call.engine }))
+						else call.answer.resolve(`result:${call.id}`)
 					} else call.answer.reject(new Error(`server-rejection:${call.id}`))
 					return true
 				}
@@ -252,7 +255,7 @@ for (const kind of storageKinds)
 									item.outcome = { result: String(value) }
 								},
 								(error) => {
-									item.outcome = { error: String(error.message) }
+									item.outcome = { error: String(error.message), code: error.code }
 								},
 							),
 					)
@@ -574,6 +577,11 @@ for (const kind of storageKinds)
 						expect(violations).toEqual([])
 						for (const item of issued) {
 							expect(effects.get(item.id) ?? 0).toBeLessThanOrEqual(1)
+							if (item.outcome && 'error' in item.outcome && item.outcome.code === 'WRITES_PURGED')
+								expect(
+									rows.has(item.id),
+									`purged command applied: seed=${seed}, id=${item.id}`,
+								).toBe(false)
 							if (item.outcome && 'result' in item.outcome) {
 								expect(item.outcome.result).toBe(`result:${item.id}`)
 								expect(rows.has(item.id)).toBe(true)
@@ -586,7 +594,8 @@ for (const kind of storageKinds)
 								expect(item.outcome.error).toBe(`server-rejection:${item.id}`)
 							if (!item.outcome)
 								expect(
-									sessions.some((s) => s.q.state().pending.some((w) => w.args.id === item.id)),
+									sessions.some((s) => s.q.state().pending.some((w) => w.args.id === item.id)) ||
+										native.some((call) => call.id === item.id && !call.done),
 								).toBe(true)
 						}
 					}
@@ -634,6 +643,11 @@ for (const kind of storageKinds)
 							break
 					}
 					for (const item of issued) {
+						if (item.outcome && 'error' in item.outcome && item.outcome.code === 'WRITES_PURGED')
+							expect(
+								rows.has(item.id),
+								`purged command applied after progress: seed=${seed}, id=${item.id}`,
+							).toBe(false)
 						const durable = await storage.store.outbox!(
 							item.session === 2 ? scope + '-other' : scope,
 							(state) => state.entries.find((e) => JSON.parse(e.args).id === item.id),

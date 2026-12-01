@@ -106,7 +106,7 @@ for (const kind of storageKinds)
 				original.resolve('own-success')
 				if (mode === 'purged') {
 					for (let turn = 0; turn < 30; turn++) await tick()
-					expect(result).toBe('Writes purged')
+					expect(result).toBe('own-success')
 					expect(later).toBe('Writes purged')
 					expect(presented).toEqual([])
 					expect(calls).toEqual(['original', 'replacement'])

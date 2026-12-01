@@ -98,7 +98,8 @@ export function planScopeTransition(
 	}
 	return {
 		purge,
-		epoch: epoch + (kind === 'activate' && purge ? 2 : 1),
+		// Opening another session of an active scope must preserve existing bindings.
+		epoch: epoch + (kind === 'activate' ? (purge ? 2 : 0) : 1),
 		retirementEpoch: purge ? epoch + 1 : undefined,
 	}
 }

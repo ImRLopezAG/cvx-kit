@@ -17,6 +17,7 @@ export interface ScopeCleanupResult {
 
 /** A retired session stays fenced; explicit activation starts a fresh lifetime. */
 export class ScopeRetiredError extends Error {
+	readonly code = 'SCOPE_RETIRED'
 	constructor(readonly storageReplaced = false) {
 		super('The scope has been retired; activate it before opening a new session')
 		this.name = 'ScopeRetiredError'

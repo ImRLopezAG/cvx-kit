@@ -3,6 +3,7 @@
 // Optional: --source /tmp/sync/phase11-baseline-src --samples 30 --rtt 80
 // Compare --paginated vs array (default), --fresh vs saved (default),
 // and --initial-scope vs pending-to-open (default). --prepare adds an async beforeScope callback.
+// Scope timings include the committed empty frame and distinct B rows via a viewer query argument.
 import { createHash } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
@@ -87,11 +88,17 @@ try {
 			} = bench
 			const h = React.createElement,
 				sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-			const rows = Array.from({ length: 190 }, (_, i) => ({ _id: 'row-' + i, name: 'Row ' + i }))
+			const rowsFor = (viewer) =>
+				Array.from({ length: 190 }, (_, i) => ({
+					_id: viewer + '-row-' + i,
+					name: 'Row ' + i,
+					viewer,
+				}))
+			const rows = rowsFor('A')
 			const kitRef = makeFunctionReference('bench:kit'),
 				hookRef = makeFunctionReference('bench:hook')
 			// A deterministic protocol peer: native SDK serialization, subscriptions and auth
-			// remain real. No JWT validation, server execution, or network is simulated.
+			// remain real. The peer does not validate JWTs or execute backend functions.
 			function socketClass(trace) {
 				return class Socket {
 					version = { querySet: 0, identity: 0, ts: 'AAAAAAAAAAA=' }
@@ -117,41 +124,43 @@ try {
 								args: m.args,
 							})),
 						})
-						setTimeout(() => {
-							if (this.closed) return
-							const previous = { ...this.version },
-								modifications = []
-							if (message.type === 'Authenticate') this.version.identity = message.baseVersion + 1
-							else if (message.type === 'ModifyQuerySet') {
-								this.version.querySet = message.newVersion
-								for (const m of message.modifications)
-									modifications.push(
-										m.type === 'Add'
-											? {
-													type: 'QueryUpdated',
-													queryId: m.queryId,
-													value: paginated
-														? { page: rows, continueCursor: 'done', isDone: true }
-														: rows,
-													logLines: [],
-													journal: null,
-												}
-											: { type: 'QueryRemoved', queryId: m.queryId },
-									)
-							} else return
-							const response = {
-								type: 'Transition',
-								startVersion: previous,
-								endVersion: { ...this.version },
-								modifications,
-							}
-							setTimeout(
-								() => {
-									if (!this.closed) this.onmessage?.({ data: JSON.stringify(response) })
-								},
-								rtt / 2 + (message.type === 'ModifyQuerySet' ? queryDelay : 0),
-							)
-						}, rtt / 2)
+						setTimeout(
+							() => {
+								if (this.closed) return
+								const previous = { ...this.version },
+									modifications = []
+								if (message.type === 'Authenticate') this.version.identity = message.baseVersion + 1
+								else if (message.type === 'ModifyQuerySet') {
+									this.version.querySet = message.newVersion
+									for (const m of message.modifications)
+										modifications.push(
+											m.type === 'Add'
+												? {
+														type: 'QueryUpdated',
+														queryId: m.queryId,
+														value: paginated
+															? {
+																	page: rowsFor(m.args[0]?.viewer ?? 'A'),
+																	continueCursor: 'done',
+																	isDone: true,
+																}
+															: rowsFor(m.args[0]?.viewer ?? 'A'),
+														logLines: [],
+														journal: null,
+													}
+												: { type: 'QueryRemoved', queryId: m.queryId },
+										)
+								} else return
+								const response = {
+									type: 'Transition',
+									startVersion: previous,
+									endVersion: { ...this.version },
+									modifications,
+								}
+								this.onmessage?.({ data: JSON.stringify(response) })
+							},
+							rtt + (message.type === 'ModifyQuerySet' ? queryDelay : 0),
+						)
 					}
 					close() {
 						this.closed = true
@@ -173,6 +182,7 @@ try {
 				pageSize: paginated ? rows.length : undefined,
 				id: 'rows',
 				scope: 'A',
+				args: { viewer: 'A' },
 				adapter: store,
 				query: kitRef,
 				client: {
@@ -189,6 +199,8 @@ try {
 			await seed.utils.close()
 			const observations = []
 			for (let i = 0; i < samples; i++) {
+				let lastFrame,
+					viewer = 'A'
 				const marks = {},
 					trace = [],
 					client = new ConvexReactClient('https://benchmark.convex.cloud', {
@@ -204,6 +216,7 @@ try {
 					}),
 					collection = kit.collection({
 						id: fresh ? 'fresh-' + i : 'rows',
+						args: () => ({ viewer }),
 						query: kitRef,
 						pageSize: paginated ? rows.length : undefined,
 					})
@@ -232,6 +245,12 @@ try {
 							: useQuery(hookRef, {}),
 						local = useLiveQuery((q) => q.from({ row: collection }))
 					useLayoutEffect(() => {
+						lastFrame = {
+							count: local.data?.length ?? 0,
+							status: collection.utils.getState().status,
+							viewers: [...new Set((local.data ?? []).map((row) => row.viewer))],
+							firstId: local.data?.[0]?._id,
+						}
 						if (auth.isAuthenticated) stamp('authConfirmed')
 						if (plain?.length) stamp('hookFirstRows')
 						if (local.data?.length) {
@@ -285,15 +304,40 @@ try {
 					'rows',
 					() => ({ marks, trace }),
 				)
-				const scope = {}
+				const scope = {},
+					switchingAt = performance.now()
 				for (const [name, value] of [
 					['toNull', null],
 					['toB', 'B'],
 					['backToA', 'A'],
 				]) {
 					const begin = performance.now()
+					if (value !== null) viewer = value
 					await kit.setScope(value)
 					scope[name] = performance.now() - begin
+					if (value === null) {
+						await until(
+							() => lastFrame?.count === 0,
+							'committed empty frame',
+							() => ({ lastFrame, scope }),
+						)
+						scope.toNullEmptyRows = performance.now() - begin
+					} else {
+						await collection.utils.awaitSync()
+						await until(
+							() =>
+								lastFrame?.count === rows.length &&
+								lastFrame.viewers.join(',') === value &&
+								collection.utils.getState().status === 'live',
+							'committed live scope rows',
+							() => ({ lastFrame, scope }),
+						)
+						scope[name + 'LiveRows'] = performance.now() - begin
+						if (value === 'B') {
+							scope.aNullBLiveRows = performance.now() - switchingAt
+							scope.bCommittedFrame = { ...lastFrame }
+						}
+					}
 				}
 				observations.push({
 					marks,
@@ -322,6 +366,7 @@ try {
 				fresh,
 				prepare,
 				rows: rows.length,
+				scopeRows: 'Distinct viewer-prefixed IDs from args() viewer; B frame must contain B only',
 				summary: {
 					kitOpenedLiveMinusHook: stats(
 						observations.map((o) => o.marks.kitOpenedLive - o.marks.hookFirstRows),
@@ -341,10 +386,15 @@ try {
 						}),
 					),
 					...Object.fromEntries(
-						['toNull', 'toB', 'backToA'].map((key) => [
-							'setScope.' + key,
-							stats(observations.map((o) => o.scope[key])),
-						]),
+						[
+							'toNull',
+							'toB',
+							'backToA',
+							'toNullEmptyRows',
+							'toBLiveRows',
+							'backToALiveRows',
+							'aNullBLiveRows',
+						].map((key) => ['setScope.' + key, stats(observations.map((o) => o.scope[key]))]),
 					),
 				},
 				observations,
@@ -363,7 +413,7 @@ try {
 			'Synthetic protocol peer, no backend/JWT validation or WorkOS.',
 			'RTT uses browser timers plus half-RTT initial socket open; no real network.',
 			'190 rows, one collection; --fresh uses a unique empty cache key per sample, otherwise warmed IndexedDB. --paginated uses one terminal page. Separate hook/kit query paths prevent SDK deduplication.',
-			'Layout-effect timestamps measure committed rows, not physical paint. kitOpenedLive awaits the A scope-open promise and current collection awaitSync; first-row marks may precede scope opening. Later setScope measures promise completion, not new-auth live rows.',
+			'Layout-effect timestamps measure committed rows, not physical paint. kitOpenedLive awaits the A scope-open promise and current collection awaitSync; first-row marks may precede scope opening. setScope promise marks are separate from committed empty/live rows; aNullBLiveRows covers A to null to B. Scope changes evaluate a viewer query argument and require distinct B row IDs and only B rows in the committed frame; token identity is unchanged, so this does not measure a fresh auth confirmation.',
 			'Each sample has a fresh client/provider but shares the warmed adapter and browser process. p99 at n=30 is maximum.',
 		],
 	}

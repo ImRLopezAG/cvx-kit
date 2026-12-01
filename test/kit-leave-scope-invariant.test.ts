@@ -145,6 +145,14 @@ for (const sdk of ['simple', 'react'] as const)
 					q.from({ r: rows }).select(({ r }) => ({ n: count(r._id) })),
 				)
 				const invariant = leavingInvariant({ source: rows, plain, filtered, joined, aggregate })
+				const probeSubscriptions = () => {
+					const query = createLiveQueryCollection((q) => q.from({ row: rows }))
+					expect(() => {
+						const subscription = query.subscribeChanges(() => {})
+						subscription.unsubscribe()
+					}).not.toThrow()
+					void query.cleanup()
+				}
 				let unavailable: ReturnType<typeof vi.spyOn> | undefined
 				let opened = false
 				try {
@@ -220,6 +228,7 @@ for (const sdk of ['simple', 'react'] as const)
 						unavailable = undefined
 					}
 
+					probeSubscriptions()
 					invariant.arm()
 					const leave =
 						ending === 'purge' ? kit.purge() : kit.setScope(ending === 'null' ? null : 'B')
@@ -228,6 +237,7 @@ for (const sdk of ['simple', 'react'] as const)
 						() => undefined,
 						(cause: unknown) => cause,
 					)
+					probeSubscriptions()
 					invariant.inspect('synchronous return from leave')
 					if (ending === 'held-B' && state !== 'storage-unavailable') {
 						await expect.poll(() => bEntered).toBe(true)
@@ -259,6 +269,7 @@ for (const sdk of ['simple', 'react'] as const)
 					}
 					await tick()
 					invariant.inspect('settled leave and late preparation')
+					probeSubscriptions()
 					invariant.assert()
 				} finally {
 					unavailable?.mockRestore()

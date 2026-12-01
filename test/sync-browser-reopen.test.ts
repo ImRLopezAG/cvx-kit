@@ -74,7 +74,7 @@ test.each(['snapshot', 'registry', 'outbox'] as const)(
 			expect(await driver.read('s', 'old')).toBeUndefined()
 			await driver.write('s', 'fresh', 'restored')
 			expect(await driver.read('s', 'fresh')).toBe('restored')
-			expect(await driver.scopeRegistry!.transition('s', 'activate')).toMatchObject({ epoch: 1 })
+			expect(await driver.scopeRegistry!.transition('s', 'activate')).toMatchObject({ epoch: 0 })
 			expect(await driver.outbox!('s', (state) => state.entries)).toEqual([])
 			await driver.reopen()
 			expect(open).toHaveBeenCalledTimes(2)

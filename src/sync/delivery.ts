@@ -28,7 +28,8 @@ import { PersistenceUnavailableError } from './unavailable'
  * settled success refresh -> complete       optimistic presentation finishes independently from caller settlement
  * any pending     discard -> discarded      synchronous revision/cancellation; durable removal; explicit retirement error
  * any local       close -> detached         fence handoffs/presentation; logical callers and native outcomes survive
- * any pending     purge -> purged           fence handoffs; settle callers after durable removal succeeds
+ * unsent          purge -> purged           fence handoffs; typed cancellation after durable removal succeeds
+ * sent            purge -> detached         remove recovery/presentation; retain known native outcomes
  *
  * In ledger mode every unresolved scope predecessor blocks later sequences. Explicit
  * discard leaves a permanent sequence gap (the server accepts gaps); it cannot cancel
@@ -58,6 +59,23 @@ import { outboxCharge, type OutboxSelection } from './outbox-records'
 import type { SyncPersistence } from './persistence'
 import type { SyncQueuedWrite, SyncFailedWrite, SyncOutboxState } from './outbox-state'
 import { isSyncEngineAcknowledgement } from './protocol'
+
+/** Explicit purge removed a write before it could reach the native client. */
+export class WritesPurgedError extends Error {
+	readonly code = 'WRITES_PURGED'
+	constructor() {
+		super('Writes purged')
+		this.name = 'WritesPurgedError'
+	}
+}
+/** Purge removed recovery state for a send whose server outcome is unavailable. */
+export class WriteOutcomeUnknownError extends Error {
+	readonly code = 'WRITE_OUTCOME_UNKNOWN'
+	constructor() {
+		super('Writes purged after native handoff; the server outcome is unknown')
+		this.name = 'WriteOutcomeUnknownError'
+	}
+}
 
 export type DeliveryWrite = SyncQueuedWrite & {
 	collectionId: string
@@ -130,6 +148,8 @@ const logicalOwners = new WeakMap<object, Map<string, LogicalScope>>()
 type TerminalObserver = (removed: ReadonlySet<string>, failures: readonly SyncFailedWrite[]) => void
 const terminalObservers = new WeakMap<object, Map<string, Set<TerminalObserver>>>()
 type RegistryItem = {
+	purged?: boolean
+	purgeMayHaveSent?: boolean
 	admitted: boolean
 	removed?: { failure?: SyncFailedWrite }
 	outcome?: NativeOutcome & NativeAttempt
@@ -576,10 +596,34 @@ export function deliveryQueue(config: {
 		else item.reply.resolve(outcome.result)
 		notify()
 	}
+	// Purge cannot undo native handoff. Keep its actual outcome without publishing rows.
+	function settlePurged(item: RegistryItem) {
+		item.purged = true
+		const local = calls.get(item.entry.id) ?? []
+		const success = local.find((call) => call.status === 'fulfilled')
+		if (!success && local.some((call) => call.status === 'pending')) return
+		const outcome = item.outcome ?? receipts.get(item.entry.id)?.outcome
+		finish(
+			item,
+			outcome && ('result' in outcome || !local.some((call) => call.ambiguous))
+				? outcome
+				: {
+						error:
+							item.purgeMayHaveSent || local.length
+								? new WriteOutcomeUnknownError()
+								: new WritesPurgedError(),
+					},
+		)
+	}
+
 	// Settlement follows durable terminal evidence and the local native outcome, never
 	// the drain generation or lease owner. Presentation has its own refusal/run fence.
 	function reconcile(touched?: Set<string>, failures = cached.failed) {
 		for (const item of items.values()) {
+			if (item.purged) {
+				settlePurged(item)
+				continue
+			}
 			if (!item.terminal && (!touched || touched.has(item.entry.id))) {
 				const row = cached.entries.find((row) => row.id === item.entry.id)
 				if (row && isDelivery(row)) {
@@ -594,18 +638,20 @@ export function deliveryQueue(config: {
 					)
 						interruptWrite(row.id)
 				} else if (item.admitted) {
+					if (purging) {
+						settlePurged(item)
+						continue
+					}
 					const failure = failures.find((row) => row.id === item.entry.id)
 					const own = item.outcome
 					retire(
 						item,
 						own && 'result' in own
 							? own
-							: purging || discarding.has(item.entry.id)
+							: discarding.has(item.entry.id)
 								? {
 										error: new Error(
-											purging
-												? 'Writes purged'
-												: 'Write discarded; a native call already sent cannot be undone',
+											'Write discarded; a native call already sent cannot be undone',
 										),
 									}
 								: own &&
@@ -713,6 +759,10 @@ export function deliveryQueue(config: {
 	}
 	function observeTerminal(removed: ReadonlySet<string>, failures: readonly SyncFailedWrite[]) {
 		for (const item of items.values()) {
+			if (item.purged) {
+				settlePurged(item)
+				continue
+			}
 			if (removed.has(item.entry.id))
 				item.removed = { failure: failures.find((row) => row.id === item.entry.id) }
 			// Retain bounded evidence while presentation is live. A peer can remove
@@ -1392,6 +1442,7 @@ export function deliveryQueue(config: {
 				.then(
 					(admitted) => {
 						if (!admitted) {
+							if (purging || item.purged) return
 							finish(item, { error: new Error('Write admission cancelled') })
 							return
 						}
@@ -1465,6 +1516,15 @@ export function deliveryQueue(config: {
 		async purge() {
 			beginPurge()
 			await transact((state) => {
+				for (const item of items.values()) {
+					const row = state.entries.find((row) => row.id === item.entry.id)
+					// A missing admitted row may already have been sent and removed by a peer.
+					item.purgeMayHaveSent = row
+						? isDelivery(row) &&
+							row.delivery === 'sent' &&
+							!(row.sentBy === owner && prepared.has(row.id))
+						: item.admitted
+				}
 				state.entries = []
 				state.failed = []
 				state.held = false
@@ -1474,7 +1534,7 @@ export function deliveryQueue(config: {
 			purging = false
 			uncertain.clear()
 			predictionErrors.clear()
-			for (const item of items.values()) finish(item, { error: new Error('Writes purged') })
+			for (const item of items.values()) settlePurged(item)
 			notify()
 		},
 		/** Terminal host close settles unsent callers without cancelling durable commands. */
@@ -1529,7 +1589,7 @@ export function deliveryQueue(config: {
 				]),
 			)
 			for (const item of items.values())
-				if (!rows.has(item.entry.id))
+				if (!item.purged && !rows.has(item.entry.id))
 					rows.set(item.entry.id, {
 						...publicWrite(item.entry),
 						status: item.owner === 'saving' ? 'saving' : 'confirming',

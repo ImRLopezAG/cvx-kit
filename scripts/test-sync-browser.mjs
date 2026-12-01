@@ -1,14 +1,40 @@
+// Fast-load proof: SYNC_BROWSER_FILTER=fast-confirmation; optional SYNC_BROWSER_SOURCE,
+// SYNC_BROWSER_BEFORE=none|sync|async|registry, SYNC_BROWSER_DELAYS=0,1,2,5, SYNC_BROWSER_LOADS=50.
 import assert from 'node:assert/strict'
-import { mkdtempSync, symlinkSync, rmSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, symlinkSync, rmSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
 import { chromium } from '@playwright/test'
 const { build } = createRequire(import.meta.url)('esbuild')
+const source = process.env.SYNC_BROWSER_SOURCE
 const bundle = await build({
+	nodePaths: [join(process.cwd(), 'node_modules')],
+	plugins: source
+		? [
+				{
+					name: 'source-under-test',
+					setup(b) {
+						b.onResolve({ filter: /^(?:\.\.?\/)+src\// }, (args) => {
+							if (args.path.includes('src/'))
+								return {
+									path: join(
+										source,
+										args.path
+											.split('src/')
+											.at(-1)
+											.replace(/(?<!\.ts)$/, '.ts'),
+									),
+								}
+						})
+					},
+				},
+			]
+		: [],
 	stdin: {
 		contents:
-			"import {registryRecoveryBrowser} from './test/fixture-sync/registry-recovery-browser.mjs'; import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {cursorPages} from './src/sync/pages.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={registryRecoveryBrowser,cursorPages,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
+			"import {providerLoadBrowser} from './test/fixture-sync/provider-load-browser.mjs'; import {registryRecoveryBrowser} from './test/fixture-sync/registry-recovery-browser.mjs'; import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {cursorPages} from './src/sync/pages.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={providerLoadBrowser,registryRecoveryBrowser,cursorPages,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
 		resolveDir: process.cwd(),
 	},
 	bundle: true,
@@ -53,8 +79,10 @@ try {
 		}),
 	)
 	const page = await context.newPage()
-	page.on('pageerror', error => console.error('BROWSER ERROR', error))
-	page.on('console', message => { if(message.type() === 'error') console.error('BROWSER CONSOLE', message.text()) })
+	page.on('pageerror', (error) => console.error('BROWSER ERROR', error))
+	page.on('console', (message) => {
+		if (message.type() === 'error') console.error('BROWSER CONSOLE', message.text())
+	})
 	async function ready(page) {
 		await page.goto('https://sync.test/')
 		await page.addScriptTag({ content: bundle.outputFiles[0].text })
@@ -68,6 +96,142 @@ try {
 		results.push(name)
 		console.log('PASS ' + name)
 	}
+	await proof('fast-confirmation mounted provider loads at 0/1/2/5 ms', async () => {
+		const observations = []
+		const matrixId = crypto.randomUUID()
+		const delays = (process.env.SYNC_BROWSER_DELAYS ?? '0,1,2,5').split(',').map(Number)
+		const loads = Number(process.env.SYNC_BROWSER_LOADS ?? 50)
+		if (
+			!Number.isInteger(loads) ||
+			loads < 1 ||
+			delays.some((delay) => !Number.isFinite(delay) || delay < 0)
+		)
+			throw Error('Require positive integer loads and nonnegative delays')
+		for (const delay of delays)
+			for (let load = 0; load < loads; load++) {
+				const tab = await context.newPage()
+				await ready(tab)
+				try {
+					const result = await tab.evaluate(
+						async (options) => {
+							const f = await syncTest.providerLoadBrowser(options)
+							try {
+								return await f.live()
+							} finally {
+								await f.close()
+							}
+						},
+						{
+							name: 'fast-load-' + delay + '-' + matrixId,
+							delay,
+							before: process.env.SYNC_BROWSER_BEFORE ?? 'none',
+						},
+					)
+					observations.push({ delay, load, ...result })
+				} catch (error) {
+					observations.push({ delay, load, errors: [error.message] })
+				} finally {
+					await tab.close()
+				}
+			}
+		mkdirSync('/tmp/sync', { recursive: true })
+		writeFileSync(
+			process.env.SYNC_BROWSER_LOAD_OUT ?? '/tmp/sync/phase14-loads.json',
+			JSON.stringify(observations, null, 2),
+		)
+		writeFileSync(
+			(process.env.SYNC_BROWSER_LOAD_OUT ?? '/tmp/sync/phase14-loads.json') + '.meta.json',
+			JSON.stringify(
+				{
+					browser: browser.version(),
+					source: source ?? join(process.cwd(), 'src'),
+					before: process.env.SYNC_BROWSER_BEFORE ?? 'none',
+					loads,
+					delays,
+					sourceBundleSha256: createHash('sha256').update(bundle.outputFiles[0].text).digest('hex'),
+					delayModel:
+						'0ms uses microtasks; positive delay applies to socket opening and batched protocol responses. Each delay uses one DB across fresh documents; first visit cold, subsequent loads can restore saved rows.',
+					limitations:
+						'Synthetic protocol server and token; real SDK/provider/React/useLiveQuery/IndexedDB, no backend or JWT validation.',
+				},
+				null,
+				2,
+			),
+		)
+
+		const failures = observations.filter(
+			(x) =>
+				x.errors.length ||
+				x.status !== 'live' ||
+				x.frames.at(-1)?.count !== 1 ||
+				x.frames.some(
+					(frame) =>
+						frame.ready && ['live', 'historical'].includes(frame.status) && frame.count === 0,
+				),
+		)
+		console.log(
+			'LOAD MATRIX',
+			JSON.stringify(
+				delays.map((delay) => ({
+					delay,
+					loads,
+					failures: failures.filter((x) => x.delay === delay).length,
+				})),
+			),
+		)
+		return failures.length ? failures.slice(0, 2) : true
+	})
+	await proof(
+		'same viewer registry tabs stay live, exchange writes, and receive peer retirement',
+		async () => {
+			const peer = await context.newPage()
+			await ready(peer)
+			const name = 'same-viewer-' + crypto.randomUUID()
+			try {
+				for (const tab of [page, peer])
+					await tab.evaluate(
+						async (options) => {
+							globalThis.sameViewer = await syncTest.providerLoadBrowser(options)
+							await sameViewer.live()
+						},
+						{ name, delay: 1, before: 'registry', peer: true },
+					)
+				const first = await page.evaluate(() => sameViewer.snapshot())
+				if (first.status !== 'live' || first.errors.length) return { stage: 'second open', first }
+				for (const [writer, observer, value] of [
+					[page, peer, 'from-one'],
+					[peer, page, 'from-two'],
+				]) {
+					await writer.evaluate((value) => sameViewer.write(value), value)
+					await observer.waitForFunction(
+						(value) => sameViewer.frames.at(-1)?.value === value,
+						value,
+					)
+					for (const tab of [page, peer]) {
+						const snapshot = await tab.evaluate(() => sameViewer.snapshot())
+						if (
+							snapshot.status !== 'live' ||
+							snapshot.errors.length ||
+							snapshot.frames.at(-1)?.value !== value
+						)
+							return { stage: 'write', value, snapshot }
+					}
+				}
+				// Use the registry's actual cross-tab channel, with no local lifecycle call on tab 1.
+				await peer.evaluate(() => sameViewer.registry.purgeOtherScopes({ keep: 'B' }))
+				await page.waitForFunction(
+					() =>
+						sameViewer.rows.utils.getState().status === 'closed' &&
+						sameViewer.errors.some((x) => /retir|purg/i.test(x)),
+				)
+				const retired = await page.evaluate(() => sameViewer.snapshot())
+				return retired.rows.length === 0 && retired.frames.at(-1)?.count === 0
+			} finally {
+				for (const tab of [page, peer]) await tab.evaluate(() => globalThis.sameViewer?.close())
+				await peer.close()
+			}
+		},
+	)
  await proof('real KitScope/provider recovers the same registry kit after peer purge and database deletion', async () => {
   const peer=await context.newPage();await ready(peer)
   const failures=[]
@@ -217,11 +381,11 @@ try {
   await raw.scopeRegistry.register('prod','old');await raw.write('old','row','private')
   let armed=true
   const registry=syncTest.openedScopeRegistry({deployment:'prod',adapter:{...raw,scopeRegistry:{...raw.scopeRegistry,
-   async transition(...args){if(armed){armed=false;await raw.scopeRegistry.transition('old','activate')}return raw.scopeRegistry.transition(...args)}
+   async transition(...args){if(armed){armed=false;await raw.scopeRegistry.transition('old','retire');await raw.scopeRegistry.transition('old','activate');await raw.write('old','row','newer')}return raw.scopeRegistry.transition(...args)}
   }}})
   try{
    const receipt=await registry.purgeOtherScopes({keep:'current'})
-   return receipt.purged.length===0&&receipt.superseded.join(',')==='old'&&await raw.read('old','row')==='private'
+   return receipt.purged.length===0&&receipt.superseded.join(',')==='old'&&await raw.read('old','row')==='newer'
   }finally{registry.close();await raw.close()}
  }))
  await proof('large saved ranges admit at most sixteen unanswered restore subscriptions', async () => page.evaluate(async () => {

@@ -465,6 +465,28 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 		'close' in initial.client ? retainedSubscriptions(clientBoundary(initial.client)) : undefined
 	let current!: KitUtils
 	let detached = false
+	let disposed = false
+	type SyncStart = CollectionConfig<Extract<Row<Q>, object>, Key, never, KitUtils>['sync']['sync']
+	let startSync: SyncStart
+	let restartSync: (() => void) | undefined
+	const bindSync = (start: SyncStart): SyncStart => {
+		startSync = start
+		return (params) => {
+			let producer = startSync(params)
+			const stop = () => {
+				if (typeof producer === 'function') producer()
+				else producer?.cleanup?.()
+			}
+			restartSync = () => {
+				stop()
+				producer = startSync(params)
+			}
+			return () => {
+				restartSync = undefined
+				stop()
+			}
+		}
+	}
 	let publication: ReturnType<typeof collection._deferPublication> | undefined
 	let switchingWrites: KitWriteState = {
 		online: false,
@@ -535,13 +557,22 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 		refresh: () => guard(() => current.refresh()),
 		retryPersistence: () => guard(() => current.retryPersistence()),
 		purge: () => guard(() => current.purge()),
-		close: () => {
+		async close() {
+			disposed = true
 			subscriptions?.close()
-			return current.close()
+			try {
+				await current.close()
+			} finally {
+				await collection.cleanup({ dependents: true })
+				offState?.()
+				offWrites?.()
+				onRelease()
+			}
 		},
 		release: () =>
 			guard(async () => {
 				await current.release()
+				disposed = true
 				subscriptions?.close()
 				offState?.()
 				offWrites?.()
@@ -569,6 +600,8 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 			{ ...options, ...input, subscriptions } as KitCollectionOptions<Q, M, P> & SessionOptions,
 			reuse,
 			bind,
+			() => disposed,
+			bindSync,
 		)
 	const collection = build(initial)
 	if (!current) {
@@ -602,6 +635,7 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	return {
 		collection,
 		dispose() {
+			disposed = true
 			subscriptions?.close()
 			offWrites?.()
 			offState?.()
@@ -628,8 +662,10 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 			queries = collection.queries
 			loadMore = collection.loadMore
 			install()
-			// reload retires the old sync run without ending dependent live queries.
-			void collection.reload().catch(() => {})
+			// Replace the producer inside the stable TanStack run. reload() coalesces
+			// while an initial run is loading and can strand a newer session.
+			if (restartSync) restartSync()
+			else collection.startSyncImmediate()
 			notifyState()
 			notifyWrites()
 		},
@@ -643,6 +679,10 @@ function collectionForSession<
 	options: KitCollectionOptions<Q, M, P> & SessionOptions,
 	reuse?: KitCollection<Extract<Row<Q>, object>, M, P>,
 	bindUtils?: (utils: KitUtils) => KitUtils,
+	terminal = () => true,
+	bindSync?: (
+		start: CollectionConfig<Extract<Row<Q>, object>, Key, never, KitUtils>['sync']['sync'],
+	) => CollectionConfig<Extract<Row<Q>, object>, Key, never, KitUtils>['sync']['sync'],
 ): KitCollection<Extract<Row<Q>, object>, M, P> {
 	type R = Extract<Row<Q>, object>
 	const runtime = shared(options),
@@ -911,7 +951,12 @@ function collectionForSession<
 			rowUpdateMode: 'full',
 			sync(params) {
 				finishRun = params.markReady
-				if (stopped || runtime.closed) throw new Error('Collection is closed')
+				if (stopped || runtime.closed) {
+					// A scope handoff may precede the first subscriber. Keep that
+					// subscriber loading until reopen installs the replacement run.
+					if (bindUtils && !terminal()) return () => {}
+					throw new Error('Collection is closed')
+				}
 				runtime.start()
 				first = deferred<void>()
 				received = false
@@ -934,8 +979,13 @@ function collectionForSession<
 					}
 					const publication = collection._deferPublication()
 					publications++
-					const previousKeys = options.preserveRows ? baseKeys.get(collection) : undefined
-					params.begin({ snapshot: previousKeys === undefined })
+					const previousKeys =
+						options.preserveRows || collection.status === 'loading'
+							? baseKeys.get(collection)
+							: undefined
+					// A first load has no base to replace. A snapshot during reload
+					// would mark it ready before held row events reach dependents.
+					params.begin({ snapshot: previousKeys === undefined && collection.status !== 'loading' })
 					if (previousKeys)
 						for (const key of previousKeys)
 							if (!keys.has(key)) params.write({ type: 'delete', key })
@@ -959,10 +1009,11 @@ function collectionForSession<
 						.finally(() => {
 							publications--
 							publication.publish()
+							if (publications !== 0) return
+							notifyState()
 							// Readiness wakes dependent live queries. Deliver their source rows
 							// first so their initial ready frame cannot contain an empty range.
 							if (valid() && (!historical || !runtime.ledger.error())) params.markReady()
-							notifyState()
 						})
 					void accepted.catch(() => {})
 				}
@@ -1019,6 +1070,7 @@ function collectionForSession<
 			},
 		},
 	}
+	if (bindSync) config.sync.sync = bindSync(config.sync.sync)
 	// SAFETY: aliases and loadMore are assigned before the collection is exposed.
 	const collection = reuse ?? (createCollection<R, Key, KitUtils>(config) as KitCollection<R, M, P>)
 	if (paginated)
@@ -1467,9 +1519,6 @@ function collectionForSession<
 	runtime.collections.set(options.id, { key: () => key, definition, collection })
 	detachScope.set(collection, (preserve = false) => {
 		scopeDetached = true
-		// Finish a provisional reload before the confirmed run replaces its source.
-		// Publication is held by the binding, so no intermediate projection escapes.
-		if (preserve) finishRun()
 		stopped = true
 		if (!preserve) {
 			// oxlint-disable-next-line anti-slop/no-known-value-widening -- Shared error slot also holds opaque server failures.

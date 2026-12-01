@@ -1,3 +1,5 @@
+import { ScopeRetiredError } from './opened-scopes'
+import { validInvalidation } from './channel'
 import { PersistenceUnavailableError } from './unavailable'
 /* oxlint-disable anti-slop/no-unknown-parameters -- Native Convex payloads and transport rejections cross this boundary. */
 /* Delivery state machine (persisted states: queued/sent; all other states are session-local).
@@ -125,9 +127,7 @@ type LogicalScope = {
 // Session replacement cancels optimistic presentation, not the admitted command.
 // The host identity includes both the raw client and raw adapter; scopes never mix.
 const logicalOwners = new WeakMap<object, Map<string, LogicalScope>>()
-type TerminalObserver = (
-	removed: ReadonlySet<string>, failures: readonly SyncFailedWrite[],
-) => void
+type TerminalObserver = (removed: ReadonlySet<string>, failures: readonly SyncFailedWrite[]) => void
 const terminalObservers = new WeakMap<object, Map<string, Set<TerminalObserver>>>()
 type RegistryItem = {
 	admitted: boolean
@@ -149,6 +149,7 @@ export function deliveryQueue(config: {
 	callerOwner?: object
 	serverLedger?: boolean
 	scope: string
+	scopeEpoch?: Promise<number>
 	admissionError?(): Error | undefined
 	online(): boolean
 	execute(
@@ -175,9 +176,14 @@ export function deliveryQueue(config: {
 		if (!scopes) logicalOwners.set(key, (scopes = new Map()))
 		let logical = scopes.get(config.scope)
 		if (!logical)
-			scopes.set(config.scope, (logical = {
-				receipts: new Map(), calls: new Map(), listeners: new Set(),
-			}))
+			scopes.set(
+				config.scope,
+				(logical = {
+					receipts: new Map(),
+					calls: new Map(),
+					listeners: new Set(),
+				}),
+			)
 		return logical
 	}
 	// oxlint-disable-next-line anti-slop/no-object-parameters -- WeakMap keys carry identity only; no fields are consumed.
@@ -188,9 +194,19 @@ export function deliveryQueue(config: {
 		if (!observers) scopes.set(config.scope, (observers = new Set()))
 		return observers
 	}
+	function releaseEmptyScopes() {
+		const logical = logicalOwners.get(callerOwner)?.get(config.scope)
+		if (logical && !logical.receipts.size && !logical.calls.size && !logical.listeners.size)
+			logicalOwners.get(callerOwner)?.delete(config.scope)
+		for (const key of new Set([config.storage, storageIdentity, callerOwner])) {
+			const scopes = terminalObservers.get(key)
+			if (scopes?.get(config.scope)?.size === 0) scopes.delete(config.scope)
+		}
+	}
+	let storageIdentity: object = config.storage
 	let callerOwner = config.callerOwner ?? {}
 	let { receipts, calls, listeners: outcomeListeners } = logicalScope(callerOwner)
-	let terminalSets = [...new Set([config.storage, callerOwner])].map(terminalScope)
+	let terminalSets = [...new Set([config.storage, storageIdentity, callerOwner])].map(terminalScope)
 	const failedMaxAgeMs = config.failedMaxAgeMs ?? 7 * 86400000
 	const failedMaxEntries = config.failedMaxEntries ?? 100
 	if (!Number.isFinite(failedMaxAgeMs) || failedMaxAgeMs < 0)
@@ -509,8 +525,10 @@ export function deliveryQueue(config: {
 				// Only a removal witnessed inside this atomic change can settle another
 				// session. A delayed read may predate that session's admission entirely.
 				const removed = new Set(answer.removed)
-				for (const observers of terminalSets)
-					for (const observer of observers) observer(removed, answer.failures)
+				if (removed.size)
+					for (const key of new Set([config.storage, storageIdentity, callerOwner]))
+						for (const observer of terminalObservers.get(key)?.get(config.scope) ?? [])
+							observer(removed, answer.failures)
 				notify()
 				return answer.value
 			}),
@@ -546,6 +564,11 @@ export function deliveryQueue(config: {
 		prepared.delete(item.entry.id)
 		calls.delete(item.entry.id)
 		receipts.delete(item.entry.id)
+		if (!items.size) {
+			unretire?.()
+			unretire = undefined
+		}
+		releaseEmptyScopes()
 		if ('error' in outcome) {
 			item.answer.reject(outcome.error)
 			item.reply.reject(outcome.error)
@@ -578,17 +601,23 @@ export function deliveryQueue(config: {
 						own && 'result' in own
 							? own
 							: purging || discarding.has(item.entry.id)
-							? { error: new Error(purging ? 'Writes purged' : 'Write discarded; a native call already sent cannot be undone') }
-							: own &&
-							('result' in own ||
-								(failure?.sentBy === own.sender && failure?.sentAttempt === own.attempt))
-							? own
-							: {
-									error: new Error(
-										failure?.message ??
-											'Write retired without a local native result (peer acknowledgement, discard or purge)',
-									),
-								},
+								? {
+										error: new Error(
+											purging
+												? 'Writes purged'
+												: 'Write discarded; a native call already sent cannot be undone',
+										),
+									}
+								: own &&
+									  ('result' in own ||
+											(failure?.sentBy === own.sender && failure?.sentAttempt === own.attempt))
+									? own
+									: {
+											error: new Error(
+												failure?.message ??
+													'Write retired without a local native result (peer acknowledgement, discard or purge)',
+											),
+										},
 					)
 				}
 			}
@@ -638,7 +667,9 @@ export function deliveryQueue(config: {
 			owner: 'queue',
 			sequence: ++sequence,
 		}
+		terminalSets = [...new Set([config.storage, storageIdentity, callerOwner])].map(terminalScope)
 		items.set(entry.id, item)
+		watchRetirement()
 		for (const observers of terminalSets) observers.add(observeTerminal)
 		const activation = definition.activate(
 			decodeArgs(entry.args),
@@ -689,8 +720,19 @@ export function deliveryQueue(config: {
 			if (!closed || !item.admitted || !item.removed) continue
 			const { failure } = item.removed
 			const own = item.outcome ?? receipts.get(item.entry.id)?.outcome
-			finish(item, own && ('result' in own || (failure?.sentBy === own.sender && failure?.sentAttempt === own.attempt))
-				? own : { error: new Error(failure?.message ?? 'Write retired without a local native result (peer acknowledgement, discard or purge)') })
+			finish(
+				item,
+				own &&
+					('result' in own ||
+						(failure?.sentBy === own.sender && failure?.sentAttempt === own.attempt))
+					? own
+					: {
+							error: new Error(
+								failure?.message ??
+									'Write retired without a local native result (peer acknowledgement, discard or purge)',
+							),
+						},
+			)
 		}
 	}
 	function nativeChanged() {
@@ -720,6 +762,36 @@ export function deliveryQueue(config: {
 			for (const entry of cached.entries) recoveryClaims.add(entry.id)
 		})
 	}
+	let boundEpoch: number | undefined
+	let unretire: (() => void) | undefined
+	function watchRetirement() {
+		if (unretire || !items.size) return
+		unretire = config.storage.channel?.subscribe((message) => {
+			if (
+				!validInvalidation(message, config.scope) ||
+				message.kind !== 'retire' ||
+				message.storageReplaced
+			)
+				return
+			const apply = (epoch: number) => {
+				if (message.epoch <= epoch) return
+				retirement = new ScopeRetiredError()
+				for (const item of items.values()) {
+					if (calls.get(item.entry.id)?.some((call) => call.status === 'pending')) continue
+					finish(item, item.outcome ?? { error: retirement })
+				}
+			}
+			if (boundEpoch !== undefined) apply(boundEpoch)
+			else void epochReady.then(apply).catch(() => {})
+		})
+	}
+	const epochReady =
+		config.scopeEpoch ?? config.storage.scopeEpoch?.(config.scope) ?? Promise.resolve(0)
+	void epochReady
+		.then((epoch) => {
+			boundEpoch = epoch
+		})
+		.catch(() => {})
 	let ready = load()
 	void ready.catch(() => {})
 	function publicWrite(entry: DeliveryWrite): UncertainWrite {
@@ -864,6 +936,10 @@ export function deliveryQueue(config: {
 					receipt.outcome = { ...value, sender: call.sender, attempt: call.attempt }
 				for (const listener of outcomeListeners) if (listener !== nativeChanged) listener()
 			}
+			if ('result' in value && receipt) {
+				if (value.resultUnavailable) receipt.reply.reject(unavailableResult())
+				else receipt.reply.resolve(value.result)
+			}
 			if (item && items.get(entry.id) === item && calls.get(entry.id)?.includes(call)) {
 				if (!item.outcome || !('result' in item.outcome))
 					item.outcome = { ...value, sender: call.sender, attempt: call.attempt }
@@ -892,18 +968,46 @@ export function deliveryQueue(config: {
 					}
 					// Retain actual native completion even without a replacement queue.
 					// A stale rejection cannot remove a newer sender/attempt or peer claim.
-					void transact((state) => {
-						const row = state.entries.find((row) => row.id === entry.id)
-						if (!row || !isDelivery(row)) return
-						if ('error' in value && (!sameAttempt(row, call) || row.owner !== owner)) return
-						state.entries = state.entries.filter((row) => row.id !== entry.id)
-						if ('error' in value) state.failed.push({
-							id: entry.id, name: entry.name, args: entry.originalArgs ?? entry.args,
-							createdAt: entry.createdAt, failedAt: Date.now(),
-							message: String(value.error instanceof Error ? value.error.message : value.error),
-							sentBy: call.sender, sentAttempt: call.attempt,
+					const repair = () =>
+						transact(
+							(state) => {
+								const row = state.entries.find((row) => row.id === entry.id)
+								if (!row || !isDelivery(row)) return
+								if ('error' in value && (!sameAttempt(row, call) || row.owner !== owner)) return
+								if ('error' in value) receipt?.reply.reject(value.error)
+								state.entries = state.entries.filter((row) => row.id !== entry.id)
+								if ('error' in value)
+									state.failed.push({
+										id: entry.id,
+										name: entry.name,
+										args: entry.originalArgs ?? entry.args,
+										createdAt: entry.createdAt,
+										failedAt: Date.now(),
+										message: String(
+											value.error instanceof Error ? value.error.message : value.error,
+										),
+										sentBy: call.sender,
+										sentAttempt: call.attempt,
+									})
+							},
+							{ ids: [entry.id] },
+						)
+					let retries = 0
+					const retry = () => {
+						if (!items.has(entry.id)) return
+						void repair().catch((cause) => {
+							if (cause instanceof ScopeRetiredError) {
+								finish(item, value)
+								return
+							}
+							const timer = setTimeout(
+								retry,
+								Math.min(30000, (config.retryMs ?? 250) * 2 ** Math.min(retries++, 7)),
+							)
+							timer.unref?.()
 						})
-					}, { ids: [entry.id] }).catch(() => {})
+					}
+					retry()
 				}
 			}
 		}
@@ -1043,7 +1147,10 @@ export function deliveryQueue(config: {
 					!entry.engine &&
 					entry.delivery === 'sent' &&
 					!knownCall(entry) &&
-					!(receipts.get(entry.id)?.prepared && sameAttempt(entry, receipts.get(entry.id)!.prepared!)) &&
+					!(
+						receipts.get(entry.id)?.prepared &&
+						sameAttempt(entry, receipts.get(entry.id)!.prepared!)
+					) &&
 					!(entry.sentBy === owner && prepared.get(entry.id) === current.revision)
 				) {
 					let landed: boolean | undefined
@@ -1195,10 +1302,11 @@ export function deliveryQueue(config: {
 		return running
 	}
 	return {
+		hasCallers: () => items.size > 0,
 		/** Bind the raw adapter identity before deferred storage becomes ready. */
 		// oxlint-disable-next-line anti-slop/no-object-parameters -- The owner is an opaque WeakMap identity, never parsed.
-		bindCallerOwner(owner: object) {
-			if (owner === callerOwner) return
+		bindCallerOwner(owner: object, storage?: SyncPersistence) {
+			if (owner === callerOwner && (!storage || storage === storageIdentity)) return
 			const logical = logicalScope(owner)
 			// Enqueue can activate before readiness. Keep its already-returned reply
 			// and subscriptions when joining the resolved adapter's existing owner.
@@ -1209,8 +1317,9 @@ export function deliveryQueue(config: {
 			const observing = terminalSets.some((observers) => observers.has(observeTerminal))
 			for (const observers of terminalSets) observers.delete(observeTerminal)
 			callerOwner = owner
+			storageIdentity = storage ?? storageIdentity
 			;({ receipts, calls, listeners: outcomeListeners } = logical)
-			terminalSets = [...new Set([config.storage, callerOwner])].map(terminalScope)
+			terminalSets = [...new Set([config.storage, storageIdentity, callerOwner])].map(terminalScope)
 			if (observing) for (const observers of terminalSets) observers.add(observeTerminal)
 		},
 		async prepare() {
@@ -1368,6 +1477,20 @@ export function deliveryQueue(config: {
 			for (const item of items.values()) finish(item, { error: new Error('Writes purged') })
 			notify()
 		},
+		/** Terminal host close settles unsent callers without cancelling durable commands. */
+		closeStoredCallers() {
+			for (const item of items.values()) {
+				if (calls.get(item.entry.id)?.length) continue
+				const error = Object.assign(
+					new Error(
+						'The kit is closed; this write is still stored and will be sent on the next open',
+					),
+					{ code: 'WRITE_STORED_ON_CLOSE' },
+				)
+				if (receipts.get(item.entry.id)?.prepared) item.reply.reject(error)
+				else finish(item, { error })
+			}
+		},
 		async close(cause?: Error) {
 			closed = true
 			retirement ??= cause
@@ -1387,8 +1510,10 @@ export function deliveryQueue(config: {
 			for (const item of items.values()) item.answer.reject(new Error('Collection is closed'))
 			await saving
 			observeTerminal(new Set(), [])
+			releaseEmptyScopes()
 			for (const row of cached.entries) {
-				if (!isDelivery(row) || row.sentBy !== owner || !row.sentAttempt || !prepared.has(row.id)) continue
+				if (!isDelivery(row) || row.sentBy !== owner || !row.sentAttempt || !prepared.has(row.id))
+					continue
 				const receipt = receipts.get(row.id)
 				if (receipt) receipt.prepared = { sender: owner, attempt: row.sentAttempt }
 			}

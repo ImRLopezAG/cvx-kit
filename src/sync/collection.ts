@@ -282,7 +282,14 @@ export function createKit(inputOptions: KitOptions) {
 	let failed = false
 	let cancelConfirmation = () => {}
 	let runtime: ReturnType<typeof session> | undefined
-	const currentSession = () => (runtime ??= shared(options))
+	const ownedSessions = new Set<ReturnType<typeof session>>()
+	const currentSession = () => {
+		if (!runtime) runtime = shared(options)
+		for (const old of ownedSessions)
+			if (old.closed && !old.queue.hasCallers()) ownedSessions.delete(old)
+		ownedSessions.add(runtime)
+		return runtime
+	}
 	const collections = new Map<
 		string,
 		{ reopen(options: SessionOptions): void; detach(preserve?: boolean): void; dispose(): void }
@@ -348,6 +355,7 @@ export function createKit(inputOptions: KitOptions) {
 			if (closed || epoch !== generation) return
 			options = { ...openOptions(next, confirming), preserveRows: preserve }
 			runtime = shared(options)
+			ownedSessions.add(runtime)
 			await runtime.verify()
 			if (closed || epoch !== generation) return
 			for (const binding of collections.values()) binding.reopen(options)
@@ -422,7 +430,12 @@ export function createKit(inputOptions: KitOptions) {
 			scopeErrors.clear()
 			for (const binding of collections.values()) binding.dispose()
 			++generation
-			await currentSession().close()
+			try {
+				await currentSession().close()
+			} finally {
+				for (const old of ownedSessions) old.queue.closeStoredCallers()
+				ownedSessions.clear()
+			}
 			await completion
 		},
 	}
@@ -705,6 +718,7 @@ function collectionForSession<
 		lastSnapshot: string | undefined,
 		deferredSnapshot: string | undefined
 	let readOwner = new AbortController()
+	let queryOwner = new AbortController()
 	const replaceRead = () => {
 		readOwner.abort()
 		readOwner = new AbortController()
@@ -840,6 +854,7 @@ function collectionForSession<
 			if (stopped) return
 			stopped = true
 			readOwner.abort()
+			queryOwner.abort()
 			status = 'closed'
 			// oxlint-disable-next-line anti-slop/no-known-value-widening -- One state error slot holds either server failures or this local lifecycle failure.
 			error = new Error('Collection was released')
@@ -945,6 +960,7 @@ function collectionForSession<
 				}
 				stop = () => {
 					readOwner.abort()
+					queryOwner.abort()
 					active = false
 					paginated?.stop()
 					for (const page of pages) page.release()
@@ -1389,7 +1405,9 @@ function collectionForSession<
 				if (!client.query)
 					return Promise.reject(new Error('This Convex client has no query method'))
 				if (stopped || runtime.closed) return Promise.reject(new Error('Collection is closed'))
-				return ownedQuery(client, ref, args, replaceRead())
+				queryOwner.abort()
+				queryOwner = new AbortController()
+				return ownedQuery(client, ref, args, queryOwner.signal)
 			},
 		]),
 	) as Functions<P>
@@ -1423,6 +1441,7 @@ function collectionForSession<
 				)
 			stopped = true
 			readOwner.abort()
+			queryOwner.abort()
 			runtime.collections.delete(options.id)
 			error = pending ? undefined : cause
 			status = keepRows ? 'stale' : pending ? 'loading' : runtime.closed ? 'closed' : 'error'
@@ -1450,6 +1469,7 @@ function collectionForSession<
 			status = 'loading'
 		}
 		readOwner.abort()
+		queryOwner.abort()
 		stop()
 		runtime.journal.cancel(collection, new LocalClientError('Collection scope changed'))
 		if (!preserve) {
@@ -1510,7 +1530,7 @@ function session(
 			if (!owners) callerOwners.set(raw, (owners = new WeakMap()))
 			let owner = owners.get(options.client)
 			if (!owner) owners.set(options.client, (owner = {}))
-			queue.bindCallerOwner(owner)
+			queue.bindCallerOwner(owner, raw)
 		},
 	)
 	const { adapter } = persistence
@@ -1578,6 +1598,7 @@ function session(
 	const rowKeys = new Map<string, string>()
 	const queue = deliveryQueue({
 		storage: adapter,
+		scopeEpoch,
 		serverLedger: options.serverLedger,
 		scope,
 		admissionError: () => verificationError,

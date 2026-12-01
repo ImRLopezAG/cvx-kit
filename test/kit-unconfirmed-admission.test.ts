@@ -138,7 +138,7 @@ for (const sdk of ['simple', 'react'] as const) {
 			})
 
 	for (const boundary of ['null', 'close'] as const)
-		test(`${sdk}: confirmed offline admission survives ${boundary} and reopens without rejecting its caller`, async () => {
+		test(`${sdk}: confirmed offline admission survives ${boundary} and reports the correct caller lifetime`, async () => {
 			const net = nativeClient(sdk),
 				adapter = memoryAdapter()
 			const kit = createKit({ client: net.client, adapter, scope: 'A' })
@@ -157,7 +157,13 @@ for (const sdk of ['simple', 'react'] as const) {
 				if (boundary === 'null') await kit.setScope(null)
 				else await kit.close()
 				await pause()
-				expect.soft(result.value).toBe('pending')
+				expect
+					.soft(result.value)
+					.toBe(
+						boundary === 'null'
+							? 'pending'
+							: 'The kit is closed; this write is still stored and will be sent on the next open',
+					)
 				// Preservation is intentional: a lifecycle change must not erase accepted offline work.
 				expect(await adapter.outbox!('A', (state) => state.entries.length)).toBe(1)
 				await net.reconnect()
@@ -172,9 +178,16 @@ for (const sdk of ['simple', 'react'] as const) {
 				await pause()
 				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'A' }])
 				await expect.poll(() => net.mutations().length).toBe(1)
-				expect.soft(result.value).toBe('pending')
+				expect
+					.soft(result.value)
+					.toBe(
+						boundary === 'null'
+							? 'pending'
+							: 'The kit is closed; this write is still stored and will be sent on the next open',
+					)
 				net.rejectMutation()
-				await expect.poll(() => result.value).toMatch(/rejected/)
+				if (boundary === 'null') await expect.poll(() => result.value).toMatch(/rejected/)
+				else expect(result.value).toContain('still stored')
 			} finally {
 				await reopened?.close().catch(() => {})
 				await kit.close().catch(() => {})

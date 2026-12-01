@@ -1,6 +1,8 @@
 // @vitest-environment node
 import { ConvexError } from 'convex/values'
-import { expect, test } from 'vite-plus/test'
+import { expect, test, vi } from 'vite-plus/test'
+import { makeFunctionReference } from 'convex/server'
+import { createKit } from '../src/sync'
 import { deliveryQueue, type DeliveryWrite } from '../src/sync/delivery'
 import type { SyncPersistence } from '../src/sync'
 import {
@@ -9,6 +11,7 @@ import {
 	ScopeRetiredError,
 } from '../src/sync/opened-scopes'
 import { storageKinds, testStorage } from './fixture-sync/stores'
+import { nativeClient } from './fixture-sync/native-client'
 function deferred<T>() {
 	let resolve!: (v: T) => void, reject!: (e: Error) => void
 	const promise = new Promise<T>((yes, no) => {
@@ -925,3 +928,176 @@ for (const kind of storageKinds)
 				)
 			}
 		}, 30000)
+
+// Admission and delivery are distinct operations: this model keeps the real SDK
+// evidence state machine, while controlling the server outcome after handoff.
+for (const kind of storageKinds)
+	test(`${kind}: seeded fresh confirmation model`, async () => {
+		const started = performance.now(),
+			storage = await testStorage(kind),
+			query = makeFunctionReference<'query', {}, { _id: string; name: string }[]>(
+				'fresh-model:rows',
+			),
+			write = makeFunctionReference<'mutation', { marker: string }, string>('fresh-model:write')
+		const coverage = { seeds: 0, confirms: 0, never: 0, refused: 0, otherIdentity: 0, purged: 0 }
+		try {
+			for (let seed = 0; seed < 64; seed++) {
+				const choose = random(seed + 1),
+					scenario = seed % 4,
+					sdk = Math.floor(seed / 4) % 2 ? 'react' : 'simple',
+					serverLedger = Math.floor(seed / 8) % 2 === 1,
+					purge = Math.floor(seed / 16) % 2 === 1,
+					scope = `fresh-${seed}`,
+					net = nativeClient(sdk),
+					native = deferred<string>(),
+					preparation = deferred<void>()
+				let opened = false,
+					confirmed = false,
+					prepared = false,
+					calls = 0,
+					effects = 0,
+					settlements = 0
+				let outcome: { value: string } | { code?: string; error: string } | undefined
+				const execute = vi.spyOn(net.client, 'mutation').mockImplementation(() => {
+					expect(confirmed, `${kind} seed${seed}: no handoff before confirmation`).toBe(true)
+					expect(prepared, `${kind} seed${seed}: no handoff before preparation`).toBe(true)
+					calls++
+					return native.promise
+				})
+				const kit = createKit({
+					client: net.client,
+					adapter: storage.store,
+					scope,
+					serverLedger,
+					beforeScope: async (_scope, state) => {
+						if (!state.confirmed) return
+						confirmed = true
+						await preparation.promise
+						prepared = true
+					},
+				})
+				const key = JSON.stringify([
+					1,
+					scope,
+					'collection',
+					'fresh-model:rows',
+					'rows',
+					null,
+					'',
+					'{}',
+					true,
+				])
+				await storage.store.write(scope, key, '[{"_id":"one","name":"saved"}]')
+				const rows = kit.collection({
+					id: 'rows',
+					query,
+					mutations: {
+						write: {
+							mutation: write,
+							optimistic: (args, tx) =>
+								tx.update('one', (row) => {
+									row.name = args.marker
+								}),
+						},
+					},
+				})
+				try {
+					await rows.preload()
+					void rows.mutations.write({ marker: `prediction:${seed}` }).then(
+						(value) => {
+							settlements++
+							outcome = { value }
+						},
+						(error: Error & { code?: string }) => {
+							settlements++
+							outcome = { error: error.message, code: error.code }
+						},
+					)
+					await rows.utils.flushWrites()
+					expect(
+						await storage.store.outbox!(scope, (state) => state.entries.length),
+						`${kind} seed${seed}: admit before confirmation`,
+					).toBe(1)
+					expect(settlements).toBe(0)
+					expect(rows.toArray[0].name).toBe(`prediction:${seed}`)
+					for (let n = 0; n < 1 + choose(4); n++) {
+						await rows.utils.flushWrites()
+						await rows.utils.resumeWrites()
+						await pump()
+						expect(calls).toBe(0)
+					}
+					if (scenario === 1) {
+						coverage.never++
+						if (purge) {
+							await kit.purge()
+							coverage.purged++
+							await expect.poll(() => settlements).toBe(1)
+							expect(outcome).toMatchObject({ code: 'WRITES_PURGED' })
+						} else {
+							await kit.close()
+							await expect.poll(() => settlements).toBe(1)
+							expect(outcome).toMatchObject({ code: 'WRITE_STORED_ON_CLOSE' })
+							expect(await storage.store.outbox!(scope, (state) => state.entries.length)).toBe(1)
+						}
+					} else {
+						if (scenario === 2) {
+							coverage.refused++
+							// Authentication refusal leaves the provisional scope. The command
+							// is neither transferred to another scope nor declared failed.
+							await kit.setScope(null)
+							expect(rows.size).toBe(0)
+							expect(settlements).toBe(0)
+							expect(calls).toBe(0)
+							expect(await storage.store.outbox!(scope, (state) => state.entries.length)).toBe(1)
+							await kit.setScope(scope)
+							await rows.preload()
+						} else if (scenario === 3) coverage.otherIdentity++
+						else coverage.confirms++
+						net.open()
+						opened = true
+						await pump()
+						net.client.setAuth(
+							async () => (scenario === 3 ? 'host-token-B' : 'host-token-A'),
+							() => {},
+						)
+						await pump()
+						net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', name: 'server' }])
+						await expect.poll(() => confirmed).toBe(true)
+						await expect(rows.utils.flushWrites()).rejects.toThrow('switching')
+						expect(calls).toBe(0)
+						preparation.resolve()
+						await expect.poll(() => calls).toBe(1)
+						effects++
+						native.resolve(`result:${seed}`)
+						await expect.poll(() => settlements).toBe(1)
+						expect(outcome).toEqual({ value: `result:${seed}` })
+						await rows.utils.flushWrites()
+						expect(await storage.store.outbox!(scope, (state) => state.entries.length)).toBe(0)
+					}
+					for (let n = 0; n < 3; n++) await pump()
+					expect(settlements).toBe(1)
+					expect(calls).toBeLessThanOrEqual(1)
+					expect(effects).toBe(scenario === 1 ? 0 : 1)
+					if (outcome && 'code' in outcome && outcome.code === 'WRITES_PURGED')
+						expect(effects).toBe(0)
+					coverage.seeds++
+				} finally {
+					preparation.resolve()
+					native.resolve(`result:${seed}`)
+					await kit.close().catch(() => {})
+					if (!opened) net.open()
+					await net.client.close()
+					execute.mockRestore()
+				}
+			}
+		} finally {
+			await storage.cleanup()
+			console.log(
+				JSON.stringify({
+					kind,
+					freshConfirmation: coverage,
+					durationMs: performance.now() - started,
+				}),
+			)
+		}
+	}, 60000)

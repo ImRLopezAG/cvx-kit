@@ -12,6 +12,13 @@ are this file's matching section.
 
 ## [Unreleased]
 
+### Changed (experimental sync)
+
+- On a fresh page load with a never-connected native Convex client and a string scope, edits now queue durably and show optimistic predictions before confirmation, including offline. Delivery waits for connected, resynchronized, confirmed client evidence and confirmed `beforeScope` preparation. Refused sessions hide the predictions and keep unsent writes in their original scope for a later confirmed open. Pending scopes and connected clients with an applied but unconfirmed identity still reject without storage. While waiting, write state reports `online: false` and its queued entries. `testKit({ confirmed: false, ... })` and `fixture.confirm()` exercise this state.
+- This path trusts the scope supplied by the host. If the host passes scope A but the Convex token belongs to B, queued writes under A will be sent as B. Derive the initial scope from the same server session that issues the token. SDK freshness does not bind a scope string to a token.
+- Registry-backed IndexedDB sessions now report browser connection replacement without waiting for a write. They retain readable stale rows and reject writes against the old binding with `SCOPE_RETIRED` and `storageReplaced: true`; rejected writes require explicit resubmission after reopening.
+- Collection declarations remain stable and usable while a scope switches or waits for confirmed preparation, so a screen mounting during cleanup can subscribe and wait for rows. `beforeScope.confirmed` samples viewer identity independently of transport resynchronization.
+
 ## [2.0.0-rc.12]
 
 Fixes the regressions two applications found on rc.11, and what three reviews found on the fixes. All changes are in the experimental sync module.

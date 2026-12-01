@@ -195,6 +195,8 @@ const freshReaders = new WeakMap<object, () => Promise<object[]>>()
 const sessions = new WeakMap<object, WeakMap<object, Map<string, ReturnType<typeof session>>>>()
 const detachScope = new WeakMap<object, (preserve?: boolean) => void>()
 const baseKeys = new WeakMap<object, Set<Key>>()
+// Retain the installed declaration through detach; argument thunks may already have changed.
+const collectionDeclarations = new WeakMap<object, string>()
 const pageSessions = new WeakMap<object, { readonly id: number; readonly pending: boolean }>()
 
 export function kitCollection<
@@ -292,7 +294,12 @@ export function createKit(inputOptions: KitOptions) {
 	}
 	const collections = new Map<
 		string,
-		{ reopen(options: SessionOptions): void; detach(preserve?: boolean): void; dispose(): void }
+		{
+			collection: object
+			reopen(options: SessionOptions): void
+			detach(preserve?: boolean): void
+			dispose(): void
+		}
 	>()
 	const unavailable = () => closed || switching
 	function switchScope(next: string | null, confirming = false): Promise<void> {
@@ -311,7 +318,7 @@ export function createKit(inputOptions: KitOptions) {
 		confirmingScope = confirming
 		const epoch = ++generation
 		const retiring = currentSession()
-		const retirement = retiring.ledger.error()
+		const retirement = retiring.retirementError()
 		const preserve =
 			confirming ||
 			(sameScope && retirement instanceof ScopeRetiredError && retirement.storageReplaced)
@@ -382,19 +389,41 @@ export function createKit(inputOptions: KitOptions) {
 		collection<Q extends Query, M extends MutationRefs = {}, P extends QueryRefs = {}>(
 			input: Omit<KitCollectionOptions<Q, M, P>, keyof KitOptions>,
 		) {
-			if (closed || switching) throw new LocalClientError('The kit is closed or switching scope')
-			currentSession()
-			// Validate repeated declarations through the session's existing id/definition checks.
-			if (collections.has(input.id)) {
-				// SAFETY: common kit options supply the omitted declaration fields.
-				return collectionForSession({ ...options, ...input } as KitCollectionOptions<Q, M, P> &
-					SessionOptions)
+			if (closed) throw new LocalClientError('The kit is closed')
+			const signature = () =>
+				JSON.stringify([
+					getFunctionName(input.query),
+					input.pageSize,
+					encode(typeof input.args === 'function' ? input.args() : (input.args ?? {})),
+					Object.entries(input.mutations ?? {})
+						.map(([alias, raw]) => [alias, getFunctionName('mutation' in raw ? raw.mutation : raw)])
+						.sort(),
+					// SAFETY: P constrains every query alias to a query reference.
+					Object.entries(input.queries ?? {})
+						.map(([alias, ref]) => [alias, getFunctionName(ref as Query)])
+						.sort(),
+				])
+			const existing = collections.get(input.id)
+			if (existing) {
+				if (collectionDeclarations.get(existing.collection) !== signature())
+					throw new Error(
+						`Collection id ${input.id} has different query arguments; release it before reuse`,
+					)
+				// SAFETY: matching declarations retain the first typed handle across session replacement.
+				return existing.collection as KitCollection<Extract<Row<Q>, object>, M, P>
 			}
+			if (!switching) currentSession()
+			const declarationOptions = switching
+				? { ...sessionOptions({ ...inputOptions, scope: null }), hidePendingRows: true }
+				: options
+			if (switching) ownedSessions.add(shared(declarationOptions))
 			const binding = switchableCollection<Q, M, P>(
 				input,
-				options,
+				declarationOptions,
 				unavailable,
-				() => collections.delete(input.id),
+				() => {
+					collections.delete(input.id)
+				},
 				() => {
 					if (!switching || !confirmingScope) return
 					const epoch = generation
@@ -404,6 +433,12 @@ export function createKit(inputOptions: KitOptions) {
 				},
 			)
 			collections.set(input.id, binding)
+			if (switching) {
+				binding.detach()
+				void shared(declarationOptions)
+					.close()
+					.catch(() => {})
+			}
 			return binding.collection
 		},
 		setScope: (next: string | null) => switchScope(next),
@@ -707,14 +742,17 @@ function collectionForSession<
 		encode(initialArgs),
 		true,
 	])
-	const definition = JSON.stringify([
+	const aliases = [
 		Object.entries(options.mutations ?? {})
 			.map(([alias, raw]) => [alias, getFunctionName('mutation' in raw ? raw.mutation : raw)])
 			.sort(),
 		Object.entries(options.queries ?? {})
 			.map(([alias, ref]) => [alias, getFunctionName(ref)])
 			.sort(),
-	])
+	]
+	const definition = JSON.stringify(aliases)
+	const declaration = (args: DefaultFunctionArgs) =>
+		JSON.stringify([name, pageSize, encode(args), ...aliases])
 	const existing = runtime.collections.get(options.id)
 	if (existing) {
 		if (existing.key() !== key || existing.definition !== definition)
@@ -1165,6 +1203,7 @@ function collectionForSession<
 			pages.length = 0
 			runtime.journal.cancel(collection, new Error('Collection arguments changed'))
 			initialArgs = nextArgs
+			collectionDeclarations.set(collection, declaration(nextArgs))
 			refusal = refusalIdentity(scope, name, nextArgs)
 			key = JSON.stringify([
 				1,
@@ -1392,7 +1431,7 @@ function collectionForSession<
 			return [
 				alias,
 				(input: DefaultFunctionArgs = {}) => {
-					if (options.pending || runtime.awaitingEvidence)
+					if (options.pending || (runtime.awaitingEvidence && !options.waitForEvidence))
 						return Promise.reject(
 							new LocalClientError(
 								'The viewer is not confirmed; mutations require a confirmed scope',
@@ -1517,6 +1556,7 @@ function collectionForSession<
 		},
 	})
 	runtime.collections.set(options.id, { key: () => key, definition, collection })
+	collectionDeclarations.set(collection, declaration(initialArgs))
 	detachScope.set(collection, (preserve = false) => {
 		scopeDetached = true
 		stopped = true
@@ -1576,7 +1616,8 @@ function session(
 		options.channel,
 		options.beforeScope
 			? () => {
-					const confirmed = canPublish(client)
+					// Preparation concerns viewer identity, not transport resync or mutation overlays.
+					const confirmed = canAdmit(client)
 					provisionalPreparation = !confirmed
 					return options.beforeScope!(scope, { confirmed })
 				}
@@ -1680,7 +1721,6 @@ function session(
 	})
 
 	function deny(identity: string, error: unknown, publish = true) {
-		confirmPreparation()
 		fence.deny(identity)
 		const marking = ledger.run('mark:' + identity, 'invalidation', undefined, () =>
 			store.mark([identity], false),
@@ -1729,7 +1769,6 @@ function session(
 		}
 	}
 	const connectionChanged = () => {
-		confirmPreparation()
 		queue.changed()
 		for (const source of sources) source.connection()
 	}
@@ -1789,6 +1828,7 @@ function session(
 		onClose()
 	}
 	return {
+		retirementError: () => verificationError ?? ledger.error(),
 		start: persistence.start,
 		prepared: persistence.prepared,
 		journal,

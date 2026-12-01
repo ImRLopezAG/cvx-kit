@@ -103,6 +103,24 @@ async function openIndexedDbAdapter(options: BrowserPersistenceOptions): Promise
 	let closed = false
 	let reopening: Promise<void> | undefined
 	let connectionGeneration = 0
+	const boundEpochs = new Map<string, number>()
+	const storageOrigin = crypto.randomUUID()
+	const connectionListeners = new Set<Parameters<SyncInvalidationChannel['subscribe']>[0]>()
+	function notifyReplacement() {
+		// These epochs fence this connection, not a durable scope transition. Never
+		// broadcast them to a new connection that may already have recovered.
+		for (const [scope, epoch] of boundEpochs)
+			for (const receive of new Set(connectionListeners))
+				receive({
+					scope,
+					identity: null,
+					kind: 'retire',
+					origin: storageOrigin,
+					epoch: epoch + 1,
+					storageReplaced: true,
+				})
+		boundEpochs.clear()
+	}
 	function validateSchema(connection: IDBDatabase) {
 		const tx = connection.transaction(['scopes', 'outbox'], 'readonly')
 		for (const name of ['scopes', 'outbox']) {
@@ -221,19 +239,23 @@ async function openIndexedDbAdapter(options: BrowserPersistenceOptions): Promise
 	let database = await openDatabase()
 	function watch(connection: IDBDatabase) {
 		connection.onversionchange = () => {
-			if (database === connection && !closed)
+			if (database === connection && !closed) {
 				terminal ??= new PersistenceUnavailableError(
 					'versionchange',
 					'IndexedDB changed or was deleted',
 				)
+				notifyReplacement()
+			}
 			connection.close()
 		}
 		connection.onclose = () => {
-			if (database === connection)
+			if (database === connection && !closed) {
 				terminal ??= new PersistenceUnavailableError(
 					'deleted',
 					'IndexedDB connection was closed by the browser',
 				)
+				notifyReplacement()
+			}
 		}
 	}
 	watch(database)
@@ -523,7 +545,18 @@ async function openIndexedDbAdapter(options: BrowserPersistenceOptions): Promise
 	let localChannel: ReturnType<typeof createBrowserInvalidationChannel> | undefined
 	let channel: SyncInvalidationChannel
 	try {
-		channel = options.channel ?? (localChannel = createBrowserInvalidationChannel(name))
+		const transport = options.channel ?? (localChannel = createBrowserInvalidationChannel(name))
+		channel = {
+			publish: (message) => transport.publish(message),
+			subscribe(receive) {
+				connectionListeners.add(receive)
+				const unsubscribe = transport.subscribe(receive)
+				return () => {
+					connectionListeners.delete(receive)
+					unsubscribe()
+				}
+			},
+		}
 	} catch (error) {
 		database.close()
 		throw error
@@ -531,6 +564,7 @@ async function openIndexedDbAdapter(options: BrowserPersistenceOptions): Promise
 	return {
 		...driver,
 		withScopeEpoch(scope: string, epoch: number): SyncPersistence {
+			boundEpochs.set(scope, Math.max(boundEpochs.get(scope) ?? 0, epoch))
 			const bound = { scope, epoch, generation: connectionGeneration }
 			return {
 				...transactionalPersistence({ run: (target, change) => run(target, change, bound) }),
@@ -568,6 +602,7 @@ async function openIndexedDbAdapter(options: BrowserPersistenceOptions): Promise
 			terminal = new PersistenceUnavailableError('closed', 'IndexedDB driver is closed')
 			database.close()
 			localChannel?.close()
+			connectionListeners.clear()
 		},
 	}
 }

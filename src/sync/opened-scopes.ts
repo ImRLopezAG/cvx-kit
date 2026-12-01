@@ -94,6 +94,7 @@ function resolvedScopeRegistry(options: OpenedScopeOptions & { adapter: SyncPers
 	const registrations = new Map<string, Promise<void>>()
 	const retired = new Set<string>()
 	const lifetimes = new Map<string, object>()
+	const replacedLifetimes = new WeakSet<object>()
 	const lifetime = (scope: string) => {
 		let value = lifetimes.get(scope)
 		if (!value) lifetimes.set(scope, (value = {}))
@@ -103,7 +104,21 @@ function resolvedScopeRegistry(options: OpenedScopeOptions & { adapter: SyncPers
 	const drivers = new Map<string, { epoch: number; driver: SyncPersistence }>()
 	const retirements = new Map<string, number>()
 	const origin = crypto.randomUUID()
-	const unsubscribe = channel.subscribe((message) => {
+	function subscribe(receive: Parameters<SyncInvalidationChannel['subscribe']>[0]) {
+		const off = channel!.subscribe(receive)
+		// A host channel replaces peer transport, not this connection's lifecycle.
+		const offStorage =
+			raw.channel !== channel
+				? raw.channel?.subscribe((message) => {
+						if (message.kind === 'retire' && message.storageReplaced) receive(message)
+					})
+				: undefined
+		return () => {
+			off()
+			offStorage?.()
+		}
+	}
+	const unsubscribe = subscribe((message) => {
 		if (
 			message.origin !== origin &&
 			validInvalidation(message, message.scope) &&
@@ -111,11 +126,15 @@ function resolvedScopeRegistry(options: OpenedScopeOptions & { adapter: SyncPers
 		) {
 			retirements.set(message.scope, Math.max(retirements.get(message.scope) ?? 0, message.epoch))
 			const epoch = epochs.get(message.scope)
-			if (epoch !== undefined && message.epoch > epoch) retired.add(message.scope)
+			if (epoch !== undefined && message.epoch > epoch) {
+				retired.add(message.scope)
+				if (message.storageReplaced) replacedLifetimes.add(lifetime(message.scope))
+			}
 		}
 	})
 	function assertActive(scope: string, token = lifetime(scope)) {
-		if (retired.has(scope) || token !== lifetime(scope)) throw new ScopeRetiredError()
+		if (retired.has(scope) || token !== lifetime(scope))
+			throw new ScopeRetiredError(replacedLifetimes.has(token))
 	}
 	function register(scope: string) {
 		let pending = registrations.get(scope)
@@ -152,7 +171,7 @@ function resolvedScopeRegistry(options: OpenedScopeOptions & { adapter: SyncPers
 		publish: (message) => channel.publish(message),
 		subscribe(receive) {
 			localRetirements.add(receive)
-			const off = channel.subscribe(receive)
+			const off = subscribe(receive)
 			return () => {
 				localRetirements.delete(receive)
 				off()

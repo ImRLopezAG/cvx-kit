@@ -101,7 +101,7 @@ for (const sdk of ['simple', 'react'] as const)
 		})
 
 for (const sdk of ['simple', 'react'] as const)
-	test(`${sdk} never-connected reopened scope preserves historical preview and write gate`, async () => {
+	test(`${sdk} never-connected reopened scope preserves historical preview and queues writes`, async () => {
 		const adapter = memoryAdapter(),
 			net = nativeClient(sdk)
 		await adapter.write('A', key, '[{"_id":"saved"}]')
@@ -121,7 +121,10 @@ for (const sdk of ['simple', 'react'] as const)
 				() => 'accepted',
 				(cause) => cause.message,
 			)
-			expect(await Promise.race([outcome, tick().then(() => 'pending')])).toContain('confirmed')
+			await rows.utils.flushWrites()
+			expect(await Promise.race([outcome, tick().then(() => 'pending')])).toBe('pending')
+			expect(net.mutations()).toHaveLength(0)
+			expect((await adapter.outbox!('A', (state) => state.entries)).length).toBe(1)
 		} finally {
 			dependent.unsubscribe()
 			await derived.cleanup()

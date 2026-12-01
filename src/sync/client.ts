@@ -218,7 +218,10 @@ export function clientBoundary(client: KitClient): KitClient {
 					const value = current()
 					if (value !== undefined) publish(() => receive(value))
 				} catch (error) {
-					publish(() => fail?.(error instanceof Error ? error : new Error(String(error))))
+					// A cached refusal belongs to the last confirmed identity. Wait for
+					// this subscription's evidence before denying a newly opened scope.
+					if (eligible(ref, args, false))
+						publish(() => fail?.(error instanceof Error ? error : new Error(String(error))))
 				}
 			}
 			function schedule() {

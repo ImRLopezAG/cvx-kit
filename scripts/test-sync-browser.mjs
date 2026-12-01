@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
 import { chromium } from '@playwright/test'
+import { deliveryReloadChecks } from '../test/fixture-sync/delivery-reload-checks.mjs'
 const { build } = createRequire(import.meta.url)('esbuild')
 const source = process.env.SYNC_BROWSER_SOURCE
 const bundle = await build({
@@ -34,7 +35,7 @@ const bundle = await build({
 		: [],
 	stdin: {
 		contents:
-			"import {providerLoadBrowser} from './test/fixture-sync/provider-load-browser.mjs'; import {registryRecoveryBrowser} from './test/fixture-sync/registry-recovery-browser.mjs'; import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {cursorPages} from './src/sync/pages.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={providerLoadBrowser,registryRecoveryBrowser,cursorPages,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
+			"import {deliveryPredictionBrowser} from './test/fixture-sync/delivery-prediction-browser.mjs'; import {storageLifecycleBrowser} from './test/fixture-sync/storage-lifecycle-browser.mjs'; import {freshOfflineBrowser} from './test/fixture-sync/fresh-offline-browser.mjs'; import {providerLoadBrowser} from './test/fixture-sync/provider-load-browser.mjs'; import {registryRecoveryBrowser} from './test/fixture-sync/registry-recovery-browser.mjs'; import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {cursorPages} from './src/sync/pages.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={deliveryPredictionBrowser,storageLifecycleBrowser,freshOfflineBrowser,providerLoadBrowser,registryRecoveryBrowser,cursorPages,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
 		resolveDir: process.cwd(),
 	},
 	bundle: true,
@@ -182,6 +183,135 @@ try {
 		return failures.length ? failures.slice(0, 2) : true
 	})
 	await proof(
+		'fresh offline reload admits predictions, survives reload, and sends only after confirmation',
+		async () => {
+			const name = 'fresh-offline-' + crypto.randomUUID()
+			await page.evaluate(async (name) => {
+				globalThis.freshOffline = await syncTest.freshOfflineBrowser({ name })
+				await freshOffline.live()
+				await freshOffline.saved()
+			}, name)
+			await ready(page)
+			await page.evaluate(async (name) => {
+				globalThis.freshOffline = await syncTest.freshOfflineBrowser({ name, offline: true })
+				await freshOffline.rows.preload()
+			}, name)
+			await page.waitForFunction(() => freshOffline.frames.at(-1)?.status === 'historical' && freshOffline.frames.at(-1)?.value === 'initial')
+			const edited = await page.evaluate(async () => {
+				freshOffline.write('edited-offline')
+				await freshOffline.rows.utils.flushWrites()
+				return freshOffline.inspect()
+			})
+			await page.waitForFunction(() => freshOffline.frames.at(-1)?.value === 'edited-offline')
+			if (
+				edited.status !== 'historical' ||
+				edited.rows[0]?.name !== 'edited-offline' ||
+				edited.caller !== 'pending' ||
+				edited.stored.length !== 1 ||
+				edited.sent !== 0 ||
+				edited.writes.online !== false
+			)
+				return { stage: 'offline admission', ...edited }
+			await ready(page)
+			await page.evaluate(async (name) => {
+				globalThis.freshOffline = await syncTest.freshOfflineBrowser({
+					name,
+					offline: true,
+					holdConfirmed: true,
+				})
+				await freshOffline.rows.preload()
+			}, name)
+			await page.waitForFunction(() => freshOffline.frames.at(-1)?.value === 'edited-offline')
+			const restored = await page.evaluate(() => freshOffline.inspect())
+			if (
+				restored.rows[0]?.name !== 'edited-offline' ||
+				restored.stored.length !== 1 ||
+				restored.sent !== 0
+			)
+				return { stage: 'offline reload', ...restored }
+			await page.evaluate(() => freshOffline.goOnline())
+			await page.waitForFunction(() => freshOffline.preparations.some((x) => x.confirmed))
+			const preparing = await page.evaluate(() => freshOffline.inspect())
+			if (preparing.sent !== 0 || preparing.stored.length !== 1)
+				return { stage: 'confirmed preparation', ...preparing }
+			await page.evaluate(async () => {
+				freshOffline.releasePreparation()
+				await freshOffline.live()
+				await freshOffline.rows.utils.flushWrites()
+			})
+			const delivered = await page.evaluate(() => freshOffline.inspect())
+			await page.evaluate(() => freshOffline.close())
+			return delivered.status === 'live' &&
+				delivered.rows[0]?.name === 'edited-offline' &&
+				delivered.stored.length === 0 &&
+				delivered.sent === 1
+				? true
+				: { stage: 'online delivery', ...delivered }
+		},
+	)
+	await proof(
+		'fresh offline refused session retains its own write without delivery or projection',
+		async () => {
+			for (const refusal of ['provider', 'token', 'query']) {
+				const name = 'fresh-refused-' + refusal + '-' + crypto.randomUUID()
+				await ready(page)
+				await page.evaluate(async (name) => {
+					globalThis.freshOffline = await syncTest.freshOfflineBrowser({ name })
+					await freshOffline.live()
+					await freshOffline.saved()
+				}, name)
+				await ready(page)
+				await page.evaluate(
+					async ({ name, refusal }) => {
+						globalThis.freshOffline = await syncTest.freshOfflineBrowser({
+							name,
+							offline: true,
+							holdToken: refusal === 'token',
+						})
+						await freshOffline.rows.preload()
+						freshOffline.write('refused-edit')
+						await freshOffline.rows.utils.flushWrites()
+					},
+					{ name, refusal },
+				)
+				const queued = await page.evaluate(() => freshOffline.inspect())
+				if (
+					queued.caller !== 'pending' ||
+					queued.stored.length !== 1 ||
+					queued.rows[0]?.name !== 'refused-edit'
+				)
+					return { stage: 'refused admission', refusal, ...queued }
+				await page.evaluate((refusal) => {
+					if (refusal === 'provider') freshOffline.refuse()
+					else if (refusal === 'token') freshOffline.refuseToken()
+					else {
+						freshOffline.refuseQuery()
+						freshOffline.goOnline()
+					}
+				}, refusal)
+				await page.waitForFunction(
+					() => freshOffline.rows.toArray.length === 0 && freshOffline.frames.at(-1)?.count === 0,
+				)
+				await page.evaluate(() => freshOffline.goOnline())
+				await page.waitForTimeout(150)
+				const refused = await page.evaluate(() => freshOffline.inspect())
+				await page.evaluate(() => freshOffline.close())
+				if (
+					!(
+						refused.rows.length === 0 &&
+						refused.frames.at(-1)?.count === 0 &&
+						refused.stored.length === 1 &&
+						refused.sent === 0 &&
+						refused.caller === 'pending'
+					)
+				)
+					return { stage: 'refusal', refusal, ...refused }
+			}
+			return true
+		},
+	)
+
+	await proof(
 		'same viewer registry tabs stay live, exchange writes, and receive peer retirement',
 		async () => {
 			const peer = await context.newPage()
@@ -232,6 +362,33 @@ try {
 			}
 		},
 	)
+	await proof('optimistic inserts reach mounted live queries before blocked persistence', async () => {
+		for (const registry of [false, true]) for (const serverLedger of [false, true]) {
+			const result = await page.evaluate(async (options) => {
+				const fixture = await syncTest.deliveryPredictionBrowser(options)
+				try {
+					const sample = await fixture.sample('blocked', true)
+					await fixture.settle()
+					return sample
+				} finally {
+					await fixture.close()
+				}
+			}, { name: 'blocked-prediction-' + crypto.randomUUID(), registry, serverLedger })
+			assert.equal(result.microtask, true)
+		}
+		return true
+	})
+	await proof('stored writes automatically deliver after kit close, standalone close, and plain reload', async () => {
+		await deliveryReloadChecks({ page, ready })
+		return true
+	})
+	await proof('registry storage deletion notifies before a write and rejects it with a typed reason', async () => {
+		const result = await page.evaluate(() => syncTest.storageLifecycleBrowser({ name: 'proactive-delete-' + crypto.randomUUID() }))
+		return result.errorBeforeWrite && result.status === 'stale' && result.storageUnavailable === true &&
+			JSON.stringify(result.rows) === '["live"]' && JSON.stringify(result.dependent) === '["live"]' &&
+			result.rejected?.code === 'SCOPE_RETIRED' && result.rejected.storageReplaced === true &&
+			result.noReplay && result.explicitWrites === 1 && result.recovered === 'live'
+	})
  await proof('real KitScope/provider recovers the same registry kit after peer purge and database deletion', async () => {
   const peer=await context.newPage();await ready(peer)
   const failures=[]

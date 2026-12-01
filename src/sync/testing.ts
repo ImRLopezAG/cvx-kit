@@ -35,6 +35,8 @@ export function testKit<
 	mutations?: M
 	handlers?: { [K in keyof M]?: Fixture<M[K]> }
 	scope?: string | null
+	/** Start a fresh offline preview; confirm() supplies the fixture's server evidence. */
+	confirmed?: boolean
 }) {
 	const queries = new Map<string, Resolver>()
 	const mutations = new Map<string, Resolver>()
@@ -43,6 +45,15 @@ export function testKit<
 	const pendingReads = new Set<() => void>()
 	const adapter = memoryAdapter()
 	let closed = false
+	let confirmed = options.confirmed ?? true
+	const connections = new Set<() => void>()
+	const queryIds = new Map<string, number>()
+	const remoteResults = new Map<number, unknown>()
+	const queryId = (name: string, args: DefaultFunctionArgs) => {
+		const key = JSON.stringify([name, args])
+		if (!queryIds.has(key)) queryIds.set(key, queryIds.size)
+		return queryIds.get(key)!
+	}
 	for (const alias of Object.keys(options.queries))
 		queries.set(getFunctionName(options.queries[alias]), resolver(options.results[alias]))
 	for (const alias of Object.keys(options.mutations ?? {})) {
@@ -95,20 +106,26 @@ export function testKit<
 			}),
 		onUpdate(ref, args, receive, onError) {
 			const name = getFunctionName(ref)
+			const id = queryId(name, args)
 			let active = true
 			let generation = 0
 			let current: FunctionReturnType<typeof ref> | undefined
+			let currentError: Error | undefined
 			const emit = async () => {
 				const version = ++generation
 				try {
 					const result = await read(ref, args)
 					if (active && !closed && version === generation && result !== loading) {
+						currentError = undefined
 						current = result
+						remoteResults.set(id, result)
 						receive(result)
 					}
 				} catch (cause) {
-					if (active && !closed && version === generation)
-						onError?.(cause instanceof Error ? cause : new Error(String(cause)))
+					if (active && !closed && version === generation) {
+						currentError = cause instanceof Error ? cause : new Error(String(cause))
+						onError?.(currentError)
+					}
 				}
 			}
 			let subscriptions = watches.get(name)
@@ -120,7 +137,13 @@ export function testKit<
 				subscriptions.delete(emit)
 				if (!subscriptions.size) watches.delete(name)
 			}
-			return Object.assign(release, { unsubscribe: release, getCurrentValue: () => current })
+			return Object.assign(release, {
+				unsubscribe: release,
+				getCurrentValue: () => {
+					if (currentError) throw currentError
+					return current
+				},
+			})
 		},
 		async mutation(ref, args) {
 			if (closed) throw new Error('Test kit is closed')
@@ -134,6 +157,37 @@ export function testKit<
 			return structuredClone(await fixture(structuredClone(args))) as FunctionReturnType<typeof ref>
 		},
 	}
+	if (options.confirmed !== undefined) {
+		// Deterministic fixture evidence implements the same validated boundary as
+		// the native SDK. It does not simulate token fetching or authenticate a scope.
+		Object.assign(client, {
+			close: () => {
+				closed = true
+			},
+			connectionState: () => ({
+				isWebSocketConnected: confirmed,
+				connectionCount: confirmed ? 1 : 0,
+				inflightMutations: 0,
+			}),
+			subscribeToConnectionState: (listener: () => void) => {
+				connections.add(listener)
+				return () => {
+					connections.delete(listener)
+				}
+			},
+			sync: {
+				hasSyncedPastLastReconnect: () => confirmed,
+				addOnTransitionHandler: (listener: () => void) => {
+					connections.add(listener)
+					return () => {
+						connections.delete(listener)
+					}
+				},
+				state: { identityVersion: 0, queryId },
+				remoteQuerySet: { version: { identity: 0 }, remoteQueryResults: () => remoteResults },
+			},
+		})
+	}
 	const kit = createKit({
 		client,
 		adapter,
@@ -143,6 +197,13 @@ export function testKit<
 		...kit,
 		client,
 		adapter,
+		/** Release queued preview writes using confirmed, connected fixture evidence. */
+		async confirm() {
+			if (closed) throw new Error('Test kit is closed')
+			confirmed = true
+			for (const listener of connections) listener()
+			await Promise.all([...watches.values()].flatMap((set) => [...set].map((emit) => emit())))
+		},
 		/** Replace a fixture and deliver it to every active subscription for that query. */
 		async setQuery<K extends keyof Q>(alias: K, result: QueryFixture<Q[K]>) {
 			if (closed) throw new Error('Test kit is closed')

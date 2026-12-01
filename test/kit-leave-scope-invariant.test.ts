@@ -145,13 +145,23 @@ for (const sdk of ['simple', 'react'] as const)
 					q.from({ r: rows }).select(({ r }) => ({ n: count(r._id) })),
 				)
 				const invariant = leavingInvariant({ source: rows, plain, filtered, joined, aggregate })
+				let declarationNumber = 0
+				let leaving = false
 				const probeSubscriptions = () => {
-					const query = createLiveQueryCollection((q) => q.from({ row: rows }))
+					expect(kit.collection({ id: 'rows', query })).toBe(rows)
+					const id = `late-${declarationNumber++}`
+					const declared = kit.collection({ id, query })
+					expect(kit.collection({ id, query })).toBe(declared)
+					const dependent = createLiveQueryCollection((q) => q.from({ row: declared }))
 					expect(() => {
-						const subscription = query.subscribeChanges(() => {})
+						const subscription = dependent.subscribeChanges(() => {})
+						if (leaving) {
+							expect(declared.toArray).toEqual([])
+							expect(dependent.toArray).toEqual([])
+						}
 						subscription.unsubscribe()
 					}).not.toThrow()
-					void query.cleanup()
+					void dependent.cleanup()
 				}
 				let unavailable: ReturnType<typeof vi.spyOn> | undefined
 				let opened = false
@@ -202,8 +212,8 @@ for (const sdk of ['simple', 'react'] as const)
 							deletion.onsuccess = () => resolve()
 							deletion.onerror = () => reject(deletion.error)
 						})
-						await expect(kit.setScope('A')).rejects.toThrow('retired')
-						expect(rows.utils.getState().status).toBe('stale')
+						await expect.poll(() => rows.utils.getState().status).toBe('stale')
+						expect(plain.toArray.map((row) => row._id)).toEqual(['A-secret'])
 						expect(rows.toArray.map((row) => row._id)).toEqual(['A-secret'])
 					}
 					if (state === 'peer-retired') {
@@ -230,6 +240,7 @@ for (const sdk of ['simple', 'react'] as const)
 
 					probeSubscriptions()
 					invariant.arm()
+					leaving = true
 					const leave =
 						ending === 'purge' ? kit.purge() : kit.setScope(ending === 'null' ? null : 'B')
 					// Observe storage rejection immediately; it must not excuse retained in-memory rows.

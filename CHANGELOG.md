@@ -12,6 +12,35 @@ are this file's matching section.
 
 ## [Unreleased]
 
+## [2.0.0-rc.12]
+
+Fixes the regressions two applications found on rc.11, and what three reviews found on the fixes. All changes are in the experimental sync module.
+
+### Security
+
+- Leaving a scope by `setScope(null)`, a change of scope or `purge()` clears its rows from the collection and from every live query on it, whatever state the session was in. rc.11 kept them after the browser database was replaced under the page.
+- A scope opened before Convex has confirmed its identity rejects mutations at once and stores nothing. rc.11 did this only on a fresh page load.
+
+### Changed (experimental sync)
+
+- An accepted write's promise outlives the session that made it. `setScope(null)` or a change of scope no longer rejects it; when the scope opens again the write is sent once and the caller gets its result. The promise does not survive a page reload.
+- `kit.close()` rejects writes that are stored but not yet sent with `error.code === 'WRITE_STORED_ON_CLOSE'`. The write stays stored and is sent on the next open: do not submit it again.
+- A purge of a scope rejects the waiting writes of that scope with `ScopeRetiredError`.
+- A result from Convex settles the caller at once; recording it in storage is retried separately.
+- Several `KitScope` components with the same `identity` and `scope` on one kit share one open scope, which goes pending when the last one unmounts. Components that disagree stay pending and call `onError`.
+- `KitScope` calls `onError` when its open scope is purged by another tab or its storage is replaced. It does not reopen by itself: retry with `kit.setScope(scope)`. After a storage replacement rows stay readable as stale and `storageUnavailable` is true.
+- A `setScope` for the scope that is already being prepared joins that preparation. Do not await the kit's lifecycle methods inside `beforeScope`.
+- `openedScopeRegistry` accepts a promised adapter.
+
+### Fixed (experimental sync)
+
+- An asynchronous `beforeScope` left most warm reloads on `loading` with no rows.
+- After a purged scope was opened again, the collection had its rows but live queries on it stayed empty until a reload.
+- A paginated collection subscribed again when its scope opened and was live one round trip late.
+- `beforeScope` was not called with `confirmed: true` for a session opened by `setScope` or by a `KitScope` that remounted while auth was loading. `KitScope` no longer closes the scope on a remount in the same tick.
+- An inline `onError` made `KitScope` call `setScope` on every render.
+- With the registry, a database deleted under the page left writes failing with `Collection is closed` after the documented retry.
+
 ## [2.0.0-rc.11]
 
 Fixes what one application found on rc.10 when its scope changes while the user stays signed in, and a cross-tab gap two reviews found. All changes are in the experimental sync module.

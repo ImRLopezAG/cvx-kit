@@ -8,6 +8,7 @@ import {
 	canAcknowledge,
 	recheckClient,
 	warnUnconfirmedScope,
+	freshClient,
 } from './client'
 import { deliveryQueue, type KitWriteState, type UncertainWrite, decodeArgs } from './delivery'
 import { optimisticWrites, type SyncOptimisticEditor, type PredictionMatch } from './journal'
@@ -150,6 +151,7 @@ type SessionOptions = Omit<KitOptions, 'scope'> & {
 	scope: string
 	pending: boolean
 	hidePendingRows?: boolean
+	waitForEvidence?: boolean
 }
 export type KitCollectionOptions<
 	Q extends Query,
@@ -190,7 +192,9 @@ export function kitCollection<
 	return collectionForSession({ ...options, ...sessionOptions(options) })
 }
 export function createKit(inputOptions: KitOptions) {
-	let options = sessionOptions(inputOptions)
+	const initialScope =
+		inputOptions.scope !== null && freshClient(inputOptions.client) ? inputOptions.scope : null
+	let options = { ...sessionOptions(inputOptions), waitForEvidence: initialScope !== null }
 	let requested = inputOptions.scope
 	let hadScope = requested !== null
 	let switching = false
@@ -203,6 +207,10 @@ export function createKit(inputOptions: KitOptions) {
 	const collections = new Map<string, { reopen(options: SessionOptions): void; detach(): void }>()
 	const unavailable = () => closed || switching
 	return {
+		/** Matching initial scope may restore while the fresh client's auth is loading. */
+		get initialScope() {
+			return initialScope
+		},
 		collection<Q extends Query, M extends MutationRefs = {}, P extends QueryRefs = {}>(
 			input: Omit<KitCollectionOptions<Q, M, P>, keyof KitOptions>,
 		) {
@@ -244,7 +252,11 @@ export function createKit(inputOptions: KitOptions) {
 					await retiring.close()
 				} else await closing
 				if (closed || epoch !== generation) return
-				options = { ...sessionOptions({ ...inputOptions, scope: next }), hidePendingRows: hadScope }
+				options = {
+					...sessionOptions({ ...inputOptions, scope: next }),
+					hidePendingRows: hadScope,
+					waitForEvidence: next === initialScope && next !== null,
+				}
 				runtime = shared(options)
 				for (const binding of collections.values()) binding.reopen(options)
 				switching = false
@@ -1041,7 +1053,7 @@ function collectionForSession<
 			return [
 				alias,
 				(input: DefaultFunctionArgs = {}) => {
-					if (options.pending)
+					if (options.pending || runtime.awaitingEvidence)
 						return Promise.reject(
 							new LocalClientError(
 								'The viewer is not confirmed; mutations require a confirmed scope',
@@ -1223,6 +1235,7 @@ function session(options: SessionOptions & { adapter: SyncPersistence }, onClose
 			// A lifetime without a bound epoch cannot safely accept retirement messages.
 			void close().catch(() => {})
 		})
+	let evidenceReady = !options.waitForEvidence
 	let closed = false,
 		retired = false,
 		writes = Promise.resolve()
@@ -1271,6 +1284,8 @@ function session(options: SessionOptions & { adapter: SyncPersistence }, onClose
 		scope,
 		online: () =>
 			!options.pending &&
+			evidenceReady &&
+			canAcknowledge(client) &&
 			platformOnline() &&
 			(client.connectionState?.().isWebSocketConnected ?? true),
 		execute: (ref, args) => {
@@ -1376,8 +1391,16 @@ function session(options: SessionOptions & { adapter: SyncPersistence }, onClose
 		deny,
 		enqueue,
 		online: () => platformOnline() && (client.connectionState?.().isWebSocketConnected ?? true),
+		get awaitingEvidence() {
+			return !evidenceReady
+		},
 		grant(permit: ReturnType<typeof fence.acquire>) {
 			if (options.pending && options.hidePendingRows) return false
+			if (!evidenceReady) {
+				if (!canAcknowledge(client)) return false
+				evidenceReady = true
+				queue.changed()
+			}
 			const needed = fence.has(permit.key) || !fence.loaded || store.needsGrant(permit.key)
 			if (!canAcknowledge(client)) return !needed && permit.allows()
 			if (!permit.grant()) return false

@@ -2,14 +2,19 @@ import { useEffect, useRef, useState } from 'react'
 import { useConvexAuth } from 'convex/react'
 
 export type KitScopeProps = {
-	kit: { setScope(scope: string | null): Promise<void> }
+	kit: { setScope(scope: string | null): Promise<void>; readonly initialScope?: string | null }
 	scope: string | null
 }
 
 /** Drive a module-level kit from Convex's confirmed auth context. Renders nothing. */
 export function KitScope({ kit, scope }: KitScopeProps) {
 	const { isLoading, isAuthenticated } = useConvexAuth()
-	const committed = useRef({ kit, scope, waiting: false })
+	const committed = useRef({
+		kit,
+		scope,
+		waiting: false,
+		initial: scope !== null && kit.initialScope === scope,
+	})
 	const [failure, setFailure] = useState<{ cause: unknown } | null>(null)
 	useEffect(() => {
 		const previous = committed.current
@@ -18,9 +23,11 @@ export function KitScope({ kit, scope }: KitScopeProps) {
 				? true
 				: previous.kit === kit && previous.waiting
 		const confirmed = !isLoading && isAuthenticated
-		committed.current = { kit, scope, waiting: waiting && confirmed }
+		const initial =
+			previous.initial && previous.kit === kit && previous.scope === scope && isLoading
+		committed.current = { kit, scope, waiting: waiting && confirmed, initial }
 		let active = true
-		void kit.setScope(confirmed && !waiting ? scope : null).catch((cause) => {
+		void kit.setScope(initial || (confirmed && !waiting) ? scope : null).catch((cause) => {
 			if (active) setFailure({ cause })
 		})
 		return () => {

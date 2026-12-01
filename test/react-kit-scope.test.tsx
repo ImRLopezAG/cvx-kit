@@ -180,3 +180,44 @@ test('KitScope keeps rows during real SDK same-viewer scheduled token refresh', 
 		vi.useRealTimers()
 	}
 })
+
+test.each(storageKinds)(
+	'%s KitScope preserves a matching fresh initial scope while Convex is loading',
+	async (kind) => {
+		const fixture = await testStorage(kind)
+		await fixture.store.write('a', key('a'), '[{"_id":"saved-a"}]')
+		const net = nativeClient('react')
+		// SAFETY: this fixture constructs the selected React SDK client.
+		const client = net.client as ConvexReactClient
+		const kit = createKit({ client, adapter: fixture.store, scope: 'a' })
+		const rows = kit.collection({ id: 'rows', query })
+		const root = createRoot(document.createElement('div'))
+		const fetchAccessToken = async () => new Promise<string>(() => {})
+		const useAuth = () => ({ isLoading: false, isAuthenticated: true, fetchAccessToken })
+		try {
+			await act(async () => {
+				root.render(
+					createElement(
+						StrictMode,
+						{},
+						createElement(
+							ConvexProviderWithAuth,
+							{ client, useAuth },
+							createElement(KitScope, { kit, scope: 'a' }),
+						),
+					),
+				)
+				await pause()
+			})
+			await expect.poll(() => rows.toArray.map((row) => row._id)).toEqual(['saved-a'])
+			expect(rows.toArray.map((row) => row._id)).toEqual(['saved-a'])
+			expect(rows.utils.getState().status).toBe('historical')
+		} finally {
+			await act(async () => root.unmount())
+			await kit.close()
+			net.open()
+			await client.close()
+			await fixture.cleanup()
+		}
+	},
+)

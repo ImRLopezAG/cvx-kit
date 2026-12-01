@@ -63,6 +63,20 @@ type NativeSync = {
 	}
 	remoteQuerySet: { version: { identity: number }; remoteQueryResults(): Map<number, unknown> }
 }
+/** A never-connected native client with no applied identity or cached query outcomes.
+ * This proves absence of a previous server viewer, not completion of a token fetch. */
+export function freshClient(client: KitClient): boolean {
+	if (!('close' in client)) return false
+	const sync = nativeSync(client)
+	return (
+		!!sync &&
+		client.connectionState?.().connectionCount === 0 &&
+		sync.state.identityVersion === 0 &&
+		sync.remoteQuerySet.version.identity === 0 &&
+		sync.remoteQuerySet.remoteQueryResults().size === 0
+	)
+}
+
 /** Observe SDK evidence and lifetime without changing the app's mutation path. */
 export function clientBoundary(client: KitClient): KitClient {
 	const previous = boundaries.get(client)

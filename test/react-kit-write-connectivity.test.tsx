@@ -67,15 +67,16 @@ for (const sdk of ['simple', 'react'] as const)
 					await pause()
 				})
 				expect(rows.utils.getWriteState()).toMatchObject({ online: true, canDeliver: false })
+				const reply = rows.mutations.write({})
+				void reply.catch(() => {})
+				await reply.stored
 				await rows.utils.flushWrites()
 				expect(net.mutations()).toHaveLength(0)
 				await act(async () => {
 					net.transition(net.adds().at(-1)!.queryId, 'success', [], undefined, true)
 					await pause()
 				})
-				await expect
-					.poll(() => rows.utils.getWriteState())
-					.toMatchObject({ online: true, canDeliver: true })
+				await expect.poll(() => net.mutations().length).toBe(1)
 				expect(online).not.toContain(false)
 			} finally {
 				unsubscribe()

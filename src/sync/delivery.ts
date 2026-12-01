@@ -417,6 +417,10 @@ export function deliveryQueue(config: {
 				const answer = await config.storage.outbox(
 					config.scope,
 					(state) => {
+						// Storage may have been recreated since load. Allocate a new identity
+						// atomically; existing writes keep their original ledger envelopes.
+						if (config.serverLedger && !state.engine)
+							state.engine = { clientId: crypto.randomUUID(), next: 1 }
 						pruneFailed(state)
 						const value = change(state)
 						// Retain terminal evidence for this reconciliation even when the host
@@ -622,8 +626,6 @@ export function deliveryQueue(config: {
 				state.held = false
 				delete state.holdCause
 			}
-			if (config.serverLedger && !state.engine)
-				state.engine = { clientId: crypto.randomUUID(), next: 1 }
 			return state.entries
 		}).then(() => {
 			loaded = true

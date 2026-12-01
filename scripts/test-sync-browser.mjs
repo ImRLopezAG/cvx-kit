@@ -622,17 +622,17 @@ try {
             const d = await syncTest.indexedDbAdapter({name:'delete'})
             const query = syncTest.makeFunctionReference('delete:rows')
             const write = syncTest.makeFunctionReference('delete:write')
-            let calls = 0
-            const client = {onUpdate(_ref,_args,receive){queueMicrotask(()=>receive([{_id:'row'}]));return()=>{}},mutation:async()=>{calls++;return null}}
-            const kit = syncTest.createKit({client,adapter:d,scope:'A'})
+            const calls = []
+            const client = {onUpdate(_ref,_args,receive){queueMicrotask(()=>receive([{_id:'row'}]));return()=>{}},mutation:async(_ref,args)=>{calls.push(args._sync);return null}}
+            const kit = syncTest.createKit({client,adapter:d,scope:'A',serverLedger:true})
             const rows = kit.collection({id:'rows',query,mutations:{write}})
             try {
                 await rows.preload(); await rows.mutations.write()
                 await new Promise((resolve,reject)=>{const r=indexedDB.deleteDatabase('delete');r.onsuccess=resolve;r.onerror=reject})
-                await kit.setScope(null); await kit.setScope('A'); await rows.utils.awaitSync()
+                await kit.setScope('A'); await rows.utils.awaitSync()
                 await rows.mutations.write(); await rows.utils.retryPersistence()
                 await new Promise(resolve=>setTimeout(resolve,0))
-                return calls===2 && rows.utils.getState().status==='live' && !rows.utils.getWriteState().storageUnavailable && !failures.length
+                return calls.length===2 && calls[0].clientId!==calls[1].clientId && calls[1].seq===1 && rows.utils.getState().status==='live' && !rows.utils.getWriteState().storageUnavailable && !failures.length
             } finally {await kit.close();await d.close();removeEventListener('unhandledrejection',failed)}
         }),
     )

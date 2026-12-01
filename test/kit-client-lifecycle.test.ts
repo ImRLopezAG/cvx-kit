@@ -28,6 +28,7 @@ for (const kind of storageKinds)
 				const seed = kitCollection({
 					id: 'rows',
 					scope: 'lifecycle',
+					auth: false,
 					query,
 					adapter: storage.store,
 					client: {
@@ -56,6 +57,8 @@ for (const kind of storageKinds)
 				const c = kitCollection({
 					id: 'rows',
 					scope: 'lifecycle',
+					// This inert-wire fixture tests anonymous cache restore after close.
+					auth: false,
 					query,
 					client: sdk,
 					adapter: storage.store,

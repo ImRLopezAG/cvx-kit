@@ -188,53 +188,57 @@ test('mutation handlers are typed, recorded and confirm through genuine kit writ
 	}
 })
 
-test('fresh unconfirmed fixtures queue predictions without invoking mutation handlers', async () => {
-	const options = {
-		confirmed: false,
-		queries: { list },
-		results: { list: rows },
-		mutations: { rename },
-		handlers: { rename: () => null },
-	}
-	const f = testKit(options)
-	const tasks = f.collection({
-		id: 'unconfirmed',
-		query: list,
-		args: { team: 'one' },
-		mutations: {
-			rename: {
-				mutation: rename,
-				optimistic: (args, tx) => tx.insert({ _id: args.id, title: args.title }),
+test.each([false, true])(
+	'fresh unconfirmed fixtures auth=%s queue predictions without invoking mutation handlers',
+	async (auth) => {
+		const options = {
+			confirmed: false,
+			auth,
+			queries: { list },
+			results: { list: rows },
+			mutations: { rename },
+			handlers: { rename: () => null },
+		}
+		const f = testKit(options)
+		const tasks = f.collection({
+			id: 'unconfirmed',
+			query: list,
+			args: { team: 'one' },
+			mutations: {
+				rename: {
+					mutation: rename,
+					optimistic: (args, tx) => tx.insert({ _id: args.id, title: args.title }),
+				},
 			},
-		},
-	})
-	let outcome = 'pending'
-	try {
-		void tasks.mutations.rename({ id: 'new', title: 'Offline edit' }).then(
-			() => {
-				outcome = 'success'
-			},
-			() => {
-				outcome = 'error'
-			},
-		)
-		await tasks.utils.flushWrites()
-		expect(f.mutationCalls('rename')).toEqual([])
-		expect(tasks.utils.getWriteState()).toMatchObject({
-			online: false,
-			pendingCount: 1,
-			held: false,
 		})
-		expect(tasks.get('new')?.title).toBe('Offline edit')
-		expect(outcome).toBe('pending')
-		await f.confirm()
-		await tasks.utils.flushWrites()
-		await expect.poll(() => outcome).toBe('success')
-		expect(f.mutationCalls('rename')).toEqual([{ id: 'new', title: 'Offline edit' }])
-	} finally {
-		await f.close()
-	}
-})
+		let outcome = 'pending'
+		try {
+			void tasks.mutations.rename({ id: 'new', title: 'Offline edit' }).then(
+				() => {
+					outcome = 'success'
+				},
+				() => {
+					outcome = 'error'
+				},
+			)
+			await tasks.utils.flushWrites()
+			expect(f.mutationCalls('rename')).toEqual([])
+			expect(tasks.utils.getWriteState()).toMatchObject({
+				online: false,
+				pendingCount: 1,
+				held: false,
+			})
+			expect(tasks.get('new')?.title).toBe('Offline edit')
+			expect(outcome).toBe('pending')
+			await f.confirm()
+			await tasks.utils.flushWrites()
+			await expect.poll(() => outcome).toBe('success')
+			expect(f.mutationCalls('rename')).toEqual([{ id: 'new', title: 'Offline edit' }])
+		} finally {
+			await f.close()
+		}
+	},
+)
 
 test('unregistered queries and mutations fail explicitly', async () => {
 	const f = testKit({ queries: { list }, results: { list: rows }, mutations: { rename } })

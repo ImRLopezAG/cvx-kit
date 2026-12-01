@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
-import { createKit, memoryAdapter } from '../src/sync'
+import { createKit, kitCollection, memoryAdapter } from '../src/sync'
 import {
 	freshClient,
 	clientBoundary,
@@ -16,6 +16,33 @@ const key = JSON.stringify([1, 'A', 'collection', 'preview:rows', 'rows', null, 
 const pause = (ms = 0) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
 for (const sdk of ['simple', 'react'] as const) {
+	test(`${sdk} standalone previews its initial cache and waits for authenticated publication`, async () => {
+		const net = nativeClient(sdk),
+			adapter = memoryAdapter()
+		await adapter.write('A', key, '[{"_id":"saved"}]')
+		const rows = kitCollection({ client: net.client, adapter, scope: 'A', id: 'rows', query })
+		try {
+			await rows.preload()
+			expect(rows.toArray.map((row) => row._id)).toEqual(['saved'])
+			net.open()
+			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'anonymous' }])
+			await pause()
+			expect(rows.toArray.map((row) => row._id)).toEqual(['saved'])
+			expect(await adapter.read('A', key)).toBe('[{"_id":"saved"}]')
+			net.client.setAuth(
+				async () => 'viewer-A',
+				() => {},
+			)
+			await pause()
+			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'authenticated' }])
+			await expect.poll(() => rows.utils.getState().status).toBe('live')
+			expect(rows.toArray.map((row) => row._id)).toEqual(['authenticated'])
+		} finally {
+			await rows.utils.close()
+			await net.client.close()
+		}
+	})
+
 	test(`${sdk} late first scope previews once and cannot reactivate after scope changes`, async () => {
 		const net = nativeClient(sdk),
 			adapter = memoryAdapter()

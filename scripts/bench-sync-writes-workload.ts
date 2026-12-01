@@ -130,7 +130,8 @@ async function subject(kind, path) {
 			db = sqliteShim(join(path, 'expo.sqlite'))
 			disk = await expoAdapter(db)
 		}
-		rows = kitCollection({ id:'projects',client,scope:kind,adapter:disk,query:api.projects.list,args:{status:'active'}, mutations:{rename:{mutation:writes.writeApi.writes.rename,optimistic:(args,tx)=>tx.update(args.id,d=>{d.name=args.name})}} })
+		// This workload's protocol peer never installs SDK auth; scope partitions storage only.
+		rows = kitCollection({ auth:false,id:'projects',client,scope:kind,adapter:disk,query:api.projects.list,args:{status:'active'}, mutations:{rename:{mutation:writes.writeApi.writes.rename,optimistic:(args,tx)=>tx.update(args.id,d=>{d.name=args.name})}} })
 		await rows.preload()
 		await rows.utils.awaitSync()
 	}

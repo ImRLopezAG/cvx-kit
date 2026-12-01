@@ -25,6 +25,11 @@ for (const sdk of ['simple', 'react'] as const)
 					? net.client.watchQuery(query, {}).onUpdate(() => {})
 					: net.client.onUpdate(query, {}, () => {})
 			net.open()
+			net.client.setAuth(
+				async () => 'alice-token',
+				() => {},
+			)
+			await tick()
 			const id = net.adds()[0]!.queryId
 			net.transition(id, 'success', [{ _id: 'alice' }])
 			await tick()

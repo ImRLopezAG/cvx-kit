@@ -3,12 +3,14 @@ import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import { createKit } from '../src/sync'
 import { nativeClient } from './fixture-sync/native-client'
+
+// This suite tests transport/lifecycle behavior with intentionally anonymous SDK sessions.
 const mutation = makeFunctionReference<'mutation', {}, null>('retained:write')
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('retained:rows')
 for (const sdk of ['simple', 'react'] as const) {
 	test(`${sdk} scope opening retains the pending subscription without another round trip`, async () => {
 		const net = nativeClient(sdk)
-		const kit = createKit({ client: net.client, scope: null })
+		const kit = createKit({ auth: false, client: net.client, scope: null })
 		const rows = kit.collection({ id: 'rows', query })
 		const ready = rows.preload()
 		net.open()
@@ -29,7 +31,7 @@ for (const sdk of ['simple', 'react'] as const) {
 for (const sdk of ['simple', 'react'] as const)
 	test(`${sdk} rejected release retains the live subscription`, async () => {
 		const net = nativeClient(sdk)
-		const kit = createKit({ client: net.client, scope: 'a' })
+		const kit = createKit({ auth: false, client: net.client, scope: 'a' })
 		const rows = kit.collection({ id: 'rows', query, mutations: { write: mutation } })
 		const ready = rows.preload()
 		net.open()

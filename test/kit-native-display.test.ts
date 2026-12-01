@@ -4,6 +4,8 @@ import { makeFunctionReference } from 'convex/server'
 import { createKit, memoryAdapter } from '../src/sync'
 import type { KitEditor } from '../src/sync/collection'
 import { nativeClient } from './fixture-sync/native-client'
+
+// This suite tests transport/lifecycle behavior with intentionally anonymous SDK sessions.
 const query = makeFunctionReference<'query', {}, { _id: string; text: string }[]>('display:list')
 const lateQuery = makeFunctionReference<'query', {}, { _id: string; text: string }[]>(
 	'display:late',
@@ -24,7 +26,7 @@ for (const sdk of ['simple', 'react'] as const)
 			test(`${sdk} ${owner} ${paginated ? 'pages' : 'list'} publishes peer and first rows during mutation flight`, async () => {
 				const net = nativeClient(sdk),
 					adapter = memoryAdapter()
-				const kit = createKit({ client: net.client, adapter, scope: 'initial' })
+				const kit = createKit({ auth: false, client: net.client, adapter, scope: 'initial' })
 				const writes = {
 					write: {
 						mutation,

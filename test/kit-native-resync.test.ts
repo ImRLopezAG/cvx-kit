@@ -5,6 +5,8 @@ import { kitCollection, type KitClient } from '../src/sync'
 import { clientBoundary } from '../src/sync/client'
 import { nativeClient } from './fixture-sync/native-client'
 
+// This suite tests transport/lifecycle behavior with intentionally anonymous SDK sessions.
+
 const query = makeFunctionReference<'query', {}, { _id: string }[] | null>('rows:resync')
 for (const sdk of ['simple', 'react'] as const)
 	for (const resultKind of ['list', 'null'] as const)
@@ -12,7 +14,13 @@ for (const sdk of ['simple', 'react'] as const)
 			test(`${sdk}: ${resultKind} unchanged reconnect ${outcome} settles refresh and readiness`, async () => {
 				const value = resultKind === 'list' ? [{ _id: 'same' }] : null
 				const net = nativeClient(sdk)
-				const rows = kitCollection({ id: 'rows', scope: 'resync', client: net.client, query })
+				const rows = kitCollection({
+					auth: false,
+					id: 'rows',
+					scope: 'resync',
+					client: net.client,
+					query,
+				})
 				try {
 					void rows.preload().catch(() => {})
 					net.open()
@@ -58,7 +66,13 @@ for (const sdk of ['simple', 'react'] as const)
 for (const sdk of ['simple', 'react'] as const)
 	test(`${sdk}: disconnected refresh remains pending until owner cancellation`, async () => {
 		const net = nativeClient(sdk)
-		const rows = kitCollection({ id: 'rows', scope: 'offline-owner', client: net.client, query })
+		const rows = kitCollection({
+			auth: false,
+			id: 'rows',
+			scope: 'offline-owner',
+			client: net.client,
+			query,
+		})
 		try {
 			void rows.preload().catch(() => {})
 			net.open()

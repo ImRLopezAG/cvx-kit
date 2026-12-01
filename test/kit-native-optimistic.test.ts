@@ -9,6 +9,8 @@ import { refusalIdentity } from '../src/sync/refusal'
 import { clientBoundary, LocalClientError } from '../src/sync/client'
 import type { DeliveryWrite } from '../src/sync/delivery'
 import { nativeClient } from './fixture-sync/native-client'
+
+// This suite tests transport/lifecycle behavior with intentionally anonymous SDK sessions.
 import { storageKinds, testStorage } from './fixture-sync/stores'
 
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('rows:optimistic')
@@ -17,7 +19,7 @@ const mutation = makeFunctionReference<'mutation', {}, null>('rows:write')
 test('close inside nested optimistic dispatch cancels tentative positive evidence', async () => {
 	const net = nativeClient('react')
 	if (!('watchQuery' in net.client)) throw new Error('Expected React client')
-	const boundary = clientBoundary(net.client)
+	const boundary = clientBoundary(net.client, false)
 	const other = makeFunctionReference<'query', {}, number>('other:close-reentrant')
 	const stop = 'onUpdate' in boundary ? boundary.onUpdate(query, {}, () => {}) : () => {}
 	let armed = false,
@@ -66,7 +68,7 @@ test('close inside nested optimistic dispatch cancels tentative positive evidenc
 test('a reentrant optimistic callback cannot borrow its enclosing server transition evidence', async () => {
 	const net = nativeClient('react')
 	if (!('watchQuery' in net.client)) throw new Error('Expected React client')
-	const boundary = clientBoundary(net.client)
+	const boundary = clientBoundary(net.client, false)
 	const other = makeFunctionReference<'query', {}, number>('other:reentrant')
 	const stop = 'onUpdate' in boundary ? boundary.onUpdate(query, {}, () => {}) : () => {}
 	let armed = false
@@ -118,6 +120,7 @@ test.each(storageKinds)(
 		const net = nativeClient('react')
 		const scope = 'deferred-server'
 		const rows = kitCollection({
+			auth: false,
 			id: 'rows',
 			scope,
 			adapter: fixture.store,
@@ -181,6 +184,7 @@ for (const sdk of ['simple', 'react'] as const)
 					state.entries.push(sent)
 				})
 				const kit = createKit({
+					auth: false,
 					client: net.client,
 					adapter: fixture.store,
 					scope: fresh ? scope : 'bootstrap',
@@ -263,7 +267,13 @@ test('unrelated native optimistic query works on the same React client without r
 	renderToString(
 		createElement(ConvexProvider, { client: net.client }, createElement(ExistingScreen)),
 	)
-	const rows = kitCollection({ id: 'rows', scope: 'shared', client: net.client, query })
+	const rows = kitCollection({
+		auth: false,
+		id: 'rows',
+		scope: 'shared',
+		client: net.client,
+		query,
+	})
 	try {
 		void rows.preload().catch(() => {})
 		net.open()
@@ -284,7 +294,7 @@ test('unrelated native optimistic query works on the same React client without r
 
 test('a React optimistic value cannot satisfy a one-shot while the native mutation is in flight', async () => {
 	const net = nativeClient('react')
-	const boundary = clientBoundary(net.client)
+	const boundary = clientBoundary(net.client, false)
 	const release = 'onUpdate' in boundary ? boundary.onUpdate(query, {}, () => {}) : () => {}
 	try {
 		net.open()
@@ -339,6 +349,7 @@ test.each(storageKinds)('%s native overlay cannot acknowledge a saved refusal', 
 		)
 		.catch(() => {})
 	const rows = kitCollection({
+		auth: false,
 		id: 'rows',
 		scope,
 		adapter: fixture.store,
@@ -363,7 +374,7 @@ test.each(storageKinds)('%s native overlay cannot acknowledge a saved refusal', 
 
 test('an unrelated server transition cannot lend evidence to a synchronous optimistic callback', async () => {
 	const net = nativeClient('react')
-	const boundary = clientBoundary(net.client)
+	const boundary = clientBoundary(net.client, false)
 	const other = makeFunctionReference<'query', {}, null>('other:evidence')
 	const stopRows = 'onUpdate' in boundary ? boundary.onUpdate(query, {}, () => {}) : () => {}
 	const stopOther = 'onUpdate' in boundary ? boundary.onUpdate(other, {}, () => {}) : () => {}

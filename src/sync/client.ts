@@ -24,7 +24,8 @@ export function ownedQuery(
 		return value
 	})
 }
-const boundaries = new WeakMap<KitClient, KitClient>()
+const boundaries = new WeakMap<KitClient, Map<boolean, KitClient>>()
+const boundaryClients = new WeakSet<KitClient>()
 const clientRechecks = new WeakMap<KitClient, () => void>()
 /** Retry cached delivery after a collection's durable refusal metadata loads. */
 export const recheckClient = (client: KitClient) => clientRechecks.get(client)?.()
@@ -68,10 +69,12 @@ type NativeSync = {
 		hasAuth?(): boolean
 		queryId(name: string, args: DefaultFunctionArgs): number | null
 	}
-	remoteQuerySet: { version: { identity: number }; remoteQueryResults(): Map<number, unknown> }
+	remoteQuerySet: {
+		version: { identity: number }
+		remoteQueryResults(): Map<number, unknown>
+	}
 }
-/** A native client before any applied identity or cached query outcomes.
- * This proves absence of a previous server viewer, not completion of a token fetch. */
+/** Current blank native state, not a lifetime history or completion of token fetching. */
 export function freshClient(client: KitClient): boolean {
 	if (!('close' in client)) return false
 	try {
@@ -93,8 +96,9 @@ export function freshClient(client: KitClient): boolean {
 }
 
 /** Observe SDK evidence and lifetime without changing the app's mutation path. */
-export function clientBoundary(client: KitClient): KitClient {
-	const previous = boundaries.get(client)
+export function clientBoundary(client: KitClient, auth = true): KitClient {
+	if (boundaryClients.has(client)) return client
+	const previous = boundaries.get(client)?.get(auth)
 	if (previous) return previous
 	const native = 'close' in client && typeof client.close === 'function'
 	let closed = 'closed' in client && client.closed === true
@@ -124,6 +128,7 @@ export function clientBoundary(client: KitClient): KitClient {
 			}
 			const state = client.connectionState!()
 			return (
+				(!auth || (base.state.hasAuth?.() === true && base.state.identityVersion > 0)) &&
 				state.isWebSocketConnected &&
 				base.hasSyncedPastLastReconnect() &&
 				base.state.identityVersion === base.remoteQuerySet.version.identity &&
@@ -146,6 +151,7 @@ export function clientBoundary(client: KitClient): KitClient {
 		if (closed || unsupported || !base) return false
 		if (eligible(undefined, {}, false)) confirmedIdentity = base.state.identityVersion
 		return (
+			(!auth || (base.state.hasAuth?.() === true && base.state.identityVersion > 0)) &&
 			confirmedIdentity !== undefined &&
 			confirmedIdentity === base.state.identityVersion &&
 			confirmedIdentity === base.remoteQuerySet.version.identity
@@ -344,18 +350,20 @@ export function clientBoundary(client: KitClient): KitClient {
 	}
 	if (client.mutation) boundary.mutation = client.mutation.bind(client)
 	const canDisplay = () => notifyingVisible && eligible(undefined, {}, false)
-	publications.set(client, canDisplay)
+	if (auth) publications.set(client, canDisplay)
 	publications.set(boundary, canDisplay)
-	admissions.set(client, canEnqueue)
+	if (auth) admissions.set(client, canEnqueue)
 	admissions.set(boundary, canEnqueue)
 	const canAccept = () => notifyingSafe && eligible()
-	acknowledgements.set(client, canAccept)
+	if (auth) acknowledgements.set(client, canAccept)
 	acknowledgements.set(boundary, canAccept)
 	if (client.subscribeToConnectionState)
 		boundary.subscribeToConnectionState = (listener) =>
 			closed ? () => {} : client.subscribeToConnectionState!(listener)
-	boundaries.set(client, boundary)
-	boundaries.set(boundary, boundary)
+	let modes = boundaries.get(client)
+	if (!modes) boundaries.set(client, (modes = new Map()))
+	modes.set(auth, boundary)
+	boundaryClients.add(boundary)
 	clientRechecks.set(client, recheck)
 	clientRechecks.set(boundary, recheck)
 	return boundary

@@ -139,6 +139,9 @@ export type KitOptions = {
 	client: KitClient
 	/** Initial viewer. null means live UI only, no persistence or delivery. */
 	scope: string | null
+	/** Require applied and server-confirmed native authentication. Defaults to true.
+	 * Set false only for an auth-free app whose scope is a storage partition. */
+	auth?: boolean
 	/** Undefined uses fail-closed server-error classification; returning false keeps saved rows. */
 	isRefusal?: (error: unknown) => boolean | undefined
 	/** Mutation session refusal override. Undefined defaults to UNAUTHENTICATED. */
@@ -267,7 +270,7 @@ export function createKit(inputOptions: KitOptions) {
 	let purged = false
 	const scopeErrors = new Set<(cause: ScopeRetiredError) => void>()
 	function openOptions(next: string | null, confirming = false): SessionOptions {
-		const fresh = next !== null && freshClient(inputOptions.client)
+		const fresh = next !== null && next === initialScope && freshClient(inputOptions.client)
 		return {
 			...sessionOptions({ ...inputOptions, scope: next }),
 			preserveRows: confirming,
@@ -489,6 +492,7 @@ export function createKit(inputOptions: KitOptions) {
 	}
 }
 function sessionOptions(options: KitOptions): SessionOptions {
+	const fresh = options.scope !== null && freshClient(options.client)
 	return options.scope === null
 		? {
 				...options,
@@ -498,7 +502,13 @@ function sessionOptions(options: KitOptions): SessionOptions {
 				channel: undefined,
 				beforeScope: undefined,
 			}
-		: { ...options, scope: options.scope, pending: false, requireEvidence: true }
+		: {
+				...options,
+				scope: options.scope,
+				pending: false,
+				waitForEvidence: fresh,
+				requireEvidence: !fresh && options.auth !== false,
+			}
 }
 
 /** Keep the public handle and its subscriptions while replacing all scope-owned closures. */
@@ -510,7 +520,9 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	confirmation: () => Promise<void> | undefined,
 ) {
 	const subscriptions =
-		'close' in initial.client ? retainedSubscriptions(clientBoundary(initial.client)) : undefined
+		'close' in initial.client
+			? retainedSubscriptions(clientBoundary(initial.client, initial.auth))
+			: undefined
 	let current!: KitUtils
 	let detached = false
 	let disposed = false
@@ -742,7 +754,7 @@ function collectionForSession<
 	type R = Extract<Row<Q>, object>
 	const runtime = shared(options),
 		{ scope } = options
-	const client = clientBoundary(options.client)
+	const client = clientBoundary(options.client, options.auth)
 	const name = getFunctionName(options.query),
 		pageSize = options.pageSize
 	if (pageSize !== undefined && (!Number.isSafeInteger(pageSize) || pageSize < 1))
@@ -1092,6 +1104,9 @@ function collectionForSession<
 						[key, refusal],
 						async () => {
 							await runtime.fence.ready
+							// Only the retained first-scope designation permits historical
+							// restoration before this client has confirmed its viewer.
+							if (options.requireEvidence && !canAdmit(client)) return
 							const bytes = await runtime.store.read(key)
 							if (!bytes || !valid() || epoch !== refreshEpoch || !permit.allows()) return
 							try {
@@ -1114,6 +1129,12 @@ function collectionForSession<
 					)
 					.catch(() => {})
 					.finally(() => {
+						if (valid() && options.waitForEvidence && !baseReady) {
+							// An initial offline insert may predict over an empty local base.
+							// This grants no server authority and does not mark an empty source ready.
+							baseReady = true
+							base.resolve()
+						}
 						cacheLoaded.resolve()
 						if (valid()) {
 							options.subscriptions?.settle()
@@ -1623,6 +1644,8 @@ function shared(options: SessionOptions) {
 	}
 	if (current.serverLedger !== !!options.serverLedger)
 		throw new Error('Collections sharing a session must use the same serverLedger mode')
+	if (current.auth !== (options.auth !== false))
+		throw new Error('Collections sharing a session must use the same auth mode')
 	return current
 }
 function session(
@@ -1652,7 +1675,7 @@ function session(
 		},
 	)
 	const { adapter } = persistence
-	const client = clientBoundary(options.client)
+	const client = clientBoundary(options.client, options.auth)
 	if (!options.pending) warnUnconfirmedScope(options.client)
 	const journal = optimisticWrites()
 	const ledger = durabilityLedger(),
@@ -1853,6 +1876,7 @@ function session(
 		prepared: persistence.prepared,
 		journal,
 		serverLedger: !!options.serverLedger,
+		auth: options.auth !== false,
 		queue,
 		rowKeys,
 		collections,
@@ -1873,7 +1897,7 @@ function session(
 			confirmPreparation()
 			if (provisionalPreparation && options.onConfirmed && canPublish(client)) return false
 			if (options.pending && options.hidePendingRows) return false
-			if (options.requireEvidence && !canPublish(client)) return false
+			if (!canPublish(client)) return false
 			// Identity/resync evidence can become usable again without a transport
 			// change or a changed query value. Every grant must wake the current queue.
 			if (canAcknowledge(client)) {
@@ -1997,7 +2021,13 @@ function retainedSubscriptions(client: KitClient) {
 	let holding = false
 	const entries = new Map<
 		string,
-		{ stop(): void; listeners: Set<{ receive(result: unknown): void; fail(error: unknown): void }> }
+		{
+			stop(): void
+			listeners: Set<{
+				receive(result: unknown): void
+				fail(error: unknown): void
+			}>
+		}
 	>()
 	const sweep = () => {
 		for (const [key, entry] of entries)

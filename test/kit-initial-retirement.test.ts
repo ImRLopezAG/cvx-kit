@@ -103,6 +103,11 @@ for (const sdk of ['simple', 'react'] as const)
 			net.open()
 			await tick()
 			await tick()
+			net.client.setAuth(
+				async () => 'initial-token',
+				() => {},
+			)
+			await tick()
 			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'server' }])
 			await expect.poll(() => before.mock.calls.length).toBe(2)
 			expect(before).toHaveBeenLastCalledWith('s', { confirmed: true })

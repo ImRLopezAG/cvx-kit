@@ -6,6 +6,8 @@ import { deliveryQueue, type DeliveryDefinition } from '../src/sync/delivery'
 import { deferredPersistence } from '../src/sync/deferred-persistence'
 import { nativeClient } from './fixture-sync/native-client'
 
+// This suite tests transport/lifecycle behavior with intentionally anonymous SDK sessions.
+
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('owner:rows')
 const write = makeFunctionReference<'mutation', {}, null>('owner:write')
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
@@ -25,7 +27,7 @@ for (const sdk of ['simple', 'react'] as const)
 				serverLedger: true,
 				writes: { retryMs: 100000 },
 			}
-			const firstKit = createKit({ ...options, adapter: Promise.resolve(raw) })
+			const firstKit = createKit({ auth: false, ...options, adapter: Promise.resolve(raw) })
 			const first = firstKit.collection({ id: 'rows', query, mutations: { write } })
 			let reopened: typeof first | undefined
 			try {
@@ -51,7 +53,7 @@ for (const sdk of ['simple', 'react'] as const)
 				await firstKit.setScope(null)
 				expect(result).toBe('pending')
 				if (!inflight) await net.reconnect()
-				reopened = kitCollection({ ...options, adapter: Promise.resolve(raw) })
+				reopened = kitCollection({ auth: false, ...options, adapter: Promise.resolve(raw) })
 				void reopened.preload()
 				await tick()
 				await expect.poll(() => net.adds().length).toBeGreaterThan(0)

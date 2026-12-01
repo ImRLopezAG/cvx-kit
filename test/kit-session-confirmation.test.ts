@@ -101,7 +101,7 @@ for (const sdk of ['simple', 'react'] as const)
 		})
 
 for (const sdk of ['simple', 'react'] as const)
-	test(`${sdk} never-connected reopened scope preserves historical preview and queues writes`, async () => {
+	test(`${sdk} never-connected reopened scope has no renewed historical preview or provisional admission`, async () => {
 		const adapter = memoryAdapter(),
 			net = nativeClient(sdk)
 		await adapter.write('A', key, '[{"_id":"saved"}]')
@@ -114,17 +114,13 @@ for (const sdk of ['simple', 'react'] as const)
 			await derived.preload()
 			await kit.setScope(null)
 			await kit.setScope('A')
-			await expect.poll(() => rows.toArray.map((row) => row._id)).toEqual(['saved'])
-			await expect.poll(() => derived.toArray.map((row) => row._id)).toEqual(['saved'])
-			expect(rows.utils.getState().status).toBe('historical')
-			const outcome = rows.mutations.write().then(
-				() => 'accepted',
-				(cause) => cause.message,
-			)
-			await rows.utils.flushWrites()
-			expect(await Promise.race([outcome, tick().then(() => 'pending')])).toBe('pending')
+			await tick()
+			expect(rows.toArray).toEqual([])
+			expect(derived.toArray).toEqual([])
+			expect(rows.utils.getState().status).toBe('loading')
+			await expect(rows.mutations.write()).rejects.toThrow('viewer is not confirmed')
 			expect(net.mutations()).toHaveLength(0)
-			expect((await adapter.outbox!('A', (state) => state.entries)).length).toBe(1)
+			expect(await adapter.outbox!('A', (state) => state.entries.length)).toBe(0)
 		} finally {
 			dependent.unsubscribe()
 			await derived.cleanup()

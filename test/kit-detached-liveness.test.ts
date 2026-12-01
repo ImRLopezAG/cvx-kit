@@ -281,6 +281,7 @@ for (const sdk of ['simple', 'react'] as const)
 				})
 				await registry.activate('A')
 				const kit = createKit({
+					auth: false,
 					client: net.client,
 					adapter: registry.adapter,
 					scope: 'A',
@@ -322,6 +323,7 @@ for (const sdk of ['simple', 'react'] as const)
 				const disk = oneShotFailure(fixture.store),
 					adapter = disk.adapter
 				const kit = createKit({
+					auth: false,
 					client: net.client,
 					adapter,
 					scope: 'A',

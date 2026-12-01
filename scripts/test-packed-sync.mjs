@@ -63,7 +63,7 @@ let online=false
 const listeners=new Set<()=>void>()
 const client={query:(ref:any,args:any)=>t.query(ref,args),mutation:(ref:any,args:any)=>t.mutation(ref,args),onUpdate(ref:any,args:any,receive:any){void t.query(ref,args).then(receive);return ()=>{}},connectionState:()=>({isWebSocketConnected:online}),subscribeToConnectionState(fn:()=>void){listeners.add(fn);return ()=>listeners.delete(fn)}}
 const adapter=memoryAdapter()
-const options={id:'tasks',scope:'fixture',adapter,query:refs.list,mutations:{rename:{mutation:refs.rename,optimistic:(a:any,tx:any)=>tx.update(a.id,(d:any)=>{d.title=a.title})}}}
+const options={auth:false,id:'tasks',scope:'fixture',adapter,query:refs.list,mutations:{rename:{mutation:refs.rename,optimistic:(a:any,tx:any)=>tx.update(a.id,(d:any)=>{d.title=a.title})}}}
 const first=kitCollection({...options,client})
 await first.preload()
 const proposal=first.mutations.rename({id,title:'new'}).catch(e=>e)

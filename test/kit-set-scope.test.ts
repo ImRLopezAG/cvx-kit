@@ -115,6 +115,11 @@ for (const sdk of ['simple', 'react'] as const) {
 			try {
 				const initial = derived.preload()
 				net.open()
+				net.client.setAuth(
+					async () => 'a-token',
+					() => {},
+				)
+				await tick()
 				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'a' }])
 				await initial
 				await kit.setScope('a')
@@ -142,7 +147,7 @@ for (const sdk of ['simple', 'react'] as const) {
 				expect(settled).toBe(false)
 				const disk = vi.spyOn(fixture.store, 'pending')
 				net.client.setAuth(
-					async () => null,
+					async () => 'b-token',
 					() => {},
 				)
 				await tick()
@@ -166,7 +171,7 @@ for (const sdk of ['simple', 'react'] as const) {
 				expect(await fixture.store.outbox!('a', (s) => s.entries.length)).toBe(1)
 				await kit.setScope(null)
 				net.client.setAuth(
-					async () => null,
+					async () => 'a-returned-token',
 					() => {},
 				)
 				await tick()

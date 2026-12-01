@@ -95,6 +95,11 @@ for (const kind of storageKinds)
 					await rows.utils.resumeWrites()
 					if (entries[0]) await rows.utils.retryWrite(entries[0].id)
 					expect(net.mutations()).toHaveLength(0)
+					net.client.setAuth(
+						async () => 'initial-A-token',
+						() => {},
+					)
+					await tick()
 					net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', name: 'server' }])
 					await expect.poll(() => preparing).toBe(true)
 					await tick()
@@ -171,6 +176,11 @@ for (const kind of storageKinds)
 							if (ending === 'server-refused') {
 								net.open()
 								opened = true
+								await tick()
+								net.client.setAuth(
+									async () => 'refused-A-token',
+									() => {},
+								)
 								await tick()
 								net.transition(net.adds().at(-1)!.queryId, 'failure', [], {
 									code: 'UNAUTHENTICATED',
@@ -250,6 +260,11 @@ for (const kind of storageKinds)
 							net.open()
 							opened = true
 							await expect.poll(() => net.adds().length).toBeGreaterThan(0)
+							net.client.setAuth(
+								async () => 'initial-A-token',
+								() => {},
+							)
+							await tick()
 							net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', name: 'A' }])
 							await loading
 							await rows.utils.awaitSync()
@@ -332,6 +347,11 @@ for (const kind of storageKinds)
 					expect(origin.mutations()).toHaveLength(0)
 					expect(peer.mutations()).toHaveLength(0)
 					expect(caller.status).toBe('pending')
+					peer.client.setAuth(
+						async () => 'initial-A-token',
+						() => {},
+					)
+					await tick()
 					peer.transition(peer.adds().at(-1)!.queryId, 'success', [{ _id: 'one', name: 'server' }])
 					await expect.poll(() => preparing).toBe(true)
 					await expect(other.utils.flushWrites()).rejects.toThrow('switching')

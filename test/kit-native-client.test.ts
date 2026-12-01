@@ -6,6 +6,8 @@ import { clientBoundary, LocalClientError } from '../src/sync/client'
 import { kitCollection } from '../src/sync'
 import type { DeliveryWrite } from '../src/sync/delivery'
 import { nativeClient } from './fixture-sync/native-client'
+
+// This suite tests transport/lifecycle behavior with intentionally anonymous SDK sessions.
 import { storageKinds, testStorage } from './fixture-sync/stores'
 import { restoreTransport } from './fixture-sync/restore'
 
@@ -15,7 +17,7 @@ for (const sdk of ['simple', 'react'] as const)
 		for (const outcome of ['failure', 'success', 'local-close'] as const)
 			test(`${sdk}: close cancels pending native ${read} after ${outcome}`, async () => {
 				const net = nativeClient(sdk),
-					boundary = clientBoundary(net.client)
+					boundary = clientBoundary(net.client, false)
 				let release = () => {}
 				const result =
 					read === 'query'
@@ -65,7 +67,7 @@ for (const kind of storageKinds)
 					adapter: storage.store,
 					mutations: { write: mutation },
 				}
-				const seed = kitCollection({ ...common, client: seedNet.client })
+				const seed = kitCollection({ auth: false, ...common, client: seedNet.client })
 				await seed.preload()
 				await seed.utils.awaitSync()
 				await seed.loadMore()
@@ -85,7 +87,7 @@ for (const kind of storageKinds)
 					state.entries.push(entry)
 				})
 				const net = nativeClient(sdk),
-					rows = kitCollection({ ...common, client: net.client })
+					rows = kitCollection({ auth: false, ...common, client: net.client })
 				const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
 				const dependent = derived.subscribeChanges(() => {})
 				try {
@@ -129,6 +131,7 @@ for (const kind of storageKinds)
 					offlineNet.open()
 					await offlineNet.client.close()
 					const offline = kitCollection({
+						auth: false,
 						...common,
 						adapter: storage.store,
 						client: offlineNet.client,
@@ -163,6 +166,7 @@ for (const sdk of ['simple', 'react'] as const) {
 			try {
 				for (let lifetime = 0; lifetime < 3; lifetime++) {
 					const rows = kitCollection({
+						auth: false,
 						id: `abandon-${lifetime}`,
 						scope: `abandon-${lifetime}`,
 						client: net.client,
@@ -197,7 +201,7 @@ for (const sdk of ['simple', 'react'] as const)
 	for (const outcome of ['success', 'failure'] as const)
 		test(`${sdk}: observed connected cache expires on disconnect until new ${outcome}`, async () => {
 			const net = nativeClient(sdk),
-				boundary = clientBoundary(net.client)
+				boundary = clientBoundary(net.client, false)
 			const release =
 				'onUpdate' in boundary
 					? boundary.onUpdate(
@@ -256,6 +260,7 @@ for (const kind of storageKinds)
 					},
 				}
 				const seed = kitCollection({
+					auth: false,
 					...common,
 					client: {
 						onUpdate(_ref, _args, receive) {
@@ -285,7 +290,7 @@ for (const kind of storageKinds)
 					}
 					state.entries.push(entry)
 				})
-				const boundary = clientBoundary(net.client)
+				const boundary = clientBoundary(net.client, false)
 				const release =
 					'onUpdate' in boundary
 						? boundary.onUpdate(
@@ -300,7 +305,7 @@ for (const kind of storageKinds)
 					{ _id: stale === 'positive' ? 'landed' : 'absent' },
 				])
 				net.disconnect()
-				const rows = kitCollection({ ...common, client: net.client })
+				const rows = kitCollection({ auth: false, ...common, client: net.client })
 				try {
 					await rows.preload()
 					await new Promise((r) => setTimeout(r, 10))
@@ -338,7 +343,13 @@ for (const sdk of ['simple', 'react'] as const) {
 	for (const end of ['release', 'purge', 'newer-read'] as const)
 		test(`${sdk}: ${end} cancels owner read without downgrading a newer live answer`, async () => {
 			const net = nativeClient(sdk)
-			const rows = kitCollection({ id: 'owner', scope: 'owner', client: net.client, query })
+			const rows = kitCollection({
+				auth: false,
+				id: 'owner',
+				scope: 'owner',
+				client: net.client,
+				query,
+			})
 			void rows.preload().catch(() => {})
 			net.open()
 			const first = rows.utils.refresh().catch((error) => error)
@@ -362,7 +373,7 @@ for (const sdk of ['simple', 'react'] as const) {
 		})
 	test(`${sdk}: repeated offline owner teardown leaves no queries to restore`, async () => {
 		const net = nativeClient(sdk)
-		const boundary = clientBoundary(net.client)
+		const boundary = clientBoundary(net.client, false)
 		const release =
 			'onUpdate' in boundary
 				? boundary.onUpdate(makeFunctionReference<'query'>('rows:sentinel'), {}, () => {})
@@ -370,6 +381,7 @@ for (const sdk of ['simple', 'react'] as const) {
 		try {
 			for (let lifetime = 0; lifetime < 3; lifetime++) {
 				const rows = kitCollection({
+					auth: false,
 					id: `offline-${lifetime}`,
 					scope: `offline-${lifetime}`,
 					client: net.client,
@@ -400,6 +412,7 @@ for (const kind of storageKinds)
 			const storage = await testStorage(kind),
 				net = nativeClient(sdk)
 			const rows = kitCollection({
+				auth: false,
 				id: 'rows',
 				scope: 'later-refusal',
 				query,

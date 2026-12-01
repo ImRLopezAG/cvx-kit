@@ -36,7 +36,7 @@ const bundle = await build({
 		: [],
 	stdin: {
 		contents:
-			"import {autonomousOfflineBrowser} from './test/fixture-sync/autonomous-offline-browser.mjs'; import {deliveryPredictionBrowser} from './test/fixture-sync/delivery-prediction-browser.mjs'; import {storageLifecycleBrowser} from './test/fixture-sync/storage-lifecycle-browser.mjs'; import {freshOfflineBrowser} from './test/fixture-sync/fresh-offline-browser.mjs'; import {providerLoadBrowser} from './test/fixture-sync/provider-load-browser.mjs'; import {registryRecoveryBrowser} from './test/fixture-sync/registry-recovery-browser.mjs'; import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {cursorPages} from './src/sync/pages.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={autonomousOfflineBrowser,deliveryPredictionBrowser,storageLifecycleBrowser,freshOfflineBrowser,providerLoadBrowser,registryRecoveryBrowser,cursorPages,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
+			"import {autonomousOfflineBrowser} from './test/fixture-sync/autonomous-offline-browser.mjs'; import {deliveryPredictionBrowser} from './test/fixture-sync/delivery-prediction-browser.mjs'; import {storageLifecycleBrowser} from './test/fixture-sync/storage-lifecycle-browser.mjs'; import {freshOfflineBrowser} from './test/fixture-sync/fresh-offline-browser.mjs'; import {pendingAuthBrowser} from './test/fixture-sync/pending-auth-browser.mjs'; import {providerLoadBrowser} from './test/fixture-sync/provider-load-browser.mjs'; import {registryRecoveryBrowser} from './test/fixture-sync/registry-recovery-browser.mjs'; import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {cursorPages} from './src/sync/pages.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={pendingAuthBrowser,autonomousOfflineBrowser,deliveryPredictionBrowser,storageLifecycleBrowser,freshOfflineBrowser,providerLoadBrowser,registryRecoveryBrowser,cursorPages,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
 		resolveDir: process.cwd(),
 	},
 	bundle: true,
@@ -108,6 +108,38 @@ try {
 			observations,
 		}, null, 2))
 	}
+	await proof('pending-auth late provider anonymous response cannot authorize saved writes', async () => {
+		const observations = []
+		for (const tokenA of [false, true]) for (const refusal of [false, true])
+			observations.push(await page.evaluate(options => syncTest.pendingAuthBrowser(options), {
+				name: 'pending-auth-' + crypto.randomUUID(), tokenA, refusal,
+			}))
+		saveEvidence('phase15b-pending-auth', observations)
+		for (const result of observations) {
+			for (const phase of [result.pending, result.applied]) {
+				assert.equal(phase.handoffs, 0, 'no native handoff before identity confirmation')
+				assert.equal(phase.wire, 0, 'no unauthenticated wire mutation')
+				assert.equal(phase.disk, result.initialDisk, 'anonymous response cannot change restored snapshot')
+				assert.equal(phase.preparations.includes(true), false, 'no confirmed preparation')
+				assert.deepEqual(phase.outbox, ['queued'], 'queued write retained')
+				if (result.refusal) assert(phase.markers.includes(result.marker), 'refusal marker retained')
+				assert.equal(phase.ids.includes('anonymous'), false, 'anonymous scoped publication blocked')
+				assert.equal(phase.frames.some(frame => frame.ids.includes('anonymous')), false, 'mounted query never exposes anonymous rows')
+			}
+			if (!result.refusal) assert.deepEqual(result.pending.ids, ['saved-A'], 'saved preview retained while token fetch is pending')
+			if (!result.tokenA) {
+				assert.equal(result.applied.fetches, 2, 'both null token fetch attempts exercised')
+				assert.deepEqual(result.applied.ids, [], 'KitScope null hides rows')
+			} else {
+				assert.equal(result.confirmed.handoffs, 1)
+				assert.equal(result.confirmed.wire, 1)
+				assert(result.confirmed.preparations.includes(true))
+				assert.equal(result.confirmed.markers.includes(result.marker), false)
+			}
+			assert.deepEqual(result.applied.errors, [])
+		}
+		return true
+	})
 	await proof('autonomous-reconnect queued writes drain without caller assistance', () => autonomousReconnectChecks({ context, ready, saveEvidence }))
 	await proof('interrupted-storage deletion purge crash and partial schema reloads', () => interruptedStorageChecks({ context, ready, saveEvidence }))
 	await proof('fast-confirmation mounted provider loads at 0/1/2/5 ms', async () => {
@@ -664,14 +696,15 @@ try {
    await seed.preload();await seed.utils.awaitSync();await seed.utils.close()
    const sdk=new SDK('https://example.convex.cloud',{webSocketConstructor:Socket,logger:false})
    if(mode==='before-open') await sdk.close()
-   const c=kitCollection({id:'rows',scope:'review21-close',query,adapter:store,client:sdk})
+   // This closure-only peer never installs auth; scope is a saved-cache partition.
+   const c=kitCollection({auth:false,id:'rows',scope:'review21-close',query,adapter:store,client:sdk})
    void c.preload()
    for(let i=0;i<100&&!c.has('saved');i++) await new Promise(r=>setTimeout(r,5))
    if(mode==='before-query') await sdk.close()
    const refresh=c.utils.refresh();void refresh.catch(()=>{})
    if(mode==='during-query') await sdk.close()
    const outcome=await Promise.race([refresh.then(()=>false,()=>true),new Promise(r=>setTimeout(()=>r(false),300))])
-   if(!outcome||!c.has('saved')||c.utils.getState().status!=='stale') return false
+   if(!outcome||!c.has('saved')||c.utils.getState().status!=='stale') return {sdk:SDK.name,mode,outcome,saved:c.has('saved'),state:c.utils.getState(),entries:await store.entries('review21-close')}
    await c.utils.close();await sdk.close()
    if((await store.entries('review21-close')).length!==1) return false
    await store.close()

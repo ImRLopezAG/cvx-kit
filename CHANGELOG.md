@@ -12,10 +12,14 @@ are this file's matching section.
 
 ## [Unreleased]
 
+### Security (proposed 2.0.0-rc.14)
+
+- With a native Convex client and a viewer-specific string scope, an outstanding anonymous query could succeed while the first token fetch was pending or ultimately returned null. That response could overwrite the scope’s saved snapshot, clear its durable refusal marker and hand queued mutations to the SDK before authenticated confirmation; failed authentication could then send them anonymously even after the host requested sign-out. Native string scopes now default to `auth: true` and require an applied token, matching positive local/remote identity versions and synchronized source evidence before publication, persistence, refusal acknowledgement or mutation handoff. Initial historical preview and local admission remain gated by the one-time initial scope designation. Intentionally anonymous apps must migrate to explicit `auth: false` with a separate anonymous scope partition. Custom transports without native identity versions retain host-owned semantics. The host must still derive the scope and token from the same server session: an A-scope/B-token mismatch cannot be detected by SDK evidence.
+
 ### Changed (experimental sync)
 
 - Mutation replies expose `.stored`, a separate promise for durable admission, so offline screens can show “saved on this device” without waiting for server confirmation.
-- Initial saved-row preview also accepts a native client's first open connection while its first token fetch is still pending, with no applied identity or cached results. Reconnected or already-used clients remain excluded. The host must still derive the initial scope from the same server session that issues the token: a write stored under scope A can be sent as B if the host supplies A with B's token.
+- Initial saved-row preview also accepts a native client's first open connection while its first token fetch is still pending, with no applied identity or cached results. Applied identity, current remote outcomes and reconnects exclude it. This tests current blank SDK state rather than lifetime history; a one-time matching initial designation separately gates preview and provisional admission. The host must still derive the initial scope from the same server session that issues the token: a write stored under scope A can be sent as B if the host supplies A with B's token.
 
 ### Fixed (experimental sync)
 
@@ -488,7 +492,7 @@ Closes the defects the Accord and one-office trials found on beta.6, and the fin
 ### Changed (experimental sync)
 
 - Mutation replies expose `.stored`, a separate promise for durable admission, so offline screens can show “saved on this device” without waiting for server confirmation.
-- Initial saved-row preview also accepts a native client's first open connection while its first token fetch is still pending, with no applied identity or cached results. Reconnected or already-used clients remain excluded. The host must still derive the initial scope from the same server session that issues the token: a write stored under scope A can be sent as B if the host supplies A with B's token.
+- Initial saved-row preview also accepts a native client's first open connection while its first token fetch is still pending, with no applied identity or cached results. Applied identity, current remote outcomes and reconnects exclude it. This tests current blank SDK state rather than lifetime history; a one-time matching initial designation separately gates preview and provisional admission. The host must still derive the initial scope from the same server session that issues the token: a write stored under scope A can be sent as B if the host supplies A with B's token.
 
 These changes are planned as 2.0.0, a breaking release that removes Zod from the kit. Follow the [2.0 migration guide](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/migration-v2.md); the codemod in `tools/codemod-v2/` rewrites the mechanical call sites and reports the rest.
 

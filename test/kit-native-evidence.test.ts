@@ -34,6 +34,11 @@ for (const sdk of ['simple', 'react'] as const) {
 					(await fixture.store.entries(scope)).map((e) => fixture.store.read(scope, e.key)),
 				)
 			net.open()
+			net.client.setAuth(
+				async () => 'initial-token',
+				() => {},
+			)
+			await wait()
 			const id = net.adds()[0]!.queryId
 			net.transition(id, 'success', [{ _id: 'previous-viewer-secret' }])
 			await wait()
@@ -54,6 +59,11 @@ for (const sdk of ['simple', 'react'] as const) {
 				expect(rows.toArray).toEqual([])
 				expect(await fixture.store.pending(scope)).toContain(refusal)
 				expect(await saved()).toEqual([])
+				net.client.setAuth(
+					async () => 'current-token',
+					() => {},
+				)
+				await wait()
 				net.transition(id, 'success', [{ _id: 'current-viewer' }])
 				await rows.utils.awaitSync()
 				expect(rows.toArray.map((row) => row._id)).toEqual(['current-viewer'])
@@ -74,6 +84,11 @@ for (const sdk of ['simple', 'react'] as const) {
 				? net.client.watchQuery(query, {}).onUpdate(() => {})
 				: net.client.onUpdate(query, {}, () => {})
 		net.open()
+		net.client.setAuth(
+			async () => 'initial-token',
+			() => {},
+		)
+		await wait()
 		net.transition(net.adds()[0]!.queryId, 'success', [{ _id: 'cached' }])
 		await wait()
 		const rows = kitCollection({ id: 'warm', scope: 'warm', client: net.client, query })
@@ -98,6 +113,11 @@ for (const sdk of ['simple', 'react'] as const) {
 				? net.client.watchQuery(query, {}).onUpdate(() => {})
 				: net.client.onUpdate(query, {}, () => {})
 		net.open()
+		net.client.setAuth(
+			async () => 'initial-token',
+			() => {},
+		)
+		await wait()
 		net.transition(net.adds()[0]!.queryId, 'success', [{ _id: 'cached' }])
 		await wait()
 		const base = 'watchQuery' in net.client ? sdkInternals(net.client) : net.client.client
@@ -175,6 +195,11 @@ for (const sdk of ['simple', 'react'] as const)
 					? net.client.watchQuery(query, {}).onUpdate(() => {})
 					: net.client.onUpdate(query, {}, () => {})
 			net.open()
+			net.client.setAuth(
+				async () => 'initial-token',
+				() => {},
+			)
+			await wait()
 			net.transition(net.adds()[0]!.queryId, 'success', [{ _id: 'landed' }])
 			await wait()
 			const base = 'watchQuery' in net.client ? sdkInternals(net.client) : net.client.client
@@ -253,6 +278,11 @@ for (const method of [
 		if (!('watchQuery' in net.client)) throw new Error('Expected React SDK')
 		const stop = net.client.watchQuery(query, {}).onUpdate(() => {})
 		net.open()
+		net.client.setAuth(
+			async () => 'initial-token',
+			() => {},
+		)
+		await wait()
 		net.transition(net.adds()[0]!.queryId, 'success', [])
 		const base = sdkInternals(net.client)
 		// The probe deliberately simulates renamed private SDK methods.

@@ -22,6 +22,11 @@ for (const sdk of ['simple', 'react'] as const)
 			try {
 				const ready = rows.preload()
 				net.open()
+				net.client.setAuth(
+					async () => 'initial-A-token',
+					() => {},
+				)
+				await tick()
 				const id = net.adds()[0]!.queryId
 				net.transition(id, 'success', [{ _id: 'a-private' }])
 				await ready

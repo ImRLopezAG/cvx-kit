@@ -126,6 +126,11 @@ for (const sdk of ['simple', 'react'] as const)
 			await kit.setScope('C')
 			net.open()
 			await new Promise((resolve) => setTimeout(resolve, 5))
+			net.client.setAuth(
+				async () => 'C-token',
+				() => {},
+			)
+			await new Promise((resolve) => setTimeout(resolve, 0))
 			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'C' }])
 			await expect.poll(() => rows.utils.getState().status).toBe('live')
 			await dependent.preload()

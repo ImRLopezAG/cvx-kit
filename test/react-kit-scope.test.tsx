@@ -379,7 +379,7 @@ test.each(storageKinds)(
 			expect(calls).not.toHaveBeenCalled()
 			expect(beforeScope).toHaveBeenCalledTimes(1)
 			expect(rows.toArray.map((row) => row._id)).toEqual(['saved-a'])
-			// A genuine unmount enters pending; a later fresh-client remount can preview again.
+			// A genuine unmount leaves the initial scope and revokes its preview privilege.
 			await act(async () => {
 				root.render(
 					createElement(StrictMode, {}, createElement(ConvexProviderWithAuth, { client, useAuth })),
@@ -390,7 +390,9 @@ test.each(storageKinds)(
 			expect(rows.toArray).toEqual([])
 			mount++
 			await render()
-			await expect.poll(() => rows.toArray.map((row) => row._id)).toEqual(['saved-a'])
+			expect(kit.initialScope).toBeNull()
+			expect(rows.toArray).toEqual([])
+			expect(rows.utils.getState().status).toBe('loading')
 			expect(beforeScope.mock.calls).toEqual([
 				['a', { confirmed: false }],
 				['a', { confirmed: false }],

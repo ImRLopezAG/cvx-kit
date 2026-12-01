@@ -939,7 +939,16 @@ for (const kind of storageKinds)
 				'fresh-model:rows',
 			),
 			write = makeFunctionReference<'mutation', { marker: string }, string>('fresh-model:write')
-		const coverage = { seeds: 0, confirms: 0, never: 0, refused: 0, otherIdentity: 0, purged: 0, quiescent: 0 }
+		const coverage = {
+			seeds: 0,
+			confirms: 0,
+			never: 0,
+			refused: 0,
+			otherIdentity: 0,
+			purged: 0,
+			quiescent: 0,
+			anonymous: 0,
+		}
 		try {
 			for (let seed = 0; seed < 64; seed++) {
 				const choose = random(seed + 1),
@@ -1026,6 +1035,34 @@ for (const kind of storageKinds)
 						await pump()
 						expect(calls).toBe(0)
 					}
+					// An outstanding anonymous response while the first token fetch is
+					// pending must not promote the provisional viewer to confirmation.
+					net.open()
+					opened = true
+					const firstToken = deferred<string | null>()
+					net.client.setAuth(
+						() => firstToken.promise,
+						() => {},
+					)
+					const marker = `refusal:${JSON.stringify([scope, 'fresh-model:rows', {}])}`
+					await storage.store.mark(scope, marker)
+					const snapshot = await storage.store.read(scope, key)
+					net.transition(
+						net.adds().at(-1)!.queryId,
+						seed % 3 === 2 ? 'failure' : 'success',
+						seed % 3 === 1 ? [] : [{ _id: 'anonymous', name: 'anonymous' }],
+					)
+					for (let n = 0; n < 2 + choose(8); n++) await pump()
+					expect(calls, `seed${seed}: anonymous handoff`).toBe(0)
+					expect(confirmed, `seed${seed}: anonymous confirmed preparation`).toBe(false)
+					expect(await storage.store.read(scope, key), `seed${seed}: anonymous snapshot`).toBe(
+						snapshot,
+					)
+					expect(
+						await storage.store.pending(scope),
+						`seed${seed}: anonymous refusal clear`,
+					).toContain(marker)
+					coverage.anonymous++
 					if (scenario === 1) {
 						coverage.never++
 						if (purge) {
@@ -1050,11 +1087,9 @@ for (const kind of storageKinds)
 							expect(calls).toBe(0)
 							expect(await storage.store.outbox!(scope, (state) => state.entries.length)).toBe(1)
 							await kit.setScope(scope)
-							await rows.preload()
+							void rows.preload().catch(() => {})
 						} else if (scenario === 3) coverage.otherIdentity++
 						else coverage.confirms++
-						net.open()
-						opened = true
 						await pump()
 						net.client.setAuth(
 							async () => (scenario === 3 ? 'host-token-B' : 'host-token-A'),
@@ -1069,7 +1104,10 @@ for (const kind of storageKinds)
 						expect(calls).toBe(0)
 						const refreshIdentity = seed % 8 === 0
 						if (refreshIdentity) {
-							net.client.setAuth(async () => `refreshed-token-${seed}`, () => {})
+							net.client.setAuth(
+								async () => `refreshed-token-${seed}`,
+								() => {},
+							)
 							await pump()
 						}
 						preparation.resolve()

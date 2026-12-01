@@ -33,6 +33,11 @@ for (const sdk of ['simple', 'react'] as const) {
 				try {
 					const ready = rows.preload()
 					net.open()
+					net.client.setAuth(
+						async () => 'initial-A-token',
+						() => {},
+					)
+					await tick()
 					await expect.poll(() => net.adds().length).toBeGreaterThan(0)
 					net.transition(net.adds()[0]!.queryId, 'success', value('A'))
 					await ready
@@ -75,8 +80,7 @@ for (const sdk of ['simple', 'react'] as const) {
 					await tick()
 					expect(frames.flat()).not.toContain('A')
 					expect(rows.utils.getState().status).not.toBe('live')
-					if (!paginated)
-						await expect.poll(() => rows.toArray.map((row) => row._id)).toEqual(['B-saved'])
+					expect(rows.toArray).toEqual([]) // B has no initial designation and is not confirmed.
 					net.transition(net.adds().at(-1)!.queryId, 'success', value('B'))
 					await rows.utils.awaitSync()
 					expect(rows.toArray.map((row) => row._id)).toEqual(['B'])
@@ -98,6 +102,11 @@ for (const sdk of ['simple', 'react'] as const) {
 		try {
 			const ready = rows.preload()
 			net.open()
+			net.client.setAuth(
+				async () => 'initial-A-token',
+				() => {},
+			)
+			await tick()
 			await expect.poll(() => net.adds().length).toBeGreaterThan(0)
 			net.transition(net.adds()[0]!.queryId, 'success', [{ _id: 'same-viewer' }])
 			await ready

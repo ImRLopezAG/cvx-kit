@@ -35,6 +35,8 @@ export function testKit<
 	mutations?: M
 	handlers?: { [K in keyof M]?: Fixture<M[K]> }
 	scope?: string | null
+	/** Require authenticated native fixture evidence; defaults to anonymous fixture mode. */
+	auth?: boolean
 	/** Start a fresh offline preview; confirm() supplies the fixture's server evidence. */
 	confirmed?: boolean
 }) {
@@ -183,13 +185,25 @@ export function testKit<
 						connections.delete(listener)
 					}
 				},
-				state: { identityVersion: 0, queryId, hasAuth: () => confirmed },
-				remoteQuerySet: { version: { identity: 0 }, remoteQueryResults: () => remoteResults },
+				state: {
+					get identityVersion() {
+						return options.auth && confirmed ? 1 : 0
+					},
+					queryId,
+					hasAuth: () => confirmed,
+				},
+				remoteQuerySet: {
+					get version() {
+						return { identity: options.auth && confirmed ? 1 : 0 }
+					},
+					remoteQueryResults: () => remoteResults,
+				},
 			},
 		})
 	}
 	const kit = createKit({
 		client,
+		auth: options.auth ?? false,
 		adapter,
 		scope: options.scope === undefined ? 'cvx-kit/testing' : options.scope,
 	})

@@ -65,6 +65,11 @@ for (const kind of storageKinds)
 						net.open()
 						await tick()
 						expect(net.mutations()).toHaveLength(0)
+						net.client.setAuth(
+							async () => 'initial-A-token',
+							() => {},
+						)
+						await tick()
 						net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', name: 'server' }])
 						await expect.poll(() => confirmed).toBe(true)
 						expect(net.mutations()).toHaveLength(0)

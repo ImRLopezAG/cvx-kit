@@ -28,6 +28,11 @@ for (const sdk of ['simple', 'react'] as const) {
 		void seed.collection({ id: 'seed', query }).preload()
 		await pause()
 		net.open()
+		net.client.setAuth(
+			async () => 'initial-A-token',
+			() => {},
+		)
+		await pause()
 		net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'A' }])
 		await pause()
 		await seed.setScope(null)
@@ -94,6 +99,11 @@ for (const sdk of ['simple', 'react'] as const) {
 				void a.preload()
 				await pause()
 				net.open()
+				net.client.setAuth(
+					async () => 'initial-A-token',
+					() => {},
+				)
+				await pause()
 				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'A' }])
 				await a.utils.awaitSync()
 				await initial.setScope(null)
@@ -148,6 +158,11 @@ for (const sdk of ['simple', 'react'] as const) {
 				void rows.preload()
 				await pause()
 				net.open()
+				net.client.setAuth(
+					async () => 'initial-A-token',
+					() => {},
+				)
+				await pause()
 				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'A' }])
 				await rows.utils.awaitSync()
 				net.disconnect()
@@ -204,6 +219,11 @@ for (const sdk of ['simple', 'react'] as const) {
 			void rows.preload()
 			await pause()
 			net.open()
+			net.client.setAuth(
+				async () => 'initial-A-token',
+				() => {},
+			)
+			await pause()
 			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'A' }])
 			await rows.utils.awaitSync()
 			const result = outcome(rows.mutations.write({ marker: 'already-handed-off' }))

@@ -4,6 +4,8 @@ import { makeFunctionReference } from 'convex/server'
 import { createKit, memoryAdapter } from '../src/sync'
 import { nativeClient } from './fixture-sync/native-client'
 
+// This suite tests transport/lifecycle behavior with intentionally anonymous SDK sessions.
+
 const query = makeFunctionReference<'query', { name: string }, { _id: string }[]>(
 	'declaration:rows',
 )
@@ -11,7 +13,12 @@ const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
 for (const sdk of ['simple', 'react'] as const)
 	test(`${sdk} declarations validate installed arguments before refresh and after reopen`, async () => {
 		const net = nativeClient(sdk)
-		const kit = createKit({ client: net.client, adapter: memoryAdapter(), scope: 'one' })
+		const kit = createKit({
+			auth: false,
+			client: net.client,
+			adapter: memoryAdapter(),
+			scope: 'one',
+		})
 		let name = 'A'
 		const rows = kit.collection({ id: 'rows', query, args: () => ({ name }) })
 		const declare = (name: string) => kit.collection({ id: 'rows', query, args: { name } })

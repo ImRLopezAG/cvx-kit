@@ -3,6 +3,8 @@ import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import { createKit, kitCollection, type KitClient } from '../src/sync'
 import { nativeClient } from './fixture-sync/native-client'
+
+// This suite tests transport/lifecycle behavior with intentionally anonymous SDK sessions.
 import { storageKinds, testStorage } from './fixture-sync/stores'
 
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('standalone:rows')
@@ -67,10 +69,18 @@ for (const kind of storageKinds)
 						writes: { retryMs: 10 },
 					}
 					const client = firstNative?.client ?? firstCustom.client
-					const firstKit = owner === 'kit' ? createKit({ ...options, client }) : undefined
+					const firstKit =
+						owner === 'kit' ? createKit({ auth: false, ...options, client }) : undefined
 					const rows = firstKit
 						? firstKit.collection({ id: 'rows', query, mutations: { write } })
-						: kitCollection({ ...options, client, id: 'rows', query, mutations: { write } })
+						: kitCollection({
+								auth: false,
+								...options,
+								client,
+								id: 'rows',
+								query,
+								mutations: { write },
+							})
 					let next: typeof rows | undefined
 					const close = () => (firstKit ? firstKit.close() : rows.utils.close())
 					try {
@@ -107,6 +117,7 @@ for (const kind of storageKinds)
 						nextCustom.online()
 						nextNative = sdk === 'custom' ? undefined : nativeClient(sdk)
 						next = kitCollection({
+							auth: false,
 							...options,
 							client: nextNative?.client ?? nextCustom.client,
 							id: 'rows',

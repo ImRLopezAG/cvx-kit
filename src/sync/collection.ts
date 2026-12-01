@@ -11,7 +11,13 @@ import {
 } from './client'
 import { deliveryQueue, type KitWriteState, type UncertainWrite, decodeArgs } from './delivery'
 import { optimisticWrites, type SyncOptimisticEditor, type PredictionMatch } from './journal'
-import { createCollection, whenSyncAccepted, type Collection, type UtilsRecord } from '@tanstack/db'
+import {
+	createCollection,
+	whenSyncAccepted,
+	type Collection,
+	type CollectionConfig,
+	type UtilsRecord,
+} from '@tanstack/db'
 import type { ConvexClient } from 'convex/browser'
 import type { ConvexReactClient } from 'convex/react'
 import {
@@ -118,7 +124,7 @@ type ArgsOption<Q extends Query> =
 		: { args: CallerArgs<Q> | (() => CallerArgs<Q>) }
 export type KitOptions = {
 	client: KitClient
-	/** null means an unconfirmed viewer: live UI only, no persistence or delivery. Fixed per kit. */
+	/** Initial viewer. null means live UI only, no persistence or delivery. */
 	scope: string | null
 	/** Undefined uses fail-closed server-error classification; returning false keeps saved rows. */
 	isRefusal?: (error: unknown) => boolean | undefined
@@ -170,6 +176,7 @@ export const memoryAdapter = createMemoryAdapter
 const defaultAdapters = new WeakMap<object, SyncPersistence>()
 const freshReaders = new WeakMap<object, () => Promise<object[]>>()
 const sessions = new WeakMap<object, WeakMap<object, Map<string, ReturnType<typeof session>>>>()
+const detachScope = new WeakMap<object, () => void>()
 
 export function kitCollection<
 	Q extends Query,
@@ -179,17 +186,55 @@ export function kitCollection<
 	return collectionForSession({ ...options, ...sessionOptions(options) })
 }
 export function createKit(inputOptions: KitOptions) {
-	const options = sessionOptions(inputOptions)
+	let options = sessionOptions(inputOptions)
+	let requested = inputOptions.scope
+	let switching = false
+	let closed = false
+	let generation = 0
+	let completion = Promise.resolve()
+	const collections = new Map<string, { reopen(options: SessionOptions): void; detach(): void }>()
+	const unavailable = () => closed || switching
 	return {
 		collection<Q extends Query, M extends MutationRefs = {}, P extends QueryRefs = {}>(
 			input: Omit<KitCollectionOptions<Q, M, P>, keyof KitOptions>,
 		) {
-			// SAFETY: input omits exactly the common options supplied by this kit.
-			return collectionForSession({ ...options, ...input } as KitCollectionOptions<Q, M, P> &
-				SessionOptions)
+			if (closed || switching) throw new LocalClientError('The kit is closed or switching scope')
+			// Validate repeated declarations through the session's existing id/definition checks.
+			if (collections.has(input.id)) {
+				// SAFETY: common kit options supply the omitted declaration fields.
+				return collectionForSession({ ...options, ...input } as KitCollectionOptions<Q, M, P> &
+					SessionOptions)
+			}
+			const binding = switchableCollection<Q, M, P>(input, options, unavailable, () =>
+				collections.delete(input.id),
+			)
+			collections.set(input.id, binding)
+			return binding.collection
+		},
+		setScope(next: string | null): Promise<void> {
+			if (closed) return Promise.reject(new LocalClientError('The kit is closed'))
+			if (next === requested) return completion
+			requested = next
+			switching = true
+			const epoch = ++generation
+			// Fence admissions and old callbacks before returning to the host's auth switch.
+			for (const binding of collections.values()) binding.detach()
+			const closing = shared(options, true).close()
+			completion = Promise.all([completion, closing]).then(() => {
+				if (closed || epoch !== generation) return
+				options = sessionOptions({ ...inputOptions, scope: next })
+				for (const binding of collections.values()) binding.reopen(options)
+				switching = false
+			})
+			return completion
 		},
 		purge: () => shared(options).purge(),
-		close: () => shared(options, true).close(),
+		async close() {
+			closed = true
+			++generation
+			await shared(options, true).close()
+			await completion
+		},
 	}
 }
 function sessionOptions(options: KitOptions): SessionOptions {
@@ -203,12 +248,135 @@ function sessionOptions(options: KitOptions): SessionOptions {
 			}
 		: { ...options, scope: options.scope, pending: false }
 }
+
+/** Keep the public handle and its subscriptions while replacing all scope-owned closures. */
+function switchableCollection<Q extends Query, M extends MutationRefs, P extends QueryRefs>(
+	input: Omit<KitCollectionOptions<Q, M, P>, keyof KitOptions>,
+	initial: SessionOptions,
+	unavailable: () => boolean,
+	onRelease: () => void,
+) {
+	let current!: KitUtils
+	let offState: (() => void) | undefined
+	let offWrites: (() => void) | undefined
+	const stateListeners = new Set<() => void>()
+	const writeListeners = new Set<() => void>()
+	const notifyState = () => {
+		for (const listener of stateListeners) listener()
+	}
+	const notifyWrites = () => {
+		for (const listener of writeListeners) listener()
+	}
+	const guard = <T>(action: () => Promise<T>) =>
+		unavailable()
+			? Promise.reject(new LocalClientError('The kit is closed or switching scope'))
+			: action()
+	const stable: KitUtils = {
+		getState: () => current.getState(),
+		subscribeState(listener) {
+			stateListeners.add(listener)
+			return () => {
+				stateListeners.delete(listener)
+			}
+		},
+		getWriteState: () => current.getWriteState(),
+		subscribeWrites(listener) {
+			writeListeners.add(listener)
+			return () => {
+				writeListeners.delete(listener)
+			}
+		},
+		awaitSync: () => guard(() => current.awaitSync()),
+		refresh: () => guard(() => current.refresh()),
+		retryPersistence: () => guard(() => current.retryPersistence()),
+		purge: () => guard(() => current.purge()),
+		close: () => current.close(),
+		release: () =>
+			guard(async () => {
+				await current.release()
+				offState?.()
+				offWrites?.()
+				onRelease()
+			}),
+		flushWrites: () => guard(() => current.flushWrites()),
+		resumeWrites: () => guard(() => current.resumeWrites()),
+		retryWrite: (id) => guard(() => current.retryWrite(id)),
+		discardWrite: (id) => guard(() => current.discardWrite(id)),
+		clearFailed: () => guard(() => current.clearFailed()),
+		getRowKey: (row) => current.getRowKey(row),
+	}
+	const bind = (utils: KitUtils) => {
+		offState?.()
+		offWrites?.()
+		current = utils
+		offState = utils.subscribeState(notifyState)
+		offWrites = utils.subscribeWrites(notifyWrites)
+		return stable
+	}
+	const build = (options: SessionOptions, reuse?: KitCollection<Extract<Row<Q>, object>, M, P>) =>
+		// SAFETY: the common kit options supply exactly the fields omitted from the declaration.
+		collectionForSession(
+			{ ...options, ...input } as KitCollectionOptions<Q, M, P> & SessionOptions,
+			reuse,
+			bind,
+		)
+	const collection = build(initial)
+	if (!current) {
+		// An id may already have been acquired through the standalone entry point.
+		bind({ ...collection.utils })
+		Object.assign(collection.utils, stable)
+	}
+	let mutations = collection.mutations
+	let queries = collection.queries
+	let loadMore = collection.loadMore
+	// Keep destructured functions valid too; each invocation selects the current scope.
+	function aliases<F extends Record<string, FunctionReference<'query' | 'mutation'>>>(
+		read: () => Functions<F>,
+	): Functions<F> {
+		// SAFETY: every alias forwards its original typed argument tuple to the same declared reference.
+		return Object.fromEntries(
+			Object.keys(read()).map((alias) => [
+				alias,
+				(...args: Parameters<Functions<F>[string]>) => guard(() => read()[alias](...args)),
+			]),
+		) as Functions<F>
+	}
+	const mutationAliases = aliases<M>(() => mutations)
+	const queryAliases = aliases<P>(() => queries)
+	const install = () => {
+		collection.mutations = mutationAliases
+		collection.queries = queryAliases
+		collection.loadMore = () => guard(loadMore)
+	}
+	install()
+	return {
+		collection,
+		detach() {
+			detachScope.get(collection)?.()
+			offState?.()
+			offWrites?.()
+		},
+		reopen(options: SessionOptions) {
+			build(options, collection)
+			mutations = collection.mutations
+			queries = collection.queries
+			loadMore = collection.loadMore
+			install()
+			// reload retires the old sync run without ending dependent live queries.
+			void collection.reload().catch(() => {})
+			notifyState()
+			notifyWrites()
+		},
+	}
+}
 function collectionForSession<
 	Q extends Query,
 	M extends MutationRefs = {},
 	P extends QueryRefs = {},
 >(
 	options: KitCollectionOptions<Q, M, P> & SessionOptions,
+	reuse?: KitCollection<Extract<Row<Q>, object>, M, P>,
+	bindUtils?: (utils: KitUtils) => KitUtils,
 ): KitCollection<Extract<Row<Q>, object>, M, P> {
 	type R = Extract<Row<Q>, object>
 	const runtime = shared(options),
@@ -415,10 +583,10 @@ function collectionForSession<
 		getRowKey: (row) => runtime.rowKeys.get(row._id) ?? row._id,
 	}
 	// SAFETY: mutations, queries and loadMore are assigned before this real collection is returned.
-	const collection = createCollection<R, Key, KitUtils>({
+	const config: CollectionConfig<R, Key, never, KitUtils> = {
 		id: options.id + ':' + key,
 		getKey: keyOf,
-		utils,
+		utils: bindUtils?.(utils) ?? utils,
 		gcTime: Infinity,
 		sync: {
 			rowUpdateMode: 'full',
@@ -518,7 +686,10 @@ function collectionForSession<
 				}
 			},
 		},
-	}) as KitCollection<R, M, P>
+	}
+	// SAFETY: aliases and loadMore are assigned before the collection is exposed.
+	const collection = reuse ?? (createCollection<R, Key, KitUtils>(config) as KitCollection<R, M, P>)
+	if (reuse) reuse.config.sync = config.sync
 	function fail(cause: unknown) {
 		if (stopped || runtime.closed) return
 		if (options.isRefusal?.(cause) ?? queryRefusal(cause)) runtime.deny(refusal, cause)
@@ -774,6 +945,7 @@ function collectionForSession<
 				activate(input, localId, answer, retry, predictionError, restoredTargets) {
 					const prepared = deferred<void>()
 					const run = () => {
+						if (stopped || runtime.closed) throw new LocalClientError('Collection scope changed')
 						const presentation = runtime.journal.run(
 							answer,
 							{
@@ -947,6 +1119,24 @@ function collectionForSession<
 		},
 	})
 	runtime.collections.set(options.id, { key: () => key, definition, collection })
+	detachScope.set(collection, () => {
+		if (stopped && !refused) return
+		stopped = true
+		// oxlint-disable-next-line anti-slop/no-known-value-widening -- Shared error slot also holds opaque server failures.
+		error = new LocalClientError('Collection scope changed')
+		status = 'loading'
+		readOwner.abort()
+		stop()
+		runtime.journal.cancel(collection, new LocalClientError('Collection scope changed'))
+		runtime.journal.reset(collection, clear)
+		publish = () => {}
+		for (const registration of registrations) runtime.queue.unregister(registration)
+		for (const source of runtime.sources)
+			if (source.collection === eraseCollection(collection)) runtime.sources.delete(source)
+		runtime.collections.delete(options.id)
+		freshReaders.delete(collection)
+		state.notify()
+	})
 	return collection
 }
 function shared(options: SessionOptions, includeClosed = false) {

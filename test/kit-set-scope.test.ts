@@ -1,0 +1,237 @@
+// @vitest-environment node
+import { expect, test } from 'vite-plus/test'
+import { createLiveQueryCollection } from '@tanstack/db'
+import { makeFunctionReference } from 'convex/server'
+import { testKit } from '../src/sync/testing'
+
+const query = makeFunctionReference<'query', {}, { _id: string }[]>('scope:rows')
+const write = makeFunctionReference<'mutation', {}, null>('scope:write')
+
+test('module collections and dependent live queries survive source scope swaps', async () => {
+	const kit = testKit({
+		scope: null,
+		queries: { rows: query },
+		results: { rows: [{ _id: 'a' }] },
+		mutations: { write },
+		handlers: { write: null },
+	})
+	const rows = kit.collection({ id: 'rows', query, mutations: { write } })
+	const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
+	const events: string[][] = []
+	const sub = derived.subscribeChanges(() => events.push(derived.toArray.map((r) => r._id)))
+	await derived.preload()
+	await expect(rows.mutations.write()).rejects.toThrow('viewer is not confirmed')
+	try {
+		await kit.setScope('a')
+		await rows.utils.awaitSync()
+		expect(kit.collection({ id: 'rows', query, mutations: { write } })).toBe(rows)
+		expect(derived.toArray.map((r) => r._id)).toEqual(['a'])
+		await kit.setScope(null)
+		await kit.setQuery('rows', [{ _id: 'b' }])
+		await kit.setScope('b')
+		await rows.utils.awaitSync()
+		expect(derived.toArray.map((r) => r._id)).toEqual(['b'])
+		expect(events).toContainEqual(['b'])
+		await rows.mutations.write()
+	} finally {
+		sub.unsubscribe()
+		await derived.cleanup()
+		await kit.close()
+	}
+})
+
+test('a later scope replaces an unanswered reload and rejects writes during switching', async () => {
+	const kit = testKit({
+		scope: 'a',
+		queries: { rows: query },
+		results: { rows: [{ _id: 'a' }] },
+		mutations: { write },
+		handlers: { write: null },
+	})
+	const rows = kit.collection({ id: 'rows', query, mutations: { write } })
+	await rows.preload()
+	await kit.setQuery('rows', testKit.loading)
+	await kit.setScope('b')
+	const pending = kit.setScope('a')
+	expect(rows.toArray).toEqual([])
+	await expect(rows.mutations.write()).rejects.toThrow('switching scope')
+	await pending
+	await kit.setQuery('rows', [{ _id: 'a-again' }])
+	try {
+		await rows.utils.awaitSync()
+		expect(rows.toArray.map((r) => r._id)).toEqual(['a-again'])
+	} finally {
+		await kit.close()
+	}
+})
+
+test('rapid superseded scopes do not subscribe', async () => {
+	const kit = testKit({ scope: 'a', queries: { rows: query }, results: { rows: [{ _id: 'a' }] } })
+	const rows = kit.collection({ id: 'rows', query })
+	await rows.preload()
+	try {
+		await Promise.all([kit.setScope('b'), kit.setScope('a')])
+		await rows.utils.awaitSync()
+		expect(rows.toArray.map((r) => r._id)).toEqual(['a'])
+	} finally {
+		await kit.close()
+	}
+})
+
+// The wire uses the real SDK's identity/query state; only the socket is inert.
+import { vi } from 'vite-plus/test'
+import { createKit } from '../src/sync'
+import { nativeClient } from './fixture-sync/native-client'
+import { storageKinds, testStorage } from './fixture-sync/stores'
+
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
+const savedKey = (scope: string) =>
+	JSON.stringify([1, scope, 'collection', 'scope:rows', 'rows', null, '', '{}', true])
+for (const sdk of ['simple', 'react'] as const) {
+	test.each(storageKinds)(
+		`${sdk} %s module scope rotation preserves queues without cross-viewer delivery`,
+		async (kind) => {
+			const fixture = await testStorage(kind)
+			const net = nativeClient(sdk)
+			const kit = createKit({ client: net.client, adapter: fixture.store, scope: null })
+			const rows = kit.collection({ id: 'rows', query, mutations: { write } })
+			const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
+			const frames: string[][] = []
+			const sub = derived.subscribeChanges(() => frames.push(derived.toArray.map((r) => r._id)))
+			const originalWrite = rows.mutations.write
+			try {
+				const initial = derived.preload()
+				net.open()
+				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'a' }])
+				await initial
+				await kit.setScope('a')
+				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'a' }])
+				await rows.utils.awaitSync()
+				expect(await fixture.store.read('a', savedKey('a'))).toBe('[{"_id":"a"}]')
+				net.disconnect()
+				const queued = originalWrite()
+				void queued.catch(() => {})
+				await rows.utils.flushWrites()
+				expect(await fixture.store.outbox!('a', (s) => s.entries.length)).toBe(1)
+				const pending = kit.setScope(null)
+				expect(rows.toArray).toEqual([])
+				await expect(originalWrite()).rejects.toThrow('switching scope')
+				await pending
+				await expect(queued).rejects.toThrow('closed')
+				const disk = vi.spyOn(fixture.store, 'pending')
+				net.client.setAuth(
+					async () => null,
+					() => {},
+				)
+				await tick()
+				await net.reconnect()
+				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'b' }])
+				await tick()
+				expect(disk).not.toHaveBeenCalled()
+				disk.mockRestore()
+				const bFrames: string[][] = []
+				const off = rows.subscribeChanges(() => bFrames.push(rows.toArray.map((r) => r._id)))
+				await kit.setScope('b')
+				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'b' }])
+				await rows.utils.awaitSync()
+				expect(rows.toArray.map((r) => r._id)).toEqual(['b'])
+				expect(derived.toArray.map((r) => r._id)).toEqual(['b'])
+				expect(bFrames.flat()).not.toContain('a')
+				off.unsubscribe()
+				expect(await fixture.store.read('b', savedKey('b'))).toBe('[{"_id":"b"}]')
+				expect(await fixture.store.read('a', savedKey('a'))).toBe('[{"_id":"a"}]')
+				expect(net.mutations()).toHaveLength(0)
+				expect(await fixture.store.outbox!('a', (s) => s.entries.length)).toBe(1)
+				await kit.setScope(null)
+				net.client.setAuth(
+					async () => null,
+					() => {},
+				)
+				await tick()
+				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'a-returned' }])
+				await tick()
+				await kit.setScope('a')
+				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'a' }])
+				await rows.utils.awaitSync()
+				await expect.poll(() => net.mutations().length).toBe(1)
+				net.rejectMutation()
+				await rows.utils.flushWrites()
+				expect(kit.collection({ id: 'rows', query, mutations: { write } })).toBe(rows)
+				expect(frames).toContainEqual(['b'])
+			} finally {
+				sub.unsubscribe()
+				await derived.cleanup()
+				await kit.close()
+				await net.client.close()
+				await fixture.cleanup()
+			}
+		},
+	)
+}
+
+test.each(storageKinds)(
+	'%s supersession during a slow restore never opens the superseded scope',
+	async (kind) => {
+		const fixture = await testStorage(kind)
+		let finish!: () => void
+		let entered!: () => void
+		const began = new Promise<void>((resolve) => {
+			entered = resolve
+		})
+		const held = new Promise<void>((resolve) => {
+			finish = resolve
+		})
+		await fixture.store.write('a', savedKey('a'), '[{"_id":"saved-a"}]')
+		const read = fixture.store.read.bind(fixture.store)
+		vi.spyOn(fixture.store, 'read').mockImplementation(async (scope, key) => {
+			if (scope === 'a') {
+				entered()
+				await held
+			}
+			return read(scope, key)
+		})
+		const opened = vi.spyOn(fixture.store, 'pending')
+		const kit = createKit({
+			client: {
+				onUpdate() {
+					const release = () => {}
+					return Object.assign(release, { unsubscribe: release, getCurrentValue: () => undefined })
+				},
+			},
+			adapter: fixture.store,
+			scope: 'a',
+		})
+		const rows = kit.collection({ id: 'rows', query })
+		void rows.preload().catch(() => {})
+		await began
+		const b = kit.setScope('b')
+		const a = kit.setScope('a')
+		finish()
+		try {
+			await Promise.all([b, a])
+			await expect.poll(() => rows.toArray.map((r) => r._id)).toEqual(['saved-a'])
+			expect(opened.mock.calls.map(([scope]) => scope)).not.toContain('b')
+			expect(rows.utils.getState().status).toBe('historical')
+		} finally {
+			await kit.close()
+			await fixture.cleanup()
+		}
+	},
+)
+
+test('release then reacquire remains switchable', async () => {
+	const kit = testKit({ scope: 'a', queries: { rows: query }, results: { rows: [{ _id: 'a' }] } })
+	const old = kit.collection({ id: 'rows', query })
+	await old.preload()
+	await old.utils.release()
+	const next = kit.collection({ id: 'rows', query })
+	await next.preload()
+	try {
+		await kit.setScope('b')
+		await kit.setQuery('rows', [{ _id: 'b' }])
+		await next.utils.awaitSync()
+		expect(next.toArray.map((r) => r._id)).toEqual(['b'])
+	} finally {
+		await kit.close()
+	}
+})

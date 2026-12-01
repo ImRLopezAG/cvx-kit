@@ -1,3 +1,4 @@
+/* oxlint-disable anti-slop/no-shape-in-symbol-names -- The frozen benchmark protocol names its array/single/paginated matrix dimension shape. */
 // Accord router-context startup recipe, using the native SDK against a controlled peer.
 export async function accordBrowser(api, options) {
 	const {React, createRoot, ConvexReactClient, ConvexProviderWithAuth, useConvexAuth,

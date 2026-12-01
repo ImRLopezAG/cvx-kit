@@ -1,3 +1,4 @@
+/* oxlint-disable anti-slop/no-shape-in-symbol-names -- The frozen benchmark protocol names its array/single/paginated matrix dimension shape. */
 // Native SDK + real IndexedDB. Gates delay delivery, never manufacture persisted bytes.
 export function savedLazyBrowser(api, options) {
 	const {React,createRoot,ConvexReactClient,ConvexProviderWithAuth,useQuery,useConvexAuth,
@@ -72,7 +73,9 @@ export function savedLazyBrowser(api, options) {
 					mark('read:physical',{present:value!==undefined,scope:args[0],key:args[1],phase})
 					if(!seed&&scenario!=='saved-first'){mark('read:held');await readGate.promise}
 				}
-				mark('adapter:end',{method:String(key),phase,...(['pending','markerVersions'].includes(key)?{value}:{})});return value
+				const detail={method:String(key),phase}
+				if(['pending','markerVersions'].includes(key))detail.value=value
+				mark('adapter:end',detail);return value
 			})
 			mark('adapter:end',{method:String(key),phase});return result
 		}
@@ -84,7 +87,9 @@ export function savedLazyBrowser(api, options) {
 		if(confirmed){const receipt=await device.purgeOtherScopes({keep:next});mark('registry:purge',{receipt});if(receipt.superseded.length)throw Error('Scope superseded');await device.activate(next);mark('registry:activate',{scope:next})}
 		mark('prep:end',{scope:next,confirmed})
 	}})
-	const collection=kit.collection({id:'consumed',query:ref,...(shape==='paginated'?{pageSize:20,getKey:row=>row.notificationId}:{})})
+	const declaration={id:'consumed',query:ref}
+	if(shape==='paginated'){declaration.pageSize=20;declaration.getKey=row=>row.notificationId}
+	const collection=kit.collection(declaration)
 	// Public TanStack config identity changes when this pinned engine adopts the shell.
 	// This is implementation-coupled evidence, not a production instrumentation seam.
 	const initialSync=collection.config.sync

@@ -1,3 +1,4 @@
+/* oxlint-disable anti-slop/no-shape-in-symbol-names -- The frozen benchmark protocol names its array/single/paginated matrix dimension shape. */
 // node scripts/bench-sync-startup-browser.mjs --correctness --out /tmp/sync/startup-proof.json
 // Timing requires an explicit quiet window: --samples 30 --rtt 0 (also 20/80).
 import { createHash } from 'node:crypto'

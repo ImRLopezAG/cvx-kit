@@ -1,3 +1,4 @@
+/* oxlint-disable anti-slop/no-shape-in-symbol-names -- The frozen benchmark protocol names its array/single/paginated matrix dimension shape. */
 // Correctness only: native Convex SDK, Chromium, real IDB and held production ESM chunk.
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'

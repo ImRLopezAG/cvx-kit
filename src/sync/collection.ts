@@ -7,6 +7,7 @@ import {
 	mutationsInFlight,
 	canAcknowledge,
 	recheckClient,
+	warnUnconfirmedScope,
 } from './client'
 import { deliveryQueue, type KitWriteState, type UncertainWrite, decodeArgs } from './delivery'
 import { optimisticWrites, type SyncOptimisticEditor, type PredictionMatch } from './journal'
@@ -970,6 +971,7 @@ function shared(options: SessionOptions, includeClosed = false) {
 function session(options: SessionOptions & { adapter: SyncPersistence }) {
 	const { adapter, scope } = options
 	const client = clientBoundary(options.client)
+	if (!options.pending) warnUnconfirmedScope(options.client)
 	const journal = optimisticWrites()
 	const ledger = durabilityLedger(),
 		origin = crypto.randomUUID()

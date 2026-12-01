@@ -42,6 +42,18 @@ export function mutationsInFlight(client: KitClient) {
 		return true
 	}
 }
+const warnedScopes = new WeakSet<KitClient>()
+/** Diagnose only identity disagreement already visible to the supported evidence protocol. */
+export function warnUnconfirmedScope(client: KitClient) {
+	if (process.env.NODE_ENV === 'production' || warnedScopes.has(client)) return
+	const sync = nativeSync(client)
+	if (sync && sync.state.identityVersion !== sync.remoteQuerySet.version.identity) {
+		warnedScopes.add(client)
+		console.warn(
+			'cvx-kit: the viewer identity is not confirmed; use scope: null until the host confirms authentication',
+		)
+	}
+}
 type NativeSync = {
 	hasSyncedPastLastReconnect(): boolean
 	addOnTransitionHandler(listener: () => void): () => void

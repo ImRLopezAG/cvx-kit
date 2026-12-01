@@ -1,3 +1,4 @@
+import { mutationArgs } from './mutation-args'
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- Convex callbacks, stored JSON and function-or-args options are parsed at this I/O boundary. */
 import { ScopeRetiredError } from './opened-scopes'
 import { deferredPersistence } from './deferred-persistence'
@@ -83,9 +84,9 @@ type MutationInput<T> = T extends ArrayBuffer
 	: T extends readonly unknown[]
 		? { [K in keyof T]: MutationInput<T[K]> }
 		: T extends object
-			// TanStack virtual values are discarded, never trusted as mutation fields.
-			// oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type
-			? { [K in keyof T]: MutationInput<T[K]> } & { [key: `$${string}`]: unknown }
+			? // TanStack virtual values are discarded, never trusted as mutation fields.
+				// oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type
+				{ [K in keyof T]: MutationInput<T[K]> } & { [key: `$${string}`]: unknown }
 			: T
 type FunctionInput<F extends FunctionReference<'query' | 'mutation'>> = F extends Mutation
 	? MutationInput<FunctionArgs<F>>
@@ -185,6 +186,8 @@ type SessionOptions = Omit<KitOptions, 'scope'> & {
 	onConfirmed?: () => void
 	onRetired?: (cause: ScopeRetiredError) => void
 	subscriptions?: ReturnType<typeof retainedSubscriptions>
+	initialPageId?: number
+	initialScopeEpoch?: Promise<number>
 	preserveRows?: boolean
 }
 export type KitCollectionOptions<
@@ -230,7 +233,15 @@ export function kitCollection<
 	Q extends Query,
 	M extends MutationRefs = {},
 	P extends QueryRefs = {},
->(options: KitCollectionOptions<Q, M, P>): KitCollection<Extract<Row<Q>, object>, M, P> {
+>(
+	options: KitCollectionOptions<Q, M, P>,
+	hydration?: {
+		reuse: KitCollection<Extract<Row<Q>, object>, M, P>
+		subscriptions?: ReturnType<typeof retainedSubscriptions>
+		initialPageId?: number
+		initialScopeEpoch?: Promise<number>
+	},
+): KitCollection<Extract<Row<Q>, object>, M, P> {
 	if (options.beforeScope) {
 		const { id, query, args, mutations, queries, getKey, pageSize, gcTime } = options
 		// Preparation needs the same replacement lifecycle as module-level kits.
@@ -250,9 +261,27 @@ export function kitCollection<
 		return collection
 	}
 	if (options.adapter instanceof Promise) void options.adapter.catch(() => {})
-	return collectionForSession({ ...options, ...sessionOptions(options) })
+	return collectionForSession(
+		{
+			...options,
+			...sessionOptions(options),
+			subscriptions: hydration?.subscriptions,
+			initialPageId: hydration?.initialPageId,
+			initialScopeEpoch: hydration?.initialScopeEpoch,
+		},
+		hydration?.reuse,
+	)
 }
-export function createKit(inputOptions: KitOptions) {
+/** Internal seed bridge used by the lightweight public entry point. */
+type KitHydration = {
+	initialScope: string | null
+	hadScope: boolean
+	readonly scopeEpoch?: { scope: string; promise: Promise<number> }
+	seed(id: string): KitCollection<object> | undefined
+	subscriptions(id: string): ReturnType<typeof retainedSubscriptions> | undefined
+	paginationId(id: string): number | undefined
+}
+export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 	let invokingPreparation = false
 	const preparations = new Set<object>()
 	const beforeScope = inputOptions.beforeScope
@@ -279,14 +308,20 @@ export function createKit(inputOptions: KitOptions) {
 		}
 	const reentrant = () => new LocalClientError('beforeScope must not call kit lifecycle methods')
 	if (inputOptions.adapter instanceof Promise) void inputOptions.adapter.catch(() => {})
-	let initialScope =
-		inputOptions.scope !== null && freshClient(inputOptions.client) ? inputOptions.scope : null
+	let initialScope = hydration
+		? hydration.initialScope
+		: inputOptions.scope !== null && freshClient(inputOptions.client)
+			? inputOptions.scope
+			: null
 	let requested = inputOptions.scope
-	let hadScope = requested !== null
+	let hadScope = hydration?.hadScope ?? requested !== null
 	let purged = false
 	const scopeErrors = new Set<(cause: ScopeRetiredError) => void>()
 	function openOptions(next: string | null, confirming = false): SessionOptions {
-		const fresh = next !== null && next === initialScope && freshClient(inputOptions.client)
+		const fresh =
+			next !== null &&
+			next === initialScope &&
+			(hydration ? hydration.initialScope === initialScope : freshClient(inputOptions.client))
 		return {
 			...sessionOptions({ ...inputOptions, scope: next }),
 			preserveRows: confirming,
@@ -304,6 +339,8 @@ export function createKit(inputOptions: KitOptions) {
 		}
 	}
 	let options = openOptions(requested)
+	const capturedEpoch = hydration?.scopeEpoch
+	if (capturedEpoch?.scope === requested) options.initialScopeEpoch = capturedEpoch.promise
 	let switching = false
 	let confirmingScope = false
 	let closed = false
@@ -415,7 +452,10 @@ export function createKit(inputOptions: KitOptions) {
 	return {
 		/** Matching initial scope may restore while the fresh client's auth is loading. */
 		get initialScope() {
-			return requested === initialScope && freshClient(inputOptions.client) ? initialScope : null
+			return requested === initialScope &&
+				(hydration ? hydration.initialScope === initialScope : freshClient(inputOptions.client))
+				? initialScope
+				: null
 		},
 		collection<Q extends Query, M extends MutationRefs = {}, P extends QueryRefs = {}>(
 			input: Omit<KitCollectionOptions<Q, M, P>, keyof KitOptions>,
@@ -450,7 +490,11 @@ export function createKit(inputOptions: KitOptions) {
 			if (switching) ownedSessions.add(shared(declarationOptions))
 			const binding = switchableCollection<Q, M, P>(
 				input,
-				declarationOptions,
+				{
+					...declarationOptions,
+					subscriptions: hydration?.subscriptions(input.id),
+					initialPageId: hydration?.paginationId(input.id),
+				},
 				unavailable,
 				() => {
 					collections.delete(input.id)
@@ -462,6 +506,8 @@ export function createKit(inputOptions: KitOptions) {
 						if (epoch !== generation) throw new ScopeRetiredError()
 					})
 				},
+				// SAFETY: the seed is the real shell for this same typed declaration id.
+				hydration?.seed(input.id) as KitCollection<Extract<Row<Q>, object>, M, P> | undefined,
 			)
 			collections.set(input.id, binding)
 			if (switching) {
@@ -534,11 +580,13 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	unavailable: () => boolean,
 	onRelease: () => void,
 	confirmation: () => Promise<void> | undefined,
+	seed?: KitCollection<Extract<Row<Q>, object>, M, P>,
 ) {
 	const subscriptions =
-		'close' in initial.client
+		initial.subscriptions ??
+		('close' in initial.client
 			? retainedSubscriptions(clientBoundary(initial.client, initial.auth))
-			: undefined
+			: undefined)
 	let current!: KitUtils
 	let detached = false
 	let disposed = false
@@ -674,13 +722,19 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	const build = (options: SessionOptions, reuse?: KitCollection<Extract<Row<Q>, object>, M, P>) =>
 		// SAFETY: the common kit options supply exactly the fields omitted from the declaration.
 		collectionForSession(
-			{ ...options, ...input, subscriptions } as KitCollectionOptions<Q, M, P> & SessionOptions,
+			{
+				...options,
+				...input,
+				subscriptions,
+				initialPageId: reuse && reuse !== seed ? undefined : options.initialPageId,
+			} as KitCollectionOptions<Q, M, P> & SessionOptions,
 			reuse,
 			bind,
 			() => disposed,
 			bindSync,
 		)
-	const collection = build(initial)
+	const collection = build(initial, seed)
+	if (seed && current) Object.assign(collection.utils, stable)
 	if (!current) {
 		// An id may already have been acquired through the standalone entry point.
 		bind({ ...collection.utils })
@@ -891,9 +945,10 @@ function collectionForSession<
 			? undefined
 			: cursorPages<R>({
 					id:
-						reuse && (options.preserveRows || pageSessions.get(reuse)?.pending)
+						options.initialPageId ??
+						(reuse && (options.preserveRows || pageSessions.get(reuse)?.pending)
 							? pageSessions.get(reuse)?.id
-							: undefined,
+							: undefined),
 					size: pageSize,
 					key: keyOf,
 					maxBytes: Math.min(
@@ -1187,7 +1242,10 @@ function collectionForSession<
 			},
 			pending: options.pending,
 		})
-	if (reuse) reuse.config.sync = config.sync
+	if (reuse) {
+		reuse.config.sync = config.sync
+		if (!bindUtils) Object.assign(reuse.utils, config.utils)
+	}
 	function fail(cause: unknown) {
 		if (stopped || runtime.closed) return
 		if (options.isRefusal?.(cause) ?? queryRefusal(cause)) runtime.deny(refusal, cause)
@@ -1753,7 +1811,10 @@ function session(
 	const channel = adapter.channel
 	// Capture this lifetime once; reading a current epoch on delivery would bless stale messages.
 	const scopeEpoch =
-		adapter.scopeEpoch?.(scope) ?? adapter.scopeRegistry?.epoch(scope) ?? Promise.resolve(0)
+		options.initialScopeEpoch ??
+		adapter.scopeEpoch?.(scope) ??
+		adapter.scopeRegistry?.epoch(scope) ??
+		Promise.resolve(0)
 	let boundEpoch: number | undefined
 	void scopeEpoch
 		.then((epoch) => {
@@ -2157,24 +2218,4 @@ function retainedSubscriptions(client: KitClient) {
 			}
 		},
 	}
-}
-
-/** Convex reserves $ fields; TanStack publishes them as enumerable row metadata. */
-function mutationArgs(input: DefaultFunctionArgs): DefaultFunctionArgs {
-	// Reserved metadata and invalid inputs must reach this boundary before Convex validates them.
-	// oxlint-disable-next-line anti-slop/no-unknown-returns
-	function clean(value: unknown): unknown {
-		if (Array.isArray(value)) return value.map(clean)
-		if (value === null || typeof value !== 'object') return value
-		const prototype = Object.getPrototypeOf(value)
-		// Leave bytes and unsupported class instances to Convex's own serializer.
-		if (prototype !== Object.prototype && prototype !== null) return value
-		return Object.fromEntries(
-			Object.entries(value)
-				.filter(([key]) => !key.startsWith('$'))
-				.map(([key, child]) => [key, clean(child)]),
-		)
-	}
-	// SAFETY: removing reserved keys preserves the mutation argument object shape.
-	return clean(input) as DefaultFunctionArgs
 }

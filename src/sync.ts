@@ -18,7 +18,8 @@ export { refusalForStorage as snapshotRefusalIdentity } from './sync/refusal'
 
 export { checkPersistenceReport } from './sync/self-check'
 export type { PersistenceCheckReport } from './sync/self-check'
-export { kitCollection, createKit, memoryAdapter } from './sync/collection'
+export { kitCollection, createKit } from './sync/lazy'
+export { memoryAdapter } from './sync/persistence'
 export type {
 	KitClient,
 	KitState,
@@ -29,7 +30,7 @@ export type {
 } from './sync/collection'
 
 export type { KitEditor, KitMutationOptions } from './sync/collection'
-export { WritesPurgedError, WriteOutcomeUnknownError } from './sync/delivery'
+export { WritesPurgedError, WriteOutcomeUnknownError } from './sync/receipt'
 export type { DeliveryReply, KitWriteState, UncertainWrite } from './sync/delivery'
 
 export type { SyncQueuedWrite, SyncFailedWrite, SyncOutboxState } from './sync/outbox-state'

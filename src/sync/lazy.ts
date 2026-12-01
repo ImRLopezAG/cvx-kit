@@ -1,0 +1,739 @@
+/* oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters -- Host detection and opaque SDK callbacks cross this boundary; the engine validates callback values before publication. */
+import { createCollection, type CollectionConfig } from '@tanstack/db'
+import { getFunctionName, type FunctionReference, type DefaultFunctionArgs } from 'convex/server'
+import { convexToJson, jsonToConvex, type Value } from 'convex/values'
+import {
+	freshClient,
+	LocalClientError,
+	clientBoundary,
+	recheckClient,
+	warnUnconfirmedScope,
+	canAdmit,
+} from './client'
+import { rejectedDeliveryReply, type DeliveryReply } from './receipt'
+import type { KitWriteState } from './delivery'
+import { mutationArgs } from './mutation-args'
+import { ScopeRetiredError } from './opened-scopes'
+import { validInvalidation } from './channel'
+import type {
+	KitOptions,
+	KitCollection,
+	KitCollectionOptions,
+	KitUtils,
+	KitState,
+	createKit as engineCreateKit,
+} from './collection'
+
+type Kit = ReturnType<typeof engineCreateKit>
+type Query = FunctionReference<'query'>
+type Mutation = FunctionReference<'mutation'>
+type Declaration = Omit<
+	KitCollectionOptions<Query, Record<string, Mutation>, Record<string, Query>>,
+	keyof KitOptions
+>
+type Shell = KitCollection<object>
+type SyncStart = CollectionConfig<object, string | number, never, KitUtils>['sync']['sync']
+type Producer = ReturnType<SyncStart>
+const emptyWrites: KitWriteState = {
+	online: false,
+	canDeliver: false,
+	storageUnavailable: false,
+	held: false,
+	pendingCount: 0,
+	pending: [],
+	failed: [],
+	predictionErrors: [],
+}
+/** Return native TanStack collections immediately; attach the synchronization engine on use. */
+export function createKit(input: KitOptions): Kit {
+	return lazyKit(input, false)
+}
+export function kitCollection<
+	Q extends Query,
+	M extends Record<string, Mutation> = {},
+	P extends Record<string, Query> = {},
+>(
+	options: KitCollectionOptions<Q, M, P>,
+): ReturnType<typeof import('./collection').kitCollection<Q, M, P>> {
+	const kit = lazyKit(options, true)
+	const collection = kit.collection(options)
+	return collection
+}
+let paginationId = 0
+function observe(action: () => void) {
+	try {
+		action()
+	} catch {
+		/* An observer cannot interrupt lifecycle fencing. */
+	}
+}
+function lazyKit(input: KitOptions, standalone: boolean): Kit {
+	let requested = input.scope
+	let hadScope = requested !== null
+	let initialScope = requested !== null && freshClient(input.client) ? requested : null
+	let generation = 0
+	let closed = false
+	let engine: Kit | undefined
+	let module: typeof import('./collection') | undefined
+	let loading: Promise<Kit> | undefined
+	let failure: unknown
+	let scopeOperation: { epoch: number; promise: Promise<void> } | undefined
+	let earlyEpoch:
+		| { scope: string; promise: Promise<number>; error?: ScopeRetiredError; stop(): void }
+		| undefined
+	const bindInitialEpoch = () => {
+		if (
+			engine ||
+			earlyEpoch ||
+			beforeScope ||
+			requested === null ||
+			!input.adapter ||
+			'then' in input.adapter
+		)
+			return
+		const adapter = input.adapter,
+			scope = requested,
+			epoch = generation
+		const promise =
+			adapter.scopeEpoch?.(scope) ?? adapter.scopeRegistry?.epoch(scope) ?? Promise.resolve(0)
+		const retire = (cause: ScopeRetiredError) => {
+			if (closed || epoch !== generation || !earlyEpoch) return
+			earlyEpoch.error = cause
+			initialScope = null
+			if (!engine) for (const binding of bindings.values()) binding.retire(cause)
+		}
+		const stop =
+			adapter.channel?.subscribe((message) => {
+				if (!validInvalidation(message, scope) || message.kind !== 'retire') return
+				void promise
+					.then((bound) => {
+						if (message.epoch > bound)
+							retire(new ScopeRetiredError(message.storageReplaced === true))
+					})
+					.catch(() => {})
+			}) ?? (() => {})
+		earlyEpoch = { scope, promise, stop }
+		void promise.catch((cause) => {
+			if (cause instanceof ScopeRetiredError) retire(cause)
+		})
+	}
+	let invokingPreparation = false
+	let preparation:
+		| {
+				scope: string
+				epoch: number
+				confirmed: boolean
+				promise: Promise<void>
+				consumed: boolean
+		  }
+		| undefined
+	const beforeScope = input.beforeScope
+	const invokePreparation = (scope: string, state: { confirmed: boolean }) => {
+		invokingPreparation = true
+		try {
+			return beforeScope?.(scope, state)
+		} finally {
+			invokingPreparation = false
+		}
+	}
+	const engineInput = {
+		...input,
+		beforeScope: beforeScope
+			? (scope: string, state: { confirmed: boolean }) => {
+					if (
+						preparation &&
+						!preparation.consumed &&
+						preparation.scope === scope &&
+						preparation.epoch === generation &&
+						preparation.confirmed === state.confirmed
+					) {
+						preparation.consumed = true
+						return preparation.promise
+					}
+					return invokePreparation(scope, state)
+				}
+			: undefined,
+	}
+	const prepareInitial = () => {
+		if (engine || preparation || !beforeScope || requested === null) return
+		const scope = requested,
+			epoch = generation
+		const confirmed = canAdmit(clientBoundary(input.client, input.auth))
+		const promise = Promise.resolve().then(() => {
+			if (!closed && epoch === generation) return invokePreparation(scope, { confirmed })
+		})
+		preparation = { scope, epoch, confirmed, promise, consumed: false }
+		void promise.catch(() => {})
+	}
+	const reentrant = () => new LocalClientError('beforeScope must not call kit lifecycle methods')
+	const listeners = new Set<(cause: Error) => void>()
+	const bindings = new Map<string, ReturnType<typeof shell>>()
+	if (input.adapter instanceof Promise) void input.adapter.catch(() => {})
+	const unavailable = () => new LocalClientError('The kit is closed or switching scope')
+	function failed(cause: unknown) {
+		failure = cause
+		initialScope = null
+		for (const binding of bindings.values()) observe(() => binding.fail(cause))
+		const error = cause instanceof Error ? cause : new Error(String(cause))
+		for (const listener of listeners) observe(() => listener(error))
+	}
+	function load(): Promise<Kit> {
+		if (closed) return Promise.reject(unavailable())
+		if (!loading) {
+			loading = import('./collection').then((loaded) => {
+				module = loaded
+				if (closed) throw unavailable()
+				engine = loaded.createKit(
+					{ ...engineInput, scope: requested },
+					{
+						get initialScope() {
+							return initialScope
+						},
+						hadScope,
+						get scopeEpoch() {
+							if (
+								(standalone && !input.beforeScope) ||
+								!earlyEpoch ||
+								earlyEpoch.scope !== requested
+							)
+								return undefined
+							return {
+								scope: earlyEpoch.scope,
+								promise: earlyEpoch.error
+									? Promise.reject<number>(earlyEpoch.error)
+									: earlyEpoch.promise,
+							}
+						},
+						seed: (id) => bindings.get(id)?.collection,
+						subscriptions: (id) => bindings.get(id)?.subscriptions,
+						paginationId: (id) => bindings.get(id)?.pageId,
+					},
+				)
+				engine.subscribeScopeErrors((cause) => {
+					for (const listener of listeners) observe(() => listener(cause))
+				})
+				for (const binding of bindings.values()) binding.hydrate(engine)
+				return engine
+			})
+			void loading.catch((cause) => {
+				if (!closed) failed(cause)
+			})
+		}
+		return loading
+	}
+	function shell(declaration: Declaration) {
+		const declaredArgs =
+			typeof declaration.args === 'function' ? declaration.args() : (declaration.args ?? {})
+		const initialArgs = snapshotArgs(declaredArgs)
+		let attached = false
+		const engineDeclaration = {
+			...declaration,
+			args: () =>
+				attached
+					? typeof declaration.args === 'function'
+						? declaration.args()
+						: (declaration.args ?? {})
+					: initialArgs,
+		}
+		let target: Shell | undefined
+		let targetUtils: KitUtils | undefined
+		let mutations: Record<string, (...args: never[]) => DeliveryReply<unknown>> = {}
+		let queries: Record<string, (...args: never[]) => Promise<Value>> = {}
+		let more: (() => Promise<void>) | undefined
+		let released = false
+		let retired = false
+		let state: KitState = { status: 'loading', hasMore: false }
+		const stateListeners = new Set<() => void>()
+		const writeListeners = new Set<() => void>()
+		let start:
+			| { params: Parameters<SyncStart>[0]; active: boolean; producer?: Producer }
+			| undefined
+		const notify = () => {
+			for (const listener of stateListeners) observe(listener)
+		}
+		const pageId = declaration.pageSize === undefined ? undefined : --paginationId
+		const subscriptions = subscriptionBridge(input.client, 'close' in input.client, input.auth)
+		const prime = () => {
+			prepareInitial()
+			bindInitialEpoch()
+			if (target || released || closed) return
+			const epoch = generation
+			const subscribe = () => {
+				if (target || released || closed || epoch !== generation) return
+				const args = initialArgs
+				const scopedArgs =
+					pageId === undefined
+						? args
+						: {
+								...args,
+								paginationOpts: { cursor: null, numItems: declaration.pageSize!, id: pageId },
+							}
+				subscriptions.prime(declaration.query, scopedArgs)
+			}
+			if (input.beforeScope && requested !== null) {
+				if (preparation) void preparation.promise.then(subscribe).catch(() => {})
+			} else subscribe()
+		}
+		const ready = () => {
+			const epoch = generation
+			if (released || closed) return Promise.reject(unavailable())
+			prepareInitial()
+			bindInitialEpoch()
+			return load().then(() => {
+				if (released || closed || epoch !== generation) throw unavailable()
+				if (earlyEpoch?.error) throw earlyEpoch.error
+				return target!
+			})
+		}
+		const action = (invoke: (utils: KitUtils) => Promise<void>) => {
+			if (targetUtils && !released && !closed) return invoke(targetUtils)
+			return ready().then(() => {
+				if (released || closed) throw unavailable()
+				return invoke(targetUtils!)
+			})
+		}
+		const release = async (close: boolean) => {
+			if (released) return
+			if (!target && loading) {
+				await load()
+			}
+			if (!target) {
+				if (standalone) earlyEpoch?.stop()
+				released = true
+				if (start) {
+					start.active = false
+					stopProducer(start.producer)
+				}
+				bindings.delete(declaration.id)
+				subscriptions.close()
+				state = { status: 'closed', hasMore: false }
+				notify()
+				await collection.cleanup({ dependents: true })
+				return
+			}
+			if (close) released = true
+			await (close ? targetUtils!.close() : targetUtils!.release())
+			if (standalone) earlyEpoch?.stop()
+			released = true
+			bindings.delete(declaration.id)
+		}
+		const utils: KitUtils = {
+			getState: () => (retired ? state : (targetUtils?.getState() ?? state)),
+			subscribeState(listener) {
+				stateListeners.add(listener)
+				return () => {
+					stateListeners.delete(listener)
+				}
+			},
+			getWriteState: () => targetUtils?.getWriteState() ?? emptyWrites,
+			subscribeWrites(listener) {
+				writeListeners.add(listener)
+				return () => {
+					writeListeners.delete(listener)
+				}
+			},
+			awaitSync: () => {
+				collection.startSyncImmediate()
+				return action((utils) => utils.awaitSync())
+			},
+			refresh: () => action((utils) => utils.refresh()),
+			retryPersistence: () => action((utils) => utils.retryPersistence()),
+			purge: () => action((utils) => utils.purge()),
+			close: () => release(true),
+			release: () => release(false),
+			flushWrites: () => action((utils) => utils.flushWrites()),
+			resumeWrites: () => action((utils) => utils.resumeWrites()),
+			retryWrite: (id) => action((utils) => utils.retryWrite(id)),
+			discardWrite: (id) => action((utils) => utils.discardWrite(id)),
+			clearFailed: () => action((utils) => utils.clearFailed()),
+			getRowKey: (row) => targetUtils?.getRowKey(row) ?? row._id,
+		}
+		// SAFETY: the native shell's aliases and loadMore are installed before exposure.
+		const collection = createCollection<object, string | number, KitUtils>({
+			id: declaration.id,
+			getKey:
+				declaration.getKey ??
+				((row) => {
+					if ('_id' in row && (typeof row._id === 'string' || typeof row._id === 'number'))
+						return row._id
+					throw new Error('kitCollection requires getKey for rows without _id')
+				}),
+			gcTime: declaration.gcTime,
+			utils: { ...utils },
+			sync: {
+				rowUpdateMode: 'full',
+				sync(params) {
+					if (released || closed) throw new LocalClientError('Collection is closed')
+					prime()
+					const run: NonNullable<typeof start> = { params, active: true }
+					start = run
+					void load()
+						.then(() => {
+							if (run.active && !released && !closed)
+								run.producer = collection.config.sync.sync(params)
+						})
+						.catch((cause) => {
+							if (run.active && !released && !closed)
+								observe(() =>
+									params.fail(cause instanceof Error ? cause : new Error(String(cause))),
+								)
+						})
+					return () => {
+						run.active = false
+						stopProducer(run.producer)
+						if (!target) subscriptions.close()
+						if (start === run) start = undefined
+					}
+				},
+			},
+		}) as Shell
+		const mutationAliases = Object.fromEntries(
+			Object.keys(declaration.mutations ?? {}).map((alias) => [
+				alias,
+				(...args: never[]) => {
+					if (released || closed) return rejectedDeliveryReply(unavailable())
+					if (target) return mutations[alias]!(...args)
+					let captured: never[]
+					try {
+						// SAFETY: this alias receives its declaration's argument object; sanitization validates its values.
+						captured = [
+							snapshotArgs(mutationArgs((args[0] ?? {}) as DefaultFunctionArgs)),
+						] as never[]
+					} catch (cause) {
+						return rejectedDeliveryReply(cause)
+					}
+					let resolveStored!: () => void
+					let rejectStored!: (cause: unknown) => void
+					const stored = new Promise<void>((resolve, reject) => {
+						resolveStored = resolve
+						rejectStored = reject
+					})
+					const reply = ready().then(() => {
+						const actual = mutations[alias]!(...captured)
+						void actual.stored.then(resolveStored, rejectStored)
+						return actual
+					})
+					void reply.catch(rejectStored)
+					void stored.catch(() => {})
+					return Object.assign(reply, { stored })
+				},
+			]),
+		)
+		const queryAliases = Object.fromEntries(
+			Object.keys(declaration.queries ?? {}).map((alias) => [
+				alias,
+				(...args: never[]) =>
+					target && !released && !closed
+						? queries[alias]!(...args)
+						: ready().then(() => queries[alias]!(...args)),
+			]),
+		)
+		const loadMore = () => (target && !released && !closed ? more!() : ready().then(() => more!()))
+		const install = () => {
+			Object.assign(collection.utils, utils)
+			Object.assign(collection, { mutations: mutationAliases, queries: queryAliases, loadMore })
+		}
+		install()
+		return {
+			collection,
+			declaration,
+			signature: signature(declaration),
+			subscriptions,
+			pageId,
+			fence() {
+				subscriptions.close()
+			},
+			clearRetirement() {
+				retired = false
+			},
+			retire(cause: ScopeRetiredError) {
+				retired = true
+				state = { status: 'closed', error: cause, hasMore: false }
+				notify()
+			},
+			fail(cause: unknown) {
+				state = { status: 'error', error: cause, hasMore: false }
+				notify()
+			},
+			dispose() {
+				released = true
+				subscriptions.close()
+				if (start) {
+					start.active = false
+					stopProducer(start.producer)
+				}
+				state = { status: 'closed', hasMore: false }
+				notify()
+				void collection.cleanup({ dependents: true })
+			},
+			hydrate(kit: Kit) {
+				if (released) return
+				// SAFETY: both engine paths hydrate this declaration's real shell; only generic row evidence is erased internally.
+				target =
+					standalone && !input.beforeScope
+						? (module!.kitCollection(
+								{ ...input, ...engineDeclaration },
+								{
+									reuse: collection,
+									subscriptions,
+									initialPageId: pageId,
+									initialScopeEpoch: earlyEpoch?.promise.then((epoch) => {
+										if (earlyEpoch?.error) throw earlyEpoch.error
+										return epoch
+									}),
+								},
+							) as Shell)
+						: (kit.collection(engineDeclaration) as Shell)
+				if (target !== collection) throw new Error('Collection already belongs to another kit')
+				attached = true
+				targetUtils = { ...target.utils }
+				mutations = target.mutations
+				queries = target.queries
+				more = target.loadMore
+				targetUtils.subscribeState(notify)
+				targetUtils.subscribeWrites(() => {
+					for (const listener of writeListeners) observe(listener)
+				})
+				install()
+				notify()
+			},
+		}
+	}
+	const kit = {
+		get initialScope() {
+			return engine ? engine.initialScope : requested === initialScope ? initialScope : null
+		},
+		collection(declaration: Declaration) {
+			if (closed) throw unavailable()
+			if (requested !== null) warnUnconfirmedScope(input.client)
+			if (
+				declaration.pageSize !== undefined &&
+				(!Number.isSafeInteger(declaration.pageSize) || declaration.pageSize < 1)
+			)
+				throw new Error('pageSize must be a positive safe integer')
+			const existing = bindings.get(declaration.id)
+			if (existing && engine && !standalone) return engine.collection(declaration)
+			if (existing) {
+				if (existing.signature !== signature(declaration))
+					throw new Error(
+						`Collection id ${declaration.id} has different query arguments; release it before reuse`,
+					)
+				return existing.collection
+			}
+			const binding = shell(declaration)
+			bindings.set(declaration.id, binding)
+			if (engine) binding.hydrate(engine)
+			if (failure) binding.fail(failure)
+			return binding.collection
+		},
+		setScope(next: string | null) {
+			if (invokingPreparation) return Promise.reject(reentrant())
+			if (closed) return Promise.reject(unavailable())
+			if (scopeOperation?.epoch === generation && next === requested) return scopeOperation.promise
+			if (next !== requested) {
+				if (!hadScope && next !== null && freshClient(input.client)) initialScope = next
+				else initialScope = null
+				requested = next
+				hadScope ||= next !== null
+				++generation
+				earlyEpoch?.stop()
+				earlyEpoch = undefined
+				for (const binding of bindings.values()) binding.clearRetirement()
+				if (!engine) for (const binding of bindings.values()) binding.fence()
+			}
+			if (engine) {
+				const operation = engine.setScope(next)
+				void operation.catch(() => {
+					initialScope = null
+				})
+				return operation
+			}
+			const epoch = generation
+			const operation = load().then((loaded) => {
+				if (!closed && epoch === generation) return loaded.setScope(next)
+			})
+			scopeOperation = { epoch, promise: operation }
+			void operation.then(
+				() => {
+					if (scopeOperation?.promise === operation) scopeOperation = undefined
+				},
+				() => {
+					if (epoch === generation) initialScope = null
+					if (scopeOperation?.promise === operation) scopeOperation = undefined
+				},
+			)
+			return operation
+		},
+		subscribeScopeErrors(listener: (cause: Error) => void) {
+			listeners.add(listener)
+			if (failure)
+				queueMicrotask(() => {
+					if (listeners.has(listener))
+						observe(() => listener(failure instanceof Error ? failure : new Error(String(failure))))
+				})
+			return () => {
+				listeners.delete(listener)
+			}
+		},
+		purge() {
+			if (invokingPreparation) return Promise.reject(reentrant())
+			initialScope = null
+			++generation
+			return engine ? engine.purge() : load().then((loaded) => loaded.purge())
+		},
+		async close() {
+			if (invokingPreparation) throw reentrant()
+			if (closed) return
+			closed = true
+			earlyEpoch?.stop()
+			++generation
+			for (const binding of bindings.values()) binding.dispose()
+			listeners.clear()
+			if (engine) await engine.close()
+			else await loading?.catch(() => {})
+		},
+	}
+	clientBoundary(input.client, input.auth)
+	if (
+		typeof window !== 'undefined' ||
+		(typeof navigator !== 'undefined' && navigator.product === 'ReactNative')
+	) {
+		void load().catch(() => {})
+	}
+	// SAFETY: declarations preserve the engine generic contract and forwarding aliases.
+	return kit as Kit
+}
+
+/** Retain the initial SDK watch until the engine installs its observer. No rows are published here. */
+function subscriptionBridge(raw: KitOptions['client'], native: boolean, auth?: boolean) {
+	let boundary: KitOptions['client'] | undefined
+	const client = () => (boundary ??= clientBoundary(raw, auth))
+	type Entry = {
+		release(): void
+		listeners: Set<{ receive(value: unknown): void; fail(cause: unknown): void }>
+		buffered?: { value: unknown; error: boolean }
+		primed: boolean
+	}
+	const entries = new Map<string, Entry>()
+	let holding = false
+	// SAFETY: SDK query arguments are Convex records; the serializer validates their values.
+	const key = (ref: Query, args: DefaultFunctionArgs) =>
+		getFunctionName(ref) + '\n' + JSON.stringify(convexToJson(args as Value))
+	const sweep = () => {
+		for (const [id, entry] of entries)
+			if (!entry.primed && !entry.listeners.size) {
+				entry.release()
+				entries.delete(id)
+			}
+	}
+	const acquire = (
+		ref: Query,
+		args: DefaultFunctionArgs,
+		primed: boolean,
+		listener?: { receive(value: unknown): void; fail(cause: unknown): void },
+	) => {
+		const id = key(ref, args)
+		let entry = entries.get(id)
+		if (entry) {
+			if (listener) entry.listeners.add(listener)
+			return entry
+		}
+		entry = { release: () => {}, listeners: new Set(listener ? [listener] : []), primed }
+		entries.set(id, entry)
+		const owned = entry
+		const receive = (value: unknown) => {
+			if (!native && owned.primed) owned.buffered = { value, error: false }
+			for (const listener of owned.listeners) listener.receive(value)
+		}
+		const fail = (cause: unknown) => {
+			if (!native && owned.primed) owned.buffered = { value: cause, error: true }
+			for (const listener of owned.listeners) listener.fail(cause)
+		}
+		const activeClient = client()
+		if ('onUpdate' in activeClient) owned.release = activeClient.onUpdate(ref, args, receive, fail)
+		else {
+			const watch = activeClient.watchQuery(ref, args)
+			const notify = () => {
+				try {
+					const value = watch.localQueryResult()
+					if (value !== undefined) receive(value)
+				} catch (cause) {
+					fail(cause)
+				}
+			}
+			owned.release = watch.onUpdate(notify)
+			notify()
+		}
+		return owned
+	}
+	return {
+		prime(ref: Query, args: DefaultFunctionArgs) {
+			acquire(ref, args, true)
+		},
+		hold() {
+			holding = native
+		},
+		settle() {
+			holding = false
+			sweep()
+		},
+		close() {
+			for (const entry of entries.values()) entry.release()
+			entries.clear()
+			holding = false
+		},
+		subscribe(
+			ref: Query,
+			args: DefaultFunctionArgs,
+			receive: (value: unknown) => void,
+			fail: (cause: unknown) => void,
+		) {
+			const listener = { receive, fail }
+			const entry = acquire(ref, args, false, listener)
+			entry.primed = false
+			if (entry.buffered) {
+				const { value, error } = entry.buffered
+				entry.buffered = undefined
+				queueMicrotask(() => {
+					if (entry.listeners.has(listener)) {
+						if (error) fail(value)
+						else receive(value)
+					}
+				})
+			} else recheckClient(client())
+			return () => {
+				entry.listeners.delete(listener)
+				if (!holding) sweep()
+			}
+		},
+	}
+}
+
+function stopProducer(producer: Producer) {
+	if (typeof producer === 'function') producer()
+	else producer?.cleanup?.()
+}
+
+function signature(input: Declaration) {
+	// SAFETY: declaration arguments are Convex records; the serializer validates their values.
+	return JSON.stringify([
+		getFunctionName(input.query),
+		input.pageSize,
+		JSON.stringify(
+			convexToJson((typeof input.args === 'function' ? input.args() : (input.args ?? {})) as Value),
+		),
+		Object.entries(input.mutations ?? {})
+			.map(([alias, raw]) => [alias, getFunctionName('mutation' in raw ? raw.mutation : raw)])
+			.sort(),
+		Object.entries(input.queries ?? {})
+			.map(([alias, ref]) => [alias, getFunctionName(ref)])
+			.sort(),
+	])
+}
+
+function snapshotArgs(input: DefaultFunctionArgs): DefaultFunctionArgs {
+	// SAFETY: Convex's serializer validates the argument record; decoding preserves that record shape.
+	return jsonToConvex(
+		JSON.parse(JSON.stringify(convexToJson(input as Value))),
+	) as DefaultFunctionArgs
+}

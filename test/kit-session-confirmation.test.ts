@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createLiveQueryCollection } from '@tanstack/db'
 import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import { createKit, kitCollection, memoryAdapter, openedScopeRegistry } from '../src/sync'
@@ -44,10 +45,13 @@ for (const sdk of ['simple', 'react'] as const)
 				},
 			})
 			const rows = kit.collection({ id: 'rows', query, mutations: { write: mutation } })
+			const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
+			const dependent = derived.subscribeChanges(() => {})
 			try {
 				if (path === 'pending') rows.startSyncImmediate()
 				else await rows.preload()
 				if (path === 'pending') await kit.setScope('A')
+				await derived.preload()
 				if (path === 'roundtrip') {
 					await kit.setScope(null)
 					await kit.setScope('A')
@@ -76,6 +80,8 @@ for (const sdk of ['simple', 'react'] as const)
 				await expect(rows.mutations.write()).rejects.toThrow('switching')
 				release()
 				await expect.poll(() => rows.utils.getState().status).toBe('live')
+				expect(rows.toArray.map((row) => row._id)).toEqual(['server'])
+				expect(derived.toArray.map((row) => row._id)).toEqual(['server'])
 				await expect.poll(() => net.mutations().length).toBe(1)
 				net.rejectMutation()
 				await rows.utils.flushWrites()
@@ -85,6 +91,8 @@ for (const sdk of ['simple', 'react'] as const)
 				expect(calls.filter(Boolean)).toHaveLength(1)
 			} finally {
 				release()
+				dependent.unsubscribe()
+				await derived.cleanup()
 				await kit.close().catch(() => {})
 				if (!opened) net.open()
 				await net.client.close()
@@ -99,11 +107,15 @@ for (const sdk of ['simple', 'react'] as const)
 		await adapter.write('A', key, '[{"_id":"saved"}]')
 		const kit = createKit({ client: net.client, adapter, scope: 'A' })
 		const rows = kit.collection({ id: 'rows', query, mutations: { write: mutation } })
+		const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
+		const dependent = derived.subscribeChanges(() => {})
 		try {
 			await rows.preload()
+			await derived.preload()
 			await kit.setScope(null)
 			await kit.setScope('A')
 			await expect.poll(() => rows.toArray.map((row) => row._id)).toEqual(['saved'])
+			await expect.poll(() => derived.toArray.map((row) => row._id)).toEqual(['saved'])
 			expect(rows.utils.getState().status).toBe('historical')
 			const outcome = rows.mutations.write().then(
 				() => 'accepted',
@@ -111,6 +123,8 @@ for (const sdk of ['simple', 'react'] as const)
 			)
 			expect(await Promise.race([outcome, tick().then(() => 'pending')])).toContain('confirmed')
 		} finally {
+			dependent.unsubscribe()
+			await derived.cleanup()
 			await kit.close()
 			net.open()
 			await net.client.close()
@@ -138,8 +152,11 @@ for (const sdk of ['simple', 'react'] as const)
 				if (confirmed) await gate
 			},
 		})
+		const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
+		const dependent = derived.subscribeChanges(() => {})
 		try {
 			await rows.preload()
+			await derived.preload()
 			net.open()
 			await tick()
 			net.client.setAuth(
@@ -152,9 +169,13 @@ for (const sdk of ['simple', 'react'] as const)
 			expect(await adapter.read('A', key)).toBe('[{"_id":"saved"}]')
 			release()
 			await expect.poll(() => rows.utils.getState().status).toBe('live')
+			expect(rows.toArray.map((row) => row._id)).toEqual(['server'])
+			expect(derived.toArray.map((row) => row._id)).toEqual(['server'])
 			await expect.poll(() => adapter.read('A', key)).toBe('[{"_id":"server"}]')
 		} finally {
 			release()
+			dependent.unsubscribe()
+			await derived.cleanup()
 			await rows.utils.close()
 			await net.client.close()
 		}
@@ -185,8 +206,11 @@ for (const sdk of ['simple', 'react'] as const)
 					}
 				},
 			})
+			const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
+			const dependent = derived.subscribeChanges(() => {})
 			try {
 				await rows.preload()
+				await derived.preload()
 				net.open()
 				await tick()
 				net.client.setAuth(
@@ -205,6 +229,8 @@ for (const sdk of ['simple', 'react'] as const)
 				expect(await adapter.read('A', key)).toBe('[{"_id":"saved"}]')
 			} finally {
 				release()
+				dependent.unsubscribe()
+				await derived.cleanup()
 				await rows.utils.close()
 				await net.client.close()
 			}

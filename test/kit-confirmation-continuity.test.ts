@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createLiveQueryCollection } from '@tanstack/db'
 import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import { createKit, memoryAdapter, openedScopeRegistry } from '../src/sync'
@@ -68,9 +69,13 @@ for (const sdk of ['simple', 'react'] as const)
 					frames.push(rows.toArray.map((row) => row.name))
 					changes.push(...items.map(({ type, key }) => ({ type, key })))
 				})
+				const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
+				const dependent = derived.subscribeChanges(() => {})
 				try {
 					await rows.preload()
+					await derived.preload()
 					expect(rows.toArray.map((r) => r.name)).toEqual([prediction ? 'predicted' : 'saved'])
+					expect(derived.toArray.map((r) => r.name)).toEqual([prediction ? 'predicted' : 'saved'])
 					frames.length = 0
 					changes.length = 0
 					net.open()
@@ -84,6 +89,7 @@ for (const sdk of ['simple', 'react'] as const)
 					await expect.poll(() => preparing).toBe(true)
 					await new Promise((resolve) => setTimeout(resolve, 200))
 					expect(rows.toArray.map((r) => r.name)).toEqual([prediction ? 'predicted' : 'saved'])
+					expect(derived.toArray.map((r) => r.name)).toEqual([prediction ? 'predicted' : 'saved'])
 					expect(rows.utils.getState().status).toBe('historical')
 					expect(net.mutations()).toHaveLength(0)
 					await expect(rows.mutations.write({ name: 'blocked' })).rejects.toThrow('switching')
@@ -93,6 +99,7 @@ for (const sdk of ['simple', 'react'] as const)
 					expect(frames.every((frame) => frame.length === 1)).toBe(true)
 					expect(changes.some((item) => item.type === 'delete' && item.key === 'one')).toBe(false)
 					expect(rows.toArray[0].name).toBe(prediction ? 'predicted' : 'live')
+					expect(derived.toArray[0].name).toBe(prediction ? 'predicted' : 'live')
 					if (prediction) {
 						await expect.poll(() => net.mutations().length).toBe(1)
 						net.rejectMutation()
@@ -101,6 +108,8 @@ for (const sdk of ['simple', 'react'] as const)
 				} finally {
 					release()
 					off.unsubscribe()
+					dependent.unsubscribe()
+					await derived.cleanup()
 					await kit.close().catch(() => {})
 					await net.client.close()
 					registry?.close()
@@ -131,8 +140,11 @@ for (const sdk of ['simple', 'react'] as const)
 				},
 			})
 			const rows = kit.collection({ id: 'rows', query })
+			const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
+			const dependent = derived.subscribeChanges(() => {})
 			try {
 				await rows.preload()
+				await derived.preload()
 				net.open()
 				await tick()
 				net.client.setAuth(
@@ -143,13 +155,17 @@ for (const sdk of ['simple', 'react'] as const)
 				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', name: 'live' }])
 				await expect.poll(() => preparing).toBe(true)
 				expect(rows.toArray[0].name).toBe('saved')
+				expect(derived.toArray[0].name).toBe('saved')
 				if (ending === 'rejected') reject(new Error('cleanup refused'))
 				else if (ending === 'refused') net.transition(net.adds().at(-1)!.queryId, 'failure')
 				else await kit.setScope(null)
 				await expect.poll(() => rows.size).toBe(0)
+				await expect.poll(() => derived.size).toBe(0)
 				expect(rows.utils.getState().status).not.toBe('live')
 			} finally {
 				release()
+				dependent.unsubscribe()
+				await derived.cleanup()
 				await kit.close().catch(() => {})
 				await net.client.close()
 			}
@@ -175,8 +191,11 @@ for (const sdk of ['simple', 'react'] as const)
 			},
 		})
 		const rows = kit.collection({ id: 'rows', query })
+		const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
+		const dependent = derived.subscribeChanges(() => {})
 		try {
 			await rows.preload()
+			await derived.preload()
 			net.open()
 			await tick()
 			net.client.setAuth(
@@ -187,9 +206,12 @@ for (const sdk of ['simple', 'react'] as const)
 			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', name: 'live' }])
 			await expect.poll(() => fail).toBe(true)
 			await expect.poll(() => rows.size).toBe(0)
+			await expect.poll(() => derived.size).toBe(0)
 			expect(rows.utils.getState().status).not.toBe('live')
 		} finally {
 			fail = false
+			dependent.unsubscribe()
+			await derived.cleanup()
 			await kit.close().catch(() => {})
 			await net.client.close()
 		}

@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createLiveQueryCollection } from '@tanstack/db'
 import { expect, test } from 'vite-plus/test'
 import { IDBFactory } from 'fake-indexeddb'
 import { makeFunctionReference } from 'convex/server'
@@ -85,8 +86,11 @@ test.each(['next write', 'retryPersistence', 'same-scope setScope'] as const)(
 			},
 		})
 		const rows = kit.collection({ id: 'rows', query, mutations: { write: mutation } })
+		const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
+		const dependent = derived.subscribeChanges(() => {})
 		try {
 			await rows.preload()
+			await derived.preload()
 			await rows.utils.awaitSync()
 			await rows.mutations.write()
 			await rows.utils.flushWrites()
@@ -100,7 +104,11 @@ test.each(['next write', 'retryPersistence', 'same-scope setScope'] as const)(
 			expect(envelopes[1]).toMatchObject({ seq: 1 })
 			expect(envelopes[1]).not.toEqual(envelopes[0])
 			expect(rows.utils.getWriteState().storageUnavailable).toBe(false)
+			expect(rows.toArray.map((row) => row._id)).toEqual(['row'])
+			expect(derived.toArray.map((row) => row._id)).toEqual(['row'])
 		} finally {
+			dependent.unsubscribe()
+			await derived.cleanup()
 			await kit.close()
 			await adapter.close()
 		}

@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createLiveQueryCollection } from '@tanstack/db'
 import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import { createKit, openedScopeRegistry, type KitClient } from '../src/sync'
@@ -27,8 +28,11 @@ test.each(storageKinds)(
 			},
 		})
 		const rows = kit.collection({ id: 'rows', query })
+		const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
+		const dependent = derived.subscribeChanges(() => {})
 		try {
 			await rows.preload()
+			await derived.preload()
 			await kit.setScope('a')
 			await rows.utils.awaitSync()
 			const epoch = await registry.adapter.scopeEpoch!('a')
@@ -38,6 +42,7 @@ test.each(storageKinds)(
 			await kit.setScope('a')
 			await rows.utils.awaitSync()
 			expect(rows.toArray.map((row) => row._id)).toEqual(['server'])
+			expect(derived.toArray.map((row) => row._id)).toEqual(['server'])
 			expect(await registry.adapter.scopeEpoch!('a')).toBeGreaterThan(epoch)
 			await expect(oldSession.write('a', 'late', 'old')).rejects.toThrow('retired')
 			await expect(
@@ -47,6 +52,8 @@ test.each(storageKinds)(
 			).rejects.toThrow('retired')
 			expect(await fixture.store.read('a', 'late')).toBeUndefined()
 		} finally {
+			dependent.unsubscribe()
+			await derived.cleanup()
 			await kit.close().catch(() => {})
 			registry.close()
 			await fixture.cleanup()

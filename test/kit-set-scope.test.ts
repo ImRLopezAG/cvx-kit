@@ -27,6 +27,8 @@ test('module collections and dependent live queries survive source scope swaps',
 		expect(kit.collection({ id: 'rows', query, mutations: { write } })).toBe(rows)
 		expect(derived.toArray.map((r) => r._id)).toEqual(['a'])
 		await kit.setScope(null)
+		expect(rows.toArray).toEqual([])
+		expect(derived.toArray).toEqual([])
 		await kit.setQuery('rows', [{ _id: 'b' }])
 		await kit.setScope('b')
 		await rows.utils.awaitSync()
@@ -49,18 +51,24 @@ test('a later scope replaces an unanswered reload and rejects writes during swit
 		handlers: { write: null },
 	})
 	const rows = kit.collection({ id: 'rows', query, mutations: { write } })
+	const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
+	const dependent = derived.subscribeChanges(() => {})
 	await rows.preload()
 	await kit.setQuery('rows', testKit.loading)
 	await kit.setScope('b')
 	const pending = kit.setScope('a')
 	expect(rows.toArray).toEqual([])
+	expect(derived.toArray).toEqual([])
 	await expect(rows.mutations.write()).rejects.toThrow('switching scope')
 	await pending
 	await kit.setQuery('rows', [{ _id: 'a-again' }])
 	try {
 		await rows.utils.awaitSync()
 		expect(rows.toArray.map((r) => r._id)).toEqual(['a-again'])
+		expect(derived.toArray.map((r) => r._id)).toEqual(['a-again'])
 	} finally {
+		dependent.unsubscribe()
+		await derived.cleanup()
 		await kit.close()
 	}
 })
@@ -68,12 +76,17 @@ test('a later scope replaces an unanswered reload and rejects writes during swit
 test('rapid superseded scopes do not subscribe', async () => {
 	const kit = testKit({ scope: 'a', queries: { rows: query }, results: { rows: [{ _id: 'a' }] } })
 	const rows = kit.collection({ id: 'rows', query })
+	const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
+	const dependent = derived.subscribeChanges(() => {})
 	await rows.preload()
 	try {
 		await Promise.all([kit.setScope('b'), kit.setScope('a')])
 		await rows.utils.awaitSync()
 		expect(rows.toArray.map((r) => r._id)).toEqual(['a'])
+		expect(derived.toArray.map((r) => r._id)).toEqual(['a'])
 	} finally {
+		dependent.unsubscribe()
+		await derived.cleanup()
 		await kit.close()
 	}
 })
@@ -115,6 +128,7 @@ for (const sdk of ['simple', 'react'] as const) {
 				expect(await fixture.store.outbox!('a', (s) => s.entries.length)).toBe(1)
 				const pending = kit.setScope(null)
 				expect(rows.toArray).toEqual([])
+				expect(derived.toArray).toEqual([])
 				await expect(originalWrite()).rejects.toThrow('switching scope')
 				await pending
 				await expect(queued).rejects.toThrow('closed')
@@ -202,6 +216,8 @@ test.each(storageKinds)(
 			scope: 'a',
 		})
 		const rows = kit.collection({ id: 'rows', query })
+		const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
+		const dependent = derived.subscribeChanges(() => {})
 		void rows.preload().catch(() => {})
 		await began
 		const b = kit.setScope('b')
@@ -210,9 +226,12 @@ test.each(storageKinds)(
 		try {
 			await Promise.all([b, a])
 			await expect.poll(() => rows.toArray.map((r) => r._id)).toEqual(['saved-a'])
+			await expect.poll(() => derived.toArray.map((r) => r._id)).toEqual(['saved-a'])
 			expect(opened.mock.calls.map(([scope]) => scope)).not.toContain('b')
 			expect(rows.utils.getState().status).toBe('historical')
 		} finally {
+			dependent.unsubscribe()
+			await derived.cleanup()
 			await kit.close()
 			await fixture.cleanup()
 		}
@@ -225,13 +244,18 @@ test('release then reacquire remains switchable', async () => {
 	await old.preload()
 	await old.utils.release()
 	const next = kit.collection({ id: 'rows', query })
+	const derived = createLiveQueryCollection((q) => q.from({ row: next }))
+	const dependent = derived.subscribeChanges(() => {})
 	await next.preload()
 	try {
 		await kit.setScope('b')
 		await kit.setQuery('rows', [{ _id: 'b' }])
 		await next.utils.awaitSync()
 		expect(next.toArray.map((r) => r._id)).toEqual(['b'])
+		expect(derived.toArray.map((r) => r._id)).toEqual(['b'])
 	} finally {
+		dependent.unsubscribe()
+		await derived.cleanup()
 		await kit.close()
 	}
 })
@@ -299,7 +323,11 @@ for (const failTeardown of [false, true])
 			try {
 				expect(rows.utils.getWriteState().pending).toEqual([])
 				expect(rows.utils.getWriteState().failed).toEqual([])
-				expect(snapshots).toHaveLength(1)
+				expect(snapshots.length).toBeGreaterThan(0)
+				for (const snapshot of snapshots) {
+					expect(snapshot.pending).toEqual([])
+					expect(snapshot.failed).toEqual([])
+				}
 				expect(rows.utils.getWriteState()).toBe(rows.utils.getWriteState())
 				release()
 				if (failTeardown) {
@@ -352,6 +380,8 @@ for (const retryScope of ['b', 'c'])
 				},
 			})
 			const rows = kit.collection({ id: 'rows', query, mutations: { write } })
+			const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
+			const dependent = derived.subscribeChanges(() => {})
 			await rows.utils.awaitSync()
 			void rows.mutations.write().catch(() => {})
 			await rows.utils.flushWrites()
@@ -364,17 +394,21 @@ for (const retryScope of ['b', 'c'])
 			try {
 				await expect(kit.setScope('b')).rejects.toThrow('temporary disk failure')
 				expect(rows.toArray).toEqual([])
+				expect(derived.toArray).toEqual([])
 				await expect(rows.mutations.write()).rejects.toThrow('switching scope')
 				disk.mockRestore()
 				await kit.setScope(retryScope)
 				await rows.utils.awaitSync()
 				expect(rows.toArray.map((row) => row._id)).toEqual(['a'])
+				expect(derived.toArray.map((row) => row._id)).toEqual(['a'])
 				expect(await fixture.store.outbox!(retryScope, (s) => s.entries.length)).toBe(0)
 				await kit.setScope('a')
 				await rows.utils.awaitSync()
 				expect(await fixture.store.outbox!('a', (s) => s.entries.length)).toBe(1)
 			} finally {
 				disk.mockRestore()
+				dependent.unsubscribe()
+				await derived.cleanup()
 				await kit.close().catch(() => {})
 				await fixture.cleanup()
 			}

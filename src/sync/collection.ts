@@ -1417,6 +1417,7 @@ function collectionForSession<
 				if (queryDenied || bindUtils) runtime.journal.reset(collection, clear)
 				else void collection.cleanup({ dependents: true })
 			}
+			if (!queryDenied && bindUtils) finishRun()
 			state.notify()
 		},
 	})

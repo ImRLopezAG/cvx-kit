@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createLiveQueryCollection } from '@tanstack/db'
 import { expect, test } from 'vite-plus/test'
 import { convexTest } from 'convex-test'
 import {
@@ -115,17 +116,29 @@ for (const kind of storageKinds)
 			await storage.reopen()
 			const net = transport(db, true),
 				warm = kitCollection({ ...options, adapter: storage.store, client: net.client })
+			const warmDependent = createLiveQueryCollection((q) => q.from({ row: warm }))
+			const warmSubscription = warmDependent.subscribeChanges(() => {})
 			await warm.preload()
+			await warmDependent.preload()
 			expect(warm.toArray).toHaveLength(8)
+			expect(warmDependent.toArray).toHaveLength(8)
 			expect(warm.utils.getState().hasMore).toBe(true)
 			await net.deliver()
 			await expect.poll(() => net.active()).toBe(4)
+			warmSubscription.unsubscribe()
+			await warmDependent.cleanup()
 			await warm.utils.close()
 			const eagerNet = transport(db),
 				eager = kitCollection({ ...options, adapter: storage.store, client: eagerNet.client })
+			const eagerDependent = createLiveQueryCollection((q) => q.from({ row: eager }))
+			const eagerSubscription = eagerDependent.subscribeChanges(() => {})
 			await eager.preload()
+			await eagerDependent.preload()
 			await expect.poll(() => eager.toArray.length).toBe(8)
+			await expect.poll(() => eagerDependent.toArray.length).toBe(8)
 			await expect.poll(() => eagerNet.active()).toBe(4)
+			eagerSubscription.unsubscribe()
+			await eagerDependent.cleanup()
 			await eager.utils.close()
 		} finally {
 			await c.utils.close()

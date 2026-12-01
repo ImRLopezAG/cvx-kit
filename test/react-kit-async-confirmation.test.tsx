@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
-import { createElement, type ComponentProps } from 'react'
-import { act } from 'react-dom/test-utils'
+import { act, createElement, type ComponentProps } from 'react'
 import { createRoot } from 'react-dom/client'
 import { ConvexProviderWithAuth } from 'convex/react'
 import { makeFunctionReference } from 'convex/server'
@@ -29,7 +28,7 @@ for (const sdk of ['simple', 'react'] as const)
 				for (let iteration = 0; iteration < 20; iteration++) {
 					const net = nativeClient(sdk),
 						adapter = memoryAdapter()
-					// ConvexClient lacks clearAuth; adapt that provider callback through public setAuth.
+					// SAFETY: sdk selects the actual React client in the cast branch; the simple client is adapted through public setAuth.
 					const providerClient =
 						sdk === 'simple'
 							? {
@@ -97,6 +96,8 @@ for (const sdk of ['simple', 'react'] as const)
 test('KitScope inline onError uses the latest handler without reopening on a render', async () => {
 	const net = nativeClient('react'),
 		kit = createKit({ client: net.client, scope: null })
+	// SAFETY: nativeClient('react') constructed a ConvexReactClient above.
+	const client = net.client as ComponentProps<typeof ConvexProviderWithAuth>['client']
 	const calls = vi.spyOn(kit, 'setScope')
 	const root = createRoot(document.createElement('div'))
 	const fetchAccessToken = async () => 'token'
@@ -108,7 +109,7 @@ test('KitScope inline onError uses the latest handler without reopening on a ren
 				createElement(
 					ConvexProviderWithAuth,
 					{
-						client: net.client as ComponentProps<typeof ConvexProviderWithAuth>['client'],
+						client,
 						useAuth,
 					},
 					createElement(KitScope, {

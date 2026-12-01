@@ -80,8 +80,12 @@ test('ordinary auth query is a real local collection and restores before network
 		scope: 'Alice',
 		adapter,
 	})
+	const warmDependent = createLiveQueryCollection((q) => q.from({ row: warm }))
+	const warmSubscription = warmDependent.subscribeChanges(() => {})
 	await warm.preload()
+	await warmDependent.preload()
 	expect(warm.toArray.map((row) => row.name)).toEqual(['saved'])
+	expect(warmDependent.toArray.map((row) => row.name)).toEqual(['saved'])
 	expect(warm.utils.getState().status).toBe('historical')
 	await db.run(async (ctx) => {
 		for (const row of await ctx.db.query('contacts').collect()) await ctx.db.delete(row._id)
@@ -89,7 +93,10 @@ test('ordinary auth query is a real local collection and restores before network
 	await slow.deliver()
 	await warm.utils.awaitSync()
 	expect(warm.toArray).toEqual([])
+	expect(warmDependent.toArray).toEqual([])
 	expect(warm.utils.getState().status).toBe('live')
+	warmSubscription.unsubscribe()
+	await warmDependent.cleanup()
 	await warm.utils.close()
 })
 
@@ -119,8 +126,12 @@ for (const kind of storageKinds)
 			adapter: storage.store,
 			scope: 'Alice',
 		})
+		const warmDependent = createLiveQueryCollection((q) => q.from({ row: warm }))
+		const warmSubscription = warmDependent.subscribeChanges(() => {})
 		await warm.preload()
+		await warmDependent.preload()
 		expect(warm.toArray[0].name).toBe('private')
+		expect(warmDependent.toArray[0].name).toBe('private')
 		const otherNet = transport(reader, true)
 		const other = kitCollection({
 			id: 'contacts',
@@ -129,9 +140,12 @@ for (const kind of storageKinds)
 			adapter: storage.store,
 			scope: 'Bob',
 		})
+		const otherDependent = createLiveQueryCollection((q) => q.from({ row: other }))
+		const otherSubscription = otherDependent.subscribeChanges(() => {})
 		void other.preload()
 		await new Promise((r) => setTimeout(r, 5))
 		expect(other.toArray).toEqual([])
+		expect(otherDependent.toArray).toEqual([])
 		const refused = kitCollection({
 			id: 'contacts',
 			query,
@@ -139,11 +153,20 @@ for (const kind of storageKinds)
 			adapter: storage.store,
 			scope: 'Alice',
 		})
+		const refusedDependent = createLiveQueryCollection((q) => q.from({ row: refused }))
+		const refusedSubscription = refusedDependent.subscribeChanges(() => {})
 		void refused.preload().catch(() => {})
 		await expect(refused.utils.awaitSync()).rejects.toThrow('Access refused')
 		expect(refused.toArray).toEqual([])
+		expect(refusedDependent.toArray).toEqual([])
+		refusedSubscription.unsubscribe()
+		await refusedDependent.cleanup()
 		await refused.utils.close()
+		warmSubscription.unsubscribe()
+		await warmDependent.cleanup()
 		await warm.utils.close()
+		otherSubscription.unsubscribe()
+		await otherDependent.cleanup()
 		await other.utils.close()
 		const offline = kitCollection({
 			id: 'contacts',
@@ -152,9 +175,14 @@ for (const kind of storageKinds)
 			adapter: storage.store,
 			scope: 'Alice',
 		})
+		const offlineDependent = createLiveQueryCollection((q) => q.from({ row: offline }))
+		const offlineSubscription = offlineDependent.subscribeChanges(() => {})
 		void offline.preload()
 		await new Promise((r) => setTimeout(r, 5))
 		expect(offline.toArray).toEqual([])
+		expect(offlineDependent.toArray).toEqual([])
+		offlineSubscription.unsubscribe()
+		await offlineDependent.cleanup()
 		await offline.utils.close()
 		await storage.cleanup()
 	})
@@ -308,11 +336,17 @@ test('every native mutation queues offline, survives restart and sends original 
 	await storage.reopen()
 	online = true
 	const reopened = kitCollection({ ...options, client: { ...client }, adapter: storage.store })
+	const reopenedDependent = createLiveQueryCollection((q) => q.from({ row: reopened }))
+	const reopenedSubscription = reopenedDependent.subscribeChanges(() => {})
 	await reopened.preload()
+	await reopenedDependent.preload()
 	await reopened.utils.flushWrites()
 	expect(sent).toBe(1)
 	expect(reopened.get(id)?.name).toBe('queued')
+	expect(reopenedDependent.get(id)?.name).toBe('queued')
 	expect(reopened.utils.getWriteState().pendingCount).toBe(0)
+	reopenedSubscription.unsubscribe()
+	await reopenedDependent.cleanup()
 	await reopened.utils.close()
 	await storage.cleanup()
 })

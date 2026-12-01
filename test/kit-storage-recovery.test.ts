@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createLiveQueryCollection } from '@tanstack/db'
 import { expect, test, vi } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import { createKit, type KitClient } from '../src/sync'
@@ -24,8 +25,11 @@ test.each(storageKinds)(
 			},
 		})
 		const rows = kit.collection({ id: 'rows', query, mutations: { write: mutation } })
+		const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
+		const dependent = derived.subscribeChanges(() => {})
 		try {
 			await rows.preload()
+			await derived.preload()
 			await rows.utils.flushWrites()
 			const outbox = vi
 				.spyOn(fixture.store, 'outbox')
@@ -41,7 +45,11 @@ test.each(storageKinds)(
 			expect(unavailable).toBe(true)
 			await rows.utils.retryPersistence()
 			expect(rows.utils.getWriteState().storageUnavailable).toBe(false)
+			expect(rows.toArray.map((row) => row._id)).toEqual(['row'])
+			expect(derived.toArray.map((row) => row._id)).toEqual(['row'])
 		} finally {
+			dependent.unsubscribe()
+			await derived.cleanup()
 			await kit.close()
 			await fixture.cleanup()
 		}
@@ -66,7 +74,10 @@ test.each(storageKinds)(
 			},
 		})
 		const rows = kit.collection({ id: 'rows', query, mutations: { write: mutation } })
+		const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
+		const dependent = derived.subscribeChanges(() => {})
 		await rows.preload()
+		await derived.preload()
 		await rows.utils.flushWrites()
 		const pending = vi
 			.spyOn(fixture.store, 'pending')
@@ -74,12 +85,15 @@ test.each(storageKinds)(
 		try {
 			await expect(kit.setScope('a')).rejects.toThrow('Storage unavailable')
 			expect(rows.toArray.map((row) => row._id)).toEqual(['row'])
+			expect(derived.toArray.map((row) => row._id)).toEqual(['row'])
 			expect(rows.utils.getState().status).toBe('live')
 			expect(rows.utils.getWriteState().storageUnavailable).toBe(true)
 			await expect(rows.mutations.write()).rejects.toThrow('Storage unavailable')
 			pending.mockRestore()
 			await rows.utils.retryPersistence()
 			expect(rows.utils.getWriteState().storageUnavailable).toBe(false)
+			expect(rows.toArray.map((row) => row._id)).toEqual(['row'])
+			expect(derived.toArray.map((row) => row._id)).toEqual(['row'])
 			await kit.setScope('a')
 			const denied = vi
 				.spyOn(fixture.store, 'pending')
@@ -93,9 +107,12 @@ test.each(storageKinds)(
 			await kit.setScope('b')
 			await rows.utils.awaitSync()
 			expect(rows.toArray.map((row) => row._id)).toEqual(['row'])
+			expect(derived.toArray.map((row) => row._id)).toEqual(['row'])
 		} finally {
 			pending.mockRestore()
 			await rows.utils.retryPersistence().catch(() => {})
+			dependent.unsubscribe()
+			await derived.cleanup()
 			await kit.close()
 			await fixture.cleanup()
 		}

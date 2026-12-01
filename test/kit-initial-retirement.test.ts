@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { expect, test, vi } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
-import { createKit, openedScopeRegistry } from '../src/sync'
+import { createKit, openedScopeRegistry, ScopeRetiredError } from '../src/sync'
 import { nativeClient } from './fixture-sync/native-client'
 import { storageKinds, testStorage } from './fixture-sync/stores'
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('initial:rows')
@@ -34,11 +34,21 @@ for (const sdk of ['simple', 'react'] as const)
 						beforeScope: before,
 					})
 					const rows = kit.collection({ id: 'rows', query })
+					let stopConfirmation: (() => void) | undefined
 					try {
 						rows.startSyncImmediate()
 						await tick()
 						await tick()
 						expect(rows.size).toBe(0)
+						if (reuseRegistry) {
+							// This registry already knows the lifetime is retired. Keep it terminal;
+							// host auth confirmation and activation authorize a new lifetime.
+							await expect(kit.setScope('s')).rejects.toBeInstanceOf(ScopeRetiredError)
+							stopConfirmation =
+								'watchQuery' in net.client
+									? net.client.watchQuery(query, {}).onUpdate(() => {})
+									: net.client.onUpdate(query, {}, () => {})
+						}
 						net.open()
 						await tick()
 						await tick()
@@ -51,11 +61,12 @@ for (const sdk of ['simple', 'react'] as const)
 						net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'new' }])
 						await tick()
 						await tick()
-						if (target !== 's') await kit.setScope(target)
+						if (reuseRegistry || target !== 's') await kit.setScope(target)
 						await expect.poll(() => rows.toArray.map((r) => r._id)).toEqual(['new'])
 						expect(before).toHaveBeenCalledWith(target, { confirmed: true })
 						expect(rows.utils.getState().status).toBe('live')
 					} finally {
+						stopConfirmation?.()
 						await kit.close().catch(() => {})
 						await net.client.close()
 						registry.close()

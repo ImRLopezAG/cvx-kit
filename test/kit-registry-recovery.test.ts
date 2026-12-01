@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createLiveQueryCollection } from '@tanstack/db'
 import { IDBFactory } from 'fake-indexeddb'
 import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
@@ -59,9 +60,12 @@ for (const mode of ['upgrade', 'delete'] as const)
 						: undefined,
 				})
 				const rows = kit.collection({ id: 'rows', query, mutations: { write: mutation } })
+				const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
+				const dependent = derived.subscribeChanges(() => {})
 				let upgraded: IDBDatabase | undefined
 				try {
 					await rows.preload()
+					await derived.preload()
 					await rows.utils.awaitSync()
 					// Capture a real obsolete session binding through its storage capability.
 					const old = raw.withScopeEpoch!('A', await raw.scopeRegistry!.epoch('A'))
@@ -73,19 +77,26 @@ for (const mode of ['upgrade', 'delete'] as const)
 					await expect(kit.setScope('A')).rejects.toBeInstanceOf(ScopeRetiredError)
 					await expect(kit.setScope('A')).rejects.toBeInstanceOf(ScopeRetiredError)
 					await expect(rows.utils.retryPersistence()).rejects.toThrow()
-					expect(rows.utils.getState().status).toBe('closed')
+					expect(rows.utils.getState().status).toBe('stale')
+					expect(rows.toArray.map((row) => row._id)).toEqual(['live'])
+					expect(derived.toArray.map((row) => row._id)).toEqual(['live'])
+					expect(rows.utils.getWriteState().storageUnavailable).toBe(true)
 					if (preparation) repair = true
 					else await registry.activate('A')
 					await kit.setScope('A')
 					await rows.utils.awaitSync()
 					expect(rows.utils.getState().status).toBe('live')
+					expect(rows.utils.getWriteState().storageUnavailable).toBe(false)
 					expect(rows.toArray.map((row) => row._id)).toEqual(['live'])
+					expect(derived.toArray.map((row) => row._id)).toEqual(['live'])
 					await expect(rows.mutations.write({})).resolves.toBe(null)
 					expect(calls).toBe(1)
 					expect(repairedPreparations).toBe(preparation ? 1 : 0)
 					await expect(old.write('A', 'late', 'obsolete')).rejects.toBeInstanceOf(ScopeRetiredError)
 					expect(await raw.read('A', 'late')).toBeUndefined()
 				} finally {
+					dependent.unsubscribe()
+					await derived.cleanup()
 					await kit.close().catch(() => {})
 					registry.close()
 					upgraded?.close()

@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createLiveQueryCollection } from '@tanstack/db'
 import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import { clientBoundary, LocalClientError } from '../src/sync/client'
@@ -85,9 +86,13 @@ for (const kind of storageKinds)
 				})
 				const net = nativeClient(sdk),
 					rows = kitCollection({ ...common, client: net.client })
+				const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
+				const dependent = derived.subscribeChanges(() => {})
 				try {
 					await rows.preload()
+					await derived.preload()
 					expect(rows.toArray).toHaveLength(4)
+					expect(derived.toArray).toHaveLength(4)
 					net.open()
 					// Recovery stays read-only until the native client has confirmed its identity/resync.
 					// Answer the restored watches before expecting an uncertain-write fresh check.
@@ -116,6 +121,7 @@ for (const kind of storageKinds)
 					await net.client.close()
 					await expect.poll(() => rows.utils.getState().status).toBe('stale')
 					expect(rows.toArray).toHaveLength(4)
+					expect(derived.toArray).toHaveLength(4)
 					await rows.utils.close()
 					expect(await storage.store.entries(common.scope)).toHaveLength(1)
 					await storage.reopen()
@@ -127,15 +133,22 @@ for (const kind of storageKinds)
 						adapter: storage.store,
 						client: offlineNet.client,
 					})
+					const offlineDependent = createLiveQueryCollection((q) => q.from({ row: offline }))
+					const offlineSubscription = offlineDependent.subscribeChanges(() => {})
 					try {
 						void offline.preload().catch(() => {})
 						await expect.poll(() => offline.toArray.length).toBe(4)
 						await new Promise<void>((resolve) => setImmediate(resolve))
 						expect(offline.toArray).toHaveLength(4)
+						await expect.poll(() => offlineDependent.toArray.length).toBe(4)
 					} finally {
+						offlineSubscription.unsubscribe()
+						await offlineDependent.cleanup()
 						await offline.utils.close()
 					}
 				} finally {
+					dependent.unsubscribe()
+					await derived.cleanup()
 					await rows.utils.close()
 					await net.client.close()
 					await storage.cleanup()

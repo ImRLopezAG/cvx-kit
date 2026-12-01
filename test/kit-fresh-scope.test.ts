@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createLiveQueryCollection } from '@tanstack/db'
 import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import type { DeliveryWrite } from '../src/sync/delivery'
@@ -30,9 +31,13 @@ for (const sdk of ['simple', 'react'] as const)
 			const net = nativeClient(sdk)
 			const kit = createKit({ client: net.client, adapter: fixture.store, scope: 'a' })
 			const rows = kit.collection({ id: 'private', query, mutations: { write: mutation } })
+			const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
+			const dependent = derived.subscribeChanges(() => {})
 			try {
 				await rows.preload()
+				await derived.preload()
 				expect(rows.toArray.map((r) => r._id)).toEqual(['saved'])
+				expect(derived.toArray.map((r) => r._id)).toEqual(['saved'])
 				expect(rows.utils.getState().status).toBe('historical')
 				net.open()
 				await tick()
@@ -52,6 +57,8 @@ for (const sdk of ['simple', 'react'] as const)
 				await rows.utils.flushWrites()
 				expect(await fixture.store.read('a', key)).toBe('[{"_id":"server"}]')
 			} finally {
+				dependent.unsubscribe()
+				await derived.cleanup()
 				await kit.close()
 				await net.client.close()
 				await fixture.cleanup()

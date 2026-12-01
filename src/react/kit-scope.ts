@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef } from 'react'
 import { useConvexAuth } from 'convex/react'
 
 export type KitScopeProps = {
@@ -32,18 +32,13 @@ const scopes = new WeakMap<KitScopeProps['kit'], ScopeCommit>()
 export function KitScope({ kit, scope, identity, onError }: KitScopeProps) {
 	const { isLoading, isAuthenticated } = useConvexAuth()
 	const errorHandler = useRef(onError)
-	errorHandler.current = onError
-	const report = (cause: unknown) => {
-		if (errorHandler.current) errorHandler.current(cause)
-		else if (process.env.NODE_ENV !== 'production')
-			console.error(
-				'cvx-kit: KitScope could not open the scope; retry setScope after resolving the cause.',
-				cause,
-			)
-	}
-	const reportError = useRef(report)
-	reportError.current = report
-	useEffect(() => kit.subscribeScopeErrors?.((cause) => reportError.current(cause)), [kit])
+	useLayoutEffect(() => {
+		errorHandler.current = onError
+	}, [onError])
+	useEffect(() => {
+		const off = kit.subscribeScopeErrors?.((cause) => reportScopeError(errorHandler.current, cause))
+		return () => off?.()
+	}, [kit])
 	const committed = useRef<ScopeCommit>({
 		kit,
 		scope,
@@ -103,7 +98,7 @@ export function KitScope({ kit, scope, identity, onError }: KitScopeProps) {
 			// A failed open must not leave the previous or partially opened scope visible.
 			current.target = null
 			void kit.setScope(null).catch(() => {})
-			reportError.current(cause)
+			reportScopeError(errorHandler.current, cause)
 		})
 		return () => {
 			active = false
@@ -127,4 +122,13 @@ export function KitScope({ kit, scope, identity, onError }: KitScopeProps) {
 		[kit],
 	)
 	return null
+}
+
+function reportScopeError(handler: KitScopeProps['onError'], cause: unknown) {
+	if (handler) handler(cause)
+	else if (process.env.NODE_ENV !== 'production')
+		console.error(
+			'cvx-kit: KitScope could not open the scope; retry setScope after resolving the cause.',
+			cause,
+		)
 }

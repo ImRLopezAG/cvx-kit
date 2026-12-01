@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createLiveQueryCollection } from '@tanstack/db'
 /* oxlint-disable anti-slop/no-unknown-parameters -- Controlled native transport exercises the reset before a replacement answer. */
 import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
@@ -46,6 +47,8 @@ for (const kind of storageKinds)
 					},
 				})
 			const c = open(client)
+			const derived = createLiveQueryCollection((q) => q.from({ row: c }))
+			const dependent = derived.subscribeChanges(() => {})
 			try {
 				void c.preload()
 				;[...watches][0].yes({
@@ -57,9 +60,11 @@ for (const kind of storageKinds)
 				if (!reload) {
 					void c.mutations.patch().catch(() => {})
 					await expect.poll(() => c.get('old')?.name).toBe('predicted')
+					await expect.poll(() => derived.get('old')?.name).toBe('predicted')
 				}
 				;[...watches][0].no(new Error('InvalidCursor: source changed'))
 				expect(c.toArray).toEqual([])
+				expect(derived.toArray).toEqual([])
 				expect(c.utils.getState()).toMatchObject({ status: 'loading', hasMore: false })
 				let ready = false
 				void c.utils.awaitSync().then(
@@ -77,10 +82,15 @@ for (const kind of storageKinds)
 						...client,
 						connectionState: () => ({ isWebSocketConnected: false }),
 					})
+					const offlineDependent = createLiveQueryCollection((q) => q.from({ row: offline }))
+					const offlineSubscription = offlineDependent.subscribeChanges(() => {})
 					void offline.preload()
 					await offline.utils.retryPersistence()
 					expect(offline.toArray).toEqual([])
+					expect(offlineDependent.toArray).toEqual([])
 					expect(offline.utils.getState().status).toBe('loading')
+					offlineSubscription.unsubscribe()
+					await offlineDependent.cleanup()
 					await offline.utils.close()
 				} else {
 					;[...watches][0].yes({
@@ -90,9 +100,12 @@ for (const kind of storageKinds)
 					})
 					await c.utils.awaitSync()
 					expect(c.toArray.map((row) => row.name)).toEqual(['predicted'])
+					expect(derived.toArray.map((row) => row.name)).toEqual(['predicted'])
 					expect(c.utils.getState()).toMatchObject({ status: 'live', hasMore: false })
 				}
 			} finally {
+				dependent.unsubscribe()
+				await derived.cleanup()
 				await c.utils.close()
 				await s.cleanup()
 			}

@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createLiveQueryCollection } from '@tanstack/db'
 import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import { cursorPages } from '../src/sync/pages'
@@ -26,9 +27,13 @@ for (const kind of storageKinds)
 		await storage.reopen()
 		const net = restoreTransport(42, 0, true)
 		const c = kitCollection({ ...options, adapter: storage.store, client: net.client })
+		const cDependent = createLiveQueryCollection((q) => q.from({ row: c }))
+		const cSubscription = cDependent.subscribeChanges(() => {})
 		try {
 			await c.preload()
+			await cDependent.preload()
 			expect(c.toArray).toHaveLength(40)
+			expect(cDependent.toArray).toHaveLength(40)
 			expect(net.watches()).toHaveLength(16)
 			const answered = new Set<ReturnType<typeof net.watches>[number]>()
 			for (let i = 0; i < 20; i++) {
@@ -42,6 +47,8 @@ for (const kind of storageKinds)
 			expect(c.utils.getState().status).toBe('live')
 			expect(net.watches()).toHaveLength(20)
 		} finally {
+			cSubscription.unsubscribe()
+			await cDependent.cleanup()
 			await c.utils.close()
 			expect(net.watches()).toHaveLength(0)
 			await storage.cleanup()
@@ -64,9 +71,13 @@ for (const kind of storageKinds)
 		const stop = c.utils.subscribeState(() => {
 			if (c.utils.getState().status === 'live') live.push(c.toArray.length)
 		})
+		const cDependent = createLiveQueryCollection((q) => q.from({ row: c }))
+		const cSubscription = cDependent.subscribeChanges(() => {})
 		try {
 			await c.preload()
+			await cDependent.preload()
 			expect(c.toArray).toHaveLength(10)
+			expect(cDependent.toArray).toHaveLength(10)
 			expect(c.utils.getState().status).toBe('historical')
 			expect(net.watches()).toHaveLength(5)
 			const subscriptions = net.watches()
@@ -82,15 +93,21 @@ for (const kind of storageKinds)
 				net.answer(watch)
 				expect(c.utils.getState().status).toBe('historical')
 				expect(c.toArray).toHaveLength(10)
+				expect(cDependent.toArray).toHaveLength(10)
 			}
 			net.answer(subscriptions[0])
 			await c.utils.awaitSync()
 			expect(c.toArray).toHaveLength(11)
+			expect(cDependent.toArray).toHaveLength(11)
 			expect(new Set(c.toArray.map((row) => row._id)).size).toBe(11)
+			expect(new Set(cDependent.toArray.map((row) => row._id)).size).toBe(11)
 			expect(c.toArray.map((row) => row._id)).toContain('9')
+			expect(cDependent.toArray.map((row) => row._id)).toContain('9')
 			expect(live).toEqual([11])
 		} finally {
 			stop()
+			cSubscription.unsubscribe()
+			await cDependent.cleanup()
 			await c.utils.close()
 			await storage.cleanup()
 		}
@@ -124,9 +141,12 @@ for (const kind of storageKinds)
 		const net = restoreTransport(12)
 		for (const row of net.rows) row._id = 'fresh:' + row._id
 		const c = kitCollection({ ...options, adapter, client: net.client })
+		const cDependent = createLiveQueryCollection((q) => q.from({ row: c }))
+		const cSubscription = cDependent.subscribeChanges(() => {})
 		try {
 			void c.preload()
 			await expect.poll(() => c.toArray.length).toBe(2)
+			await expect.poll(() => cDependent.toArray.length).toBe(2)
 			const staleFrames: string[][] = []
 			const stop = c.subscribeChanges(() => {
 				const keys = c.toArray.map((row) => row._id)
@@ -136,11 +156,14 @@ for (const kind of storageKinds)
 			await c.utils.retryPersistence()
 			await c.utils.awaitSync()
 			await expect.poll(() => c.toArray.length).toBe(10)
+			await expect.poll(() => cDependent.toArray.length).toBe(10)
 			expect(net.watches()).toHaveLength(5)
 			expect(staleFrames).toEqual([])
 			stop.unsubscribe()
 		} finally {
 			release()
+			cSubscription.unsubscribe()
+			await cDependent.cleanup()
 			await c.utils.close()
 			await storage.cleanup()
 		}
@@ -169,13 +192,18 @@ for (const kind of storageKinds)
 			},
 		}
 		const c = kitCollection({ ...options, adapter: storage.store, client })
+		const cDependent = createLiveQueryCollection((q) => q.from({ row: c }))
+		const cSubscription = cDependent.subscribeChanges(() => {})
 		try {
 			void c.preload()
 			await c.utils.retryPersistence()
 			expect(c.toArray).toEqual([])
+			expect(cDependent.toArray).toEqual([])
 			expect(c.utils.getState().status).toBe('loading')
 			expect(await storage.store.entries('viewer')).toEqual([])
 		} finally {
+			cSubscription.unsubscribe()
+			await cDependent.cleanup()
 			await c.utils.close()
 			await storage.cleanup()
 		}

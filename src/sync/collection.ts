@@ -157,6 +157,7 @@ type SessionOptions = Omit<KitOptions, 'scope'> & {
 	hidePendingRows?: boolean
 	waitForEvidence?: boolean
 	requireEvidence?: boolean
+	onConfirmed?: () => void
 	subscriptions?: ReturnType<typeof retainedSubscriptions>
 }
 export type KitCollectionOptions<
@@ -231,6 +232,9 @@ export function createKit(inputOptions: KitOptions) {
 		...sessionOptions(inputOptions),
 		waitForEvidence: initialScope !== null,
 		requireEvidence: initialScope === null,
+		onConfirmed: () => {
+			void switchScope(requested, true).catch(() => {})
+		},
 	}
 	let requested = inputOptions.scope
 	let hadScope = requested !== null
@@ -246,6 +250,52 @@ export function createKit(inputOptions: KitOptions) {
 		{ reopen(options: SessionOptions): void; detach(): void; dispose(): void }
 	>()
 	const unavailable = () => closed || switching
+	function switchScope(next: string | null, confirming = false): Promise<void> {
+		if (invokingPreparation || (preparations.size > 0 && next === requested))
+			return Promise.reject(reentrant())
+		if (closed) return Promise.reject(new LocalClientError('The kit is closed'))
+		if (!confirming && next === requested && !failed && !currentSession().closed)
+			return completion.then(() => (next === null ? undefined : currentSession().verify()))
+		preparations.clear()
+		requested = next
+		hadScope ||= next !== null
+		switching = true
+		const epoch = ++generation
+		// Fence admissions and old callbacks before returning to the host's auth switch.
+		for (const binding of collections.values()) binding.detach()
+		const retiring = currentSession()
+		const closing = retiring.close()
+		void closing.catch(() => {})
+		const previous = completion
+		completion = (async () => {
+			const retry = await previous.then(
+				() => false,
+				() => true,
+			)
+			if (retry) {
+				// Repair only the retiring scope. Its closed queue cannot hand work off.
+				await retiring.retry()
+				await retiring.close()
+			} else await closing
+			if (closed || epoch !== generation) return
+			options = {
+				...sessionOptions({ ...inputOptions, scope: next }),
+				hidePendingRows: hadScope,
+				waitForEvidence: false,
+			}
+			runtime = shared(options)
+			await runtime.verify()
+			if (closed || epoch !== generation) return
+			for (const binding of collections.values()) binding.reopen(options)
+			switching = false
+			failed = false
+		})().catch((cause) => {
+			if (cause instanceof ScopeRetiredError && (closed || epoch !== generation)) return
+			if (epoch === generation) failed = true
+			throw cause
+		})
+		return completion
+	}
 	return {
 		/** Matching initial scope may restore while the fresh client's auth is loading. */
 		get initialScope() {
@@ -268,52 +318,7 @@ export function createKit(inputOptions: KitOptions) {
 			collections.set(input.id, binding)
 			return binding.collection
 		},
-		setScope(next: string | null): Promise<void> {
-			if (invokingPreparation || (preparations.size > 0 && next === requested))
-				return Promise.reject(reentrant())
-			if (closed) return Promise.reject(new LocalClientError('The kit is closed'))
-			if (next === requested && !failed && !currentSession().closed)
-				return completion.then(() => (next === null ? undefined : currentSession().verify()))
-			preparations.clear()
-			requested = next
-			hadScope ||= next !== null
-			switching = true
-			const epoch = ++generation
-			// Fence admissions and old callbacks before returning to the host's auth switch.
-			for (const binding of collections.values()) binding.detach()
-			const retiring = currentSession()
-			const closing = retiring.close()
-			void closing.catch(() => {})
-			const previous = completion
-			completion = (async () => {
-				const retry = await previous.then(
-					() => false,
-					() => true,
-				)
-				if (retry) {
-					// Repair only the retiring scope. Its closed queue cannot hand work off.
-					await retiring.retry()
-					await retiring.close()
-				} else await closing
-				if (closed || epoch !== generation) return
-				options = {
-					...sessionOptions({ ...inputOptions, scope: next }),
-					hidePendingRows: hadScope,
-					waitForEvidence: next === initialScope && next !== null,
-				}
-				runtime = shared(options)
-				await runtime.verify()
-				if (closed || epoch !== generation) return
-				for (const binding of collections.values()) binding.reopen(options)
-				switching = false
-				failed = false
-			})().catch((cause) => {
-				if (cause instanceof ScopeRetiredError && (closed || epoch !== generation)) return
-				if (epoch === generation) failed = true
-				throw cause
-			})
-			return completion
-		},
+		setScope: (next: string | null) => switchScope(next),
 		purge: () => (preparations.size > 0 ? Promise.reject(reentrant()) : currentSession().purge()),
 		async close() {
 			if (invokingPreparation) throw reentrant()
@@ -1322,14 +1327,16 @@ function session(
 	onClose = () => {},
 ) {
 	const { scope } = options
+	let provisionalPreparation = false
 	const persistence = deferredPersistence(
 		options.adapter,
 		options.channel,
 		options.beforeScope
-			? () =>
-					options.beforeScope!(scope, {
-						confirmed: !options.waitForEvidence && canAcknowledge(client),
-					})
+			? () => {
+					const confirmed = canPublish(client)
+					provisionalPreparation = !confirmed
+					return options.beforeScope!(scope, { confirmed })
+				}
 			: undefined,
 		scope,
 	)
@@ -1355,7 +1362,6 @@ function session(
 	let verificationError: Error | undefined
 	let evidenceReady = !options.waitForEvidence
 	let closed = false,
-		retired = false,
 		writes = Promise.resolve()
 	const sources = new Set<{
 		base: Promise<void>
@@ -1422,6 +1428,7 @@ function session(
 	})
 
 	function deny(identity: string, error: unknown, publish = true) {
+		confirmPreparation()
 		fence.deny(identity)
 		const marking = ledger.run('mark:' + identity, 'invalidation', undefined, () =>
 			store.mark([identity], false),
@@ -1437,7 +1444,6 @@ function session(
 		if (message.kind === 'retire') {
 			const retire = (epoch: number) => {
 				if (message.epoch <= epoch) return
-				retired = true
 				// Fence synchronously once bound; the retiring host owns durable cleanup.
 				void close().catch(() => {})
 			}
@@ -1458,7 +1464,20 @@ function session(
 			: refusalForStorage(message.identity)
 		if (identity) deny(identity, new Error('Access refused by a peer'), false)
 	})
+	let confirming = false
+	function confirmPreparation() {
+		if (!closed && provisionalPreparation && !confirming && canPublish(client)) {
+			confirming = true
+			void persistence.prepared
+				.then(() => {
+					if (!closed && canPublish(client)) options.onConfirmed?.()
+					else confirming = false
+				})
+				.catch(() => {})
+		}
+	}
 	const connectionChanged = () => {
+		confirmPreparation()
 		queue.changed()
 		for (const source of sources) source.connection()
 	}
@@ -1484,7 +1503,7 @@ function session(
 	async function close() {
 		if (!closed) {
 			closed = true
-			retired ||= persistence.cancelUnused()
+			persistence.cancelUnused()
 			unpeer?.()
 			unconnection?.()
 			unplatform()
@@ -1496,11 +1515,10 @@ function session(
 			onClose()
 			return
 		}
-		await queue.close()
-		await ledger.wait(
-			undefined,
-			retired ? (cause) => cause instanceof ScopeRetiredError : undefined,
-		)
+		await queue.close().catch((cause) => {
+			if (!(cause instanceof ScopeRetiredError)) throw cause
+		})
+		await ledger.wait(undefined, (cause) => cause instanceof ScopeRetiredError)
 		onClose()
 	}
 	return {
@@ -1525,6 +1543,8 @@ function session(
 			return !evidenceReady
 		},
 		grant(permit: ReturnType<typeof fence.acquire>) {
+			confirmPreparation()
+			if (provisionalPreparation && options.onConfirmed && canPublish(client)) return false
 			if (options.pending && options.hidePendingRows) return false
 			if (options.requireEvidence && !canPublish(client)) return false
 			if (!evidenceReady && canAcknowledge(client)) {

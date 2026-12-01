@@ -12,6 +12,34 @@ are this file's matching section.
 
 ## [Unreleased]
 
+## [2.0.0-rc.10]
+
+Fixes what two applications found on rc.9: the sign-in gate removed the faster reload, and a pending kit could show the previous viewer's rows. All changes are in the experimental sync module.
+
+### Security
+
+- After a kit has had a scope, leaving it empties its collections at once, and they stay empty and not `live` until the next scope opens. rc.9 showed the Convex client's cached rows of the previous viewer in a pending kit.
+- A scope opened after another one publishes a subscription's value only once Convex has confirmed the current identity. Opening the new viewer's scope too early no longer shows the previous viewer's rows.
+- The fresh-load path below trusts the scope the app passes. If the scope names one viewer and the Convex token belongs to another, the first viewer's saved rows are shown, their queued writes are sent under the other identity, and their saved rows are overwritten. Take the initial scope from the same server session that issues the Convex token. The `sync_engine` table does not reject such a write.
+
+### Added (experimental sync)
+
+- Fresh-load path: a kit created with a string `scope` on a Convex client that has never connected shows that scope's saved rows and queued predictions before Convex confirms the session, also offline. Nothing is saved, no refusal is cleared and no write is sent until Convex confirms; new mutations reject until then. A server refusal clears the rows. `KitScope` keeps a matching initial scope while auth is loading.
+- `KitScope` takes `identity`. A `scope` change with the same `identity` switches at once; an `identity` change waits for a new confirmation. `identity` must include the organisation and change in the same render as `scope`. A development warning appears when it stays pending while authenticated.
+- `adapter` may be a promise: `createKit({ adapter: indexedDbAdapter() })` needs no top-level `await` and touches no storage until a collection is used, so it can be constructed during server rendering.
+- `beforeScope(scope, { confirmed })` on `createKit` runs before a scope's storage, channel and rows open; a rejection prevents opening. `confirmed` is false on the fresh-load path: do not delete other viewers' data then. It must not call the kit's lifecycle methods. A `setScope` or `close` issued meanwhile supersedes it.
+- Write state has `storageUnavailable`.
+
+### Changed (experimental sync)
+
+- The kit keeps its Convex subscription when a scope opens, so live rows arrive no later than with a plain hook. rc.9 subscribed again and lost one round trip.
+- `setScope` checks that storage is usable before it resolves. When a change of scope fails, the kit stays closed until a later `setScope` succeeds. When a check of the current scope fails, rows stay readable and writes reject.
+
+### Fixed (experimental sync)
+
+- The browser adapter reopens its database after it was deleted or upgraded under the page. rc.9 rejected every write until a reload.
+- A rejected adapter promise no longer surfaces as an unhandled rejection.
+
 ## [2.0.0-rc.9]
 
 Fixes what two applications found on rc.8 and what four independent reviews found after it. All changes are in the experimental sync module.

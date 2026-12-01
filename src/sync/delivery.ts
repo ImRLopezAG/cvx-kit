@@ -105,7 +105,10 @@ export type UncertainWrite = Readonly<{
 	collectionId: string
 }>
 export type KitWriteState = Readonly<{
+	/** Platform and WebSocket connectivity, independent of authentication or native overlays. */
 	online: boolean
+	/** Transport and confirmed authority permit native handoff. Holds and storage health are separate. */
+	canDeliver: boolean
 	/** Writes are currently refused because durable storage is unavailable. */
 	storageUnavailable: boolean
 	held: boolean
@@ -182,7 +185,10 @@ export function deliveryQueue(config: {
 	scope: string
 	scopeEpoch?: Promise<number>
 	admissionError?(): Error | undefined
+	/** Exact native handoff authority gate; never replace this with transport connectivity. */
 	online(): boolean
+	/** Connectivity for display only; omitted by standalone queues whose online gate is transport-only. */
+	transportOnline?(): boolean
 	execute(
 		ref: ReturnType<typeof makeFunctionReference<'mutation'>>,
 		args: DefaultFunctionArgs,
@@ -1619,7 +1625,8 @@ export function deliveryQueue(config: {
 			const storageError = config.admissionError?.()
 			const failure = error ?? storageError
 			const value = {
-				online: config.online(),
+				online: config.transportOnline?.() ?? config.online(),
+				canDeliver: config.online(),
 				storageUnavailable:
 					storageError !== undefined || error instanceof PersistenceUnavailableError,
 				held: held || cached.held,

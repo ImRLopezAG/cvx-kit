@@ -581,6 +581,7 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	let publication: ReturnType<typeof collection._deferPublication> | undefined
 	let switchingWrites: KitWriteState = {
 		online: false,
+		canDeliver: false,
 		storageUnavailable: false,
 		held: false,
 		pendingCount: 0,
@@ -1778,6 +1779,8 @@ function session(
 		serverLedger: options.serverLedger,
 		scope,
 		admissionError: () => verificationError,
+		transportOnline: () =>
+			platformOnline() && (client.connectionState?.().isWebSocketConnected ?? true),
 		online: () =>
 			verificationError === undefined &&
 			!options.pending &&

@@ -1116,7 +1116,11 @@ for (const kind of storageKinds)
 							net.transition(net.adds().at(-1)!.queryId, 'success', [], undefined, true)
 						}
 						await expect.poll(() => prepared && rows.utils.getState().status === 'live').toBe(true)
-						expect(rows.utils.getWriteState()).toMatchObject({ online: true, held: false })
+						expect(rows.utils.getWriteState()).toMatchObject({
+							online: true,
+							canDeliver: true,
+							held: false,
+						})
 						// Quiescent invariant: queued + online + current evidence + completed
 						// preparation + no hold must reach handoff without another host command.
 						await expect.poll(() => calls).toBe(1)

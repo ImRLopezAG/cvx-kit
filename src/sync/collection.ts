@@ -152,6 +152,7 @@ type SessionOptions = Omit<KitOptions, 'scope'> & {
 	pending: boolean
 	hidePendingRows?: boolean
 	waitForEvidence?: boolean
+	subscriptions?: ReturnType<typeof retainedSubscriptions>
 }
 export type KitCollectionOptions<
 	Q extends Query,
@@ -204,7 +205,10 @@ export function createKit(inputOptions: KitOptions) {
 	let failed = false
 	let runtime: ReturnType<typeof session> | undefined
 	const currentSession = () => (runtime ??= shared(options))
-	const collections = new Map<string, { reopen(options: SessionOptions): void; detach(): void }>()
+	const collections = new Map<
+		string,
+		{ reopen(options: SessionOptions): void; detach(): void; dispose(): void }
+	>()
 	const unavailable = () => closed || switching
 	return {
 		/** Matching initial scope may restore while the fresh client's auth is loading. */
@@ -270,6 +274,7 @@ export function createKit(inputOptions: KitOptions) {
 		purge: () => currentSession().purge(),
 		async close() {
 			closed = true
+			for (const binding of collections.values()) binding.dispose()
 			++generation
 			await currentSession().close()
 			await completion
@@ -295,6 +300,8 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	unavailable: () => boolean,
 	onRelease: () => void,
 ) {
+	const subscriptions =
+		'close' in initial.client ? retainedSubscriptions(clientBoundary(initial.client)) : undefined
 	let current!: KitUtils
 	let detached = false
 	const switchingWrites: KitWriteState = {
@@ -338,9 +345,13 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 		refresh: () => guard(() => current.refresh()),
 		retryPersistence: () => guard(() => current.retryPersistence()),
 		purge: () => guard(() => current.purge()),
-		close: () => current.close(),
+		close: () => {
+			subscriptions?.close()
+			return current.close()
+		},
 		release: () =>
 			guard(async () => {
+				subscriptions?.close()
 				await current.release()
 				offState?.()
 				offWrites?.()
@@ -365,7 +376,7 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	const build = (options: SessionOptions, reuse?: KitCollection<Extract<Row<Q>, object>, M, P>) =>
 		// SAFETY: the common kit options supply exactly the fields omitted from the declaration.
 		collectionForSession(
-			{ ...options, ...input } as KitCollectionOptions<Q, M, P> & SessionOptions,
+			{ ...options, ...input, subscriptions } as KitCollectionOptions<Q, M, P> & SessionOptions,
 			reuse,
 			bind,
 		)
@@ -400,7 +411,9 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	install()
 	return {
 		collection,
+		dispose: () => subscriptions?.close(),
 		detach() {
+			subscriptions?.hold()
 			detached = true
 			offWrites?.()
 			detachScope.get(collection)?.()
@@ -531,7 +544,12 @@ function collectionForSession<
 						options.retention?.maxBytes ?? defaultRetention.maxBytes,
 					),
 					subscribe: (input, receive, failed) =>
-						subscribe(client, options.query, { ...initialArgs, ...input }, receive, failed),
+						(options.subscriptions?.subscribe ?? subscribe.bind(null, client))(
+							options.query,
+							{ ...initialArgs, ...input },
+							receive,
+							failed,
+						),
 					publish(rows, saved, more) {
 						if (stopped || runtime.closed || !runtime.grant(permit)) return
 						received = true
@@ -729,6 +747,7 @@ function collectionForSession<
 					.catch(() => {})
 					.finally(() => {
 						cacheLoaded.resolve()
+						options.subscriptions?.settle()
 						if (valid()) recheckClient(client)
 					})
 				open(initialArgs, null)
@@ -808,9 +827,14 @@ function collectionForSession<
 			}
 		}
 
-		const release = subscribe(client, options.query, input, page.accept, (cause) => {
-			if (active && !stopped) fail(cause)
-		})
+		const release = (options.subscriptions?.subscribe ?? subscribe.bind(null, client))(
+			options.query,
+			input,
+			page.accept,
+			(cause) => {
+				if (active && !stopped) fail(cause)
+			},
+		)
 		page.release = () => {
 			active = false
 			release()
@@ -1485,4 +1509,68 @@ function eraseCollection<R extends object>(
 	const source: object = collection
 	// SAFETY: the session invokes only row-independent lifecycle methods; getKey receives this collection's own validated rows.
 	return source as Collection<object, Key>
+}
+
+/** Retain SDK watches only while replacing the scope-owned observers. */
+function retainedSubscriptions(client: KitClient) {
+	let holding = false
+	const entries = new Map<
+		string,
+		{ stop(): void; listeners: Set<{ receive(result: unknown): void; fail(error: unknown): void }> }
+	>()
+	const sweep = () => {
+		for (const [key, entry] of entries)
+			if (!entry.listeners.size) {
+				entry.stop()
+				entries.delete(key)
+			}
+	}
+	return {
+		hold() {
+			holding = true
+		},
+		settle() {
+			holding = false
+			sweep()
+		},
+		close() {
+			holding = false
+			for (const entry of entries.values()) entry.stop()
+			entries.clear()
+		},
+		subscribe(
+			ref: Query,
+			args: DefaultFunctionArgs,
+			receive: (result: unknown) => void,
+			fail: (error: unknown) => void,
+		) {
+			const key = getFunctionName(ref) + '\n' + encode(args)
+			let entry = entries.get(key)
+			const listener = { receive, fail }
+			if (!entry) {
+				const listeners = new Set([listener])
+				entry = { listeners, stop: () => {} }
+				entries.set(key, entry)
+				entry.stop = subscribe(
+					client,
+					ref,
+					args,
+					(value) => {
+						for (const observer of listeners) observer.receive(value)
+					},
+					(error) => {
+						for (const observer of listeners) observer.fail(error)
+					},
+				)
+			} else {
+				entry.listeners.add(listener)
+				recheckClient(client)
+			}
+			const owned = entry
+			return () => {
+				owned.listeners.delete(listener)
+				if (!holding) sweep()
+			}
+		},
+	}
 }

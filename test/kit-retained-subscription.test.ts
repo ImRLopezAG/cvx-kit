@@ -1,0 +1,26 @@
+// @vitest-environment node
+import { expect, test } from 'vite-plus/test'
+import { makeFunctionReference } from 'convex/server'
+import { createKit } from '../src/sync'
+import { nativeClient } from './fixture-sync/native-client'
+const query = makeFunctionReference<'query', {}, { _id: string }[]>('retained:rows')
+for (const sdk of ['simple', 'react'] as const) {
+	test(`${sdk} scope opening retains the pending subscription without another round trip`, async () => {
+		const net = nativeClient(sdk)
+		const kit = createKit({ client: net.client, scope: null })
+		const rows = kit.collection({ id: 'rows', query })
+		const ready = rows.preload()
+		net.open()
+		net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'a' }])
+		await ready
+		const adds = net.adds().length
+		await kit.setScope('a')
+		await new Promise((resolve) => setImmediate(resolve))
+		expect(net.removes()).toHaveLength(0)
+		expect(net.adds()).toHaveLength(adds)
+		await rows.utils.awaitSync()
+		expect(rows.toArray.map((row) => row._id)).toEqual(['a'])
+		await kit.close()
+		await net.client.close()
+	})
+}

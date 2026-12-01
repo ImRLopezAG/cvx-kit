@@ -1,6 +1,9 @@
 // Controlled browser/SDK benchmark. No backend or credentials required.
 // node scripts/bench-sync-browser.mjs --out /tmp/sync/phase11-after.json
 // Optional: --source /tmp/sync/phase11-baseline-src --samples 30 --rtt 80
+// Compare --paginated vs array (default), --fresh vs saved (default),
+// and --initial-scope vs pending-to-open (default). --prepare adds an async beforeScope callback.
+import { createHash } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { createRequire } from 'node:module'
@@ -15,9 +18,19 @@ const source = resolve(option('--source', 'src'))
 const samples = Number(option('--samples', '30'))
 const rtt = Number(option('--rtt', '80'))
 const initialScope = process.argv.includes('--initial-scope')
+const paginated = process.argv.includes('--paginated')
+const prepare = process.argv.includes('--prepare')
+const fresh = process.argv.includes('--fresh')
 const queryDelay = Number(option('--query-delay', '0'))
-if (!Number.isInteger(samples) || samples < 30 || !Number.isFinite(rtt) || rtt < 0)
-	throw new Error('Require >=30 samples and nonnegative RTT')
+if (
+	!Number.isInteger(samples) ||
+	samples < 30 ||
+	!Number.isFinite(rtt) ||
+	rtt < 0 ||
+	!Number.isFinite(queryDelay) ||
+	queryDelay < 0
+)
+	throw new Error('Require >=30 samples and nonnegative RTT/query delay')
 const output = resolve(option('--out', '/tmp/sync/phase11-benchmark.json'))
 const bundle = await build({
 	stdin: {
@@ -25,13 +38,13 @@ const bundle = await build({
 		contents: `
 import React,{useLayoutEffect} from 'react';
 import {createRoot} from 'react-dom/client';
-import {ConvexReactClient,ConvexProviderWithAuth,useConvexAuth,useQuery} from 'convex/react';
+import {ConvexReactClient,ConvexProviderWithAuth,useConvexAuth,useQuery,usePaginatedQuery} from 'convex/react';
 import {makeFunctionReference} from 'convex/server';
 import {useLiveQuery} from '@tanstack/react-db';
 import {createKit,kitCollection} from ${JSON.stringify(source + '/sync.ts')};
 import {indexedDbAdapter} from ${JSON.stringify(source + '/sync/browser.ts')};
 import {KitScope} from ${JSON.stringify(source + '/react/kit-scope.ts')};
-globalThis.bench={React,useLayoutEffect,createRoot,ConvexReactClient,ConvexProviderWithAuth,useConvexAuth,useQuery,makeFunctionReference,useLiveQuery,createKit,kitCollection,indexedDbAdapter,KitScope};
+globalThis.bench={React,useLayoutEffect,createRoot,ConvexReactClient,ConvexProviderWithAuth,useConvexAuth,useQuery,usePaginatedQuery,makeFunctionReference,useLiveQuery,createKit,kitCollection,indexedDbAdapter,KitScope};
 `,
 	},
 	nodePaths: [resolve('node_modules')],
@@ -55,7 +68,7 @@ try {
 	await page.goto('https://sync.test/')
 	await page.addScriptTag({ content: bundle.outputFiles[0].text })
 	const result = await page.evaluate(
-		async ({ samples, rtt, queryDelay, initialScope }) => {
+		async ({ samples, rtt, queryDelay, initialScope, paginated, fresh, prepare }) => {
 			const {
 				React,
 				useLayoutEffect,
@@ -64,6 +77,7 @@ try {
 				ConvexProviderWithAuth,
 				useConvexAuth,
 				useQuery,
+				usePaginatedQuery,
 				makeFunctionReference,
 				useLiveQuery,
 				createKit,
@@ -96,7 +110,12 @@ try {
 						trace.push({
 							at: performance.now(),
 							type: message.type,
-							mods: message.modifications?.map((m) => m.type),
+							mods: message.modifications?.map((m) => ({
+								type: m.type,
+								queryId: m.queryId,
+								path: m.udfPath,
+								args: m.args,
+							})),
 						})
 						setTimeout(() => {
 							if (this.closed) return
@@ -111,7 +130,9 @@ try {
 											? {
 													type: 'QueryUpdated',
 													queryId: m.queryId,
-													value: rows,
+													value: paginated
+														? { page: rows, continueCursor: 'done', isDone: true }
+														: rows,
 													logLines: [],
 													journal: null,
 												}
@@ -139,28 +160,32 @@ try {
 					}
 				}
 			}
-			async function until(test, label) {
+			async function until(test, label, diagnostics) {
 				const start = performance.now()
 				while (!test()) {
-					if (performance.now() - start > 5000) throw new Error('Timeout ' + label)
+					if (performance.now() - start > 5000)
+						throw new Error('Timeout ' + label + ' ' + JSON.stringify(diagnostics?.()))
 					await sleep(1)
 				}
 			}
 			const store = await indexedDbAdapter({ name: 'benchmark-' + crypto.randomUUID() })
 			const seed = kitCollection({
+				pageSize: paginated ? rows.length : undefined,
 				id: 'rows',
 				scope: 'A',
 				adapter: store,
 				query: kitRef,
 				client: {
 					onUpdate(_r, _a, yes) {
-						queueMicrotask(() => yes(rows))
+						queueMicrotask(() =>
+							yes(paginated ? { page: rows, continueCursor: 'done', isDone: true } : rows),
+						)
 						return () => {}
 					},
 				},
 			})
-			await seed.preload()
-			await seed.utils.awaitSync()
+			if (!fresh) await seed.preload()
+			if (!fresh) await seed.utils.awaitSync()
 			await seed.utils.close()
 			const observations = []
 			for (let i = 0; i < samples; i++) {
@@ -171,8 +196,17 @@ try {
 						logger: false,
 						unsavedChangesWarning: false,
 					})
-				const kit = createKit({ scope: initialScope ? 'A' : null, adapter: store, client }),
-					collection = kit.collection({ id: 'rows', query: kitRef })
+				const kit = createKit({
+						scope: initialScope ? 'A' : null,
+						adapter: store,
+						client,
+						beforeScope: prepare ? async () => {} : undefined,
+					}),
+					collection = kit.collection({
+						id: fresh ? 'fresh-' + i : 'rows',
+						query: kitRef,
+						pageSize: paginated ? rows.length : undefined,
+					})
 				const token =
 					'e30.' +
 					btoa(
@@ -193,7 +227,9 @@ try {
 				// prevent SDK deduplication from giving the kit the hook's cached answer.
 				function Screen() {
 					const auth = useConvexAuth(),
-						plain = useQuery(hookRef, {}),
+						plain = paginated
+							? usePaginatedQuery(hookRef, {}, { initialNumItems: rows.length }).results
+							: useQuery(hookRef, {}),
 						local = useLiveQuery((q) => q.from({ row: collection }))
 					useLayoutEffect(() => {
 						if (auth.isAuthenticated) stamp('authConfirmed')
@@ -223,7 +259,20 @@ try {
 					h(
 						ConvexProviderWithAuth,
 						{ client, useAuth },
-						h(KitScope, { kit, scope: 'A' }),
+						h(KitScope, {
+							kit: {
+								initialScope: kit.initialScope,
+								async setScope(scope) {
+									await kit.setScope(scope)
+									if (scope === 'A') {
+										stamp('scopeOpened')
+										await collection.utils.awaitSync()
+										stamp('kitOpenedLive')
+									}
+								},
+							},
+							scope: 'A',
+						}),
 						h(Screen),
 					),
 				)
@@ -231,8 +280,10 @@ try {
 					() =>
 						marks.hookFirstRows !== undefined &&
 						marks.kitFirstRows !== undefined &&
-						marks.kitLiveCollection !== undefined,
+						marks.kitLiveCollection !== undefined &&
+						marks.kitOpenedLive !== undefined,
 					'rows',
+					() => ({ marks, trace }),
 				)
 				const scope = {}
 				for (const [name, value] of [
@@ -267,11 +318,19 @@ try {
 				rtt,
 				queryDelay,
 				initialScope,
+				paginated,
+				fresh,
+				prepare,
 				rows: rows.length,
 				summary: {
+					kitOpenedLiveMinusHook: stats(
+						observations.map((o) => o.marks.kitOpenedLive - o.marks.hookFirstRows),
+					),
 					...Object.fromEntries(
 						[
 							'authConfirmed',
+							'scopeOpened',
+							'kitOpenedLive',
 							'hookFirstRows',
 							'kitFirstRows',
 							'kitLiveCollection',
@@ -291,19 +350,20 @@ try {
 				observations,
 			}
 		},
-		{ samples, rtt, queryDelay, initialScope },
+		{ samples, rtt, queryDelay, initialScope, paginated, fresh, prepare },
 	)
 	const document = {
 		capturedAt: new Date().toISOString(),
 		head: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
 		source,
 		browser: browser.version(),
+		sourceBundleSha256: createHash('sha256').update(bundle.outputFiles[0].text).digest('hex'),
 		...result,
 		limitations: [
 			'Synthetic protocol peer, no backend/JWT validation or WorkOS.',
 			'RTT uses browser timers plus half-RTT initial socket open; no real network.',
-			'190 list rows, one collection, warmed IndexedDB. Separate hook/kit query paths prevent SDK deduplication.',
-			'Layout-effect timestamps measure committed rows, not physical paint. setScope measures promise completion, not new-auth live rows.',
+			'190 rows, one collection; --fresh uses a unique empty cache key per sample, otherwise warmed IndexedDB. --paginated uses one terminal page. Separate hook/kit query paths prevent SDK deduplication.',
+			'Layout-effect timestamps measure committed rows, not physical paint. kitOpenedLive awaits the A scope-open promise and current collection awaitSync; first-row marks may precede scope opening. Later setScope measures promise completion, not new-auth live rows.',
 			'Each sample has a fresh client/provider but shares the warmed adapter and browser process. p99 at n=30 is maximum.',
 		],
 	}

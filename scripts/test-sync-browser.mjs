@@ -8,7 +8,7 @@ const { build } = createRequire(import.meta.url)('esbuild')
 const bundle = await build({
 	stdin: {
 		contents:
-			"import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {cursorPages} from './src/sync/pages.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={cursorPages,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
+			"import {registryRecoveryBrowser} from './test/fixture-sync/registry-recovery-browser.mjs'; import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {cursorPages} from './src/sync/pages.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={registryRecoveryBrowser,cursorPages,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
 		resolveDir: process.cwd(),
 	},
 	bundle: true,
@@ -53,18 +53,84 @@ try {
 		}),
 	)
 	const page = await context.newPage()
+	page.on('pageerror', error => console.error('BROWSER ERROR', error))
+	page.on('console', message => { if(message.type() === 'error') console.error('BROWSER CONSOLE', message.text()) })
 	async function ready(page) {
 		await page.goto('https://sync.test/')
 		await page.addScriptTag({ content: bundle.outputFiles[0].text })
 	}
 	await ready(page)
 	async function proof(name, work) {
+		if (process.env.SYNC_BROWSER_FILTER && !name.includes(process.env.SYNC_BROWSER_FILTER)) return
 		const result = await work()
 		if (result !== true) console.log('DETAIL', result)
 		assert.equal(result, true, name)
 		results.push(name)
 		console.log('PASS ' + name)
 	}
+ await proof('real KitScope/provider recovers the same registry kit after peer purge and database deletion', async () => {
+  const peer=await context.newPage();await ready(peer)
+  const failures=[]
+  try {
+   for(const mode of ['purge','delete']) for(const serverLedger of [false,true]) {
+    const name='provider-recovery-'+crypto.randomUUID()
+    await page.evaluate(async options=>{
+     globalThis.providerRecovery=await syncTest.registryRecoveryBrowser(options)
+    },{name,serverLedger})
+    try {
+     await page.evaluate(async()=>{await providerRecovery.live();await providerRecovery.replaceErrorHandler()})
+     await peer.evaluate(async({name,mode})=>{
+      if(mode==='delete') {
+       const request=indexedDB.deleteDatabase(name)
+       await new Promise((yes,no)=>{request.onsuccess=yes;request.onerror=()=>no(request.error)})
+      } else {
+       const raw=await syncTest.indexedDbAdapter({name})
+       const registry=syncTest.openedScopeRegistry({adapter:raw,deployment:'test'})
+       await registry.purgeOtherScopes({keep:'B'});await registry.activate('A')
+       registry.close();await raw.close()
+      }
+     },{name,mode})
+     const outcome=await page.evaluate(async mode=>{
+      const f=providerRecovery
+      const before=f.messages.filter(m=>m.type==='Mutation').length
+      // Force the next persistence boundary after deletion, and fence before retry.
+      if(mode==='delete')await f.rows.mutations.write({value:'old'}).catch(()=>{})
+      for(let i=0;i<100&&f.errors.length===0;i++)await new Promise(r=>setTimeout(r,5))
+      const retired={status:f.rows.utils.getState().status,rows:f.rows.toArray.length,dependent:f.dependent.toArray.length,storageUnavailable:f.rows.utils.getWriteState().storageUnavailable,errors:f.errors.length,handlers:[...f.handlers],
+       mutations:f.messages.filter(m=>m.type==='Mutation').length-before}
+      const retries=[]
+      for(let i=0;i<2;i++){
+       try{await f.retry();retries.push('resolved');await f.live()}catch(e){retries.push(e.message);return {retired,retries,errors:f.errors}}
+      }
+      try{await f.live();await f.write()}catch(e){return {retired,retries,error:e.message,errors:f.errors,preparations:f.preparations}}
+      const retiredCorrect=mode==='delete'
+       ? retired.status==='stale'&&retired.rows===1&&retired.dependent===1&&retired.storageUnavailable
+       : retired.status==='closed'&&retired.rows===0&&retired.dependent===0
+      return retiredCorrect&&retired.errors===1&&retired.handlers[0]===0&&retired.handlers[1]===1&&retired.mutations===0&&f.errors.length===1&&
+       f.rows.utils.getState().status==='live'&&f.rows.has('live')&&
+       f.messages.filter(m=>m.type==='Mutation').length===before+1 ? true : {retired,retries,errors:f.errors}
+     },mode)
+     if(outcome!==true)failures.push({mode,serverLedger,...outcome})
+    } finally {await page.evaluate(()=>providerRecovery.close())}
+   }
+   return failures.length?failures:true
+  }finally{await peer.close()}
+ })
+ await proof('real KitScope/provider load onto an initially purged scope keeps its dependent alive', async () => {
+  for(const serverLedger of [false,true]) {
+   await page.evaluate(async options=>{globalThis.providerRecovery=await syncTest.registryRecoveryBrowser(options)},
+    {name:'provider-initial-retired-'+crypto.randomUUID(),serverLedger,initialRetired:true})
+   try {
+    const result=await page.evaluate(async()=>{
+     const f=providerRecovery
+     try{await f.live();await f.write();return f.dependent.has('live')&&f.errors.length===0}
+     catch(e){return {error:e.message,errors:f.errors}}
+    })
+    if(result!==true)return {serverLedger,...result}
+   }finally{await page.evaluate(()=>providerRecovery.close())}
+  }
+  return true
+ })
  await proof('two independent browser tabs reject old lifetime writes and snapshots before retirement notification', async () => {
   // Separate contexts do not share IndexedDB. Two tabs in the SAME browser context
   // are the real cross-tab storage boundary; they have independent JavaScript heaps.
@@ -119,8 +185,9 @@ try {
       beforeScope:prepared?async(scope,{confirmed})=>{if(repair){if(!confirmed)throw Error('unconfirmed repair');await registry.purgeOtherScopes({keep:scope});await registry.activate(scope)}}:undefined})
      const rows=kit.collection({id:'rows',query:syncTest.makeFunctionReference('recovery:rows'),mutations:{write:syncTest.makeFunctionReference('recovery:write')}})
      await rows.preload();await rows.utils.awaitSync()
+     const dependent=syncTest.createLiveQueryCollection(q=>q.from({row:rows}));const subscription=dependent.subscribeChanges(()=>{});await dependent.preload()
      const old=raw.withScopeEpoch('A',await raw.scopeRegistry.epoch('A'))
-     globalThis.registryRecovery={raw,registry,kit,rows,old,calls:()=>calls,repair:()=>{repair=true}}
+     globalThis.registryRecovery={raw,registry,kit,rows,dependent,subscription,old,calls:()=>calls,repair:()=>{repair=true}}
     },{name,serverLedger,prepared})
     await peer.evaluate(async({name,mode})=>{
      const request=mode==='delete'?indexedDB.deleteDatabase(name):indexedDB.open(name,3)
@@ -128,16 +195,17 @@ try {
      await new Promise((yes,no)=>{request.onsuccess=()=>{if(mode==='upgrade')request.result.close();yes()};request.onerror=()=>no(request.error)})
     },{name,mode})
     const result=await page.evaluate(async prepared=>{
-     const {raw,registry,kit,rows,old,calls,repair}=globalThis.registryRecovery
+     const {raw,registry,kit,rows,dependent,subscription,old,calls,repair}=globalThis.registryRecovery
      try {
       let failures=0
       for(let i=0;i<2;i++)try{await kit.setScope('A')}catch(e){if(e.name==='ScopeRetiredError')failures++}
       await rows.utils.retryPersistence().catch(()=>{})
       if(prepared){await kit.setScope(null);repair()}else await registry.activate('A')
       await kit.setScope('A');await rows.utils.awaitSync();await rows.mutations.write({})
+      for(let i=0;i<100&&!dependent.has('live');i++)await new Promise(r=>setTimeout(r,5))
       let fenced=false;try{await old.write('A','late','OLD')}catch(e){fenced=e.name==='ScopeRetiredError'}
-      return failures===2&&rows.utils.getState().status==='live'&&rows.toArray[0]?._id==='live'&&calls()===1&&fenced&&await raw.read('A','late')===undefined
-     }finally{await kit.close().catch(()=>{});registry.close();await raw.close();delete globalThis.registryRecovery}
+      return failures===2&&rows.utils.getState().status==='live'&&rows.toArray[0]?._id==='live'&&dependent.has('live')&&calls()===1&&fenced&&await raw.read('A','late')===undefined
+     }finally{subscription.unsubscribe();await dependent.cleanup();await kit.close().catch(()=>{});registry.close();await raw.close();delete globalThis.registryRecovery}
     },prepared)
     if(!result)return {mode,serverLedger,prepared}
    }
@@ -705,14 +773,15 @@ try {
             const client = {onUpdate(_ref,_args,receive){queueMicrotask(()=>receive([{_id:'row'}]));return()=>{}},mutation:async(_ref,args)=>{calls.push(args._sync);return null}}
             const kit = syncTest.createKit({client,adapter:d,scope:'A',serverLedger:true})
             const rows = kit.collection({id:'rows',query,mutations:{write}})
+            const dependent=syncTest.createLiveQueryCollection(q=>q.from({row:rows}));const subscription=dependent.subscribeChanges(()=>{});await dependent.preload()
             try {
                 await rows.preload(); await rows.mutations.write()
                 await new Promise((resolve,reject)=>{const r=indexedDB.deleteDatabase('delete');r.onsuccess=resolve;r.onerror=reject})
                 await kit.setScope('A'); await rows.utils.awaitSync()
                 await rows.mutations.write(); await rows.utils.retryPersistence()
                 await new Promise(resolve=>setTimeout(resolve,0))
-                return calls.length===2 && calls[0].clientId!==calls[1].clientId && calls[1].seq===1 && rows.utils.getState().status==='live' && !rows.utils.getWriteState().storageUnavailable && !failures.length
-            } finally {await kit.close();await d.close();removeEventListener('unhandledrejection',failed)}
+                return dependent.has('row') && calls.length===2 && calls[0].clientId!==calls[1].clientId && calls[1].seq===1 && rows.utils.getState().status==='live' && !rows.utils.getWriteState().storageUnavailable && !failures.length
+            } finally {subscription.unsubscribe();await dependent.cleanup();await kit.close();await d.close();removeEventListener('unhandledrejection',failed)}
         }),
     )
 	await proof('blocked upgrade rejects and late open does not leak a connection', () =>

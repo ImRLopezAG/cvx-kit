@@ -1,0 +1,89 @@
+import type { SyncPersistence } from './persistence'
+import type { SyncInvalidationChannel } from './channel'
+import { ScopeRetiredError } from './opened-scopes'
+
+/** Schedule session recovery at declaration time, but cross the storage boundary only on use. */
+export function deferredPersistence(
+	input: SyncPersistence | Promise<SyncPersistence>,
+	channel?: SyncInvalidationChannel,
+) {
+	// Native promises already run independently. Observe failures without consuming lazy thenables.
+	if (input instanceof Promise) void input.catch(() => {})
+	let resolve!: (driver: SyncPersistence) => void
+	let reject!: (cause: unknown) => void
+	let driver: SyncPersistence | undefined
+	let started = false
+	let cancelled = false
+	const ready = new Promise<SyncPersistence>((yes, no) => {
+		resolve = yes
+		reject = no
+	})
+	void ready.catch(() => {})
+	const subscribers = new Set<(value: SyncPersistence) => void>()
+	const invalidations: SyncInvalidationChannel = {
+		publish(message) {
+			if (driver) (channel ?? driver.channel)?.publish(message)
+			else void ready.then((value) => (channel ?? value.channel)?.publish(message)).catch(() => {})
+		},
+		subscribe(receive) {
+			let active = true
+			let off: (() => void) | undefined
+			const connect = (value: SyncPersistence) => {
+				if (active) off = (channel ?? value.channel)?.subscribe(receive)
+			}
+			if (driver) connect(driver)
+			else subscribers.add(connect)
+			return () => {
+				active = false
+				subscribers.delete(connect)
+				off?.()
+			}
+		},
+	}
+	const adapter: SyncPersistence = {
+		get durability() {
+			return driver?.durability
+		},
+		channel: invalidations,
+		scopeEpoch: (scope) =>
+			ready.then((value) => value.scopeEpoch?.(scope) ?? value.scopeRegistry?.epoch(scope) ?? 0),
+		reopen: () => ready.then((value) => value.reopen?.()),
+		outbox: (scope, change, select) =>
+			ready.then((value) => {
+				if (!value.outbox) throw new Error('The adapter must support atomic outbox records')
+				return value.outbox(scope, change, select)
+			}),
+		read: (...args) => ready.then((value) => value.read(...args)),
+		write: (...args) => ready.then((value) => value.write(...args)),
+		remove: (...args) => ready.then((value) => value.remove(...args)),
+		purge: (...args) => ready.then((value) => value.purge(...args)),
+		entries: (...args) => ready.then((value) => value.entries(...args)),
+		mark: (...args) => ready.then((value) => value.mark(...args)),
+		markerVersions: (...args) => ready.then((value) => value.markerVersions(...args)),
+		pending: (...args) => ready.then((value) => value.pending(...args)),
+		unmark: (...args) => ready.then((value) => value.unmark(...args)),
+	}
+	return {
+		adapter,
+		start() {
+			if (started || cancelled) return
+			started = true
+			void Promise.resolve(input).then((value) => {
+				try {
+					for (const connect of subscribers) connect(value)
+					subscribers.clear()
+					driver = value
+					resolve(value)
+				} catch (cause) {
+					reject(cause)
+				}
+			}, reject)
+		},
+		cancelUnused() {
+			if (started || cancelled) return false
+			cancelled = true
+			reject(new ScopeRetiredError())
+			return true
+		},
+	}
+}

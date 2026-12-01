@@ -1,5 +1,6 @@
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- Convex callbacks, stored JSON and function-or-args options are parsed at this I/O boundary. */
 import { ScopeRetiredError } from './opened-scopes'
+import { deferredPersistence } from './deferred-persistence'
 import {
 	LocalClientError,
 	clientBoundary,
@@ -133,7 +134,7 @@ export type KitOptions = {
 	isSessionRefusal?: (error: unknown) => boolean | undefined
 	/** All declared mutations use the server wrapper; sent writes can then be safely resent. */
 	serverLedger?: boolean
-	adapter?: SyncPersistence
+	adapter?: SyncPersistence | Promise<SyncPersistence>
 	retention?: Partial<SyncRetention>
 	channel?: SyncInvalidationChannel
 	onUncertain?: (
@@ -193,6 +194,7 @@ export function kitCollection<
 	return collectionForSession({ ...options, ...sessionOptions(options) })
 }
 export function createKit(inputOptions: KitOptions) {
+	if (inputOptions.adapter instanceof Promise) void inputOptions.adapter.catch(() => {})
 	const initialScope =
 		inputOptions.scope !== null && freshClient(inputOptions.client) ? inputOptions.scope : null
 	let options = { ...sessionOptions(inputOptions), waitForEvidence: initialScope !== null }
@@ -306,6 +308,7 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	let detached = false
 	const switchingWrites: KitWriteState = {
 		online: false,
+		storageUnavailable: false,
 		held: false,
 		pendingCount: 0,
 		pending: [],
@@ -623,6 +626,7 @@ function collectionForSession<
 		purge: () => runtime.purge(),
 		close: runtime.close,
 		async release() {
+			runtime.start()
 			await runtime.queue.prepare()
 			if (runtime.queue.state().pendingCount)
 				throw new Error('Finish or discard pending session writes before releasing a collection')
@@ -645,11 +649,26 @@ function collectionForSession<
 		},
 		getWriteState: runtime.queue.state,
 		subscribeWrites: runtime.queue.subscribe,
-		flushWrites: runtime.queue.flush,
-		resumeWrites: runtime.queue.resume,
-		retryWrite: runtime.queue.retryWrite,
-		discardWrite: runtime.queue.discardWrite,
-		clearFailed: runtime.queue.clearFailed,
+		flushWrites: () => {
+			runtime.start()
+			return runtime.queue.flush()
+		},
+		resumeWrites: () => {
+			runtime.start()
+			return runtime.queue.resume()
+		},
+		retryWrite: (id) => {
+			runtime.start()
+			return runtime.queue.retryWrite(id)
+		},
+		discardWrite: (id) => {
+			runtime.start()
+			return runtime.queue.discardWrite(id)
+		},
+		clearFailed: () => {
+			runtime.start()
+			return runtime.queue.clearFailed()
+		},
 		getRowKey: (row) => runtime.rowKeys.get(row._id) ?? row._id,
 	}
 	// SAFETY: mutations, queries and loadMore are assigned before this real collection is returned.
@@ -662,6 +681,7 @@ function collectionForSession<
 			rowUpdateMode: 'full',
 			sync(params) {
 				if (stopped || runtime.closed) throw new Error('Collection is closed')
+				runtime.start()
 				first = deferred<void>()
 				received = false
 				let active = true
@@ -1087,6 +1107,7 @@ function collectionForSession<
 						return Promise.reject(error ?? new Error('Collection is closed'))
 					if (!client.mutation)
 						return Promise.reject(new Error('This Convex client has no mutation method'))
+					runtime.start()
 					return runtime.queue.enqueue(registration, getFunctionName(config.mutation), input)
 				},
 			]
@@ -1239,14 +1260,19 @@ function shared(options: SessionOptions) {
 		throw new Error('Collections sharing a session must use the same serverLedger mode')
 	return current
 }
-function session(options: SessionOptions & { adapter: SyncPersistence }, onClose = () => {}) {
-	const { adapter, scope } = options
+function session(
+	options: SessionOptions & { adapter: SyncPersistence | Promise<SyncPersistence> },
+	onClose = () => {},
+) {
+	const { scope } = options
+	const persistence = deferredPersistence(options.adapter, options.channel)
+	const { adapter } = persistence
 	const client = clientBoundary(options.client)
 	if (!options.pending) warnUnconfirmedScope(options.client)
 	const journal = optimisticWrites()
 	const ledger = durabilityLedger(),
 		origin = crypto.randomUUID()
-	const channel = options.channel ?? adapter.channel
+	const channel = adapter.channel
 	// Capture this lifetime once; reading a current epoch on delivery would bless stale messages.
 	const scopeEpoch =
 		adapter.scopeEpoch?.(scope) ?? adapter.scopeRegistry?.epoch(scope) ?? Promise.resolve(0)
@@ -1372,6 +1398,7 @@ function session(options: SessionOptions & { adapter: SyncPersistence }, onClose
 		for (const source of sources) source.notify()
 	})
 	async function purge(publish = true) {
+		persistence.start()
 		queue.beginPurge()
 		for (const s of sources) s.stop(new Error('Collection scope purged'))
 		const marking = ledger.run('purge-mark', 'purge', undefined, () => store.mark([null], false))
@@ -1387,6 +1414,7 @@ function session(options: SessionOptions & { adapter: SyncPersistence }, onClose
 	async function close() {
 		if (!closed) {
 			closed = true
+			retired ||= persistence.cancelUnused()
 			unpeer?.()
 			unconnection?.()
 			unplatform()
@@ -1400,6 +1428,7 @@ function session(options: SessionOptions & { adapter: SyncPersistence }, onClose
 		onClose()
 	}
 	return {
+		start: persistence.start,
 		journal,
 		serverLedger: !!options.serverLedger,
 		queue,
@@ -1442,6 +1471,7 @@ function session(options: SessionOptions & { adapter: SyncPersistence }, onClose
 		},
 		purge,
 		async retry() {
+			persistence.start()
 			const through = ledger.checkpoint()
 			await ledger.run('retry', 'retry', undefined, async () => {
 				await store.retry()

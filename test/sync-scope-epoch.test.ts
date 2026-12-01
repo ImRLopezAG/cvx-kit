@@ -177,6 +177,7 @@ test.each(storageKinds)(
 			id: 'rows',
 			query: makeFunctionReference<'query', {}, { _id: string }[]>('scope:rows'),
 		})
+		rows.startSyncImmediate()
 		try {
 			const writing = current.adapter.write('viewer', 'late', 'private')
 			void writing.catch(() => {})

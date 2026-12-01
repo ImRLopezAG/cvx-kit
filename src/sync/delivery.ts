@@ -1,3 +1,4 @@
+import { PersistenceUnavailableError } from './unavailable'
 /* oxlint-disable anti-slop/no-unknown-parameters -- Native Convex payloads and transport rejections cross this boundary. */
 /* Delivery state machine (persisted states: queued/sent; all other states are session-local).
  * State           Event -> next              Guard / actor
@@ -74,6 +75,8 @@ export type UncertainWrite = Readonly<{
 }>
 export type KitWriteState = Readonly<{
 	online: boolean
+	/** Writes are currently refused because durable storage is unavailable. */
+	storageUnavailable: boolean
 	held: boolean
 	/** Durable or current-session hold reason; legacy holds require explicit resume. */
 	holdCause?: SyncOutboxState['holdCause']
@@ -1249,6 +1252,7 @@ export function deliveryQueue(config: {
 					})
 			const value = {
 				online: config.online(),
+				storageUnavailable: error instanceof PersistenceUnavailableError,
 				held: held || cached.held,
 				holdCause: held ? holdCause : cached.held ? cached.holdCause : undefined,
 				pendingCount: rows.size,

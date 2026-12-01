@@ -12,12 +12,26 @@ are this file's matching section.
 
 ## [Unreleased]
 
+## [2.0.0-rc.13]
+
+Fixes what two applications found on rc.12, and queues writes made before the session is confirmed. All changes are in the experimental sync module.
+
 ### Changed (experimental sync)
 
-- On a fresh page load with a never-connected native Convex client and a string scope, edits now queue durably and show optimistic predictions before confirmation, including offline. Delivery waits for connected, resynchronized, confirmed client evidence and confirmed `beforeScope` preparation. Refused sessions hide the predictions and keep unsent writes in their original scope for a later confirmed open. Pending scopes and connected clients with an applied but unconfirmed identity still reject without storage. While waiting, write state reports `online: false` and its queued entries. `testKit({ confirmed: false, ... })` and `fixture.confirm()` exercise this state.
-- This path trusts the scope supplied by the host. If the host passes scope A but the Convex token belongs to B, queued writes under A will be sent as B. Derive the initial scope from the same server session that issues the token. SDK freshness does not bind a scope string to a token.
-- Registry-backed IndexedDB sessions now report browser connection replacement without waiting for a write. They retain readable stale rows and reject writes against the old binding with `SCOPE_RETIRED` and `storageReplaced: true`; rejected writes require explicit resubmission after reopening.
-- Collection declarations remain stable and usable while a scope switches or waits for confirmed preparation, so a screen mounting during cleanup can subscribe and wait for rows. `beforeScope.confirmed` samples viewer identity independently of transport resynchronization.
+- On a fresh page load (a kit created with a string `scope` on a Convex client that has never connected), a write made before Convex confirms the session is stored on the device and its prediction is shown, also offline. rc.12 rejected it. It is sent once Convex has confirmed the session and `beforeScope` has run confirmed. Until then write state reports `online: false` with the queued entries. If the session is refused, the prediction is hidden and the write stays stored in its scope for a later confirmed open. `scope: null`, and a scope opened on a connected client before its identity is confirmed, still reject at once and store nothing. `testKit({ confirmed: false })` and `fixture.confirm()` cover this in tests.
+- That write is stored under the scope the app passed. If the app passes one viewer's scope while the Convex token belongs to another, it is sent as the other viewer. Take the initial scope from the same server session that issues the Convex token.
+- `kit.purge()` rejects a waiting write with `WritesPurgedError` (`code: 'WRITES_PURGED'`), and only when the write was removed before it was handed to Convex. A write this tab already sent keeps its real result. When another tab may have sent it and the result is not available, the error is `WriteOutcomeUnknownError` (`code: 'WRITE_OUTCOME_UNKNOWN'`). `ScopeRetiredError` has `code: 'SCOPE_RETIRED'`.
+- `activate(scope)` on a scope that is active and not retired changes nothing, so several tabs of one viewer can use the registry recipe and all of them can write. rc.12 let only the last-opened tab write.
+- With the registry, a browser database deleted or upgraded under the page is reported to `onError` when it happens, not at the next write. A write refused on the old session rejects with `SCOPE_RETIRED` and `storageReplaced: true` and must be submitted again after the retry.
+- After `kit.close()` or `utils.close()`, subscribing a new live query to that collection throws.
+
+### Fixed (experimental sync)
+
+- A page whose session was confirmed within a few milliseconds of loading, as against a local backend, crashed with `Collection is closed` thrown from `useLiveQuery`. A collection between two sessions now reports loading.
+- `kit.collection()` threw `The kit is closed or switching scope` while a scope was switching or its confirmed `beforeScope` was running. It returns the collection, which loads when the scope opens.
+- A write already handed to Convex could be rejected to its caller as purged and still be applied.
+- `beforeScope` could receive `confirmed: false` for a scope change of an already confirmed viewer while the connection was resynchronising.
+- A collection could report ready with no rows for one frame on a first visit with an asynchronous `beforeScope`.
 
 ## [2.0.0-rc.12]
 

@@ -191,6 +191,7 @@ export function kitCollection<
 	M extends MutationRefs = {},
 	P extends QueryRefs = {},
 >(options: KitCollectionOptions<Q, M, P>): KitCollection<Extract<Row<Q>, object>, M, P> {
+	if (options.adapter instanceof Promise) void options.adapter.catch(() => {})
 	return collectionForSession({ ...options, ...sessionOptions(options) })
 }
 export function createKit(inputOptions: KitOptions) {
@@ -236,7 +237,8 @@ export function createKit(inputOptions: KitOptions) {
 		},
 		setScope(next: string | null): Promise<void> {
 			if (closed) return Promise.reject(new LocalClientError('The kit is closed'))
-			if (next === requested && !failed) return completion
+			if (next === requested && !failed && !currentSession().closed)
+				return completion.then(() => (next === null ? undefined : currentSession().verify()))
 			requested = next
 			hadScope ||= next !== null
 			switching = true
@@ -264,6 +266,8 @@ export function createKit(inputOptions: KitOptions) {
 					waitForEvidence: next === initialScope && next !== null,
 				}
 				runtime = shared(options)
+				await runtime.verify()
+				if (closed || epoch !== generation) return
 				for (const binding of collections.values()) binding.reopen(options)
 				switching = false
 				failed = false
@@ -1470,24 +1474,31 @@ function session(
 			return true
 		},
 		purge,
-		async retry() {
+		retry,
+		async verify() {
 			persistence.start()
-			const through = ledger.checkpoint()
-			await ledger.run('retry', 'retry', undefined, async () => {
-				await store.retry()
-				await fence.retry()
-				await queue.retry()
-				for (const [key, ack] of acks) {
-					if (ack.allows()) {
-						await store.prepareGrant(key)
-						await ack.complete()
-					}
-					acks.delete(key)
-				}
-			})
-			ledger.recovered(through)
+			if (ledger.error()) await retry()
+			await ledger.run('verify', 'load', undefined, () => adapter.pending(scope))
+			await Promise.all([scopeEpoch, fence.ready, store.flush(), queue.flush()])
 		},
 		close,
+	}
+	async function retry() {
+		persistence.start()
+		const through = ledger.checkpoint()
+		await ledger.run('retry', 'retry', undefined, async () => {
+			await store.retry()
+			await fence.retry()
+			await queue.retry()
+			for (const [key, ack] of acks) {
+				if (ack.allows()) {
+					await store.prepareGrant(key)
+					await ack.complete()
+				}
+				acks.delete(key)
+			}
+		})
+		ledger.recovered(through)
 	}
 }
 

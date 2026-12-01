@@ -47,3 +47,49 @@ test.each(storageKinds)(
 		}
 	},
 )
+
+test.each(storageKinds)(
+	'%s setScope verifies same and changed scope storage before success',
+	async (kind) => {
+		const fixture = await testStorage(kind)
+		const kit = createKit({
+			adapter: fixture.store,
+			scope: 'a',
+			client: {
+				onUpdate(_ref, _args, receive) {
+					queueMicrotask(() => receive([{ _id: 'row' }]))
+					const stop = () => {}
+					return Object.assign(stop, { unsubscribe: stop, getCurrentValue: () => [{ _id: 'row' }] })
+				},
+			},
+		})
+		const rows = kit.collection({ id: 'rows', query })
+		await rows.preload()
+		await rows.utils.flushWrites()
+		const pending = vi
+			.spyOn(fixture.store, 'pending')
+			.mockRejectedValue(new PersistenceUnavailableError('unavailable', 'Storage unavailable'))
+		try {
+			await expect(kit.setScope('a')).rejects.toThrow('Storage unavailable')
+			pending.mockRestore()
+			await kit.setScope('a')
+			const denied = vi
+				.spyOn(fixture.store, 'pending')
+				.mockRejectedValue(new PersistenceUnavailableError('unavailable', 'Storage unavailable'))
+			try {
+				await expect(kit.setScope('b')).rejects.toThrow('Storage unavailable')
+				expect(rows.toArray).toEqual([])
+			} finally {
+				denied.mockRestore()
+			}
+			await kit.setScope('b')
+			await rows.utils.awaitSync()
+			expect(rows.toArray.map((row) => row._id)).toEqual(['row'])
+		} finally {
+			pending.mockRestore()
+			await rows.utils.retryPersistence().catch(() => {})
+			await kit.close()
+			await fixture.cleanup()
+		}
+	},
+)

@@ -614,23 +614,28 @@ try {
 			}
 		}),
 	)
-	await proof('browser deletion terminates the connection without reopening', () =>
-		page.evaluate(async () => {
-			const d = await syncTest.indexedDbAdapter({ name: 'delete' })
-			await new Promise((resolve, reject) => {
-				const request = indexedDB.deleteDatabase('delete')
-				request.onsuccess = resolve
-				request.onerror = reject
-			})
-			try {
-				await d.read('viewer', 'page')
-				return false
-			} catch (e) {
-				await d.close()
-				return e.reason === 'versionchange'
-			}
-		}),
-	)
+	await proof('browser deletion recovers a live module kit without reload or unhandled rejection', () =>
+        page.evaluate(async () => {
+            const failures = []
+            const failed = event => { failures.push(String(event.reason)); event.preventDefault() }
+            addEventListener('unhandledrejection', failed)
+            const d = await syncTest.indexedDbAdapter({name:'delete'})
+            const query = syncTest.makeFunctionReference('delete:rows')
+            const write = syncTest.makeFunctionReference('delete:write')
+            let calls = 0
+            const client = {onUpdate(_ref,_args,receive){queueMicrotask(()=>receive([{_id:'row'}]));return()=>{}},mutation:async()=>{calls++;return null}}
+            const kit = syncTest.createKit({client,adapter:d,scope:'A'})
+            const rows = kit.collection({id:'rows',query,mutations:{write}})
+            try {
+                await rows.preload(); await rows.mutations.write()
+                await new Promise((resolve,reject)=>{const r=indexedDB.deleteDatabase('delete');r.onsuccess=resolve;r.onerror=reject})
+                await kit.setScope(null); await kit.setScope('A'); await rows.utils.awaitSync()
+                await rows.mutations.write(); await rows.utils.retryPersistence()
+                await new Promise(resolve=>setTimeout(resolve,0))
+                return calls===2 && rows.utils.getState().status==='live' && !rows.utils.getWriteState().storageUnavailable && !failures.length
+            } finally {await kit.close();await d.close();removeEventListener('unhandledrejection',failed)}
+        }),
+    )
 	await proof('blocked upgrade rejects and late open does not leak a connection', () =>
 		page.evaluate(async () => {
 			const request = indexedDB.open('blocked', 1)

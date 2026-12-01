@@ -29,14 +29,19 @@ test('IndexedDB conforms, survives restart and fences cross-connection acknowled
 		await second.close()
 	}
 })
-test('browser-deleted and blocked stores reject without a replacement cache', async () => {
+test('browser-deleted stores reopen and blocked stores reject', async () => {
 	const indexedDB = new IDBFactory(),
 		name = crypto.randomUUID()
 	const first = await indexedDbAdapter({ indexedDB, name })
 	indexedDB.deleteDatabase(name)
 	await new Promise((r) => setTimeout(r, 10))
-	await expect(first.read('s', 'k')).rejects.toMatchObject({ reason: 'versionchange' })
+	expect(await first.read('s', 'k')).toBeUndefined()
+	await first.write('s', 'reopened', 'yes')
+	expect(await first.read('s', 'reopened')).toBe('yes')
 	await first.close()
+	await new Promise<void>((resolve) => {
+		indexedDB.deleteDatabase(name).onsuccess = () => resolve()
+	})
 	const blocking = indexedDB.open(name, 1)
 	const database = await new Promise<IDBDatabase>((resolve) => {
 		blocking.onsuccess = () => resolve(blocking.result)
@@ -46,9 +51,9 @@ test('browser-deleted and blocked stores reject without a replacement cache', as
 	await new Promise<void>((resolve) => {
 		higher.onblocked = () => resolve()
 	})
-	await expect(
-		indexedDbAdapter({ indexedDB, name, openTimeoutMs: 10 }),
-	).rejects.toMatchObject({ reason: 'blocked' })
+	await expect(indexedDbAdapter({ indexedDB, name, openTimeoutMs: 10 })).rejects.toMatchObject({
+		reason: 'blocked',
+	})
 	database.close()
 	const upgraded = await new Promise<IDBDatabase>((resolve) => {
 		higher.onsuccess = () => resolve(higher.result)
@@ -135,7 +140,7 @@ test('a timed-out refusal marker remains failed in the session ledger until reco
 		const driver = await indexedDbAdapter({ indexedDB, name, operationTimeoutMs: 20 })
 		let answer!: (value: { _id: string }[]) => void, fail!: (error: Error) => void
 		const rows = kitCollection({
-			id: "tasks",
+			id: 'tasks',
 			query: makeFunctionReference<'query', {}, { _id: string }[]>('tasks:list'),
 			scope: 's',
 			adapter: driver,

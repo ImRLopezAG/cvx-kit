@@ -31,9 +31,67 @@ type ScopeTransitionOperation = {
 	result?: ScopeTransitionResult
 }
 /** IndexedDB snapshots. No fallback occurs after this store is selected. */
-export async function indexedDbAdapter(
+export function indexedDbAdapter(
 	options: BrowserPersistenceOptions = {},
-): Promise<SyncPersistence & { channel: SyncInvalidationChannel; close(): Promise<void> }> {
+): ReturnType<typeof openIndexedDbAdapter> {
+	let pending: ReturnType<typeof openIndexedDbAdapter> | undefined
+	const start = () => (pending ??= openIndexedDbAdapter(options))
+	return {
+		// oxlint-disable-next-line unicorn/no-thenable -- Defer host storage access until this Promise-compatible value is consumed.
+		then: (resolve, reject) => start().then(resolve, reject),
+		catch: (reject) => start().catch(reject),
+		finally: (done) => start().finally(done),
+		[Symbol.toStringTag]: 'Promise',
+	}
+}
+/** One bounded channel connection; storage markers remain the durable truth. */
+export function createBrowserInvalidationChannel(
+	name = 'cvx-kit-sync',
+): SyncInvalidationChannel & { close(): void } {
+	const listeners = new Set<Parameters<SyncInvalidationChannel['subscribe']>[0]>()
+	if (!globalThis.BroadcastChannel)
+		throw new PersistenceUnavailableError(
+			'unsupported',
+			'BroadcastChannel is unavailable; supply a host invalidation channel',
+		)
+	const channel = new BroadcastChannel('cvx-kit-sync:' + name)
+	channel.onmessage = (event) => {
+		// Validation includes each receiver's scope again by the collection session.
+		const data = event.data
+		if (
+			!(data instanceof Object) ||
+			!('scope' in data) ||
+			typeof data.scope !== 'string' ||
+			!validInvalidation(data, data.scope)
+		)
+			return
+		for (const receive of new Set(listeners)) receive(data)
+	}
+	return {
+		publish(message) {
+			channel.postMessage(message)
+			for (const receive of new Set(listeners)) receive(message)
+		},
+		subscribe(receive) {
+			listeners.add(receive)
+			return () => {
+				listeners.delete(receive)
+			}
+		},
+		close() {
+			listeners.clear()
+			channel.close()
+		},
+	}
+}
+
+async function openIndexedDbAdapter(options: BrowserPersistenceOptions): Promise<
+	SyncPersistence & {
+		channel: SyncInvalidationChannel
+		reopen(): Promise<void>
+		close(): Promise<void>
+	}
+> {
 	const factory = options.indexedDB ?? globalThis.indexedDB
 	if (!factory) throw new PersistenceUnavailableError('unsupported', 'IndexedDB is unavailable')
 	const name = options.name ?? 'cvx-kit-sync'
@@ -41,78 +99,168 @@ export async function indexedDbAdapter(
 	if (!Number.isSafeInteger(operationTimeoutMs) || operationTimeoutMs < 1)
 		throw new Error('operationTimeoutMs must be a positive safe integer')
 	let terminal: PersistenceUnavailableError | undefined
-	const database = await new Promise<IDBDatabase>((resolve, reject) => {
-		let settled = false
-		const request = factory.open(name, 2)
-		const timer = setTimeout(
-			() => fail(new PersistenceUnavailableError('blocked', 'IndexedDB open did not complete')),
-			options.openTimeoutMs ?? 5000,
-		)
-		function fail(error: Error) {
-			if (settled) return
-			settled = true
-			clearTimeout(timer)
-			reject(error)
+	let closed = false
+	let reopening: Promise<void> | undefined
+	function validateSchema(connection: IDBDatabase) {
+		const tx = connection.transaction(['scopes', 'outbox'], 'readonly')
+		for (const name of ['scopes', 'outbox']) {
+			const store = tx.objectStore(name)
+			if (store.keyPath !== null || store.autoIncrement)
+				throw new Error('Sync stores require out-of-line keys without auto-increment')
 		}
-		timer.unref?.()
-		request.onupgradeneeded = () => {
-			if (settled) {
-				request.transaction?.abort()
-				return
-			}
-			if (!request.result.objectStoreNames.contains('scopes'))
-				request.result.createObjectStore('scopes')
-			const rows = request.result.createObjectStore('outbox')
-			rows.createIndex('scope', 'scope')
-			rows.createIndex('head', ['scope', 'kind'])
-			rows.createIndex('id', ['scope', 'id'], { unique: true })
-			rows.createIndex('client', ['scope', 'clientKey'])
-			rows.createIndex('dependency', ['scope', 'dependsOn'])
+		const outbox = tx.objectStore('outbox')
+		const indexes = {
+			scope: 'scope',
+			head: ['scope', 'kind'],
+			id: ['scope', 'id'],
+			client: ['scope', 'clientKey'],
+			dependency: ['scope', 'dependsOn'],
 		}
-		request.onblocked = () =>
-			fail(
-				new PersistenceUnavailableError(
-					'blocked',
-					'IndexedDB upgrade is blocked by another connection',
-				),
+		for (const [name, keyPath] of Object.entries(indexes)) {
+			const index = outbox.index(name)
+			if (
+				JSON.stringify(index.keyPath) !== JSON.stringify(keyPath) ||
+				index.unique !== (name === 'id') ||
+				index.multiEntry
 			)
-		request.onerror = () =>
-			fail(
-				new PersistenceUnavailableError('unavailable', 'IndexedDB could not open', {
-					cause: request.error,
-				}),
-			)
-		request.onsuccess = () => {
-			if (settled) {
-				request.result.close()
-				return
-			}
-			settled = true
-			clearTimeout(timer)
-			resolve(request.result)
+				throw new Error('Sync outbox index is incompatible: ' + name)
 		}
-	}).catch((cause) => {
-		if (cause instanceof PersistenceUnavailableError) throw cause
-		throw new PersistenceUnavailableError('unavailable', 'IndexedDB could not open', { cause })
-	})
-	database.onversionchange = () => {
-		terminal = new PersistenceUnavailableError(
-			'versionchange',
-			'IndexedDB changed or was deleted; close this session and reopen',
-		)
-		database.close()
 	}
-	database.onclose = () => {
-		terminal ??= new PersistenceUnavailableError(
-			'deleted',
-			'IndexedDB connection was closed by the browser',
-		)
+	function openDatabase() {
+		return new Promise<IDBDatabase>((resolve, reject) => {
+			let settled = false
+			let request = factory.open(name, 2)
+			let currentVersion = false
+			const timer = setTimeout(
+				() => fail(new PersistenceUnavailableError('blocked', 'IndexedDB open did not complete')),
+				options.openTimeoutMs ?? 5000,
+			)
+			function fail(error: Error) {
+				if (settled) return
+				settled = true
+				clearTimeout(timer)
+				reject(error)
+			}
+			timer.unref?.()
+			function installHandlers() {
+				request.onupgradeneeded = () => {
+					if (settled) {
+						request.transaction?.abort()
+						return
+					}
+					if (!request.result.objectStoreNames.contains('scopes'))
+						request.result.createObjectStore('scopes')
+					if (request.result.objectStoreNames.contains('outbox')) return
+					const rows = request.result.createObjectStore('outbox')
+					rows.createIndex('scope', 'scope')
+					rows.createIndex('head', ['scope', 'kind'])
+					rows.createIndex('id', ['scope', 'id'], { unique: true })
+					rows.createIndex('client', ['scope', 'clientKey'])
+					rows.createIndex('dependency', ['scope', 'dependsOn'])
+				}
+				request.onblocked = () =>
+					fail(
+						new PersistenceUnavailableError(
+							'blocked',
+							'IndexedDB upgrade is blocked by another connection',
+						),
+					)
+				request.onerror = () => {
+					if (!settled && !currentVersion && request.error?.name === 'VersionError') {
+						// Acquire the current version without downgrading; keep the original deadline.
+						currentVersion = true
+						try {
+							request = factory.open(name)
+							installHandlers()
+						} catch (cause) {
+							fail(
+								new PersistenceUnavailableError('unavailable', 'IndexedDB could not open', {
+									cause,
+								}),
+							)
+						}
+						return
+					}
+					fail(
+						new PersistenceUnavailableError('unavailable', 'IndexedDB could not open', {
+							cause: request.error,
+						}),
+					)
+				}
+				request.onsuccess = () => {
+					if (settled) {
+						request.result.close()
+						return
+					}
+					try {
+						validateSchema(request.result)
+					} catch (cause) {
+						request.result.close()
+						fail(
+							new PersistenceUnavailableError(
+								'unsupported',
+								'IndexedDB schema is incompatible with sync persistence',
+								{ cause },
+							),
+						)
+						return
+					}
+					settled = true
+					clearTimeout(timer)
+					resolve(request.result)
+				}
+			}
+			installHandlers()
+		}).catch((cause) => {
+			if (cause instanceof PersistenceUnavailableError) throw cause
+			throw new PersistenceUnavailableError('unavailable', 'IndexedDB could not open', { cause })
+		})
+	}
+	let database = await openDatabase()
+	function watch(connection: IDBDatabase) {
+		connection.onversionchange = () => {
+			if (database === connection && !closed)
+				terminal ??= new PersistenceUnavailableError(
+					'versionchange',
+					'IndexedDB changed or was deleted',
+				)
+			connection.close()
+		}
+		connection.onclose = () => {
+			if (database === connection)
+				terminal ??= new PersistenceUnavailableError(
+					'deleted',
+					'IndexedDB connection was closed by the browser',
+				)
+		}
+	}
+	watch(database)
+	async function reopen() {
+		if (closed) throw terminal
+		if (reopening) return reopening
+		if (!terminal) return
+		database.close()
+		reopening = (async () => {
+			const connection = await openDatabase()
+			if (closed) {
+				connection.close()
+				throw terminal
+			}
+			database = connection
+			watch(connection)
+			terminal = undefined
+		})()
+		try {
+			await reopening
+		} finally {
+			reopening = undefined
+		}
 	}
 	async function run<T>(
 		scope: IDBValidKey,
 		change: (state: SnapshotState & { opened?: string[]; epoch?: number }) => T,
 	): Promise<T> {
-		if (terminal) throw terminal
+		if (terminal) await recoverConnection()
 		return new Promise<T>((resolve, reject) => {
 			let result: T
 			let failure: Error | undefined
@@ -187,13 +335,18 @@ export async function indexedDbAdapter(
 		})
 	}
 	const driver = transactionalPersistence({ run })
+	async function recoverConnection() {
+		// A fresh call may acquire a new connection; a failed transaction is never replayed.
+		if (terminal?.reason === 'versionchange' || terminal?.reason === 'deleted') await reopen()
+		if (terminal) throw terminal
+	}
 	async function outbox<T>(
 		scope: string,
 		change: (state: SyncOutboxState) => T,
 		select?: OutboxSelection,
 		transition?: ScopeTransitionOperation,
 	): Promise<T> {
-		if (terminal) throw terminal
+		if (terminal) await recoverConnection()
 		return new Promise<T>((resolve, reject) => {
 			let tx: IDBTransaction
 			try {
@@ -366,50 +519,12 @@ export async function indexedDbAdapter(
 		},
 		outbox,
 		channel,
+		reopen,
 		async close() {
+			closed = true
 			terminal = new PersistenceUnavailableError('closed', 'IndexedDB driver is closed')
 			database.close()
 			localChannel?.close()
-		},
-	}
-}
-/** One bounded channel connection; storage markers remain the durable truth. */
-export function createBrowserInvalidationChannel(
-	name = 'cvx-kit-sync',
-): SyncInvalidationChannel & { close(): void } {
-	const listeners = new Set<Parameters<SyncInvalidationChannel['subscribe']>[0]>()
-	if (!globalThis.BroadcastChannel)
-		throw new PersistenceUnavailableError(
-			'unsupported',
-			'BroadcastChannel is unavailable; supply a host invalidation channel',
-		)
-	const channel = new BroadcastChannel('cvx-kit-sync:' + name)
-	channel.onmessage = (event) => {
-		// Validation includes each receiver's scope again by the collection session.
-		const data = event.data
-		if (
-			!(data instanceof Object) ||
-			!('scope' in data) ||
-			typeof data.scope !== 'string' ||
-			!validInvalidation(data, data.scope)
-		)
-			return
-		for (const receive of new Set(listeners)) receive(data)
-	}
-	return {
-		publish(message) {
-			channel.postMessage(message)
-			for (const receive of new Set(listeners)) receive(message)
-		},
-		subscribe(receive) {
-			listeners.add(receive)
-			return () => {
-				listeners.delete(receive)
-			}
-		},
-		close() {
-			listeners.clear()
-			channel.close()
 		},
 	}
 }

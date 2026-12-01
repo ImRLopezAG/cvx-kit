@@ -23,6 +23,10 @@ import { refusalForStorage, refusalIdentity } from './refusal'
  * acknowledges them. Session recovery must not acknowledge them as completed deletions.
  */
 export interface SyncPersistence {
+	/** Explicitly recover an unavailable connection before starting a new session.
+	 * No failed operation is replayed. Healthy connections may leave this as a no-op;
+	 * an adapter explicitly closed by its owner may reject. */
+	reopen?(): Promise<void>
 	/** Device-wide IDs only, partitioned by deployment within this adapter's storage. */
 	readonly scopeRegistry?: ScopeRegistryPersistence
 	/** Bind once to the epoch of the wrapper lifetime. */

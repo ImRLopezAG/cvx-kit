@@ -15,45 +15,45 @@ export const contacts = kit.collection({ id: 'contacts', query: api.contacts.lis
 await kit.setScope(`${user.id}:${organisation.id}`)
 ```
 
-The same collection objects, mutation aliases and state subscriptions remain usable across switches. A changed scope synchronously fences writes, cancels old reads and clears old kit rows; it then closes the old session and starts the next scope's restore/subscriptions, or enters pending for `null`. The promise waits for old-session durability and installation of the replacement source, not for a server answer: use `contacts.utils.awaitSync()` to await rows. Calls are serialized and the last request wins; superseded scopes are not opened. The same value is a no-op. Writes during switching or pending reject locally. Saved rows and queued commands stay in their original scope; nothing migrates, and reopening that scope can resume its queue. A native call already handed to Convex cannot be undone.
+The same collection objects, mutation aliases and state subscriptions remain usable across switches. A changed scope synchronously fences writes, cancels old reads and clears old kit rows; it then closes the old session and starts the next scope's restore/subscriptions, or enters pending for `null`. The promise waits for old-session durability and installation of the replacement source, not for a server answer: use `contacts.utils.awaitSync()` to await rows. Calls are serialized and the last request wins; superseded scopes are not opened. The same value is a no-op after a successful switch. If storage rejects a switch, the kit stays fenced and empty; a later `setScope` (including the same value) retries the old scope’s durability before opening the requested scope. Writes during switching or pending reject locally. Saved rows and queued commands stay in their original scope; nothing migrates, and reopening that scope can resume its queue. A native call already handed to Convex cannot be undone.
 
 **Set `null` before starting a user or organisation switch on a client that stays alive.** Await that switch before changing client auth, then confirm the new viewer before opening their string scope. Include the organisation in the scope whenever rows differ by organisation (and an effective-grants revision when needed). A full page reload creates a new client and has no previous-viewer SDK cache. Pending still renders whatever live cache the SDK exposes; hide that UI if necessary. `setScope` clears kit state, not the app's shared SDK cache. Use `kit.purge()` separately when the host needs durable erasure; scope switching deliberately preserves queued work.
 
-Router loader / `beforeLoad` (ordinary functions):
+React: render **`KitScope` underneath `ConvexProviderWithAuth`**, alongside your screens. It reads `useConvexAuth()` from that provider and drives the module-level kit; it renders nothing and takes only `kit` and `scope`.
+
+```tsx
+import { KitScope } from 'cvx-kit/react'
+
+;<ConvexProviderWithAuth client={client} useAuth={useAuthAdapter}>
+	<KitScope kit={kit} scope={user ? `${user.id}:${organisation.id}` : null} />
+	<App />
+</ConvexProviderWithAuth>
+```
+
+`KitScope` opens the string only when Convex reports `!isLoading && isAuthenticated`, and returns to pending on sign-out or unmount. When a string scope changes, it sets null first and requires a newly observed loading/unauthenticated state followed by authentication; a stale authenticated render cannot open the new scope. Routine same-viewer token refresh that keeps Convex authenticated does not close the scope. Storage failures surface to the nearest React error boundary.
+
+**For a user or organisation change, the host must change the `fetchAccessToken` function identity returned by its auth adapter (or explicitly drive the provider through loading/unauthenticated).** Convex’s provider resets confirmation on those changes. If the function identity stays the same during an organisation switch, Convex may never emit loading: `KitScope` deliberately stays pending until a new confirmation cycle occurs. Stabilize the function within one identity and replace it when that identity/organisation changes. Do not call `useConvexAuth()` inside the provider’s own `useAuth` adapter: that hook runs outside the context it is creating. Set the kit to null before starting an in-page switch, even when using `KitScope`; the prop cannot detect an auth operation before the host tells it about the switch.
+
+Router loader / `beforeLoad` (ordinary functions, host-defined helpers):
 
 ```ts
 async function beforeLoad() {
 	await kit.setScope(null)
-	const session = await getAuth() // host server function; identity alone is not SDK confirmation
-	await confirmConvexSession(session) // host uses public setAuth/onChange on this client
+	const session = await getAuth() // host server function, e.g. a WorkOS session
+	// On an in-page switch this host helper must await this client's public setAuth/onChange:
+	await confirmConvexSession(session) // host-defined; not a Convex API
 	await kit.setScope(session.user ? `${session.user.id}:${session.organisationId}` : null)
 	return { kit, contacts }
 }
 ```
 
-`ConvexProviderWithAuth` adapter hook (reuse the host's existing identity bridge; a hook is optional):
-
-```tsx
-function useAuthAdapter() {
-	const { loading, user, organisationId, getAccessToken } = useAuthKit()
-	const convexConfirmed = useHostConvexConfirmation() // host tracks public onChange/useConvexAuth
-	// Extend the host's existing identity bridge; WorkOS loading=false alone is insufficient.
-	useEffect(() => {
-		void kit
-			.setScope(loading || !user ? null : `${user.id}:${organisationId}`)
-			.catch(reportScopeError)
-	}, [loading, convexConfirmed, user?.id, organisationId])
-	return { isLoading: loading, isAuthenticated: !!user, fetchAccessToken: getAccessToken }
-}
-// In the host's sign-out/switch handler, before starting auth work:
-await kit.setScope(null)
-```
-
-The auth-provider hook's `isAuthenticated` value can precede Convex's server confirmation; the host must keep the bridge pending until its public Convex auth signal confirms the viewer. `useConvexAuth()` inside the provider supplies `isLoading` / `isAuthenticated` when the host does not already track that signal. Do not open a new viewer merely because a token fetch started or WorkOS returned a session.
+`beforeLoad` resolving a WorkOS session alone is not Convex confirmation. On a fresh page load with a new client, opening the server-confirmed session's scope there is safe because no previous-viewer SDK cache exists. An in-page switch on a surviving client requires null first and Convex confirmation before opening the new scope. The host must discard obsolete loader/auth results so an older navigation cannot reopen its viewer.
 
 Expo / non-React public `setAuth(fetchToken, onChange)`:
 
 ```ts
+// fetchToken, confirmedViewerScope and reportScopeError are host-defined.
+// Tie the callback's viewer to this auth attempt; ignore callbacks from superseded attempts.
 async function beginSignIn() {
 	await kit.setScope(null)
 	client.setAuth(fetchToken, (isAuthenticated) => {
@@ -118,7 +118,7 @@ await kit.setScope(null)
 // kit.close() ends the kit permanently; use purge separately for durable deletion.
 ```
 
-`kitCollection({ id, client, query, scope, ... })` is the fixed-scope standalone form. Use `createKit` for `setScope`. It returns a real TanStack DB collection: use it directly in `useLiveQuery`, joins and `createLiveQueryCollection`. Install optional peers `@tanstack/db` and, for React, `@tanstack/react-db`. No kit React wrapper is needed. Screens read this one local collection; saved rows appear first and Convex keeps it current. App mutations remain ordinary Convex mutations, built with the app's own auth, validation, commands, audit and triggers. No manifest or codegen is involved.
+`kitCollection({ id, client, query, scope, ... })` is the fixed-scope standalone form. Use `createKit` for `setScope`. It returns a real TanStack DB collection: use it directly in `useLiveQuery`, joins and `createLiveQueryCollection`. Install optional peers `@tanstack/db` and, for React, `@tanstack/react-db`. Use `KitScope` for React auth gating; data reads use ordinary TanStack live queries. Screens read this one local collection; saved rows appear first and Convex keeps it current. App mutations remain ordinary Convex mutations, built with the app's own auth, validation, commands, audit and triggers. No manifest or codegen is involved.
 
 Queries may return an object, null, an array of objects, or a native Convex page. Source rows publish before readiness notifications, so a dependent live query does not render a ready empty frame before its initial rows. This is publication/readiness ordering, not a transaction across stores: an immediate synchronous read of kit state and a dependent query can observe different stages while that dependent query is still not ready. An actual empty server answer is still live and empty. Keys default to `_id`; provide `getKey` otherwise. Args and mutation results are inferred from their function references. Args may be a thunk: call `utils.refresh()` after changing them. A paginated query requires `pageSize`. Each `loadMore()` adds a live page using the preceding page's `continueCursor`, keeping that fixed page size even when the endpoint caps it. The collection concatenates loaded pages; `hasMore` follows the final page's `isDone`. Page subscriptions use Convex's cursor ranges and split signals so boundary inserts/removals do not create holes or duplicate rows. Saved snapshots include every loaded page. Restoration starts saved cursor/endCursor intervals in order with at most 16 awaiting their first fresh answer at once (answered pages remain subscribed), keeping the entire saved range historical until every interval, including split replacements, has a fresh answer; a rejected cursor resets to page one. A refresh requested during restoration shares this bounded work and waits for the entire range instead of opening another query set. An `InvalidCursor` reset immediately empties the invalid range, sets read state to `loading` with `hasMore: false`, and deletes that source's saved snapshot. `utils.awaitSync()` waits for the replacement first page; pending predictions rebase over that page when it arrives. TanStack's native `isReady()` remains its first-load lifecycle flag; use the kit read state for reset readiness. The loaded range is bounded by the smaller of `retention.maxEntryBytes` and `retention.maxBytes`: `loadMore()` rejects beyond that budget while keeping its previous range; live growth drops trailing pages to fit. A first page that alone exceeds the cap fails explicitly. Aggregate disk-entry/byte/TTL bounds still apply. Collection iteration follows TanStack key insertion order; use a live query's `orderBy` for display order. The engine retains started collections until explicit release or scope close; clean up the authenticated root. See collection identity and release below.
 

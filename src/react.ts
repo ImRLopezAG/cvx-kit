@@ -28,3 +28,4 @@ export {
 	type OptimisticInterval,
 	type OptimisticOrder,
 } from './react/optimistic'
+export { KitScope, type KitScopeProps } from './react/kit-scope'

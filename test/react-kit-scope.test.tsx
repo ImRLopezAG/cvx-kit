@@ -1,0 +1,182 @@
+// @vitest-environment jsdom
+import { StrictMode, createElement } from 'react'
+import { act } from 'react-dom/test-utils'
+import { createRoot } from 'react-dom/client'
+import { ConvexProviderWithAuth, type ConvexReactClient } from 'convex/react'
+import { makeFunctionReference } from 'convex/server'
+import { expect, test, vi } from 'vite-plus/test'
+import { KitScope } from '../src/react'
+import { createKit } from '../src/sync'
+import { refusalIdentity } from '../src/sync/refusal'
+import { nativeClient } from './fixture-sync/native-client'
+import { storageKinds, testStorage } from './fixture-sync/stores'
+
+const query = makeFunctionReference<'query', {}, { _id: string }[]>('gate:rows')
+const key = (scope: string) =>
+	JSON.stringify([1, scope, 'collection', 'gate:rows', 'rows', null, '', '{}', true])
+const pause = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+test.each(storageKinds)(
+	'%s KitScope real provider confirms sign-in and identity changes before saving',
+	async (kind) => {
+		const fixture = await testStorage(kind)
+		const net = nativeClient('react')
+		// SAFETY: nativeClient('react') constructs a ConvexReactClient.
+		const client = net.client as ConvexReactClient
+		const stop = client.watchQuery(query, {}).onUpdate(() => {})
+		const kit = createKit({ client, adapter: fixture.store, scope: null })
+		const rows = kit.collection({ id: 'rows', query })
+		const container = document.createElement('div')
+		const root = createRoot(container)
+		let scope: string | null = 'a'
+		let signedIn = true
+		let fetchAccessToken = async () => 'token-a'
+		const useAuth = () => ({ isLoading: false, isAuthenticated: signedIn, fetchAccessToken })
+		const calls = vi.spyOn(kit, 'setScope')
+		async function render() {
+			await act(async () => {
+				root.render(
+					createElement(
+						StrictMode,
+						{},
+						createElement(
+							ConvexProviderWithAuth,
+							{ client, useAuth },
+							createElement(KitScope, { kit, scope }),
+						),
+					),
+				)
+				await pause()
+			})
+		}
+		async function answer(id: string) {
+			await act(async () => {
+				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: id }])
+				await pause()
+			})
+		}
+		try {
+			const ready = rows.preload()
+			await render()
+			net.open()
+			await pause()
+			expect(calls.mock.calls.some(([s]) => s === 'a')).toBe(false)
+			await answer('a')
+			await ready
+			await expect.poll(() => fixture.store.read('a', key('a'))).toBe('[{"_id":"a"}]')
+			// Same-viewer token rotation must not unnecessarily close the scope.
+			calls.mockClear()
+			await render()
+			await answer('a-refreshed')
+			expect(calls.mock.calls.some(([s]) => s === null)).toBe(false)
+			await fixture.store.mark('b', refusalIdentity('b', 'gate:rows', {}))
+			calls.mockClear()
+			scope = 'b'
+			fetchAccessToken = async () => 'token-b'
+			await render()
+			expect(calls.mock.calls[0]?.[0]).toBe(null)
+			expect(calls.mock.calls.some(([s]) => s === 'b')).toBe(false)
+			expect(await fixture.store.read('b', key('b'))).toBeUndefined()
+			expect(await fixture.store.pending('b')).toContain(refusalIdentity('b', 'gate:rows', {}))
+			await answer('b')
+			await expect.poll(() => fixture.store.read('b', key('b'))).toBe('[{"_id":"b"}]')
+			// A different organisation with the same token fetcher has no confirmation cycle.
+			scope = 'b:org2'
+			calls.mockClear()
+			await render()
+			await answer('org2-unconfirmed')
+			expect(calls.mock.calls.some(([s]) => s === 'b:org2')).toBe(false)
+			expect(await fixture.store.entries('b:org2')).toEqual([])
+			fetchAccessToken = async () => 'token-org2'
+			await render()
+			await answer('org2-confirmed')
+			await expect
+				.poll(() => fixture.store.read('b:org2', key('b:org2')))
+				.toBe('[{"_id":"org2-confirmed"}]')
+			signedIn = false
+			scope = null
+			await render()
+			expect(calls.mock.calls.at(-1)?.[0]).toBe(null)
+			calls.mockClear()
+			await act(async () => root.unmount())
+			expect(calls.mock.calls.at(-1)?.[0]).toBe(null)
+		} finally {
+			await act(async () => root.unmount())
+			await kit.close()
+			stop()
+			await client.close()
+			await fixture.cleanup()
+		}
+	},
+)
+
+test('KitScope keeps rows during real SDK same-viewer scheduled token refresh', async () => {
+	vi.useFakeTimers()
+	const fixture = await testStorage('memory')
+	const net = nativeClient('react')
+	// SAFETY: the fixture constructs the selected React SDK client.
+	const client = net.client as ConvexReactClient
+	const stop = client.watchQuery(query, {}).onUpdate(() => {})
+	const kit = createKit({ client, adapter: fixture.store, scope: null })
+	const rows = kit.collection({ id: 'rows', query })
+	const calls = vi.spyOn(kit, 'setScope')
+	let fetches = 0
+	const fetchAccessToken = vi.fn(async () => {
+		const iat = Math.floor(Date.now() / 1000)
+		const payload = { iat, exp: iat + (++fetches < 3 ? 11 : 3600), jti: String(fetches) }
+		return `e30.${btoa(JSON.stringify(payload))}.signature`
+	})
+	const useAuth = () => ({ isLoading: false, isAuthenticated: true, fetchAccessToken })
+	const root = createRoot(document.createElement('div'))
+	const flush = async () => {
+		for (let i = 0; i < 20; i++) await Promise.resolve()
+	}
+	try {
+		const ready = rows.preload()
+		await act(async () => {
+			root.render(
+				createElement(
+					ConvexProviderWithAuth,
+					{ client, useAuth },
+					createElement(KitScope, { kit, scope: 'a' }),
+				),
+			)
+			await flush()
+		})
+		net.open()
+		await flush()
+		await act(async () => {
+			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'a' }])
+			await flush()
+		})
+		await ready
+		// Confirmation of the cached token immediately fetches a fresh one.
+		expect(fetchAccessToken).toHaveBeenCalledTimes(2)
+		await act(async () => {
+			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'a' }])
+			await flush()
+		})
+		await rows.utils.awaitSync()
+		expect(await fixture.store.read('a', key('a'))).toBe('[{"_id":"a"}]')
+		calls.mockClear()
+		await act(async () => {
+			await vi.advanceTimersByTimeAsync(1000)
+			await flush()
+		})
+		expect(fetchAccessToken).toHaveBeenCalledTimes(3)
+		expect(rows.toArray.map((row) => row._id)).toEqual(['a'])
+		await act(async () => {
+			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'a' }])
+			await flush()
+		})
+		expect(calls.mock.calls.some(([s]) => s === null)).toBe(false)
+		expect(rows.toArray.map((row) => row._id)).toEqual(['a'])
+	} finally {
+		await act(async () => root.unmount())
+		await kit.close()
+		stop()
+		await client.close()
+		await fixture.cleanup()
+		vi.useRealTimers()
+	}
+})

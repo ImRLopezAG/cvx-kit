@@ -51,6 +51,7 @@ for (const stage of ['fresh', 'claim', 'admission', 'sent', 'ack'] as const) {
    mutations: { write: { mutation, landed: () => false } }, writes: { retryMs: 100000 } })
   await collection.preload()
   let outcome: Promise<string> | undefined
+  let settled = false
   if (stage === 'fresh') await fresh.promise
   else {
    await collection.utils.awaitSync()
@@ -62,6 +63,7 @@ for (const stage of ['fresh', 'claim', 'admission', 'sent', 'ack'] as const) {
     return !!a && !b
    })
    outcome = collection.mutations.write({})
+   void outcome.then(() => { settled = true }, () => { settled = true })
    void outcome.catch(() => {})
    await gate.entered
   }
@@ -76,7 +78,19 @@ for (const stage of ['fresh', 'claim', 'admission', 'sent', 'ack'] as const) {
   read.resolve([])
   await new Promise(resolve => setTimeout(resolve, 5))
   expect(calls).toBe(stage === 'ack' ? 1 : 0)
-  if (outcome) await expect(outcome).rejects.toThrow()
+  if (outcome && stage === 'ack') await expect(outcome).resolves.toBe('ok')
+  else if (outcome && operation === 'close') {
+   expect(settled).toBe(false)
+   expect(await storage.store.outbox!('Alice', state => state.entries)).toHaveLength(1)
+   const reopened = kitCollection({ id: 'rows', query, client, scope: 'Alice', adapter: gate.adapter,
+    mutations: { write: { mutation, landed: () => false } }, writes: { retryMs: 100000 } })
+   await reopened.preload()
+   await reopened.utils.flushWrites()
+   await expect(outcome).resolves.toBe('ok')
+   expect(calls).toBe(1)
+   expect(await storage.store.outbox!('Alice', state => state.entries)).toHaveLength(0)
+   await reopened.utils.close()
+  } else if (outcome) await expect(outcome).rejects.toThrow()
   if (operation !== 'close') expect(await storage.store.outbox!('Alice', state => state.entries)).toEqual([])
   await collection.utils.close()
   await storage.cleanup()

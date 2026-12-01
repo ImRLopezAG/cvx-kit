@@ -361,8 +361,10 @@ for (const mode of ['landed', 'lost', 'unknown', 'override'] as const)
 		const net = transport(reader)
 		let terminate!: (error: Error) => void
 		let handed = false
+		let connected = true
 		const crashing = {
 			...net.client,
+			connectionState: () => ({ isWebSocketConnected: connected }),
 			// SAFETY: convex-test accepts the same reference and args as the client generic transport.
 		query: reader.query as NonNullable<KitClient['query']>,
 			// SAFETY: this transport preserves Convex mutation args/results and only gates delivery.
@@ -408,6 +410,7 @@ for (const mode of ['landed', 'lost', 'unknown', 'override'] as const)
 		await expect.poll(() => handed).toBe(true)
 		await first.utils.close()
 		// Model actual transport death, not a still-live SDK call after collection teardown.
+		connected = false
 		terminate(new Error('Process terminated'))
 		await new Promise(resolve => setTimeout(resolve, 0))
 		// Model the dead connection's expired lease without waiting 30 seconds.

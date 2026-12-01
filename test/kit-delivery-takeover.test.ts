@@ -367,6 +367,7 @@ for (const kind of storageKinds)
 		}
 		const q = deliveryQueue({
 			storage: adapter,
+			callerOwner: adapter,
 			scope: 'close-admission',
 			online: () => true,
 			ledger: (f) => f(),
@@ -382,15 +383,72 @@ for (const kind of storageKinds)
 		await q.flush()
 		pause = true
 		const reply = q.enqueue('write', 'x:write', {})
-		const outcome = reply.catch((e) => e.message)
+		let outcome = 'pending'
+		void reply.then((value) => { outcome = String(value) }, (e) => { outcome = e.message })
 		await entered.promise
 		const closing = q.close()
 		release.resolve()
 		await closing
-		expect(await outcome).toBe('Collection is closed')
+		expect(outcome).toBe('pending')
 		const entries = await storage.store.outbox!('close-admission', (s) => s.entries)
 		expect(entries).toHaveLength(1)
 		expect(entries[0]).toMatchObject({ delivery: 'queued' })
 		expect(calls).toBe(0)
+		const reopened = deliveryQueue({
+			storage: adapter,
+			callerOwner: adapter,
+			scope: 'close-admission',
+			online: () => true,
+			ledger: (f) => f(),
+			execute: async () => { calls++; return 'native-result' },
+		})
+		reopened.register('write', definition(async () => false))
+		await reopened.flush()
+		expect(await reply).toBe('native-result')
+		expect(calls).toBe(1)
+		expect(await storage.store.outbox!('close-admission', (s) => s.entries)).toHaveLength(0)
+		await reopened.close()
 		await storage.cleanup()
 	})
+
+for (const kind of storageKinds)
+	for (const serverLedger of [false, true])
+		for (const success of [false, true])
+			for (const reopen of [false, true])
+				test(`${kind}: ledger=${serverLedger} native success=${success} survives close reopen=${reopen}`, async () => {
+					const storage = await testStorage(kind), native = deferred<Value>(), callerOwner = {}
+					let calls = 0, outcome = 'pending', presented = 0
+					const config = {
+						storage: storage.store, callerOwner, scope: 'native-close', serverLedger,
+						online: () => true, ledger: <T>(f: () => Promise<T>) => f(),
+						execute: async () => { calls++; return native.promise },
+					}
+					const first = deliveryQueue(config)
+					first.register('write', { ...definition(async () => false), confirmed() { presented++ } })
+					await first.flush()
+					const reply = first.enqueue('write', 'x:write', {})
+					void reply.then((value) => { outcome = String(value) }, (cause) => { outcome = String(cause) })
+					await expect.poll(() => calls).toBe(1)
+					await first.close()
+					expect(outcome).toBe('pending')
+					let replacement: ReturnType<typeof deliveryQueue> | undefined
+					if (reopen) {
+						replacement = deliveryQueue(config)
+						replacement.register('write', definition(async () => false))
+						await replacement.prepare()
+						await new Promise<void>((resolve) => setTimeout(resolve, 20))
+						expect(calls).toBe(1)
+						expect(outcome).toBe('pending')
+					}
+					const rejected = new Error('actual native rejection')
+					if (success) native.resolve('actual native result')
+					else native.reject(rejected)
+					if (success) await expect(reply).resolves.toBe('actual native result')
+					else await expect(reply).rejects.toBe(rejected)
+					await replacement?.flush()
+					expect(calls).toBe(1)
+					expect(presented).toBe(0)
+					expect(await storage.store.outbox!('native-close', (state) => state.entries)).toHaveLength(0)
+					await replacement?.close()
+					await storage.cleanup()
+				})

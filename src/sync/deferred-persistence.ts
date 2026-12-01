@@ -8,6 +8,7 @@ export function deferredPersistence(
 	channel?: SyncInvalidationChannel,
 	beforeOpen?: () => void | Promise<void>,
 	scope?: string,
+	onResolved?: (driver: SyncPersistence) => void,
 ) {
 	// Native promises already run independently. Observe failures without consuming lazy thenables.
 	if (input instanceof Promise) void input.catch(() => {})
@@ -113,6 +114,7 @@ export function deferredPersistence(
 				.then((value) => {
 					try {
 						if (cancelled) return
+						onResolved?.(value)
 						value = scope === undefined ? value : bindScopePersistence(value, scope)
 						for (const connect of subscribers) connect(value)
 						subscribers.clear()

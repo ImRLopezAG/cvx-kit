@@ -29,6 +29,9 @@ const clientRechecks = new WeakMap<KitClient, () => void>()
 /** Retry cached delivery after a collection's durable refusal metadata loads. */
 export const recheckClient = (client: KitClient) => clientRechecks.get(client)?.()
 const publications = new WeakMap<KitClient, () => boolean>()
+const admissions = new WeakMap<KitClient, () => boolean>()
+/** Offline admission may retain a confirmed identity, but never bless an applied new token. */
+export const canAdmit = (client: KitClient) => admissions.get(client)?.() ?? true
 /** Display needs a confirmed viewer, but may include a native optimistic overlay. */
 export const canPublish = (client: KitClient) => publications.get(client)?.() ?? true
 const acknowledgements = new WeakMap<KitClient, () => boolean>()
@@ -125,7 +128,20 @@ export function clientBoundary(client: KitClient): KitClient {
 			return false
 		}
 	}
+	let confirmedIdentity: number | undefined
+	const canEnqueue = () => {
+		if (!native) return !closed
+		const base = nativeSync(client)
+		if (closed || unsupported || !base) return false
+		if (eligible(undefined, {}, false)) confirmedIdentity = base.state.identityVersion
+		return (
+			confirmedIdentity !== undefined &&
+			confirmedIdentity === base.state.identityVersion &&
+			confirmedIdentity === base.remoteQuerySet.version.identity
+		)
+	}
 	const recheck = () => {
+		canEnqueue()
 		for (const check of rechecks) check()
 	}
 	let releaseConnection: (() => void) | undefined, releaseTransitions: (() => void) | undefined
@@ -316,6 +332,8 @@ export function clientBoundary(client: KitClient): KitClient {
 	const canDisplay = () => notifyingVisible && eligible(undefined, {}, false)
 	publications.set(client, canDisplay)
 	publications.set(boundary, canDisplay)
+	admissions.set(client, canEnqueue)
+	admissions.set(boundary, canEnqueue)
 	const canAccept = () => notifyingSafe && eligible()
 	acknowledgements.set(client, canAccept)
 	acknowledgements.set(boundary, canAccept)

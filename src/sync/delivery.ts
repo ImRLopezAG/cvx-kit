@@ -25,8 +25,8 @@ import { PersistenceUnavailableError } from './unavailable'
  * settled success hold -> presentation waits caller already settled; resume presentation only outside refusal/close/purge fence
  * settled success refresh -> complete       optimistic presentation finishes independently from caller settlement
  * any pending     discard -> discarded      synchronous revision/cancellation; durable removal; explicit retirement error
- * any local       close -> retired          fence handoffs, settle local callers; durable queued/sent records survive
- * any pending     purge -> purged           fence handoffs, settle local callers; transaction deletes durable records
+ * any local       close -> detached         fence handoffs/presentation; logical callers and native outcomes survive
+ * any pending     purge -> purged           fence handoffs; settle callers after durable removal succeeds
  *
  * In ledger mode every unresolved scope predecessor blocks later sequences. Explicit
  * discard leaves a permanent sequence gap (the server accepts gaps); it cannot cancel
@@ -36,7 +36,7 @@ import { PersistenceUnavailableError } from './unavailable'
  * check and native registration/handoff. Async recovery never publishes on old claims.
  *
  * Runner gate / wake source (uncertainty is also a native-outcome consumer):
- * closed/purging: close is terminal; purge fences and retires all work; later admission starts a new run.
+ * closed/purging: close ends presentation, not logical results; purge fences work pending durable removal.
  * offline: connection changed()/explicit flush or retry. Local known-success acknowledgement bypasses sends.
  * local held: resume(); registered native success still wakes durable acknowledgement, not presentation.
  * durable peer held: bounded retry timer rereads metadata while a pending row or an unpresented local
@@ -111,8 +111,27 @@ type NativeCall = NativeAttempt & {
 	ambiguous?: boolean
 }
 type NativeOutcome = { result: Value; resultUnavailable?: boolean } | { error: unknown }
+type LogicalReceipt = {
+	reply: ReturnType<typeof deferred<Value>>
+	outcome?: NativeOutcome & NativeAttempt
+	/** A closed session persisted this exact intent but fenced handoff first. */
+	prepared?: NativeAttempt
+}
+type LogicalScope = {
+	receipts: Map<string, LogicalReceipt>
+	calls: Map<string, NativeCall[]>
+	listeners: Set<() => void>
+}
+// Session replacement cancels optimistic presentation, not the admitted command.
+// The host identity includes both the raw client and raw adapter; scopes never mix.
+const logicalOwners = new WeakMap<object, Map<string, LogicalScope>>()
+type TerminalObserver = (
+	removed: ReadonlySet<string>, failures: readonly SyncFailedWrite[],
+) => void
+const terminalObservers = new WeakMap<object, Map<string, Set<TerminalObserver>>>()
 type RegistryItem = {
 	admitted: boolean
+	removed?: { failure?: SyncFailedWrite }
 	outcome?: NativeOutcome & NativeAttempt
 	terminal?: NativeOutcome
 	confirmed?: boolean
@@ -127,6 +146,7 @@ type RegistryItem = {
 }
 export function deliveryQueue(config: {
 	storage: SyncPersistence
+	callerOwner?: object
 	serverLedger?: boolean
 	scope: string
 	admissionError?(): Error | undefined
@@ -149,6 +169,28 @@ export function deliveryQueue(config: {
 	onRejected?(error: unknown): void
 	canPrepare?(targets: readonly string[]): boolean
 }) {
+	// oxlint-disable-next-line anti-slop/no-object-parameters -- WeakMap keys carry identity only; no fields are consumed.
+	function logicalScope(key: object) {
+		let scopes = logicalOwners.get(key)
+		if (!scopes) logicalOwners.set(key, (scopes = new Map()))
+		let logical = scopes.get(config.scope)
+		if (!logical)
+			scopes.set(config.scope, (logical = {
+				receipts: new Map(), calls: new Map(), listeners: new Set(),
+			}))
+		return logical
+	}
+	// oxlint-disable-next-line anti-slop/no-object-parameters -- WeakMap keys carry identity only; no fields are consumed.
+	function terminalScope(key: object) {
+		let scopes = terminalObservers.get(key)
+		if (!scopes) terminalObservers.set(key, (scopes = new Map()))
+		let observers = scopes.get(config.scope)
+		if (!observers) scopes.set(config.scope, (observers = new Set()))
+		return observers
+	}
+	let callerOwner = config.callerOwner ?? {}
+	let { receipts, calls, listeners: outcomeListeners } = logicalScope(callerOwner)
+	let terminalSets = [...new Set([config.storage, callerOwner])].map(terminalScope)
 	const failedMaxAgeMs = config.failedMaxAgeMs ?? 7 * 86400000
 	const failedMaxEntries = config.failedMaxEntries ?? 100
 	if (!Number.isFinite(failedMaxAgeMs) || failedMaxAgeMs < 0)
@@ -206,6 +248,7 @@ export function deliveryQueue(config: {
 	const definitions = new Map<string, DeliveryDefinition>(),
 		items = new Map<string, RegistryItem>()
 	const predictionErrors = new Map<string, string>()
+	const discarding = new Set<string>()
 	const uncertain = new Map<string, Pick<DeliveryWrite, 'sentBy' | 'sentAttempt'>>(),
 		listeners = new Set<() => void>()
 	const wakeups = new Set<() => void>()
@@ -247,6 +290,7 @@ export function deliveryQueue(config: {
 		saving = Promise.resolve(),
 		running: Promise<void> | undefined,
 		closed = false,
+		retirement: Error | undefined,
 		purging = false,
 		generation = 0,
 		admissionGeneration = 0,
@@ -282,9 +326,7 @@ export function deliveryQueue(config: {
 		purging = true
 		admissionGeneration++
 		invalidate()
-		for (const item of items.values()) finish(item, { error: new Error('Writes purged') })
 	}
-	const calls = new Map<string, NativeCall[]>()
 	const waitingCalls = new Map<string, { call: NativeCall; revision: number }>()
 	function sameAttempt(row: DeliveryWrite, call: NativeAttempt) {
 		return row.sentBy === call.sender && row.sentAttempt === call.attempt
@@ -312,7 +354,6 @@ export function deliveryQueue(config: {
 			(state) => {
 				const row = state.entries.find((row) => row.id === entry.id)
 				if (
-					closed ||
 					purging ||
 					items.get(entry.id) !== item ||
 					item.terminal ||
@@ -417,6 +458,7 @@ export function deliveryQueue(config: {
 				const answer = await config.storage.outbox(
 					config.scope,
 					(state) => {
+						const previous = state.entries.map((row) => row.id)
 						// Storage may have been recreated since load. Allocate a new identity
 						// atomically; existing writes keep their original ledger envelopes.
 						if (config.serverLedger && !state.engine)
@@ -427,7 +469,9 @@ export function deliveryQueue(config: {
 						// configured zero retention; callers still receive the native error.
 						const failures = state.failed
 						pruneFailed(state)
-						return { value, state, failures }
+						const remaining = new Set(state.entries.map((row) => row.id))
+						const removed = previous.filter((id) => !remaining.has(id))
+						return { value, state, failures, removed }
 					},
 					select,
 				)
@@ -462,6 +506,11 @@ export function deliveryQueue(config: {
 					answer.failures,
 				)
 				armFailedExpiry()
+				// Only a removal witnessed inside this atomic change can settle another
+				// session. A delayed read may predate that session's admission entirely.
+				const removed = new Set(answer.removed)
+				for (const observers of terminalSets)
+					for (const observer of observers) observer(removed, answer.failures)
 				notify()
 				return answer.value
 			}),
@@ -493,8 +542,10 @@ export function deliveryQueue(config: {
 		if (items.get(item.entry.id) !== item) return
 		retire(item, outcome)
 		items.delete(item.entry.id)
+		if (!items.size) for (const observers of terminalSets) observers.delete(observeTerminal)
 		prepared.delete(item.entry.id)
 		calls.delete(item.entry.id)
+		receipts.delete(item.entry.id)
 		if ('error' in outcome) {
 			item.answer.reject(outcome.error)
 			item.reply.reject(outcome.error)
@@ -524,7 +575,11 @@ export function deliveryQueue(config: {
 					const own = item.outcome
 					retire(
 						item,
-						own &&
+						own && 'result' in own
+							? own
+							: purging || discarding.has(item.entry.id)
+							? { error: new Error(purging ? 'Writes purged' : 'Write discarded; a native call already sent cannot be undone') }
+							: own &&
 							('result' in own ||
 								(failure?.sentBy === own.sender && failure?.sentAttempt === own.attempt))
 							? own
@@ -538,6 +593,10 @@ export function deliveryQueue(config: {
 				}
 			}
 			if (!item.terminal || item.presenting) continue
+			if (closed) {
+				finish(item, item.terminal)
+				continue
+			}
 			if ('error' in item.terminal) {
 				finish(item, item.terminal)
 				continue
@@ -566,10 +625,13 @@ export function deliveryQueue(config: {
 		if (previous) return previous
 		const definition = definitions.get(entry.fingerprint)
 		if (!definition) return
+		let receipt = receipts.get(entry.id)
+		if (!receipt) receipts.set(entry.id, (receipt = { reply: deferred<Value>() }))
 		const item: RegistryItem = {
 			admitted: cached.entries.some((row) => row.id === entry.id),
 			entry,
-			reply: deferred<Value>(),
+			reply: receipt.reply,
+			outcome: receipt.outcome,
 			answer: deferred<Value | typeof acknowledgedWithoutResult>(),
 			presentation: Promise.resolve(null),
 			prepared: Promise.resolve(),
@@ -577,6 +639,7 @@ export function deliveryQueue(config: {
 			sequence: ++sequence,
 		}
 		items.set(entry.id, item)
+		for (const observers of terminalSets) observers.add(observeTerminal)
 		const activation = definition.activate(
 			decodeArgs(entry.args),
 			entry.clientKey!,
@@ -617,6 +680,31 @@ export function deliveryQueue(config: {
 		void item.presentation.catch(() => {})
 		return item
 	}
+	function observeTerminal(removed: ReadonlySet<string>, failures: readonly SyncFailedWrite[]) {
+		for (const item of items.values()) {
+			if (removed.has(item.entry.id))
+				item.removed = { failure: failures.find((row) => row.id === item.entry.id) }
+			// Retain bounded evidence while presentation is live. A peer can remove
+			// the row before this session closes or its admission callback returns.
+			if (!closed || !item.admitted || !item.removed) continue
+			const { failure } = item.removed
+			const own = item.outcome ?? receipts.get(item.entry.id)?.outcome
+			finish(item, own && ('result' in own || (failure?.sentBy === own.sender && failure?.sentAttempt === own.attempt))
+				? own : { error: new Error(failure?.message ?? 'Write retired without a local native result (peer acknowledgement, discard or purge)') })
+		}
+	}
+	function nativeChanged() {
+		for (const item of items.values()) {
+			const receipt = receipts.get(item.entry.id)
+			if (receipt?.outcome) item.outcome = receipt.outcome
+		}
+		reconcile()
+		if (!closed && !purging) {
+			interrupt()
+			void drain().catch(() => {})
+		}
+	}
+	outcomeListeners.add(nativeChanged)
 	let loaded = false
 	function load() {
 		return transact((state) => {
@@ -696,17 +784,11 @@ export function deliveryQueue(config: {
 		revisions.set(id, (revisions.get(id) ?? 0) + 1)
 		prepared.delete(id)
 		interrupt()
-		if (!retry) {
-			const item = items.get(id)
-			if (item)
-				finish(item, {
-					error: new Error('Write discarded; a native call already sent cannot be undone'),
-				})
-		}
 		const current = token(id)
 		// A refusal pauses sends, not the host's explicit decisions. Newer decisions still supersede older ones.
 		const decisionActive = () =>
 			!closed && !purging && current.revision === (revisions.get(id) ?? 0)
+		if (!retry) discarding.add(id)
 		const decision = await transact(
 			(state) => {
 				if (!decisionActive()) return
@@ -721,7 +803,7 @@ export function deliveryQueue(config: {
 				return 'applied'
 			},
 			{ ids: [id] },
-		)
+		).finally(() => discarding.delete(id))
 		if (!decisionActive()) return
 		if (retry && decision === 'failed')
 			throw new Error(
@@ -731,8 +813,9 @@ export function deliveryQueue(config: {
 		uncertain.delete(id)
 		const item = items.get(id)
 		if (!retry && item) {
-			item.answer.resolve(null)
-			finish(item, { result: null })
+			finish(item, {
+				error: new Error('Write discarded; a native call already sent cannot be undone'),
+			})
 		}
 		notify()
 		void drain().catch(() => {})
@@ -768,10 +851,19 @@ export function deliveryQueue(config: {
 			attempt: entry.sentAttempt!,
 		}
 		calls.set(entry.id, [...(calls.get(entry.id) ?? []), call])
+		const receipt = receipts.get(entry.id)
+		if (receipt) delete receipt.prepared
 		prepared.delete(entry.id)
 		const item = items.get(entry.id)
 		const outcome = (value: NativeOutcome) => {
 			call.status = 'result' in value ? 'fulfilled' : 'rejected'
+			if ('error' in value && !config.online()) call.ambiguous = true
+			const receipt = receipts.get(entry.id)
+			if (receipt && calls.get(entry.id)?.includes(call)) {
+				if (!receipt.outcome || !('result' in receipt.outcome))
+					receipt.outcome = { ...value, sender: call.sender, attempt: call.attempt }
+				for (const listener of outcomeListeners) if (listener !== nativeChanged) listener()
+			}
 			if (item && items.get(entry.id) === item && calls.get(entry.id)?.includes(call)) {
 				if (!item.outcome || !('result' in item.outcome))
 					item.outcome = { ...value, sender: call.sender, attempt: call.attempt }
@@ -793,6 +885,26 @@ export function deliveryQueue(config: {
 					}
 				}
 				reconcile(new Set([entry.id]))
+				if (closed && !call.ambiguous) {
+					if (retirement) {
+						finish(item, value)
+						return
+					}
+					// Retain actual native completion even without a replacement queue.
+					// A stale rejection cannot remove a newer sender/attempt or peer claim.
+					void transact((state) => {
+						const row = state.entries.find((row) => row.id === entry.id)
+						if (!row || !isDelivery(row)) return
+						if ('error' in value && (!sameAttempt(row, call) || row.owner !== owner)) return
+						state.entries = state.entries.filter((row) => row.id !== entry.id)
+						if ('error' in value) state.failed.push({
+							id: entry.id, name: entry.name, args: entry.originalArgs ?? entry.args,
+							createdAt: entry.createdAt, failedAt: Date.now(),
+							message: String(value.error instanceof Error ? value.error.message : value.error),
+							sentBy: call.sender, sentAttempt: call.attempt,
+						})
+					}, { ids: [entry.id] }).catch(() => {})
+				}
 			}
 		}
 		void call.promise.then(
@@ -931,6 +1043,7 @@ export function deliveryQueue(config: {
 					!entry.engine &&
 					entry.delivery === 'sent' &&
 					!knownCall(entry) &&
+					!(receipts.get(entry.id)?.prepared && sameAttempt(entry, receipts.get(entry.id)!.prepared!)) &&
 					!(entry.sentBy === owner && prepared.get(entry.id) === current.revision)
 				) {
 					let landed: boolean | undefined
@@ -1082,6 +1195,24 @@ export function deliveryQueue(config: {
 		return running
 	}
 	return {
+		/** Bind the raw adapter identity before deferred storage becomes ready. */
+		// oxlint-disable-next-line anti-slop/no-object-parameters -- The owner is an opaque WeakMap identity, never parsed.
+		bindCallerOwner(owner: object) {
+			if (owner === callerOwner) return
+			const logical = logicalScope(owner)
+			// Enqueue can activate before readiness. Keep its already-returned reply
+			// and subscriptions when joining the resolved adapter's existing owner.
+			for (const [id, receipt] of receipts) logical.receipts.set(id, receipt)
+			for (const [id, local] of calls)
+				logical.calls.set(id, [...(logical.calls.get(id) ?? []), ...local])
+			for (const listener of outcomeListeners) logical.listeners.add(listener)
+			const observing = terminalSets.some((observers) => observers.has(observeTerminal))
+			for (const observers of terminalSets) observers.delete(observeTerminal)
+			callerOwner = owner
+			;({ receipts, calls, listeners: outcomeListeners } = logical)
+			terminalSets = [...new Set([config.storage, callerOwner])].map(terminalScope)
+			if (observing) for (const observers of terminalSets) observers.add(observeTerminal)
+		},
 		async prepare() {
 			await ready
 			for (const entry of cached.entries.filter(isDelivery)) {
@@ -1237,14 +1368,30 @@ export function deliveryQueue(config: {
 			for (const item of items.values()) finish(item, { error: new Error('Writes purged') })
 			notify()
 		},
-		async close() {
+		async close(cause?: Error) {
 			closed = true
+			retirement ??= cause
+			if (retirement) {
+				for (const item of items.values()) {
+					if (calls.get(item.entry.id)?.some((call) => call.status === 'pending')) continue
+					finish(item, item.outcome ?? { error: retirement })
+				}
+			} else if (items.size) {
+				for (const observers of terminalSets) observers.add(observeTerminal)
+			}
+			outcomeListeners.delete(nativeChanged)
 			if (failedTimer) clearTimeout(failedTimer)
 			for (const stop of presentations) stop()
 			invalidate()
 			if (timer) clearTimeout(timer)
-			for (const item of items.values()) finish(item, { error: new Error('Collection is closed') })
+			for (const item of items.values()) item.answer.reject(new Error('Collection is closed'))
 			await saving
+			observeTerminal(new Set(), [])
+			for (const row of cached.entries) {
+				if (!isDelivery(row) || row.sentBy !== owner || !row.sentAttempt || !prepared.has(row.id)) continue
+				const receipt = receipts.get(row.id)
+				if (receipt) receipt.prepared = { sender: owner, attempt: row.sentAttempt }
+			}
 		},
 		state(): KitWriteState {
 			const rows = new Map<string, KitWriteState['pending'][number]>(

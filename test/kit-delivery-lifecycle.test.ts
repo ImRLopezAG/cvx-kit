@@ -1,7 +1,7 @@
 // @vitest-environment node
 import {expect,test} from 'vite-plus/test'
 import type {SyncPersistence} from '../src/sync'
-import {deliveryQueue} from '../src/sync/delivery'
+import {deliveryQueue, type DeliveryDefinition} from '../src/sync/delivery'
 import {storageKinds,testStorage} from './fixture-sync/stores'
 function deferred<T>(){let resolve!:(value:T)=>void,reject!:(error:Error)=>void;const promise=new Promise<T>((yes,no)=>{resolve=yes;reject=no});void promise.catch(()=>{});return {promise,resolve,reject}}
 for(const kind of storageKinds) {
@@ -80,3 +80,37 @@ for(const kind of storageKinds) test(`${kind}: purge notifies subscribers after 
  expect(observed.predictionErrors).toEqual([])
  unsubscribe();await q.close();await storage.cleanup()
 })
+
+for (const kind of storageKinds) for (const operation of ['purge', 'discard'] as const)
+ test(`${kind}: failed ${operation} keeps the durable caller available to reopened delivery`, async () => {
+  const storage = await testStorage(kind), callerOwner = {}
+  let fail = false, calls = 0, outcome = 'pending'
+  const adapter: SyncPersistence = { ...storage.store, async outbox(scope, change, select) {
+   if (fail) { fail = false; throw new Error('durable removal unavailable') }
+   return storage.store.outbox!(scope, change, select)
+  } }
+  const options = { storage: adapter, callerOwner, scope: 'failed-removal', online: () => false,
+   execute: async () => { calls++; return 'native result' }, ledger: <T>(f: () => Promise<T>) => f() }
+  const q = deliveryQueue(options)
+  const definition: DeliveryDefinition = { targets: new Set(['rows']), activate: (_a, _id, answer) => answer(), landed: async () => false, confirmed() {} }
+  q.register('write', definition)
+  await q.flush()
+  const reply = q.enqueue('write', 'x:write', {})
+  void reply.then(value => { outcome = String(value) }, cause => { outcome = String(cause) })
+  await q.flush()
+  const id = q.state().pending[0].id
+  fail = true
+  await expect(operation === 'purge' ? q.purge() : q.discardWrite(id)).rejects.toThrow('durable removal unavailable')
+  expect(outcome).toBe('pending')
+  expect(await storage.store.outbox!('failed-removal', state => state.entries)).toHaveLength(1)
+  expect(calls).toBe(0)
+  await q.close()
+  const reopened = deliveryQueue({ ...options, online: () => true })
+  reopened.register('write', definition)
+  await reopened.flush()
+  await expect(reply).resolves.toBe('native result')
+  expect(calls).toBe(1)
+  expect(await storage.store.outbox!('failed-removal', state => state.entries)).toHaveLength(0)
+  await reopened.close()
+  await storage.cleanup()
+ })

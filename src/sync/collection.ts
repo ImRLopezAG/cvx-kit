@@ -8,6 +8,7 @@ import {
 	mutationsInFlight,
 	canAcknowledge,
 	canPublish,
+	canAdmit,
 	recheckClient,
 	warnUnconfirmedScope,
 	freshClient,
@@ -189,6 +190,7 @@ export type KitCollection<
 
 export const memoryAdapter = createMemoryAdapter
 const defaultAdapters = new WeakMap<object, SyncPersistence>()
+const callerOwners = new WeakMap<object, WeakMap<object, object>>()
 const freshReaders = new WeakMap<object, () => Promise<object[]>>()
 const sessions = new WeakMap<object, WeakMap<object, Map<string, ReturnType<typeof session>>>>()
 const detachScope = new WeakMap<object, (preserve?: boolean) => void>()
@@ -251,6 +253,7 @@ export function createKit(inputOptions: KitOptions) {
 		inputOptions.scope !== null && freshClient(inputOptions.client) ? inputOptions.scope : null
 	let requested = inputOptions.scope
 	let hadScope = requested !== null
+	let purged = false
 	const scopeErrors = new Set<(cause: ScopeRetiredError) => void>()
 	function openOptions(next: string | null, confirming = false): SessionOptions {
 		const fresh = next !== null && freshClient(inputOptions.client)
@@ -262,7 +265,7 @@ export function createKit(inputOptions: KitOptions) {
 			requireEvidence: !fresh,
 			beforeScope: confirming || next === null ? undefined : inputOptions.beforeScope,
 			onConfirmed: () => {
-				if (next === requested) void switchScope(next, true).catch(() => {})
+				if (!purged && next === requested) void switchScope(next, true).catch(() => {})
 			},
 			onRetired: (cause) => {
 				if (next !== requested || closed || switching) return
@@ -291,19 +294,25 @@ export function createKit(inputOptions: KitOptions) {
 		if (!confirming && next === requested && switching && !failed) return completion
 		if (!confirming && next === requested && !failed && !currentSession().closed)
 			return completion.then(() => (next === null ? undefined : currentSession().verify()))
+		const sameScope = next !== null && next === requested
 		cancelConfirmation()
 		preparations.clear()
+		purged = false
 		requested = next
 		hadScope ||= next !== null
 		switching = true
 		confirmingScope = confirming
 		const epoch = ++generation
 		const retiring = currentSession()
+		const retirement = retiring.ledger.error()
+		const preserve =
+			confirming ||
+			(sameScope && retirement instanceof ScopeRetiredError && retirement.storageReplaced)
 		const previous = completion
 		const cancelled = deferred<void>()
 		if (confirming) cancelConfirmation = () => cancelled.resolve()
 		const detach = () => {
-			for (const binding of collections.values()) binding.detach(confirming)
+			for (const binding of collections.values()) binding.detach(preserve)
 			const closing = retiring.close()
 			void closing.catch(() => {})
 			return closing
@@ -337,7 +346,7 @@ export function createKit(inputOptions: KitOptions) {
 				await retiring.close()
 			} else await (closing ?? detach())
 			if (closed || epoch !== generation) return
-			options = openOptions(next, confirming)
+			options = { ...openOptions(next, confirming), preserveRows: preserve }
 			runtime = shared(options)
 			await runtime.verify()
 			if (closed || epoch !== generation) return
@@ -396,7 +405,15 @@ export function createKit(inputOptions: KitOptions) {
 				scopeErrors.delete(listener)
 			}
 		},
-		purge: () => (preparations.size > 0 ? Promise.reject(reentrant()) : currentSession().purge()),
+		purge: () => {
+			if (invokingPreparation) return Promise.reject(reentrant())
+			purged = true
+			cancelConfirmation()
+			preparations.clear()
+			++generation
+			failed = true
+			return currentSession().purge()
+		},
 		async close() {
 			if (invokingPreparation) throw reentrant()
 			cancelConfirmation()
@@ -1398,7 +1415,6 @@ function collectionForSession<
 			}
 		},
 		stop(cause, queryDenied = false, pending = false, keepRows = false) {
-			if (stopped && (!refused || queryDenied)) return
 			refused = queryDenied
 			if (!queryDenied)
 				runtime.journal.cancel(
@@ -1423,15 +1439,16 @@ function collectionForSession<
 	})
 	runtime.collections.set(options.id, { key: () => key, definition, collection })
 	detachScope.set(collection, (preserve = false) => {
-		if (stopped && !refused && !scopeDetached) return
 		scopeDetached = true
 		// Finish a provisional reload before the confirmed run replaces its source.
 		// Publication is held by the binding, so no intermediate projection escapes.
 		if (preserve) finishRun()
 		stopped = true
-		// oxlint-disable-next-line anti-slop/no-known-value-widening -- Shared error slot also holds opaque server failures.
-		error = new LocalClientError('Collection scope changed')
-		status = 'loading'
+		if (!preserve) {
+			// oxlint-disable-next-line anti-slop/no-known-value-widening -- Shared error slot also holds opaque server failures.
+			error = new LocalClientError('Collection scope changed')
+			status = 'loading'
+		}
 		readOwner.abort()
 		stop()
 		runtime.journal.cancel(collection, new LocalClientError('Collection scope changed'))
@@ -1488,6 +1505,13 @@ function session(
 				}
 			: undefined,
 		scope,
+		(raw) => {
+			let owners = callerOwners.get(raw)
+			if (!owners) callerOwners.set(raw, (owners = new WeakMap()))
+			let owner = owners.get(options.client)
+			if (!owner) owners.set(options.client, (owner = {}))
+			queue.bindCallerOwner(owner)
+		},
 	)
 	const { adapter } = persistence
 	const client = clientBoundary(options.client)
@@ -1676,11 +1700,11 @@ function session(
 		}
 		if (persistence.preparationFailed) {
 			// Preparation never crossed the host storage boundary; there is no durability to repair.
-			await queue.close().catch(() => {})
+			await queue.close(retirement?.storageReplaced ? undefined : retirement).catch(() => {})
 			onClose()
 			return
 		}
-		await queue.close().catch((cause) => {
+		await queue.close(retirement?.storageReplaced ? undefined : retirement).catch((cause) => {
 			if (!(cause instanceof ScopeRetiredError)) throw cause
 		})
 		await ledger.wait(undefined, (cause) => cause instanceof ScopeRetiredError)
@@ -1705,7 +1729,7 @@ function session(
 		enqueue,
 		online: () => platformOnline() && (client.connectionState?.().isWebSocketConnected ?? true),
 		get awaitingEvidence() {
-			return !evidenceReady
+			return !canAdmit(client)
 		},
 		grant(permit: ReturnType<typeof fence.acquire>) {
 			confirmPreparation()

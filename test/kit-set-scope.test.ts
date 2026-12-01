@@ -123,7 +123,15 @@ for (const sdk of ['simple', 'react'] as const) {
 				expect(await fixture.store.read('a', savedKey('a'))).toBe('[{"_id":"a"}]')
 				net.disconnect()
 				const queued = originalWrite()
-				void queued.catch(() => {})
+				let settled = false
+				void queued.then(
+					() => {
+						settled = true
+					},
+					() => {
+						settled = true
+					},
+				)
 				await rows.utils.flushWrites()
 				expect(await fixture.store.outbox!('a', (s) => s.entries.length)).toBe(1)
 				const pending = kit.setScope(null)
@@ -131,7 +139,7 @@ for (const sdk of ['simple', 'react'] as const) {
 				expect(derived.toArray).toEqual([])
 				await expect(originalWrite()).rejects.toThrow('switching scope')
 				await pending
-				await expect(queued).rejects.toThrow('closed')
+				expect(settled).toBe(false)
 				const disk = vi.spyOn(fixture.store, 'pending')
 				net.client.setAuth(
 					async () => null,

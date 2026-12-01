@@ -311,7 +311,6 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				await collection.cleanup({ dependents: true })
 				return
 			}
-			if (close) released = true
 			await (close ? targetUtils!.close() : targetUtils!.release())
 			if (standalone) earlyEpoch?.stop()
 			released = true
@@ -539,7 +538,9 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				earlyEpoch?.stop()
 				earlyEpoch = undefined
 				for (const binding of bindings.values()) binding.clearRetirement()
-				if (!engine) for (const binding of bindings.values()) binding.fence()
+				// Native rows are never buffered by the bridge; keep the SDK query for authenticated adoption.
+				if (!engine && !('close' in input.client))
+					for (const binding of bindings.values()) binding.fence()
 			}
 			if (engine) {
 				const operation = engine.setScope(next)

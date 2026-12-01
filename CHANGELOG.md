@@ -12,6 +12,40 @@ are this file's matching section.
 
 ## [Unreleased]
 
+## [2.0.0-rc.9]
+
+Fixes what two applications found on rc.8 and what four independent reviews found after it. All changes are in the experimental sync module.
+
+### Security
+
+- `scope` accepts `null`, meaning the viewer is not confirmed yet. Under `null` the kit never opens the supplied adapter or channel: nothing is saved or restored, no refusal is cleared, no queued write is sent or retired, and mutations reject locally. Live rows still render. Open a string scope only after Convex has confirmed that viewer. The kit cannot detect a user switch whose token is still being fetched, so on a client that stays alive, set `null` before starting a sign-out or a user or organisation switch.
+- A cached value from before a reconnect, an unconfirmed identity or a native optimistic update is no longer treated as server data. Such a value could be saved, clear a recorded refusal, or confirm another tab's write.
+- If the installed Convex client lacks the internals the kit reads to tell fresh data from cached data, the kit saves nothing and one-shot reads reject. Live rows still render.
+
+### Added (experimental sync)
+
+- `kit.setScope(scope | null)` switches a module-level kit to another viewer in place. Collection objects and live queries built on them stay valid. The previous viewer's rows and pending write payloads leave the collections at once; their saved rows and queued writes stay in their own scope and resume if it reopens. The last call wins. A switch that fails on storage stays closed, and the next `setScope` retries.
+- `KitScope` from `cvx-kit/react`: `<KitScope kit={kit} scope={user ? user.id : null} />` under `ConvexProviderWithAuth` drives `setScope` from `useConvexAuth()`. It opens the scope only after Convex confirms, and after the value changes it waits for a new confirmation. For a user or organisation change without sign-out the app must pass a new `fetchAccessToken` function, or the scope stays pending.
+- `openedScopeRegistry` and `purgeOtherScopes({ keep })` remove other viewers' saved data on sign-in and report `{ purged, superseded }`.
+- `scopeFirst` puts a tenant column first in the `sync_engine` index, with matching cleanup.
+- `testKit` supports `loading`, `error`, `scope: null` and `setScope`.
+
+### Changed (experimental sync)
+
+- A failing query no longer holds the write queue. Only a mutation refused because the session is not authenticated holds writes; rc.8 held every write of the scope when one collection's query failed.
+- Native `useMutation(...).withOptimisticUpdate` on the same Convex client works alongside kit collections. The kit defers saving rows while a native mutation is in flight.
+- Closing the Convex client cancels pending one-shot reads; a result that arrives in the same tick as the close is dropped.
+- Saved pages of a paginated collection are restored in parallel, at most 16 at a time.
+
+### Fixed (experimental sync)
+
+- A collection no longer reports ready with no rows for a moment before its first rows appear.
+- `utils.refresh()` and one-shot reads settle after a reconnect when the data did not change, and on a query the app already subscribes to.
+- A refusal that arrives just before the client closes is recorded for `ConvexClient` as well as `ConvexReactClient`.
+- Closing the client releases the kit's subscriptions; a second close does not report failures again.
+- A hold written by an older version stays in place until `resumeWrites()`.
+- The lint plugin recognises `sync_engine` table declarations.
+
 ## [2.0.0-rc.8]
 
 Fixes what two applications found when they moved real screens onto rc.7's `kitCollection`. All changes are in the experimental sync module.

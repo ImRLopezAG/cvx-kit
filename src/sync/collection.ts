@@ -790,8 +790,10 @@ function collectionForSession<
 					.catch(() => {})
 					.finally(() => {
 						cacheLoaded.resolve()
-						options.subscriptions?.settle()
-						if (valid()) recheckClient(client)
+						if (valid()) {
+							options.subscriptions?.settle()
+							recheckClient(client)
+						}
 					})
 				open(initialArgs, null)
 				return () => {

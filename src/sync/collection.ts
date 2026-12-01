@@ -78,11 +78,38 @@ export type KitMutationOptions<F extends Mutation, R extends object> = {
 	optimistic?: (args: FunctionArgs<F>, tx: KitEditor<R>) => void
 	landed?: (args: FunctionArgs<F>, rows: readonly R[]) => boolean
 }
+type MutationInput<T> = T extends ArrayBuffer
+	? T
+	: T extends readonly unknown[]
+		? { [K in keyof T]: MutationInput<T[K]> }
+		: T extends object
+			? { [K in keyof T]: MutationInput<T[K]> } & { [key: `$${string}`]: unknown }
+			: T
+type FunctionInput<F extends FunctionReference<'query' | 'mutation'>> = F extends Mutation
+	? MutationInput<FunctionArgs<F>>
+	: FunctionArgs<F>
+/** Convex reserves $ fields; TanStack publishes them as enumerable row metadata. */
+function mutationArgs(input: DefaultFunctionArgs): DefaultFunctionArgs {
+	function clean(value: unknown): unknown {
+		if (Array.isArray(value)) return value.map(clean)
+		if (value === null || typeof value !== 'object') return value
+		const prototype = Object.getPrototypeOf(value)
+		// Leave bytes and unsupported class instances to Convex's own serializer.
+		if (prototype !== Object.prototype && prototype !== null) return value
+		return Object.fromEntries(
+			Object.entries(value)
+				.filter(([key]) => !key.startsWith('$'))
+				.map(([key, child]) => [key, clean(child)]),
+		)
+	}
+	// SAFETY: removing reserved keys preserves the mutation argument object shape.
+	return clean(input) as DefaultFunctionArgs
+}
 type Functions<M extends Record<string, FunctionReference<'query' | 'mutation'>>> = {
 	[K in keyof M]: (
 		...args: {} extends FunctionArgs<M[K]>
-			? [args?: FunctionArgs<M[K]>]
-			: [args: FunctionArgs<M[K]>]
+			? [args?: FunctionInput<M[K]>]
+			: [args: FunctionInput<M[K]>]
 	) => M[K] extends Mutation
 		? DeliveryReply<FunctionReturnType<M[K]>>
 		: Promise<FunctionReturnType<M[K]>>
@@ -1483,7 +1510,11 @@ function collectionForSession<
 					if (!client.mutation)
 						return rejectedDeliveryReply(new Error('This Convex client has no mutation method'))
 					runtime.start()
-					return runtime.queue.enqueue(registration, getFunctionName(config.mutation), input)
+					return runtime.queue.enqueue(
+						registration,
+						getFunctionName(config.mutation),
+						mutationArgs(input),
+					)
 				},
 			]
 		}),

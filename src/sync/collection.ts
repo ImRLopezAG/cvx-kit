@@ -351,8 +351,8 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 		},
 		release: () =>
 			guard(async () => {
-				subscriptions?.close()
 				await current.release()
+				subscriptions?.close()
 				offState?.()
 				offWrites?.()
 				onRelease()

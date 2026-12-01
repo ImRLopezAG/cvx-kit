@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
-import { createKit, kitCollection, memoryAdapter } from '../src/sync'
+import { createKit, kitCollection, memoryAdapter, type KitClient } from '../src/sync'
 import { nativeClient } from './fixture-sync/native-client'
 
 const query = makeFunctionReference<'query', { id: number }, { _id: string }[]>('lazy:rows')
@@ -45,7 +45,7 @@ for (const sdk of ['simple', 'react'] as const) {
 			expect(collections[0]!.toArray.map((row) => row._id)).toEqual(['new-scope'])
 		} finally {
 			await kit.close()
-			await net.client.close()
+			if ('close' in net.client) await net.client.close()
 		}
 	})
 
@@ -89,7 +89,7 @@ for (const sdk of ['simple', 'react'] as const) {
 			for (const rows of collections.slice(1)) expect(rows.status).toBe('idle')
 		} finally {
 			await kit.close()
-			await net.client.close()
+			if ('close' in net.client) await net.client.close()
 		}
 	})
 
@@ -128,7 +128,148 @@ for (const sdk of ['simple', 'react'] as const) {
 				subscription.unsubscribe()
 				await rows.utils.close()
 				await kit.close()
-				await net.client.close()
+				if ('close' in net.client) await net.client.close()
 			}
 		})
+}
+
+type EditableRow = { _id: string; name: string }
+
+const editableQuery = makeFunctionReference<'query', { id: number }, EditableRow[]>('lazy:editable')
+const rename = makeFunctionReference<'mutation', { name: string }, null>('lazy:rename')
+
+for (const sdk of ['simple', 'react', 'controlled'] as const)
+	for (const crossTarget of [false, true])
+		test(`${sdk}: mutation reloads its GC base and known prediction targets (cross=${crossTarget})`, async () => {
+			const net = sdk === 'controlled' ? controlledClient() : nativeClient(sdk)
+			const adapter = memoryAdapter()
+			const read = adapter.read.bind(adapter)
+			let holdCache = false
+			let releaseCache!: () => void
+			const cacheGate = new Promise<void>((resolve) => {
+				releaseCache = resolve
+			})
+			adapter.read = async (...args) => {
+				if (holdCache) await cacheGate
+				return read(...args)
+			}
+			const kit = createKit({ client: net.client, scope: 'mutation-gc', auth: false, adapter })
+			const other = kit.collection({
+				id: 'other',
+				query: editableQuery,
+				args: { id: 1 },
+				gcTime: 200,
+			})
+			const rows = kit.collection({
+				id: 'rows',
+				query: editableQuery,
+				args: { id: 0 },
+				gcTime: 200,
+				mutations: {
+					rename: {
+						mutation: rename,
+						optimistic: (args, tx) => {
+							tx.update('a', (row) => {
+								row.name = args.name
+							})
+							if (crossTarget)
+								tx.in(other).update('a', (row) => {
+									row.name = args.name
+								})
+						},
+					},
+				},
+			})
+			const subscriptions = [
+				rows.subscribeChanges(() => {}),
+				...(crossTarget ? [other.subscribeChanges(() => {})] : []),
+			]
+			try {
+				net.open()
+				for (const add of net.adds())
+					net.transition(add.queryId, 'success', [{ _id: 'a', name: 'A' }])
+				await rows.utils.awaitSync()
+				if (crossTarget) {
+					await other.utils.awaitSync()
+					// Discover the callback's cross-target while both bases are available.
+					const warm = rows.mutations.rename({ name: 'warm' })
+					const rejected = expect(warm).rejects.toThrow('rejected')
+					await warm.stored
+					await expect.poll(() => net.mutations().length).toBe(1)
+					net.rejectMutation()
+					await rejected
+					await expect.poll(() => rows.get('a')?.name).toBe('A')
+				}
+				for (const sub of subscriptions) sub.unsubscribe()
+				const count = crossTarget ? 2 : 1
+				await expect.poll(() => net.removes().length).toBe(count)
+				expect(rows.size).toBe(0)
+				if (crossTarget) expect(other.size).toBe(0)
+				holdCache = true
+				const write = rows.mutations.rename({ name: 'B' })
+				void write.catch(() => {})
+				await write.stored
+				await expect.poll(() => net.adds().length).toBe(count * 2)
+				await pause()
+				expect(rows.utils.getWriteState().predictionErrors).toEqual([])
+				if (sdk === 'controlled') {
+					expect(rows.size).toBe(0)
+					// A new base for the owner alone must not unblock a missing cross-target.
+					const reactivated = net.adds().slice(count)
+					net.transition(reactivated[0]!.queryId, 'success', [{ _id: 'a', name: 'fresh' }])
+					if (crossTarget) {
+						await pause()
+						expect(rows.get('a')?.name).toBe('fresh')
+						net.transition(reactivated[1]!.queryId, 'success', [{ _id: 'a', name: 'fresh' }])
+					}
+				}
+				await expect.poll(() => rows.get('a')?.name).toBe('B')
+				if (crossTarget) expect(other.get('a')?.name).toBe('B')
+				expect(rows.utils.getWriteState().predictionErrors).toEqual([])
+			} finally {
+				releaseCache()
+				for (const sub of subscriptions) sub.unsubscribe()
+				await kit.close()
+				if ('close' in net.client) await net.client.close()
+			}
+		})
+
+// Unlike the native SDK's immediate cached replay, this transport holds every
+// replacement snapshot so readiness cannot pass on a retired lifetime's promise.
+function controlledClient() {
+	const adds: { queryId: number }[] = []
+	const removes: number[] = []
+	const mutations: number[] = []
+	const receivers = new Map<number, (rows: EditableRow[]) => void>()
+	let rejectMutation!: (cause: Error) => void
+	const client: KitClient = {
+		onUpdate(_ref, _args, receive) {
+			const queryId = adds.length
+			adds.push({ queryId })
+			receivers.set(queryId, receive)
+			const off = () => {
+				removes.push(queryId)
+				receivers.delete(queryId)
+			}
+			return Object.assign(off, { unsubscribe: off, getCurrentValue: () => undefined })
+		},
+		connectionState: () => ({ isWebSocketConnected: true }),
+		// SAFETY: this fixture only invokes the declared null-result rename mutation.
+		mutation: (() => {
+			mutations.push(mutations.length)
+			return new Promise<null>((_resolve, reject) => {
+				rejectMutation = reject
+			})
+		}) as NonNullable<KitClient['mutation']>,
+	}
+	return {
+		client,
+		open() {},
+		adds: () => adds,
+		removes: () => removes,
+		mutations: () => mutations,
+		rejectMutation: () => rejectMutation(new Error('rejected')),
+		transition: (queryId: number, _outcome: 'success' | 'failure', rows: EditableRow[]) =>
+			receivers.get(queryId)?.(rows),
+	}
 }

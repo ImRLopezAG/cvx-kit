@@ -83,28 +83,13 @@ type MutationInput<T> = T extends ArrayBuffer
 	: T extends readonly unknown[]
 		? { [K in keyof T]: MutationInput<T[K]> }
 		: T extends object
+			// TanStack virtual values are discarded, never trusted as mutation fields.
+			// oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type
 			? { [K in keyof T]: MutationInput<T[K]> } & { [key: `$${string}`]: unknown }
 			: T
 type FunctionInput<F extends FunctionReference<'query' | 'mutation'>> = F extends Mutation
 	? MutationInput<FunctionArgs<F>>
 	: FunctionArgs<F>
-/** Convex reserves $ fields; TanStack publishes them as enumerable row metadata. */
-function mutationArgs(input: DefaultFunctionArgs): DefaultFunctionArgs {
-	function clean(value: unknown): unknown {
-		if (Array.isArray(value)) return value.map(clean)
-		if (value === null || typeof value !== 'object') return value
-		const prototype = Object.getPrototypeOf(value)
-		// Leave bytes and unsupported class instances to Convex's own serializer.
-		if (prototype !== Object.prototype && prototype !== null) return value
-		return Object.fromEntries(
-			Object.entries(value)
-				.filter(([key]) => !key.startsWith('$'))
-				.map(([key, child]) => [key, clean(child)]),
-		)
-	}
-	// SAFETY: removing reserved keys preserves the mutation argument object shape.
-	return clean(input) as DefaultFunctionArgs
-}
 type Functions<M extends Record<string, FunctionReference<'query' | 'mutation'>>> = {
 	[K in keyof M]: (
 		...args: {} extends FunctionArgs<M[K]>
@@ -874,8 +859,8 @@ function collectionForSession<
 		refreshEpoch = 0
 	let accepted = Promise.resolve(),
 		loadingMore: Promise<void> | undefined
-	const base = deferred<void>()
-	const cacheLoaded = deferred<void>()
+	let base = deferred<void>()
+	let cacheLoaded = deferred<void>()
 	let baseReady = false
 	const pages: {
 		args: DefaultFunctionArgs
@@ -1167,8 +1152,8 @@ function collectionForSession<
 							baseReady = true
 							base.resolve()
 						}
-						cacheLoaded.resolve()
 						if (valid()) {
+							cacheLoaded.resolve()
 							options.subscriptions?.settle()
 							recheckClient(client)
 						}
@@ -1177,6 +1162,12 @@ function collectionForSession<
 				return () => {
 					stop()
 					active = false
+					// Cleanup clears TanStack's rows. A retained handle must wait for
+					// this next lifetime's base/cache before applying predictions.
+					baseReady = false
+					base = deferred<void>()
+					cacheLoaded = deferred<void>()
+					baseKeys.delete(collection)
 				}
 			},
 		},
@@ -1589,8 +1580,12 @@ function collectionForSession<
 	) as Functions<P>
 
 	runtime.sources.add({
-		base: base.promise,
-		cacheLoaded: cacheLoaded.promise,
+		get base() {
+			return base.promise
+		},
+		get cacheLoaded() {
+			return cacheLoaded.promise
+		},
 		ready: () => baseReady || refused,
 		id: options.id,
 		collection: eraseCollection(collection),
@@ -2122,4 +2117,24 @@ function retainedSubscriptions(client: KitClient) {
 			}
 		},
 	}
+}
+
+/** Convex reserves $ fields; TanStack publishes them as enumerable row metadata. */
+function mutationArgs(input: DefaultFunctionArgs): DefaultFunctionArgs {
+	// Reserved metadata and invalid inputs must reach this boundary before Convex validates them.
+	// oxlint-disable-next-line anti-slop/no-unknown-returns
+	function clean(value: unknown): unknown {
+		if (Array.isArray(value)) return value.map(clean)
+		if (value === null || typeof value !== 'object') return value
+		const prototype = Object.getPrototypeOf(value)
+		// Leave bytes and unsupported class instances to Convex's own serializer.
+		if (prototype !== Object.prototype && prototype !== null) return value
+		return Object.fromEntries(
+			Object.entries(value)
+				.filter(([key]) => !key.startsWith('$'))
+				.map(([key, child]) => [key, clean(child)]),
+		)
+	}
+	// SAFETY: removing reserved keys preserves the mutation argument object shape.
+	return clean(input) as DefaultFunctionArgs
 }

@@ -257,6 +257,15 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	onRelease: () => void,
 ) {
 	let current!: KitUtils
+	let detached = false
+	const switchingWrites: KitWriteState = {
+		online: false,
+		held: false,
+		pendingCount: 0,
+		pending: [],
+		failed: [],
+		predictionErrors: [],
+	}
 	let offState: (() => void) | undefined
 	let offWrites: (() => void) | undefined
 	const stateListeners = new Set<() => void>()
@@ -279,7 +288,7 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 				stateListeners.delete(listener)
 			}
 		},
-		getWriteState: () => current.getWriteState(),
+		getWriteState: () => (detached ? switchingWrites : current.getWriteState()),
 		subscribeWrites(listener) {
 			writeListeners.add(listener)
 			return () => {
@@ -309,6 +318,7 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 		offState?.()
 		offWrites?.()
 		current = utils
+		detached = false
 		offState = utils.subscribeState(notifyState)
 		offWrites = utils.subscribeWrites(notifyWrites)
 		return stable
@@ -352,9 +362,11 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	return {
 		collection,
 		detach() {
+			detached = true
+			offWrites?.()
 			detachScope.get(collection)?.()
 			offState?.()
-			offWrites?.()
+			notifyWrites()
 		},
 		reopen(options: SessionOptions) {
 			build(options, collection)
@@ -423,6 +435,7 @@ function collectionForSession<
 		status: KitState['status'] = 'loading',
 		error: unknown,
 		hasMore = false
+	let scopeDetached = false
 	let received = false,
 		stopped = false,
 		refused = false,
@@ -945,7 +958,8 @@ function collectionForSession<
 				activate(input, localId, answer, retry, predictionError, restoredTargets) {
 					const prepared = deferred<void>()
 					const run = () => {
-						if (stopped || runtime.closed) throw new LocalClientError('Collection scope changed')
+						if (scopeDetached || (stopped && !refused) || runtime.closed)
+							throw new LocalClientError('Collection scope changed')
 						const presentation = runtime.journal.run(
 							answer,
 							{
@@ -1121,6 +1135,7 @@ function collectionForSession<
 	runtime.collections.set(options.id, { key: () => key, definition, collection })
 	detachScope.set(collection, () => {
 		if (stopped && !refused) return
+		scopeDetached = true
 		stopped = true
 		// oxlint-disable-next-line anti-slop/no-known-value-widening -- Shared error slot also holds opaque server failures.
 		error = new LocalClientError('Collection scope changed')

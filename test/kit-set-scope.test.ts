@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { expect, test } from 'vite-plus/test'
 import { createLiveQueryCollection } from '@tanstack/db'
-import { makeFunctionReference } from 'convex/server'
+import { makeFunctionReference, type FunctionReturnType } from 'convex/server'
 import { testKit } from '../src/sync/testing'
 
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('scope:rows')
@@ -235,3 +235,99 @@ test('release then reacquire remains switchable', async () => {
 		await kit.close()
 	}
 })
+
+for (const failTeardown of [false, true])
+	test.each(storageKinds)(
+		`%s switching hides old write arguments through ${failTeardown ? 'failed' : 'slow'} teardown`,
+		async (kind) => {
+			const fixture = await testStorage(kind)
+			await fixture.store.outbox!('a', (state) => {
+				state.failed.push({
+					id: 'failed',
+					name: 'scope:write',
+					args: '{"secret":"failed-a"}',
+					message: 'rejected',
+					createdAt: Date.now(),
+				})
+			})
+			const privateWrite = makeFunctionReference<'mutation', { secret: string }, null>(
+				'scope:write',
+			)
+			const kit = createKit({
+				scope: 'a',
+				adapter: fixture.store,
+				client: {
+					onUpdate(_query, _args, yes) {
+						queueMicrotask(() => yes([{ _id: 'row' }]))
+						const off = () => {}
+						return Object.assign(off, { unsubscribe: off, getCurrentValue: () => undefined })
+					},
+					connectionState: () => ({ isWebSocketConnected: false }),
+					// SAFETY: only the declared null-returning mutation is installed; offline prevents handoff.
+					mutation: async (ref) => null as FunctionReturnType<typeof ref>,
+				},
+			})
+			const rows = kit.collection({ id: 'rows', query, mutations: { write: privateWrite } })
+			await rows.utils.awaitSync()
+			expect(rows.utils.getWriteState().failed).toHaveLength(1)
+			let release!: () => void
+			let entered!: () => void
+			const began = new Promise<void>((resolve) => {
+				entered = resolve
+			})
+			const held = new Promise<void>((resolve) => {
+				release = resolve
+			})
+			const original = fixture.store.outbox!.bind(fixture.store)
+			const spy = vi
+				.spyOn(fixture.store, 'outbox')
+				.mockImplementation(async (scope, change, select) => {
+					if (scope === 'a') {
+						entered()
+						await held
+						if (failTeardown) throw new Error('disk failed')
+					}
+					return original(scope, change, select)
+				})
+			const pending = rows.mutations.write({ secret: 'pending-a' })
+			void pending.catch(() => {})
+			await began
+			const snapshots: ReturnType<typeof rows.utils.getWriteState>[] = []
+			const off = rows.utils.subscribeWrites(() => snapshots.push(rows.utils.getWriteState()))
+			const switching = kit.setScope('b')
+			void switching.catch(() => {})
+			try {
+				expect(rows.utils.getWriteState().pending).toEqual([])
+				expect(rows.utils.getWriteState().failed).toEqual([])
+				expect(snapshots).toHaveLength(1)
+				expect(rows.utils.getWriteState()).toBe(rows.utils.getWriteState())
+				release()
+				if (failTeardown) {
+					await expect(switching).rejects.toThrow('disk failed')
+					expect(rows.utils.getWriteState().pending).toEqual([])
+					expect(rows.utils.getWriteState().failed).toEqual([])
+				} else {
+					await switching
+					await rows.utils.awaitSync()
+					const before = snapshots.length
+					const b = rows.mutations.write({ secret: 'pending-b' })
+					void b.catch(() => {})
+					await rows.utils.flushWrites()
+					expect(snapshots.length).toBeGreaterThan(before)
+					expect(rows.utils.getWriteState().pending.map((w) => w.args)).toEqual([
+						{ secret: 'pending-b' },
+					])
+					spy.mockRestore()
+					expect(await fixture.store.outbox!('a', (state) => state.entries.length)).toBe(1)
+					expect(await fixture.store.outbox!('a', (state) => state.failed.length)).toBe(1)
+				}
+			} finally {
+				release()
+				off()
+				spy.mockRestore()
+				await switching.catch(() => {})
+				await kit.close().catch(() => {})
+				await fixture.cleanup()
+			}
+		},
+	)

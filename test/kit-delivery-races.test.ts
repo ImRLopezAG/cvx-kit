@@ -80,13 +80,14 @@ for (const stage of ['fresh', 'claim', 'admission', 'sent', 'ack'] as const) {
   expect(calls).toBe(stage === 'ack' ? 1 : 0)
   if (outcome && stage === 'ack') await expect(outcome).resolves.toBe('ok')
   else if (outcome && operation === 'close') {
-   expect(settled).toBe(false)
+   expect(settled).toBe(true)
+   await expect(outcome).rejects.toMatchObject({ code: 'WRITE_STORED_ON_CLOSE' })
    expect(await storage.store.outbox!('Alice', state => state.entries)).toHaveLength(1)
    const reopened = kitCollection({ id: 'rows', query, client, scope: 'Alice', adapter: gate.adapter,
     mutations: { write: { mutation, landed: () => false } }, writes: { retryMs: 100000 } })
    await reopened.preload()
    await reopened.utils.flushWrites()
-   await expect(outcome).resolves.toBe('ok')
+   await expect(outcome).rejects.toMatchObject({ code: 'WRITE_STORED_ON_CLOSE' })
    expect(calls).toBe(1)
    expect(await storage.store.outbox!('Alice', state => state.entries)).toHaveLength(0)
    await reopened.utils.close()

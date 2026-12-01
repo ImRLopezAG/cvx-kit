@@ -845,7 +845,15 @@ function collectionForSession<
 		},
 		retryPersistence: runtime.retry,
 		purge: () => runtime.purge(),
-		close: runtime.close,
+		async close() {
+			try {
+				await runtime.close()
+			} finally {
+				// Standalone collections own their session; kit scope detachment
+				// keeps logical callers for adoption by the replacement session.
+				if (!bindUtils) runtime.queue.closeStoredCallers()
+			}
+		},
 		async release() {
 			runtime.start()
 			await runtime.queue.prepare()

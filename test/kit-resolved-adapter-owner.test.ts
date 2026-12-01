@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { expect, test, vi } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
-import { kitCollection, memoryAdapter, type SyncPersistence } from '../src/sync'
+import { createKit, kitCollection, memoryAdapter, type SyncPersistence } from '../src/sync'
 import { deliveryQueue, type DeliveryDefinition } from '../src/sync/delivery'
 import { deferredPersistence } from '../src/sync/deferred-persistence'
 import { nativeClient } from './fixture-sync/native-client'
@@ -25,7 +25,8 @@ for (const sdk of ['simple', 'react'] as const)
 				serverLedger: true,
 				writes: { retryMs: 100000 },
 			}
-			const first = kitCollection({ ...options, adapter: Promise.resolve(raw) })
+			const firstKit = createKit({ ...options, adapter: Promise.resolve(raw) })
+			const first = firstKit.collection({ id: 'rows', query, mutations: { write } })
 			let reopened: typeof first | undefined
 			try {
 				void first.preload()
@@ -46,7 +47,9 @@ for (const sdk of ['simple', 'react'] as const)
 				)
 				await expect.poll(async () => raw.outbox!('A', (state) => state.entries.length)).toBe(1)
 				if (inflight) await expect.poll(() => net.mutations().length).toBe(1)
-				await first.utils.close()
+				// Scope detachment preserves callers; terminal standalone close does not.
+				await firstKit.setScope(null)
+				expect(result).toBe('pending')
 				if (!inflight) await net.reconnect()
 				reopened = kitCollection({ ...options, adapter: Promise.resolve(raw) })
 				void reopened.preload()
@@ -65,7 +68,7 @@ for (const sdk of ['simple', 'react'] as const)
 				await flushing
 			} finally {
 				await reopened?.utils.close()
-				await first.utils.close()
+				await firstKit.close()
 				await net.client.close()
 			}
 		})

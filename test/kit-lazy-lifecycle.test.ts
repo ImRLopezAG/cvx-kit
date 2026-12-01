@@ -213,6 +213,12 @@ for (const sdk of ['simple', 'react', 'controlled'] as const)
 				await pause()
 				expect(rows.utils.getWriteState().predictionErrors).toEqual([])
 				if (sdk === 'controlled') {
+					// Slow cache and source answers must outlive the configured GC window.
+					await new Promise((resolve) => setTimeout(resolve, 350))
+					expect(net.removes()).toHaveLength(count)
+					subscriptions.push(rows.subscribeChanges(() => {}))
+					if (crossTarget) subscriptions.push(other.subscribeChanges(() => {}))
+					expect(net.adds()).toHaveLength(count * 2)
 					expect(rows.size).toBe(0)
 					// A new base for the owner alone must not unblock a missing cross-target.
 					const reactivated = net.adds().slice(count)
@@ -226,6 +232,15 @@ for (const sdk of ['simple', 'react', 'controlled'] as const)
 				await expect.poll(() => rows.get('a')?.name).toBe('B')
 				if (crossTarget) expect(other.get('a')?.name).toBe('B')
 				expect(rows.utils.getWriteState().predictionErrors).toEqual([])
+				if (sdk === 'controlled') {
+					for (const sub of subscriptions) sub.unsubscribe()
+					// The journal takes over retention until the native attempt settles.
+					await new Promise((resolve) => setTimeout(resolve, 350))
+					expect(net.removes()).toHaveLength(count)
+					net.rejectMutation()
+					await expect(write).rejects.toThrow('rejected')
+					await expect.poll(() => net.removes().length).toBe(count * 2)
+				}
 			} finally {
 				releaseCache()
 				for (const sub of subscriptions) sub.unsubscribe()
@@ -233,6 +248,68 @@ for (const sdk of ['simple', 'react', 'controlled'] as const)
 				if ('close' in net.client) await net.client.close()
 			}
 		})
+
+for (const cancellation of ['reject', 'discard', 'cleanup', 'close'] as const)
+	test(`pending base preparation releases retention on ${cancellation}`, async () => {
+		const net = controlledClient()
+		const adapter = memoryAdapter()
+		const read = adapter.read.bind(adapter)
+		let releaseCache!: () => void
+		const cacheGate = new Promise<void>((resolve) => {
+			releaseCache = resolve
+		})
+		adapter.read = async (...args) => {
+			await cacheGate
+			return read(...args)
+		}
+		const kit = createKit({ client: net.client, scope: 'cancel-gc', auth: false, adapter })
+		let predictions = 0
+		const rows = kit.collection({
+			id: 'rows',
+			query: editableQuery,
+			args: { id: 0 },
+			gcTime: 200,
+			mutations: {
+				rename: {
+					mutation: rename,
+					optimistic: () => {
+						predictions++
+					},
+				},
+			},
+		})
+		try {
+			const write = rows.mutations.rename({ name: 'B' })
+			void write.catch(() => {})
+			await write.stored
+			await expect.poll(() => net.mutations().length).toBe(1)
+			let settled = false
+			const flushing = rows.utils.flushWrites().then(
+				() => {
+					settled = true
+				},
+				() => {
+					settled = true
+				},
+			)
+			if (cancellation === 'reject') net.rejectMutation()
+			else if (cancellation === 'discard')
+				await rows.utils.discardWrite(rows.utils.getWriteState().pending[0]!.id)
+			else if (cancellation === 'cleanup') await rows.cleanup()
+			else await kit.close()
+			await expect.poll(() => settled).toBe(true)
+			await flushing
+			await expect.poll(() => net.removes().length).toBe(1)
+			expect(predictions).toBe(0)
+			// Finishing the old cache read must not revive the cancelled activation.
+			releaseCache()
+			await pause()
+			expect(predictions).toBe(0)
+		} finally {
+			releaseCache()
+			await kit.close()
+		}
+	})
 
 // Unlike the native SDK's immediate cached replay, this transport holds every
 // replacement snapshot so readiness cannot pass on a retired lifetime's promise.

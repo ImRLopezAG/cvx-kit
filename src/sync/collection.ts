@@ -861,6 +861,7 @@ function collectionForSession<
 		loadingMore: Promise<void> | undefined
 	let base = deferred<void>()
 	let cacheLoaded = deferred<void>()
+	let lifetimeEnded = deferred<never>()
 	let baseReady = false
 	const pages: {
 		args: DefaultFunctionArgs
@@ -1046,6 +1047,7 @@ function collectionForSession<
 				}
 				runtime.start()
 				first = deferred<void>()
+				lifetimeEnded = deferred<never>()
 				received = false
 				let active = true
 				const valid = () => active && !stopped && !runtime.closed
@@ -1105,6 +1107,7 @@ function collectionForSession<
 					void accepted.catch(() => {})
 				}
 				stop = () => {
+					lifetimeEnded.reject(error ?? new LocalClientError('Collection subscription stopped'))
 					readOwner.abort()
 					queryOwner.abort()
 					active = false
@@ -1167,7 +1170,9 @@ function collectionForSession<
 					baseReady = false
 					base = deferred<void>()
 					cacheLoaded = deferred<void>()
-					baseKeys.delete(collection)
+					// Scope replacement may retain rows in this stable TanStack run.
+					// Detachment already clears keys when those rows must be hidden.
+					if (!scopeDetached) baseKeys.delete(collection)
 				}
 			},
 		},
@@ -1356,7 +1361,10 @@ function collectionForSession<
 		ready: () => baseReady,
 		// SAFETY: the journal registers only this collection's own rows for this key callback.
 		key: (row) => keyOf(row as R),
-		retain: () => () => {},
+		retain: () => {
+			const subscription = collection.subscribeChanges(() => {})
+			return () => subscription.unsubscribe()
+		},
 		refresh,
 		accepted: () => runtime.ledger.wait(),
 	})
@@ -1438,42 +1446,70 @@ function collectionForSession<
 				targets,
 				activate(input, localId, answer, retry, predictionError, restoredTargets) {
 					const prepared = deferred<void>()
+					const retained: { unsubscribe(): void }[] = []
+					const release = () => {
+						for (const subscription of retained.splice(0)) subscription.unsubscribe()
+					}
 					const run = () => {
-						if (scopeDetached || (stopped && !refused) || runtime.closed)
-							throw new LocalClientError('Collection scope changed')
-						const presentation = runtime.journal.run(
-							answer,
-							{
-								// SAFETY: deliveryQueue creates this id with the sync:local prefix.
-								clientKey: localId as `sync:local:${string}`,
-								key: resultKey,
-								// SAFETY: this mutation predicts this collection's rows; cross-target callbacks must use shared correlation fields.
-								matches: config.matches as PredictionMatch | undefined,
-								onPredictionError: predictionError,
-								optimistic: config.optimistic
-									? (edit) => config.optimistic!(input, editor(collection, edit, localId, targets))
-									: undefined,
-							},
-							retry,
-						)
-						prepared.resolve()
-						return presentation
+						try {
+							if (scopeDetached || (stopped && !refused) || runtime.closed)
+								throw new LocalClientError('Collection scope changed')
+							const presentation = runtime.journal.run(
+								answer,
+								{
+									// SAFETY: deliveryQueue creates this id with the sync:local prefix.
+									clientKey: localId as `sync:local:${string}`,
+									key: resultKey,
+									// SAFETY: this mutation predicts this collection's rows; cross-target callbacks must use shared correlation fields.
+									matches: config.matches as PredictionMatch | undefined,
+									onPredictionError: predictionError,
+									optimistic: config.optimistic
+										? (edit) =>
+												config.optimistic!(input, editor(collection, edit, localId, targets))
+										: undefined,
+								},
+								retry,
+							)
+							prepared.resolve()
+							return presentation
+						} finally {
+							// journal.run retains its edited sources synchronously.
+							release()
+						}
 					}
 					const sources = [...runtime.sources].filter((source) =>
 						restoredTargets.includes(source.id),
 					)
-					if (!baseReady && !refused) collection.startSyncImmediate()
 					const ready = sources.every((source) => source.ready()) && (baseReady || refused)
-					const presentation = ready
-						? run()
-						: Promise.all([
-								Promise.race([base.promise, cacheLoaded.promise]),
-								...sources.map((source) => {
-									if (!source.ready()) source.collection.startSyncImmediate()
-									return Promise.race([source.base, source.cacheLoaded])
-								}),
+					const wait = () => {
+						try {
+							// A pending activation has no transaction yet to prevent producer GC.
+							for (const target of new Set([
+								collection,
+								...sources.map((source) => source.collection),
+							]))
+								retained.push(target.subscribeChanges(() => {}))
+							const rejected = deferred<never>()
+							void answer().catch(rejected.reject)
+							return Promise.race([
+								Promise.all([
+									Promise.race([base.promise, cacheLoaded.promise]),
+									...sources.map((source) => Promise.race([source.base, source.cacheLoaded])),
+								]),
+								lifetimeEnded.promise,
+								...sources.map((source) => source.lifetimeEnded),
+								rejected.promise,
 							]).then(run)
-					void presentation.catch((cause) => prepared.reject(cause))
+						} catch (cause) {
+							release()
+							throw cause
+						}
+					}
+					const presentation = ready ? run() : wait()
+					void presentation.catch((cause) => {
+						release()
+						prepared.reject(cause)
+					})
 					return { presentation, prepared: prepared.promise }
 				},
 				async landed(entry) {
@@ -1580,6 +1616,9 @@ function collectionForSession<
 	) as Functions<P>
 
 	runtime.sources.add({
+		get lifetimeEnded() {
+			return lifetimeEnded.promise
+		},
 		get base() {
 			return base.promise
 		},
@@ -1730,6 +1769,7 @@ function session(
 	let closed = false,
 		writes = Promise.resolve()
 	const sources = new Set<{
+		lifetimeEnded: Promise<never>
 		base: Promise<void>
 		cacheLoaded: Promise<void>
 		ready(): boolean

@@ -10,18 +10,35 @@ export type KitScopeProps = {
 	onError?: (cause: unknown) => void
 }
 
+type ScopeCommit = {
+	kit: KitScopeProps['kit']
+	scope: string | null
+	identity: string | null | undefined
+	waiting: boolean
+	initial: boolean
+	target: string | null
+	operation?: Promise<void>
+	pending?: object
+}
+
+// Preserve the identity fence across component replacement, for the lifetime of the kit.
+const scopes = new WeakMap<KitScopeProps['kit'], ScopeCommit>()
+
 /** Drive a module-level kit from Convex's confirmed auth context. Renders nothing. */
 export function KitScope({ kit, scope, identity, onError }: KitScopeProps) {
 	const { isLoading, isAuthenticated } = useConvexAuth()
-	const committed = useRef({
+	const committed = useRef<ScopeCommit>({
 		kit,
 		scope,
 		identity,
 		waiting: false,
 		initial: scope !== null && kit.initialScope === scope,
+		target: null,
 	})
 	useEffect(() => {
-		const previous = committed.current
+		const previous = scopes.get(kit) ?? committed.current
+		const remounting = previous.pending !== undefined
+		previous.pending = undefined
 		const waiting =
 			previous.kit === kit &&
 			previous.scope !== null &&
@@ -36,7 +53,22 @@ export function KitScope({ kit, scope, identity, onError }: KitScopeProps) {
 			previous.scope === scope &&
 			previous.identity === identity &&
 			isLoading
-		committed.current = { kit, scope, identity, waiting: waiting && confirmed, initial }
+		const target = initial || (confirmed && !waiting) ? scope : null
+		const unchanged =
+			remounting &&
+			previous.scope === scope &&
+			previous.identity === identity &&
+			previous.target === target
+		const current: ScopeCommit = {
+			kit,
+			scope,
+			identity,
+			waiting: waiting && confirmed,
+			initial,
+			target,
+		}
+		committed.current = current
+		scopes.set(kit, current)
 		let active = true
 		const warning =
 			process.env.NODE_ENV !== 'production' && waiting && confirmed
@@ -48,9 +80,11 @@ export function KitScope({ kit, scope, identity, onError }: KitScopeProps) {
 						3000,
 					)
 				: undefined
-		void kit.setScope(initial || (confirmed && !waiting) ? scope : null).catch((cause) => {
+		current.operation = (unchanged ? previous.operation : undefined) ?? kit.setScope(target)
+		void current.operation.catch((cause) => {
 			if (!active) return
 			// A failed open must not leave the previous or partially opened scope visible.
+			current.target = null
 			void kit.setScope(null).catch(() => {})
 			if (onError) onError(cause)
 			else if (process.env.NODE_ENV !== 'production')
@@ -63,7 +97,17 @@ export function KitScope({ kit, scope, identity, onError }: KitScopeProps) {
 	}, [kit, scope, identity, isLoading, isAuthenticated, onError])
 	useEffect(
 		() => () => {
-			void kit.setScope(null).catch(() => {})
+			const current = scopes.get(kit)
+			if (!current) return
+			const pending = {}
+			current.pending = pending
+			queueMicrotask(() => {
+				if (current.pending !== pending) return
+				current.pending = undefined
+				current.initial = current.scope !== null && kit.initialScope === current.scope
+				current.target = null
+				void kit.setScope(null).catch(() => {})
+			})
 		},
 		[kit],
 	)

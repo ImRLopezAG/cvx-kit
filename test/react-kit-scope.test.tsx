@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { Component, StrictMode, createElement, type ReactNode } from 'react'
 import { act } from 'react-dom/test-utils'
+import { flushSync } from 'react-dom'
 import { createRoot } from 'react-dom/client'
 import { ConvexProviderWithAuth, type ConvexReactClient } from 'convex/react'
 import { makeFunctionReference } from 'convex/server'
@@ -15,6 +16,102 @@ const query = makeFunctionReference<'query', {}, { _id: string }[]>('gate:rows')
 const key = (scope: string) =>
 	JSON.stringify([1, scope, 'collection', 'gate:rows', 'rows', null, '', '{}', true])
 const pause = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+test.each(['remount', 'strict remount', 'separate commits', 'identity remount', 'scope remount'])(
+	'KitScope %s preserves scope only for the same confirmed identity',
+	async (mode) => {
+		const fixture = await testStorage('memory')
+		const net = nativeClient('react')
+		// SAFETY: nativeClient('react') constructs a ConvexReactClient.
+		const client = net.client as ConvexReactClient
+		const stop = client.watchQuery(query, {}).onUpdate(() => {})
+		const beforeScope = vi.fn()
+		const kit = createKit({ client, adapter: fixture.store, scope: null, beforeScope })
+		const rows = kit.collection({ id: 'rows', query })
+		const calls = vi.spyOn(kit, 'setScope')
+		const root = createRoot(document.createElement('div'))
+		let mount = 0
+		let identity = 'a'
+		let scope = 'shared'
+		let fetchAccessToken = async () => 'token-a'
+		const useAuth = () => ({ isLoading: false, isAuthenticated: true, fetchAccessToken })
+		const render = () =>
+			act(async () => {
+				if (mode === 'separate commits' && mount > 0)
+					flushSync(() => root.render(createElement(ConvexProviderWithAuth, { client, useAuth })))
+				const child = createElement(KitScope, {
+					kit,
+					scope,
+					identity: mode === 'scope remount' ? undefined : identity,
+					key: mount,
+				})
+				flushSync(() =>
+					root.render(
+						createElement(
+							ConvexProviderWithAuth,
+							{ client, useAuth },
+							mode === 'strict remount' ? createElement(StrictMode, {}, child) : child,
+						),
+					),
+				)
+				await pause()
+			})
+		try {
+			const ready = rows.preload()
+			await render()
+			net.open()
+			await pause()
+			await act(async () => {
+				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'a' }])
+				await pause()
+			})
+			await ready
+			await rows.utils.awaitSync()
+			expect(rows.toArray.map((row) => row._id)).toEqual(['a'])
+			const preparations = beforeScope.mock.calls.length
+			calls.mockClear()
+			mount++
+			if (mode === 'identity remount') identity = 'b'
+			if (mode === 'scope remount') scope = 'other'
+			await render()
+			if (mode === 'identity remount' || mode === 'scope remount') {
+				expect(calls.mock.calls.map(([scope]) => scope)).toEqual([null])
+				expect(rows.toArray).toEqual([])
+				// Query traffic with the old fetcher must not confirm a new identity.
+				await act(async () => {
+					net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'stale' }])
+					await pause()
+				})
+				expect(calls.mock.calls.map(([scope]) => scope)).toEqual([null])
+			} else {
+				expect(calls).not.toHaveBeenCalled()
+				expect(rows.toArray.map((row) => row._id)).toEqual(['a'])
+			}
+			expect(beforeScope).toHaveBeenCalledTimes(preparations)
+			if (mode === 'identity remount' || mode === 'scope remount') {
+				fetchAccessToken = async () => 'token-b'
+				await render()
+				expect(calls.mock.calls.some(([next]) => next !== null)).toBe(false)
+				await act(async () => {
+					net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'b' }])
+					await pause()
+				})
+				expect(calls.mock.calls.at(-1)?.[0]).toBe(scope)
+			}
+			calls.mockClear()
+			act(() => root.unmount())
+			expect(calls).not.toHaveBeenCalled()
+			await Promise.resolve()
+			expect(calls.mock.calls.map(([scope]) => scope)).toEqual([null])
+		} finally {
+			await act(async () => root.unmount())
+			await kit.close()
+			stop()
+			await client.close()
+			await fixture.cleanup()
+		}
+	},
+)
 
 test.each(storageKinds)(
 	'%s KitScope real provider confirms sign-in and identity changes before saving',
@@ -110,6 +207,63 @@ test.each(storageKinds)(
 	},
 )
 
+test('KitScope remount shares an in-flight open and reports its failure to the mounted handler', async () => {
+	const fixture = await testStorage('memory')
+	const net = nativeClient('react')
+	// SAFETY: nativeClient('react') constructs a ConvexReactClient.
+	const client = net.client as ConvexReactClient
+	const stop = client.watchQuery(query, {}).onUpdate(() => {})
+	let rejectOpen!: (cause: Error) => void
+	const opening = new Promise<void>((_, reject) => {
+		rejectOpen = reject
+	})
+	const beforeScope = vi.fn(() => opening)
+	const kit = createKit({ client, adapter: fixture.store, scope: null, beforeScope })
+	const calls = vi.spyOn(kit, 'setScope')
+	const onError = vi.fn()
+	const root = createRoot(document.createElement('div'))
+	const fetchAccessToken = async () => 'token-a'
+	const useAuth = () => ({ isLoading: false, isAuthenticated: true, fetchAccessToken })
+	const render = (key: number) =>
+		act(async () => {
+			root.render(
+				createElement(
+					ConvexProviderWithAuth,
+					{ client, useAuth },
+					createElement(KitScope, { kit, scope: 'a', identity: 'a', key, onError }),
+				),
+			)
+			await pause()
+		})
+	try {
+		await render(0)
+		net.open()
+		await pause()
+		await act(async () => {
+			net.transition(net.adds().at(-1)!.queryId, 'success', [])
+			await pause()
+		})
+		expect(beforeScope).toHaveBeenCalledTimes(1)
+		calls.mockClear()
+		await render(1)
+		expect(calls).not.toHaveBeenCalled()
+		expect(beforeScope).toHaveBeenCalledTimes(1)
+		const failure = new Error('preparation failed after remount')
+		await act(async () => {
+			rejectOpen(failure)
+			await pause()
+		})
+		expect(calls.mock.calls.map(([scope]) => scope)).toEqual([null])
+		expect(onError).toHaveBeenCalledExactlyOnceWith(failure)
+	} finally {
+		await act(async () => root.unmount())
+		await kit.close()
+		stop()
+		await client.close()
+		await fixture.cleanup()
+	}
+})
+
 test('KitScope keeps rows during real SDK same-viewer scheduled token refresh', async () => {
 	vi.useFakeTimers()
 	const fixture = await testStorage('memory')
@@ -189,29 +343,58 @@ test.each(storageKinds)(
 		const net = nativeClient('react')
 		// SAFETY: this fixture constructs the selected React SDK client.
 		const client = net.client as ConvexReactClient
-		const kit = createKit({ client, adapter: fixture.store, scope: 'a' })
+		const beforeScope = vi.fn()
+		const kit = createKit({ client, adapter: fixture.store, scope: 'a', beforeScope })
+		const calls = vi.spyOn(kit, 'setScope')
 		const rows = kit.collection({ id: 'rows', query })
+		rows.startSyncImmediate()
+		let mount = 0
 		const root = createRoot(document.createElement('div'))
 		const fetchAccessToken = async () => new Promise<string>(() => {})
 		const useAuth = () => ({ isLoading: false, isAuthenticated: true, fetchAccessToken })
 		try {
-			await act(async () => {
-				root.render(
-					createElement(
-						StrictMode,
-						{},
+			const render = () =>
+				act(async () => {
+					root.render(
 						createElement(
-							ConvexProviderWithAuth,
-							{ client, useAuth },
-							createElement(KitScope, { kit, scope: 'a' }),
+							StrictMode,
+							{},
+							createElement(
+								ConvexProviderWithAuth,
+								{ client, useAuth },
+								createElement(KitScope, { kit, scope: 'a', key: mount }),
+							),
 						),
-					),
-				)
-				await pause()
-			})
+					)
+					await pause()
+				})
+			await render()
 			await expect.poll(() => rows.toArray.map((row) => row._id)).toEqual(['saved-a'])
 			expect(rows.toArray.map((row) => row._id)).toEqual(['saved-a'])
 			expect(rows.utils.getState().status).toBe('historical')
+			expect(beforeScope.mock.calls).toEqual([['a', { confirmed: false }]])
+			calls.mockClear()
+			mount++
+			await render()
+			expect(calls).not.toHaveBeenCalled()
+			expect(beforeScope).toHaveBeenCalledTimes(1)
+			expect(rows.toArray.map((row) => row._id)).toEqual(['saved-a'])
+			// A genuine unmount enters pending; a later fresh-client remount can preview again.
+			await act(async () => {
+				root.render(
+					createElement(StrictMode, {}, createElement(ConvexProviderWithAuth, { client, useAuth })),
+				)
+				await pause()
+			})
+			expect(calls.mock.calls.at(-1)?.[0]).toBe(null)
+			expect(rows.toArray).toEqual([])
+			mount++
+			await render()
+			await expect.poll(() => rows.toArray.map((row) => row._id)).toEqual(['saved-a'])
+			expect(beforeScope.mock.calls).toEqual([
+				['a', { confirmed: false }],
+				['a', { confirmed: false }],
+			])
 		} finally {
 			await act(async () => root.unmount())
 			await kit.close()

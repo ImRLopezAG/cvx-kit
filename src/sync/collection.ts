@@ -1,6 +1,12 @@
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- Convex callbacks, stored JSON and function-or-args options are parsed at this I/O boundary. */
 import { ScopeRetiredError } from './opened-scopes'
-import { clientBoundary, ownedQuery, mutationsInFlight, canAcknowledge } from './client'
+import {
+	clientBoundary,
+	ownedQuery,
+	mutationsInFlight,
+	canAcknowledge,
+	recheckClient,
+} from './client'
 import { deliveryQueue, type KitWriteState, type UncertainWrite, decodeArgs } from './delivery'
 import { optimisticWrites, type SyncOptimisticEditor, type PredictionMatch } from './journal'
 import { createCollection, whenSyncAccepted, type Collection, type UtilsRecord } from '@tanstack/db'
@@ -301,6 +307,7 @@ export function kitCollection<
 					},
 				})
 	function saveSnapshot(value: unknown) {
+		if (!canAcknowledge(client)) return
 		const bytes = encode(value)
 		if (bytes !== lastSnapshot) evicted = false
 		lastSnapshot = bytes
@@ -314,7 +321,7 @@ export function kitCollection<
 				if (!permit.allows() || stopped || evicted || bytes !== lastSnapshot) return false
 				// SDK optimistic callbacks precede its inflight counter increment. This queued
 				// check runs after that synchronous call, without wrapping the app's mutation.
-				if (mutationsInFlight(client)) return false
+				if (mutationsInFlight(client) || !canAcknowledge(client)) return false
 				const saved = await runtime.store.write(key, bytes)
 				if (deferredSnapshot === bytes) deferredSnapshot = undefined
 				return saved
@@ -462,7 +469,10 @@ export function kitCollection<
 						false,
 					)
 					.catch(() => {})
-					.finally(() => cacheLoaded.resolve())
+					.finally(() => {
+						cacheLoaded.resolve()
+						if (valid()) recheckClient(client)
+					})
 				open(initialArgs, null)
 				return () => {
 					stop()

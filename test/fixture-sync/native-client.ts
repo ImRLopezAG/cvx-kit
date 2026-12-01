@@ -14,7 +14,13 @@ export function nativeClient(kind: 'simple' | 'react') {
 			paginationOpts?: { id?: number; cursor: string | null; numItems: number; endCursor?: string }
 		}[]
 	}
-	type Message = { requestId?: number; type: string; newVersion: number; modifications: Add[] }
+	type Message = {
+		requestId?: number
+		baseVersion?: number
+		type: string
+		newVersion: number
+		modifications: Add[]
+	}
 	class Socket {
 		onopen?: () => void
 		onmessage?: (event: { data: string }) => void
@@ -90,7 +96,8 @@ export function nativeClient(kind: 'simple' | 'react') {
 		) {
 			const endVersion = {
 				querySet: socket.sent.filter((m) => m.type === 'ModifyQuerySet').at(-1)!.newVersion,
-				identity: 0,
+				identity:
+					(socket.sent.filter((m) => m.type === 'Authenticate').at(-1)?.baseVersion ?? -1) + 1,
 				ts: timestamp(++tick),
 			}
 			socket.onmessage?.({

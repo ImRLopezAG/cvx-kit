@@ -192,12 +192,30 @@ const freshReaders = new WeakMap<object, () => Promise<object[]>>()
 const sessions = new WeakMap<object, WeakMap<object, Map<string, ReturnType<typeof session>>>>()
 const detachScope = new WeakMap<object, (preserve?: boolean) => void>()
 const baseKeys = new WeakMap<object, Set<Key>>()
+const pageSessions = new WeakMap<object, { readonly id: number }>()
 
 export function kitCollection<
 	Q extends Query,
 	M extends MutationRefs = {},
 	P extends QueryRefs = {},
 >(options: KitCollectionOptions<Q, M, P>): KitCollection<Extract<Row<Q>, object>, M, P> {
+	if (options.beforeScope) {
+		const { id, query, args, mutations, queries, getKey, pageSize } = options
+		// Preparation needs the same replacement lifecycle as module-level kits.
+		const kit = createKit(options)
+		// SAFETY: these are the collection fields of the already-validated input type.
+		const collection = kit.collection<Q, M, P>({
+			id,
+			query,
+			args,
+			mutations,
+			queries,
+			getKey,
+			pageSize,
+		} as Omit<KitCollectionOptions<Q, M, P>, keyof KitOptions>)
+		collection.utils.close = kit.close
+		return collection
+	}
 	if (options.adapter instanceof Promise) void options.adapter.catch(() => {})
 	return collectionForSession({ ...options, ...sessionOptions(options) })
 }
@@ -230,17 +248,25 @@ export function createKit(inputOptions: KitOptions) {
 	if (inputOptions.adapter instanceof Promise) void inputOptions.adapter.catch(() => {})
 	const initialScope =
 		inputOptions.scope !== null && freshClient(inputOptions.client) ? inputOptions.scope : null
-	let options: SessionOptions = {
-		...sessionOptions(inputOptions),
-		waitForEvidence: initialScope !== null,
-		requireEvidence: initialScope === null,
-		onConfirmed: () => {
-			void switchScope(requested, true).catch(() => {})
-		},
-	}
 	let requested = inputOptions.scope
 	let hadScope = requested !== null
+	function openOptions(next: string | null, confirming = false): SessionOptions {
+		const fresh = next !== null && freshClient(inputOptions.client)
+		return {
+			...sessionOptions({ ...inputOptions, scope: next }),
+			preserveRows: confirming,
+			hidePendingRows: hadScope,
+			waitForEvidence: fresh,
+			requireEvidence: !fresh,
+			beforeScope: confirming || next === null ? undefined : inputOptions.beforeScope,
+			onConfirmed: () => {
+				if (next === requested) void switchScope(next, true).catch(() => {})
+			},
+		}
+	}
+	let options = openOptions(requested)
 	let switching = false
+	let confirmingScope = false
 	let closed = false
 	let generation = 0
 	let completion = Promise.resolve()
@@ -264,6 +290,7 @@ export function createKit(inputOptions: KitOptions) {
 		requested = next
 		hadScope ||= next !== null
 		switching = true
+		confirmingScope = confirming
 		const epoch = ++generation
 		const retiring = currentSession()
 		const previous = completion
@@ -304,13 +331,7 @@ export function createKit(inputOptions: KitOptions) {
 				await retiring.close()
 			} else await (closing ?? detach())
 			if (closed || epoch !== generation) return
-			options = {
-				...sessionOptions({ ...inputOptions, scope: next }),
-				preserveRows: confirming,
-				hidePendingRows: hadScope,
-				waitForEvidence: false,
-			}
-			if (confirming) options.beforeScope = undefined
+			options = openOptions(next, confirming)
 			runtime = shared(options)
 			await runtime.verify()
 			if (closed || epoch !== generation) return
@@ -333,7 +354,7 @@ export function createKit(inputOptions: KitOptions) {
 	return {
 		/** Matching initial scope may restore while the fresh client's auth is loading. */
 		get initialScope() {
-			return initialScope
+			return freshClient(inputOptions.client) ? initialScope : null
 		},
 		collection<Q extends Query, M extends MutationRefs = {}, P extends QueryRefs = {}>(
 			input: Omit<KitCollectionOptions<Q, M, P>, keyof KitOptions>,
@@ -346,8 +367,18 @@ export function createKit(inputOptions: KitOptions) {
 				return collectionForSession({ ...options, ...input } as KitCollectionOptions<Q, M, P> &
 					SessionOptions)
 			}
-			const binding = switchableCollection<Q, M, P>(input, options, unavailable, () =>
-				collections.delete(input.id),
+			const binding = switchableCollection<Q, M, P>(
+				input,
+				options,
+				unavailable,
+				() => collections.delete(input.id),
+				() => {
+					if (!switching || !confirmingScope) return
+					const epoch = generation
+					return completion.then(() => {
+						if (epoch !== generation) throw new ScopeRetiredError()
+					})
+				},
 			)
 			collections.set(input.id, binding)
 			return binding.collection
@@ -385,6 +416,7 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	initial: SessionOptions,
 	unavailable: () => boolean,
 	onRelease: () => void,
+	confirmation: () => Promise<void> | undefined,
 ) {
 	const subscriptions =
 		'close' in initial.client ? retainedSubscriptions(clientBoundary(initial.client)) : undefined
@@ -434,7 +466,16 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 				writeListeners.delete(listener)
 			}
 		},
-		awaitSync: () => guard(() => current.awaitSync()),
+		async awaitSync() {
+			try {
+				await guard(() => current.awaitSync())
+			} catch (cause) {
+				const preparing = confirmation()
+				if (!preparing) throw cause
+				await preparing
+				await guard(() => current.awaitSync())
+			}
+		},
 		refresh: () => guard(() => current.refresh()),
 		retryPersistence: () => guard(() => current.retryPersistence()),
 		purge: () => guard(() => current.purge()),
@@ -625,6 +666,7 @@ function collectionForSession<
 		return readOwner.signal
 	}
 	let clear = () => {}
+	let finishRun = () => {}
 	let stop = () => {},
 		publish: (rows: R[], historical?: boolean) => void = () => {}
 	let first = deferred<void>(),
@@ -661,6 +703,7 @@ function collectionForSession<
 		pageSize === undefined
 			? undefined
 			: cursorPages<R>({
+					id: reuse && options.preserveRows ? pageSessions.get(reuse)?.id : undefined,
 					size: pageSize,
 					key: keyOf,
 					maxBytes: Math.min(
@@ -796,6 +839,7 @@ function collectionForSession<
 		sync: {
 			rowUpdateMode: 'full',
 			sync(params) {
+				finishRun = params.markReady
 				if (stopped || runtime.closed) throw new Error('Collection is closed')
 				runtime.start()
 				first = deferred<void>()
@@ -905,6 +949,7 @@ function collectionForSession<
 	}
 	// SAFETY: aliases and loadMore are assigned before the collection is exposed.
 	const collection = reuse ?? (createCollection<R, Key, KitUtils>(config) as KitCollection<R, M, P>)
+	if (paginated) pageSessions.set(collection, paginated)
 	if (reuse) reuse.config.sync = config.sync
 	function fail(cause: unknown) {
 		if (stopped || runtime.closed) return
@@ -1340,6 +1385,9 @@ function collectionForSession<
 	detachScope.set(collection, (preserve = false) => {
 		if (stopped && !refused && !scopeDetached) return
 		scopeDetached = true
+		// Finish a provisional reload before the confirmed run replaces its source.
+		// Publication is held by the binding, so no intermediate projection escapes.
+		if (preserve) finishRun()
 		stopped = true
 		// oxlint-disable-next-line anti-slop/no-known-value-widening -- Shared error slot also holds opaque server failures.
 		error = new LocalClientError('Collection scope changed')

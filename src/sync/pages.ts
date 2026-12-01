@@ -32,6 +32,7 @@ type Page<R> = {
 let paginationId = 0
 /** Cursor subscriptions mirror Convex's split protocol; completed bounded pages retain their boundary. */
 export function cursorPages<R extends object>(config: {
+	id?: number
 	size: number
 	key(row: R): string | number
 	subscribe(
@@ -44,7 +45,7 @@ export function cursorPages<R extends object>(config: {
 	reset?(): void
 	maxBytes: number
 }) {
-	let id = ++paginationId,
+	let id = config.id ?? ++paginationId,
 		pages: Page<R>[] = [],
 		wanted = 1,
 		stopped = false,
@@ -281,6 +282,9 @@ export function cursorPages<R extends object>(config: {
 		subscribe(first)
 	}
 	return {
+		get id() {
+			return id
+		},
 		start() {
 			stopped = false
 			if (!pages.length) {

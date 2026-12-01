@@ -28,6 +28,9 @@ const boundaries = new WeakMap<KitClient, KitClient>()
 const clientRechecks = new WeakMap<KitClient, () => void>()
 /** Retry cached delivery after a collection's durable refusal metadata loads. */
 export const recheckClient = (client: KitClient) => clientRechecks.get(client)?.()
+const publications = new WeakMap<KitClient, () => boolean>()
+/** Display needs a confirmed viewer, but may include a native optimistic overlay. */
+export const canPublish = (client: KitClient) => publications.get(client)?.() ?? true
 const acknowledgements = new WeakMap<KitClient, () => boolean>()
 /** A local SDK overlay must not clear a durable query refusal. */
 export const canAcknowledge = (client: KitClient) => acknowledgements.get(client)?.() ?? true
@@ -85,7 +88,8 @@ export function clientBoundary(client: KitClient): KitClient {
 	let closed = 'closed' in client && client.closed === true
 	let sync = native && !closed ? nativeSync(client) : undefined
 	let unsupported = native && !closed && !sync
-	let notifyingSafe = true
+	let notifyingSafe = true,
+		notifyingVisible = true
 	const closers = new Set<() => void>(),
 		rechecks = new Set<() => void>()
 	const closedError = () => new LocalClientError('The query owner or Convex client is closed')
@@ -94,6 +98,7 @@ export function clientBoundary(client: KitClient): KitClient {
 	const eligible = (
 		ref?: Parameters<typeof getFunctionName>[0],
 		args: DefaultFunctionArgs = {},
+		authoritative = true,
 	) => {
 		if (closed || unsupported) return false
 		if (!native) return true
@@ -108,11 +113,12 @@ export function clientBoundary(client: KitClient): KitClient {
 				state.isWebSocketConnected &&
 				base.hasSyncedPastLastReconnect() &&
 				base.state.identityVersion === base.remoteQuerySet.version.identity &&
-				!mutationsInFlight(client) &&
-				(!ref ||
-					base.remoteQuerySet
-						.remoteQueryResults()
-						.has(base.state.queryId(getFunctionName(ref), args)!))
+				(!authoritative ||
+					(!mutationsInFlight(client) &&
+						(!ref ||
+							base.remoteQuerySet
+								.remoteQueryResults()
+								.has(base.state.queryId(getFunctionName(ref), args)!))))
 			)
 		} catch {
 			unsupported = true
@@ -178,12 +184,15 @@ export function clientBoundary(client: KitClient): KitClient {
 			}
 			const publish = (send: () => void) => {
 				if (!active || closed) return
-				const previousSafe = notifyingSafe
+				const previousSafe = notifyingSafe,
+					previousVisible = notifyingVisible
+				notifyingVisible = eligible(ref, args, false)
 				notifyingSafe = eligible(ref, args)
 				try {
 					send()
 				} finally {
 					notifyingSafe = previousSafe
+					notifyingVisible = previousVisible
 				}
 			}
 			const notify = () => {
@@ -304,6 +313,9 @@ export function clientBoundary(client: KitClient): KitClient {
 		reads.set(boundary, read)
 	}
 	if (client.mutation) boundary.mutation = client.mutation.bind(client)
+	const canDisplay = () => notifyingVisible && eligible(undefined, {}, false)
+	publications.set(client, canDisplay)
+	publications.set(boundary, canDisplay)
 	const canAccept = () => notifyingSafe && eligible()
 	acknowledgements.set(client, canAccept)
 	acknowledgements.set(boundary, canAccept)

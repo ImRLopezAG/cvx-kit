@@ -7,6 +7,7 @@ import {
 	ownedQuery,
 	mutationsInFlight,
 	canAcknowledge,
+	canPublish,
 	recheckClient,
 	warnUnconfirmedScope,
 	freshClient,
@@ -1524,9 +1525,8 @@ function session(
 		},
 		grant(permit: ReturnType<typeof fence.acquire>) {
 			if (options.pending && options.hidePendingRows) return false
-			if (options.requireEvidence && !canAcknowledge(client)) return false
-			if (!evidenceReady) {
-				if (!canAcknowledge(client)) return false
+			if (options.requireEvidence && !canPublish(client)) return false
+			if (!evidenceReady && canAcknowledge(client)) {
 				evidenceReady = true
 				queue.changed()
 			}

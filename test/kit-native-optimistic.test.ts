@@ -4,7 +4,7 @@ import { createElement } from 'react'
 import { renderToString } from 'react-dom/server'
 import { ConvexProvider, useMutation } from 'convex/react'
 import { makeFunctionReference } from 'convex/server'
-import { kitCollection } from '../src/sync'
+import { kitCollection, createKit } from '../src/sync'
 import { refusalIdentity } from '../src/sync/refusal'
 import { clientBoundary, LocalClientError } from '../src/sync/client'
 import type { DeliveryWrite } from '../src/sync/delivery'
@@ -150,89 +150,101 @@ test.each(storageKinds)(
 	},
 )
 
-test.each(storageKinds)(
-	'%s shared native optimistic updates run but cannot retire uncertain commands or enter snapshots in flight',
-	async (kind) => {
-		const fixture = await testStorage(kind)
-		const net = nativeClient('react')
-		const scope = 'optimistic-evidence'
-		const saved = async () =>
-			JSON.stringify(
-				await Promise.all(
-					(await fixture.store.entries(scope)).map((entry) => fixture.store.read(scope, entry.key)),
-				),
-			)
-		const sent: DeliveryWrite = {
-			id: 'sent',
-			name: 'rows:write',
-			args: '{}',
-			fingerprint: 'rows\nwrite\nrows:write',
-			createdAt: 1,
-			collectionId: 'rows',
-			targets: ['rows'],
-			delivery: 'sent',
-			sentBy: 'previous',
-		}
-		await fixture.store.outbox!(scope, (state) => {
-			state.entries.push(sent)
-		})
-		const rows = kitCollection({
-			id: 'rows',
-			scope,
-			adapter: fixture.store,
-			client: net.client,
-			query,
-			mutations: {
-				write: { mutation, landed: (_args, result) => result.some((row) => row._id === 'landed') },
-			},
-		})
-		try {
-			void rows.preload().catch(() => {})
-			net.open()
-			const id = net.adds()[0]!.queryId
-			net.transition(id, 'success', [])
-			await rows.utils.awaitSync()
-			await expect
-				.poll(
-					() =>
-						rows.utils.getWriteState().pending.filter((entry) => entry.status === 'uncertain')
-							.length,
-				)
-				.toBe(1)
-			const nativeMutation = net.client.mutation
-			void net.client
-				.mutation(
-					mutation,
-					{},
-					{
-						optimisticUpdate(store) {
-							store.setQuery(query, {}, [{ _id: 'landed' }])
+for (const sdk of ['simple', 'react'] as const)
+	for (const fresh of [true, false])
+		test.each(storageKinds)(
+			`${sdk} ${fresh ? 'fresh' : 'replacement'} %s shared native optimistic updates run but cannot retire uncertain commands or enter snapshots in flight`,
+			async (kind) => {
+				const fixture = await testStorage(kind)
+				const net = nativeClient(sdk)
+				const scope = 'optimistic-evidence'
+				const saved = async () =>
+					JSON.stringify(
+						await Promise.all(
+							(await fixture.store.entries(scope)).map((entry) =>
+								fixture.store.read(scope, entry.key),
+							),
+						),
+					)
+				const sent: DeliveryWrite = {
+					id: 'sent',
+					name: 'rows:write',
+					args: '{}',
+					fingerprint: 'rows\nwrite\nrows:write',
+					createdAt: 1,
+					collectionId: 'rows',
+					targets: ['rows'],
+					delivery: 'sent',
+					sentBy: 'previous',
+				}
+				await fixture.store.outbox!(scope, (state) => {
+					state.entries.push(sent)
+				})
+				const kit = createKit({
+					client: net.client,
+					adapter: fixture.store,
+					scope: fresh ? scope : 'bootstrap',
+				})
+				const rows = kit.collection({
+					id: 'rows',
+					query,
+					mutations: {
+						write: {
+							mutation,
+							landed: (_args, result) => result.some((row) => row._id === 'landed'),
 						},
 					},
-				)
-				.catch(() => {})
-			await new Promise<void>((resolve) => setImmediate(resolve))
-			expect(net.client.mutation).toBe(nativeMutation)
-			// A non-fresh scope publishes only evidence, not an in-flight native overlay.
-			expect(rows.toArray).toEqual([])
-			expect(await fixture.store.outbox!(scope, (state) => state.entries.length)).toBe(1)
-			expect(net.mutations()).toHaveLength(1)
-			expect(await saved()).not.toContain('landed')
-			net.rejectMutation()
-			await expect.poll(() => rows.toArray).toEqual([])
-			net.transition(id, 'success', [{ _id: 'settled' }])
-			await expect.poll(saved).toContain('settled')
-			net.transition(id, 'success', [{ _id: 'landed' }])
-			await rows.utils.refresh()
-			expect(rows.utils.getWriteState().pendingCount).toBe(1)
-			expect(net.mutations()).toHaveLength(1)
-		} finally {
-			await rows.utils.close()
-			await net.client.close()
-			await fixture.cleanup()
-		}
-	},
-)
+				})
+				try {
+					void rows.preload().catch(() => {})
+					net.open()
+					const id = net.adds()[0]!.queryId
+					net.transition(id, 'success', [])
+					await rows.utils.awaitSync()
+					if (!fresh) {
+						await kit.setScope(scope)
+						await rows.utils.awaitSync()
+					}
+					await expect
+						.poll(
+							() =>
+								rows.utils.getWriteState().pending.filter((entry) => entry.status === 'uncertain')
+									.length,
+						)
+						.toBe(1)
+					const nativeMutation = net.client.mutation
+					void net.client
+						.mutation(
+							mutation,
+							{},
+							{
+								optimisticUpdate(store) {
+									store.setQuery(query, {}, [{ _id: 'landed' }])
+								},
+							},
+						)
+						.catch(() => {})
+					await new Promise<void>((resolve) => setImmediate(resolve))
+					expect(net.client.mutation).toBe(nativeMutation)
+					expect(rows.toArray.map((row) => row._id)).toEqual(['landed'])
+					expect(await fixture.store.outbox!(scope, (state) => state.entries.length)).toBe(1)
+					expect(net.mutations()).toHaveLength(1)
+					expect(await saved()).not.toContain('landed')
+					net.rejectMutation()
+					await expect.poll(() => rows.toArray).toEqual([])
+					net.transition(id, 'success', [{ _id: 'settled' }])
+					await expect.poll(saved).toContain('settled')
+					net.transition(id, 'success', [{ _id: 'landed' }])
+					await rows.utils.refresh()
+					expect(rows.utils.getWriteState().pendingCount).toBe(1)
+					expect(net.mutations()).toHaveLength(1)
+				} finally {
+					await kit.close()
+					await net.client.close()
+					await fixture.cleanup()
+				}
+			},
+		)
 
 test('unrelated native optimistic query works on the same React client without replacing mutation', async () => {
 	const net = nativeClient('react')

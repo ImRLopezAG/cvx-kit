@@ -2,11 +2,12 @@
 // SYNC_BROWSER_BEFORE=none|sync|async|registry, SYNC_BROWSER_DELAYS=0,1,2,5, SYNC_BROWSER_LOADS=50.
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, symlinkSync, rmSync, mkdirSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, symlinkSync, rmSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
 import { chromium } from '@playwright/test'
+import { autonomousReconnectChecks, interruptedStorageChecks } from '../test/fixture-sync/autonomous-reconnect-checks.mjs'
 import { deliveryReloadChecks } from '../test/fixture-sync/delivery-reload-checks.mjs'
 const { build } = createRequire(import.meta.url)('esbuild')
 const source = process.env.SYNC_BROWSER_SOURCE
@@ -35,7 +36,7 @@ const bundle = await build({
 		: [],
 	stdin: {
 		contents:
-			"import {deliveryPredictionBrowser} from './test/fixture-sync/delivery-prediction-browser.mjs'; import {storageLifecycleBrowser} from './test/fixture-sync/storage-lifecycle-browser.mjs'; import {freshOfflineBrowser} from './test/fixture-sync/fresh-offline-browser.mjs'; import {providerLoadBrowser} from './test/fixture-sync/provider-load-browser.mjs'; import {registryRecoveryBrowser} from './test/fixture-sync/registry-recovery-browser.mjs'; import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {cursorPages} from './src/sync/pages.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={deliveryPredictionBrowser,storageLifecycleBrowser,freshOfflineBrowser,providerLoadBrowser,registryRecoveryBrowser,cursorPages,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
+			"import {autonomousOfflineBrowser} from './test/fixture-sync/autonomous-offline-browser.mjs'; import {deliveryPredictionBrowser} from './test/fixture-sync/delivery-prediction-browser.mjs'; import {storageLifecycleBrowser} from './test/fixture-sync/storage-lifecycle-browser.mjs'; import {freshOfflineBrowser} from './test/fixture-sync/fresh-offline-browser.mjs'; import {providerLoadBrowser} from './test/fixture-sync/provider-load-browser.mjs'; import {registryRecoveryBrowser} from './test/fixture-sync/registry-recovery-browser.mjs'; import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {cursorPages} from './src/sync/pages.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={autonomousOfflineBrowser,deliveryPredictionBrowser,storageLifecycleBrowser,freshOfflineBrowser,providerLoadBrowser,registryRecoveryBrowser,cursorPages,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
 		resolveDir: process.cwd(),
 	},
 	bundle: true,
@@ -43,6 +44,7 @@ const bundle = await build({
 	format: 'iife',
 	platform: 'browser',
 })
+const sourceHashes = Object.fromEntries(['sync.ts', 'sync/client.ts', 'sync/collection.ts', 'sync/delivery.ts', 'sync/browser.ts', 'sync/outbox-state.ts'].map(file => [file, createHash('sha256').update(readFileSync(join(source ?? join(process.cwd(), 'src'), file))).digest('hex')]))
 const fixture = mkdtempSync('/tmp/sync-browser-outbox-')
 symlinkSync(join(process.cwd(), 'node_modules'), join(fixture, 'node_modules'), 'dir')
 await build({
@@ -97,6 +99,17 @@ try {
 		results.push(name)
 		console.log('PASS ' + name)
 	}
+	const saveEvidence = (label, observations) => {
+		mkdirSync('/tmp/sync', { recursive: true })
+		writeFileSync(process.env.SYNC_BROWSER_LOAD_OUT ?? `/tmp/sync/${label}.json`, JSON.stringify({
+			sourceHashes, browser: browser.version(), source: source ?? join(process.cwd(), 'src'),
+			sourceBundleSha256: createHash('sha256').update(bundle.outputFiles[0].text).digest('hex'),
+			limitations: 'Real Chromium, IndexedDB, Convex SDK and React provider; controlled protocol peer, no backend/JWT validation. No flush/resume/retry calls in liveness probes.',
+			observations,
+		}, null, 2))
+	}
+	await proof('autonomous-reconnect queued writes drain without caller assistance', () => autonomousReconnectChecks({ context, ready, saveEvidence }))
+	await proof('interrupted-storage deletion purge crash and partial schema reloads', () => interruptedStorageChecks({ context, ready, saveEvidence }))
 	await proof('fast-confirmation mounted provider loads at 0/1/2/5 ms', async () => {
 		const observations = []
 		const matrixId = crypto.randomUUID()

@@ -939,7 +939,7 @@ for (const kind of storageKinds)
 				'fresh-model:rows',
 			),
 			write = makeFunctionReference<'mutation', { marker: string }, string>('fresh-model:write')
-		const coverage = { seeds: 0, confirms: 0, never: 0, refused: 0, otherIdentity: 0, purged: 0 }
+		const coverage = { seeds: 0, confirms: 0, never: 0, refused: 0, otherIdentity: 0, purged: 0, quiescent: 0 }
 		try {
 			for (let seed = 0; seed < 64; seed++) {
 				const choose = random(seed + 1),
@@ -1063,10 +1063,26 @@ for (const kind of storageKinds)
 						await pump()
 						net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', name: 'server' }])
 						await expect.poll(() => confirmed).toBe(true)
-						await expect(rows.utils.flushWrites()).rejects.toThrow('switching')
+						// Let all old drain requests finish behind the closed preparation gate.
+						// A host flush/retry here would conceal a missing permitting-edge wake.
+						for (let n = 0; n < 1 + choose(16); n++) await pump()
 						expect(calls).toBe(0)
+						const refreshIdentity = seed % 8 === 0
+						if (refreshIdentity) {
+							net.client.setAuth(async () => `refreshed-token-${seed}`, () => {})
+							await pump()
+						}
 						preparation.resolve()
+						if (refreshIdentity) {
+							for (let n = 0; n < 2 + choose(8); n++) await pump()
+							net.transition(net.adds().at(-1)!.queryId, 'success', [], undefined, true)
+						}
+						await expect.poll(() => prepared && rows.utils.getState().status === 'live').toBe(true)
+						expect(rows.utils.getWriteState()).toMatchObject({ online: true, held: false })
+						// Quiescent invariant: queued + online + current evidence + completed
+						// preparation + no hold must reach handoff without another host command.
 						await expect.poll(() => calls).toBe(1)
+						coverage.quiescent++
 						effects++
 						native.resolve(`result:${seed}`)
 						await expect.poll(() => settlements).toBe(1)

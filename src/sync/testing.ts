@@ -183,7 +183,7 @@ export function testKit<
 						connections.delete(listener)
 					}
 				},
-				state: { identityVersion: 0, queryId },
+				state: { identityVersion: 0, queryId, hasAuth: () => confirmed },
 				remoteQuerySet: { version: { identity: 0 }, remoteQueryResults: () => remoteResults },
 			},
 		})

@@ -13,7 +13,14 @@ import {
 	warnUnconfirmedScope,
 	freshClient,
 } from './client'
-import { deliveryQueue, type KitWriteState, type UncertainWrite, decodeArgs } from './delivery'
+import {
+	deliveryQueue,
+	rejectedDeliveryReply,
+	type DeliveryReply,
+	type KitWriteState,
+	type UncertainWrite,
+	decodeArgs,
+} from './delivery'
 import { optimisticWrites, type SyncOptimisticEditor, type PredictionMatch } from './journal'
 import {
 	createCollection,
@@ -76,7 +83,9 @@ type Functions<M extends Record<string, FunctionReference<'query' | 'mutation'>>
 		...args: {} extends FunctionArgs<M[K]>
 			? [args?: FunctionArgs<M[K]>]
 			: [args: FunctionArgs<M[K]>]
-	) => Promise<FunctionReturnType<M[K]>>
+	) => M[K] extends Mutation
+		? DeliveryReply<FunctionReturnType<M[K]>>
+		: Promise<FunctionReturnType<M[K]>>
 }
 
 export type KitClient = (Pick<ConvexClient, 'onUpdate'> | Pick<ConvexReactClient, 'watchQuery'>) &
@@ -251,7 +260,7 @@ export function createKit(inputOptions: KitOptions) {
 		}
 	const reentrant = () => new LocalClientError('beforeScope must not call kit lifecycle methods')
 	if (inputOptions.adapter instanceof Promise) void inputOptions.adapter.catch(() => {})
-	const initialScope =
+	let initialScope =
 		inputOptions.scope !== null && freshClient(inputOptions.client) ? inputOptions.scope : null
 	let requested = inputOptions.scope
 	let hadScope = requested !== null
@@ -309,6 +318,8 @@ export function createKit(inputOptions: KitOptions) {
 		if (!confirming && next === requested && !failed && !currentSession().closed)
 			return completion.then(() => (next === null ? undefined : currentSession().verify()))
 		const sameScope = next !== null && next === requested
+		if (!hadScope && next !== null && freshClient(inputOptions.client)) initialScope = next
+		else if (!confirming && next !== requested) initialScope = null
 		cancelConfirmation()
 		preparations.clear()
 		purged = false
@@ -372,6 +383,7 @@ export function createKit(inputOptions: KitOptions) {
 			if (cause instanceof ScopeRetiredError && (closed || epoch !== generation)) return
 			if (epoch === generation) {
 				failed = true
+				initialScope = null
 				if (confirming) {
 					for (const binding of collections.values()) binding.detach()
 					void retiring.close().catch(() => {})
@@ -384,7 +396,7 @@ export function createKit(inputOptions: KitOptions) {
 	return {
 		/** Matching initial scope may restore while the fresh client's auth is loading. */
 		get initialScope() {
-			return freshClient(inputOptions.client) ? initialScope : null
+			return requested === initialScope && freshClient(inputOptions.client) ? initialScope : null
 		},
 		collection<Q extends Query, M extends MutationRefs = {}, P extends QueryRefs = {}>(
 			input: Omit<KitCollectionOptions<Q, M, P>, keyof KitOptions>,
@@ -451,6 +463,7 @@ export function createKit(inputOptions: KitOptions) {
 		purge: () => {
 			if (invokingPreparation) return Promise.reject(reentrant())
 			purged = true
+			initialScope = null
 			cancelConfirmation()
 			preparations.clear()
 			++generation
@@ -650,16 +663,23 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	// Keep destructured functions valid too; each invocation selects the current scope.
 	function aliases<F extends Record<string, FunctionReference<'query' | 'mutation'>>>(
 		read: () => Functions<F>,
+		mutation = false,
 	): Functions<F> {
 		// SAFETY: every alias forwards its original typed argument tuple to the same declared reference.
 		return Object.fromEntries(
 			Object.keys(read()).map((alias) => [
 				alias,
-				(...args: Parameters<Functions<F>[string]>) => guard(() => read()[alias](...args)),
+				(...args: Parameters<Functions<F>[string]>) => {
+					if (mutation && unavailable())
+						return rejectedDeliveryReply(
+							new LocalClientError('The kit is closed or switching scope'),
+						)
+					return guard(() => read()[alias](...args))
+				},
 			]),
 		) as Functions<F>
 	}
-	const mutationAliases = aliases<M>(() => mutations)
+	const mutationAliases = aliases<M>(() => mutations, true)
 	const queryAliases = aliases<P>(() => queries)
 	const install = () => {
 		collection.mutations = mutationAliases
@@ -1432,15 +1452,15 @@ function collectionForSession<
 				alias,
 				(input: DefaultFunctionArgs = {}) => {
 					if (options.pending || (runtime.awaitingEvidence && !options.waitForEvidence))
-						return Promise.reject(
+						return rejectedDeliveryReply(
 							new LocalClientError(
 								'The viewer is not confirmed; mutations require a confirmed scope',
 							),
 						)
 					if ((stopped && !refused) || runtime.closed)
-						return Promise.reject(error ?? new Error('Collection is closed'))
+						return rejectedDeliveryReply(error ?? new Error('Collection is closed'))
 					if (!client.mutation)
-						return Promise.reject(new Error('This Convex client has no mutation method'))
+						return rejectedDeliveryReply(new Error('This Convex client has no mutation method'))
 					runtime.start()
 					return runtime.queue.enqueue(registration, getFunctionName(config.mutation), input)
 				},
@@ -1854,7 +1874,9 @@ function session(
 			if (provisionalPreparation && options.onConfirmed && canPublish(client)) return false
 			if (options.pending && options.hidePendingRows) return false
 			if (options.requireEvidence && !canPublish(client)) return false
-			if (!evidenceReady && canAcknowledge(client)) {
+			// Identity/resync evidence can become usable again without a transport
+			// change or a changed query value. Every grant must wake the current queue.
+			if (canAcknowledge(client)) {
 				evidenceReady = true
 				queue.changed()
 			}

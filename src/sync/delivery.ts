@@ -60,6 +60,17 @@ import type { SyncPersistence } from './persistence'
 import type { SyncQueuedWrite, SyncFailedWrite, SyncOutboxState } from './outbox-state'
 import { isSyncEngineAcknowledgement } from './protocol'
 
+/** Native confirmation with an independent durable-admission receipt. */
+export type DeliveryReply<T> = Promise<T> & { readonly stored: Promise<void> }
+
+export function rejectedDeliveryReply<T = never>(cause: unknown): DeliveryReply<T> {
+	const reply = Promise.reject<T>(cause)
+	const stored = Promise.reject<void>(cause)
+	void reply.catch(() => {})
+	void stored.catch(() => {})
+	return Object.assign(reply, { stored })
+}
+
 /** Explicit purge removed a write before it could reach the native client. */
 export class WritesPurgedError extends Error {
 	readonly code = 'WRITES_PURGED'
@@ -1390,10 +1401,12 @@ export function deliveryQueue(config: {
 		},
 		enqueue(key: string, name: string, args: DefaultFunctionArgs) {
 			const unavailable = config.admissionError?.()
-			if (unavailable !== undefined) return Promise.reject(unavailable)
-			if (closed || purging) return Promise.reject(new Error('Collection is closed or purging'))
+			if (unavailable !== undefined) return rejectedDeliveryReply(unavailable)
+			if (closed || purging)
+				return rejectedDeliveryReply(new Error('Collection is closed or purging'))
 			const definition = definitions.get(key)
-			if (!definition) return Promise.reject(new Error('Mutation is not registered'))
+			if (!definition) return rejectedDeliveryReply(new Error('Mutation is not registered'))
+			const stored = deferred<void>()
 			const id = crypto.randomUUID()
 			const entry: DeliveryWrite = {
 				id,
@@ -1442,18 +1455,27 @@ export function deliveryQueue(config: {
 				.then(
 					(admitted) => {
 						if (!admitted) {
+							stored.reject(
+								purging || item.purged
+									? new WritesPurgedError()
+									: new Error('Write admission cancelled'),
+							)
 							if (purging || item.purged) return
 							finish(item, { error: new Error('Write admission cancelled') })
 							return
 						}
+						stored.resolve()
 						item.owner = 'queue'
 						if (!active(id, current)) return
 						void drain().catch(() => {})
 					},
-					(cause) => finish(item, { error: cause }),
+					(cause) => {
+						stored.reject(cause)
+						finish(item, { error: cause })
+					},
 				)
 			notify()
-			return item.reply.promise
+			return Object.assign(item.reply.promise, { stored: stored.promise })
 		},
 		async flush() {
 			await ready

@@ -12,6 +12,16 @@ are this file's matching section.
 
 ## [Unreleased]
 
+### Changed (experimental sync)
+
+- Mutation replies expose `.stored`, a separate promise for durable admission, so offline screens can show “saved on this device” without waiting for server confirmation.
+- Initial saved-row preview also accepts a native client's first open connection while its first token fetch is still pending, with no applied identity or cached results. Reconnected or already-used clients remain excluded. The host must still derive the initial scope from the same server session that issues the token: a write stored under scope A can be sent as B if the host supplies A with B's token.
+
+### Fixed (experimental sync)
+
+- A queued write could stay unsent after confirmation when an identity refresh overlapped confirmed preparation. Usable read evidence now wakes delivery even when the query value and socket state do not change.
+- A blank first socket connection no longer counts as viewer confirmation merely because the SDK has no outstanding requests.
+
 ## [2.0.0-rc.13]
 
 Fixes what two applications found on rc.12, and queues writes made before the session is confirmed. All changes are in the experimental sync module.
@@ -474,6 +484,11 @@ Closes the defects the Accord and one-office trials found on beta.6, and the fin
 - In a `k.union`, application parse prefers a member that accepts every key of the value over an earlier member that would strip some.
 
 ## [Unreleased]
+
+### Changed (experimental sync)
+
+- Mutation replies expose `.stored`, a separate promise for durable admission, so offline screens can show “saved on this device” without waiting for server confirmation.
+- Initial saved-row preview also accepts a native client's first open connection while its first token fetch is still pending, with no applied identity or cached results. Reconnected or already-used clients remain excluded. The host must still derive the initial scope from the same server session that issues the token: a write stored under scope A can be sent as B if the host supplies A with B's token.
 
 These changes are planned as 2.0.0, a breaking release that removes Zod from the kit. Follow the [2.0 migration guide](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/migration-v2.md); the codemod in `tools/codemod-v2/` rewrites the mechanical call sites and reports the rest.
 

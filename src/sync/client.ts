@@ -65,22 +65,31 @@ type NativeSync = {
 	addOnTransitionHandler(listener: () => void): () => void
 	state: {
 		identityVersion: number
+		hasAuth?(): boolean
 		queryId(name: string, args: DefaultFunctionArgs): number | null
 	}
 	remoteQuerySet: { version: { identity: number }; remoteQueryResults(): Map<number, unknown> }
 }
-/** A never-connected native client with no applied identity or cached query outcomes.
+/** A native client before any applied identity or cached query outcomes.
  * This proves absence of a previous server viewer, not completion of a token fetch. */
 export function freshClient(client: KitClient): boolean {
 	if (!('close' in client)) return false
-	const sync = nativeSync(client)
-	return (
-		!!sync &&
-		client.connectionState?.().connectionCount === 0 &&
-		sync.state.identityVersion === 0 &&
-		sync.remoteQuerySet.version.identity === 0 &&
-		sync.remoteQuerySet.remoteQueryResults().size === 0
-	)
+	try {
+		const sync = nativeSync(client)
+		const connections = client.connectionState?.().connectionCount
+		return (
+			!!sync &&
+			// Reconnect resets identity versions; only the initial connection is evidence.
+			(connections === 0 || connections === 1) &&
+			sync.state.identityVersion === 0 &&
+			sync.remoteQuerySet.version.identity === 0 &&
+			// While paused, the SDK can apply a token without incrementing its version.
+			sync.state.hasAuth?.() === false &&
+			sync.remoteQuerySet.remoteQueryResults().size === 0
+		)
+	} catch {
+		return false
+	}
 }
 
 /** Observe SDK evidence and lifetime without changing the app's mutation path. */
@@ -105,6 +114,8 @@ export function clientBoundary(client: KitClient): KitClient {
 	) => {
 		if (closed || unsupported) return false
 		if (!native) return true
+		// An empty first connection can report synced before any server evidence exists.
+		if (freshClient(client)) return false
 		try {
 			const base = nativeSync(client)
 			if (!base) {

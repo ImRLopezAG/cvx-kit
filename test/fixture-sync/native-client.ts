@@ -93,6 +93,7 @@ export function nativeClient(kind: 'simple' | 'react') {
 			outcome: 'failure' | 'success',
 			value: unknown = [],
 			errorData: Value = { code: 'FORBIDDEN' },
+			unchanged = false,
 		) {
 			const endVersion = {
 				querySet: socket.sent.filter((m) => m.type === 'ModifyQuerySet').at(-1)!.newVersion,
@@ -105,18 +106,20 @@ export function nativeClient(kind: 'simple' | 'react') {
 					type: 'Transition',
 					startVersion: version,
 					endVersion,
-					modifications: [
-						outcome === 'failure'
-							? {
-									type: 'QueryFailed',
-									queryId,
-									errorMessage: 'server refused',
-									errorData: convexToJson(errorData),
-									logLines: [],
-									journal: null,
-								}
-							: { type: 'QueryUpdated', queryId, value, logLines: [], journal: null },
-					],
+					modifications: unchanged
+						? []
+						: [
+								outcome === 'failure'
+									? {
+											type: 'QueryFailed',
+											queryId,
+											errorMessage: 'server refused',
+											errorData: convexToJson(errorData),
+											logLines: [],
+											journal: null,
+										}
+									: { type: 'QueryUpdated', queryId, value, logLines: [], journal: null },
+							],
 				}),
 			})
 			version = endVersion

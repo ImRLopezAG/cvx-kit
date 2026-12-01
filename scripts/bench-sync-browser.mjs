@@ -5,8 +5,10 @@
 // Compare --paginated vs array (default), --fresh vs saved (default),
 // and --initial-scope vs pending-to-open (default). --prepare adds an async beforeScope callback.
 // Scope timings include the committed empty frame and distinct B rows via a viewer query argument.
+// --creation-delay 150 --initial-scope starts the SDK before kit creation.
+// --auth-before-kit pending|applied|none separates preview eligibility cells.
 import { createHash } from 'node:crypto'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { createRequire } from 'node:module'
 import { execFileSync } from 'node:child_process'
@@ -19,6 +21,10 @@ const option = (name, fallback) =>
 const source = resolve(option('--source', 'src'))
 const samples = Number(option('--samples', '30'))
 const rtt = Number(option('--rtt', '80'))
+const creationDelay = Number(option('--creation-delay', '0'))
+const authBeforeKit = option('--auth-before-kit', 'pending')
+if (!['pending', 'applied', 'none'].includes(authBeforeKit))
+	throw Error('Invalid --auth-before-kit')
 const prediction = process.argv.includes('--prediction')
 const registry = process.argv.includes('--registry')
 const serverLedger = process.argv.includes('--server-ledger')
@@ -30,6 +36,8 @@ const queryDelay = Number(option('--query-delay', '0'))
 if (
 	!Number.isInteger(samples) ||
 	samples < 30 ||
+	!Number.isFinite(creationDelay) ||
+	creationDelay < 0 ||
 	!Number.isFinite(rtt) ||
 	rtt < 0 ||
 	!Number.isFinite(queryDelay) ||
@@ -59,7 +67,7 @@ const bundle = await build({
 		contents: `
 import {deliveryPredictionBrowser} from './test/fixture-sync/delivery-prediction-browser.mjs';
 globalThis.deliveryPredictionBrowser=deliveryPredictionBrowser;
-import React,{useLayoutEffect} from 'react';
+import React,{useLayoutEffect,useSyncExternalStore} from 'react';
 import {createRoot} from 'react-dom/client';
 import {ConvexReactClient,ConvexProviderWithAuth,useConvexAuth,useQuery,usePaginatedQuery} from 'convex/react';
 import {makeFunctionReference} from 'convex/server';
@@ -67,7 +75,7 @@ import {useLiveQuery} from '@tanstack/react-db';
 import {createKit,kitCollection} from ${JSON.stringify(source + '/sync.ts')};
 import {indexedDbAdapter} from ${JSON.stringify(source + '/sync/browser.ts')};
 import {KitScope} from ${JSON.stringify(source + '/react/kit-scope.ts')};
-globalThis.bench={React,useLayoutEffect,createRoot,ConvexReactClient,ConvexProviderWithAuth,useConvexAuth,useQuery,usePaginatedQuery,makeFunctionReference,useLiveQuery,createKit,kitCollection,indexedDbAdapter,KitScope};
+globalThis.bench={React,useLayoutEffect,useSyncExternalStore,createRoot,ConvexReactClient,ConvexProviderWithAuth,useConvexAuth,useQuery,usePaginatedQuery,makeFunctionReference,useLiveQuery,createKit,kitCollection,indexedDbAdapter,KitScope};
 `,
 	},
 	nodePaths: [resolve('node_modules')],
@@ -77,6 +85,21 @@ globalThis.bench={React,useLayoutEffect,createRoot,ConvexReactClient,ConvexProvi
 	format: 'iife',
 	define: { 'process.env.NODE_ENV': '"production"' },
 })
+const sourceHashes = Object.fromEntries(
+	[
+		'sync.ts',
+		'sync/client.ts',
+		'sync/collection.ts',
+		'sync/delivery.ts',
+		'sync/browser.ts',
+		'sync/outbox-state.ts',
+	].map((file) => [
+		file,
+		createHash('sha256')
+			.update(readFileSync(resolve(source, file)))
+			.digest('hex'),
+	]),
+)
 const browser = await chromium.launch({ headless: true })
 try {
 	const context = await browser.newContext()
@@ -133,10 +156,21 @@ try {
 				{ samples, registry, serverLedger },
 			)
 		: await page.evaluate(
-				async ({ samples, rtt, queryDelay, initialScope, paginated, fresh, prepare }) => {
+				async ({
+					samples,
+					rtt,
+					queryDelay,
+					initialScope,
+					paginated,
+					fresh,
+					prepare,
+					creationDelay,
+					authBeforeKit,
+				}) => {
 					const {
 						React,
 						useLayoutEffect,
+						useSyncExternalStore,
 						createRoot,
 						ConvexReactClient,
 						ConvexProviderWithAuth,
@@ -172,6 +206,7 @@ try {
 								setTimeout(() => {
 									if (!this.closed) {
 										this.readyState = 1
+										trace.push({ at: performance.now(), type: 'SocketOpen' })
 										this.onopen?.()
 									}
 								}, rtt / 2)
@@ -266,6 +301,7 @@ try {
 					for (let i = 0; i < samples; i++) {
 						let lastFrame,
 							viewer = 'A'
+						const start = performance.now()
 						const marks = {},
 							trace = [],
 							client = new ConvexReactClient('https://benchmark.convex.cloud', {
@@ -273,6 +309,31 @@ try {
 								logger: false,
 								unsavedChangesWarning: false,
 							})
+						const token =
+							'e30.' +
+							btoa(
+								JSON.stringify({
+									iat: Math.floor(Date.now() / 1000),
+									exp: Math.floor(Date.now() / 1000) + 3600,
+								}),
+							) +
+							'.sig'
+						// Start the native socket before render-time kit creation, as in Accord.
+						let releaseInitialToken
+						if (creationDelay) {
+							client.connectionState()
+							if (authBeforeKit === 'pending') {
+								const gate = new Promise((resolve) => {
+									releaseInitialToken = resolve
+								})
+								client.setAuth(async () => {
+									await gate
+									return token
+								})
+							} else if (authBeforeKit === 'applied') client.setAuth(async () => token)
+							await sleep(creationDelay)
+						}
+						marks.kitCreated = performance.now() - start
 						const kit = createKit({
 								scope: initialScope ? 'A' : null,
 								adapter: store,
@@ -285,15 +346,7 @@ try {
 								query: kitRef,
 								pageSize: paginated ? rows.length : undefined,
 							})
-						const token =
-							'e30.' +
-							btoa(
-								JSON.stringify({
-									iat: Math.floor(Date.now() / 1000),
-									exp: Math.floor(Date.now() / 1000) + 3600,
-								}),
-							) +
-							'.sig'
+						releaseInitialToken?.()
 						const fetchAccessToken = async () => token
 						function useAuth() {
 							return { isLoading: false, isAuthenticated: true, fetchAccessToken }
@@ -304,6 +357,7 @@ try {
 						// Both consumers mount in the same provider render. Different function names
 						// prevent SDK deduplication from giving the kit the hook's cached answer.
 						function Screen() {
+							useSyncExternalStore(collection.utils.subscribeState, collection.utils.getState)
 							const auth = useConvexAuth(),
 								plain = paginated
 									? usePaginatedQuery(hookRef, {}, { initialNumItems: rows.length }).results
@@ -320,6 +374,7 @@ try {
 								if (plain?.length) stamp('hookFirstRows')
 								if (local.data?.length) {
 									stamp('kitFirstRows')
+									if (collection.utils.getState().status === 'historical') stamp('kitSavedRows')
 									if (collection.utils.getState().status === 'live') stamp('kitLiveRows')
 								}
 							})
@@ -337,8 +392,7 @@ try {
 								if (status === 'historical') stamp('kitSavedCollection')
 							}
 						})
-						const root = createRoot(document.getElementById('root')),
-							start = performance.now()
+						const root = createRoot(document.getElementById('root'))
 						root.render(
 							h(
 								ConvexProviderWithAuth,
@@ -426,6 +480,8 @@ try {
 						samples,
 						rtt,
 						queryDelay,
+						creationDelay,
+						authBeforeKit,
 						initialScope,
 						paginated,
 						fresh,
@@ -434,6 +490,23 @@ try {
 						scopeRows:
 							'Distinct viewer-prefixed IDs from args() viewer; B frame must contain B only',
 						summary: {
+							savedFirst: {
+								count: observations.filter(
+									(o) =>
+										o.marks.kitSavedRows !== undefined &&
+										o.marks.kitSavedRows < o.marks.kitLiveRows,
+								).length,
+								total: samples,
+								fraction:
+									observations.filter(
+										(o) =>
+											o.marks.kitSavedRows !== undefined &&
+											o.marks.kitSavedRows < o.marks.kitLiveRows,
+									).length / samples,
+							},
+							kitFirstRowsMinusHook: stats(
+								observations.map((o) => o.marks.kitFirstRows - o.marks.hookFirstRows),
+							),
 							kitOpenedLiveMinusHook: stats(
 								observations.map((o) => o.marks.kitOpenedLive - o.marks.hookFirstRows),
 							),
@@ -446,6 +519,8 @@ try {
 									'kitFirstRows',
 									'kitLiveCollection',
 									'kitSavedCollection',
+									'kitSavedRows',
+									'kitCreated',
 								].map((key) => {
 									const values = observations
 										.map((o) => o.marks[key])
@@ -468,10 +543,21 @@ try {
 						observations,
 					}
 				},
-				{ samples, rtt, queryDelay, initialScope, paginated, fresh, prepare },
+				{
+					samples,
+					rtt,
+					queryDelay,
+					initialScope,
+					paginated,
+					fresh,
+					prepare,
+					creationDelay,
+					authBeforeKit,
+				},
 			)
 	const document = {
 		capturedAt: new Date().toISOString(),
+		sourceHashes,
 		head: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
 		source,
 		browser: browser.version(),

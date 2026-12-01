@@ -30,7 +30,7 @@ export type {
 
 export type { KitEditor, KitMutationOptions } from './sync/collection'
 export { WritesPurgedError, WriteOutcomeUnknownError } from './sync/delivery'
-export type { KitWriteState, UncertainWrite } from './sync/delivery'
+export type { DeliveryReply, KitWriteState, UncertainWrite } from './sync/delivery'
 
 export type { SyncQueuedWrite, SyncFailedWrite, SyncOutboxState } from './sync/outbox-state'
 

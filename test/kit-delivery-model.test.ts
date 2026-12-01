@@ -2,6 +2,11 @@
 import { expect, test } from 'vite-plus/test'
 import { deliveryQueue, type DeliveryWrite } from '../src/sync/delivery'
 import type { SyncPersistence } from '../src/sync'
+import {
+	bindScopePersistence,
+	openedScopeRegistry,
+	ScopeRetiredError,
+} from '../src/sync/opened-scopes'
 import { storageKinds, testStorage } from './fixture-sync/stores'
 function deferred<T>() {
 	let resolve!: (v: T) => void, reject!: (e: Error) => void
@@ -698,3 +703,211 @@ for (const kind of storageKinds)
 			`delivery model ${kind}: seeds 1..${count}, post-sent/ack/reject commit pauses + 24 random events + bounded open-session progress per seed`,
 		)
 	}, 30000)
+
+// Keep these same-process logical-command schedules separate from the original
+// foreign-owner model above. Presentation can disappear while its caller lives.
+for (const kind of storageKinds)
+	for (const schedule of ['adoption', 'retirement', 'ack-failure'] as const)
+		test(`${kind}: seeded logical lifetime ${schedule}`, async () => {
+			const started = performance.now(),
+				storage = await testStorage(kind)
+			const count = kind === 'memory' ? 64 : 16
+			const coverage = {
+				seeds: 0,
+				ledger: 0,
+				fallback: 0,
+				success: 0,
+				rejection: 0,
+				queued: 0,
+				inFlight: 0,
+				adopters: 0,
+				failures: 0,
+				settled: 0,
+			}
+			try {
+				for (let seed = 1; seed <= count; seed++) {
+					const choose = random(seed),
+						scope = `logical-${schedule}-${seed}`,
+						callerOwner = {}
+					const serverLedger = seed % 2 === 0,
+						success = seed % 4 < 2
+					const queued = schedule !== 'ack-failure' && seed % 8 < 4
+					let native = deferred<string>()
+					const sessions: ReturnType<typeof deliveryQueue>[] = []
+					const registry = openedScopeRegistry({
+						adapter: storage.store,
+						deployment: 'logical-model',
+					})
+					let calls = 0,
+						effects = 0,
+						settlements = 0,
+						failAck = false,
+						failures = 0
+					let result: { value: string } | { error: unknown } | undefined
+					const expected = `server-result:${scope}`,
+						rejection = new Error(`server-rejection:${scope}`)
+					await registry.activate(scope)
+					const adapter: SyncPersistence =
+						schedule === 'retirement'
+							? bindScopePersistence(registry.adapter, scope)
+							: {
+									...storage.store,
+									async outbox(s, change, select) {
+										return storage.store.outbox!(
+											s,
+											(state) => {
+												const before = state.entries.length,
+													answer = change(state)
+												if (failAck && before && state.entries.length < before) {
+													failAck = false
+													failures++
+													throw new Error('one-shot acknowledgement unavailable')
+												}
+												return answer
+											},
+											select,
+										)
+									},
+								}
+					function open(online: boolean, storage = adapter) {
+						const q = deliveryQueue({
+							storage,
+							scope,
+							callerOwner,
+							serverLedger,
+							online: () => online,
+							ledger: (action) => action(),
+							retryMs: 1,
+							execute: (_ref, args) => {
+								expect(args.scope).toBe(scope)
+								calls++
+								return native.promise
+							},
+						})
+						q.register('write', {
+							targets: new Set(['rows']),
+							activate: (_a, _id, answer) => answer(),
+							landed: async () => false,
+							confirmed() {},
+						})
+						sessions.push(q)
+						return q
+					}
+					async function advance(until: () => boolean) {
+						for (let n = 0; n < 200 && !until(); n++) await pump()
+						expect(until(), `${kind} ${schedule} seed=${seed}: bounded progress`).toBe(true)
+					}
+					try {
+						const original = open(!queued)
+						await original.flush()
+						void original.enqueue('write', 'model:write', { scope }).then(
+							(value) => {
+								settlements++
+								result = { value: String(value) }
+							},
+							(error) => {
+								settlements++
+								result = { error }
+							},
+						)
+						void original.flush().catch(() => {})
+						await advance(() => (queued ? original.state().pending.length === 1 : calls === 1))
+						for (let n = choose(4); n > 0; n--) await pump()
+						await original.close()
+						expect(settlements).toBe(0)
+						if (schedule === 'retirement') {
+							const retiredEpoch = await adapter.scopeEpoch!(scope)
+							const receipt = await registry.purgeOtherScopes({ keep: scope + '-other' })
+							const retiredEpochAfter = await storage.store.scopeRegistry!.epoch(scope)
+							expect(retiredEpochAfter).toBeGreaterThan(retiredEpoch)
+							expect(receipt.purged).toContain(scope)
+							if (!queued) {
+								expect(settlements).toBe(0)
+								if (success) {
+									effects++
+									native.resolve(expected)
+								} else native.reject(rejection)
+							}
+							await advance(() => settlements === 1)
+							expect(original.hasCallers()).toBe(false)
+							if (queued) {
+								expect(result).toHaveProperty('error')
+								if (result && 'error' in result)
+									expect(result.error).toBeInstanceOf(ScopeRetiredError)
+							} else expect(result).toEqual(success ? { value: expected } : { error: rejection })
+							expect(calls).toBe(queued ? 0 : 1)
+							native = deferred<string>()
+							await registry.activate(scope)
+							const freshStorage = bindScopePersistence(registry.adapter, scope)
+							const fresh = open(true, freshStorage)
+							await fresh.flush()
+							// A late old-lifetime notification must leave this new queue usable.
+							freshStorage.channel!.publish({
+								kind: 'retire',
+								scope,
+								identity: null,
+								origin: 'model-stale',
+								epoch: retiredEpochAfter,
+							})
+							for (let n = 0; n < 3; n++) await pump()
+							const freshReply = fresh.enqueue('write', 'model:write', { scope })
+							await advance(() => calls === (queued ? 1 : 2))
+							effects++
+							native.resolve(`fresh:${expected}`)
+							expect(await freshReply).toBe(`fresh:${expected}`)
+						} else {
+							if (schedule === 'adoption') {
+								const adopters = 1 + choose(2)
+								coverage.adopters += adopters
+								for (let n = 0; n < adopters; n++)
+									void open(true)
+										.flush()
+										.catch(() => {})
+								await advance(() => calls === 1)
+							} else failAck = true
+							if (success) {
+								effects++
+								native.resolve(expected)
+							} else native.reject(rejection)
+							// The native outcome is authoritative even if persistence fails
+							// once after presentation closes, with no successor session.
+							await advance(() => settlements === 1)
+							expect(result).toEqual(success ? { value: expected } : { error: rejection })
+							if (schedule === 'ack-failure') {
+								await expect
+									.poll(
+										async () =>
+											(await storage.store.outbox!(scope, (state) => state.entries)).length,
+										{ interval: 1 },
+									)
+									.toBe(0)
+								expect(failures).toBe(1)
+							}
+						}
+						for (const q of sessions) await q.flush()
+						for (let n = 0; n < 3; n++) await pump()
+						expect(settlements).toBe(1)
+						expect(calls).toBe(schedule === 'retirement' && !queued ? 2 : 1)
+						expect(effects).toBe(
+							schedule === 'retirement' ? 1 + Number(!queued && success) : Number(success),
+						)
+						expect(await storage.store.outbox!(scope, (state) => state.entries)).toHaveLength(0)
+						coverage.seeds++
+						coverage.settled += settlements
+						coverage.failures += failures
+						coverage[serverLedger ? 'ledger' : 'fallback']++
+						coverage[success ? 'success' : 'rejection']++
+						coverage[queued ? 'queued' : 'inFlight']++
+					} finally {
+						native.resolve(expected)
+						await Promise.all(sessions.map((q) => q.close()))
+						registry.close()
+					}
+				}
+			} finally {
+				await storage.cleanup()
+				console.log(
+					JSON.stringify({ kind, schedule, coverage, durationMs: performance.now() - started }),
+				)
+			}
+		}, 30000)

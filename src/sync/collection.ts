@@ -1257,7 +1257,7 @@ function collectionForSession<
 				state.notify()
 			}
 		},
-		stop(cause, queryDenied = false) {
+		stop(cause, queryDenied = false, pending = false) {
 			if (stopped && (!refused || queryDenied)) return
 			refused = queryDenied
 			if (!queryDenied)
@@ -1268,8 +1268,8 @@ function collectionForSession<
 			stopped = true
 			readOwner.abort()
 			runtime.collections.delete(options.id)
-			error = cause
-			status = runtime.closed ? 'closed' : 'error'
+			error = pending ? undefined : cause
+			status = pending ? 'loading' : runtime.closed ? 'closed' : 'error'
 			stop()
 			// A refusal/purge clears the authoritative collection as well as speculative rows.
 			publish = () => {}
@@ -1371,7 +1371,7 @@ function session(
 		key: string
 		id: string
 		collection: Collection<object, Key>
-		stop(error: unknown, queryDenied?: boolean): void
+		stop(error: unknown, queryDenied?: boolean, pending?: boolean): void
 		evict(): void
 		connection(): void
 		notify(): void
@@ -1489,7 +1489,7 @@ function session(
 	async function purge(publish = true) {
 		persistence.start()
 		queue.beginPurge()
-		for (const s of sources) s.stop(new Error('Collection scope purged'))
+		for (const s of sources) s.stop(new Error('Collection scope purged'), false, publish)
 		const marking = ledger.run('purge-mark', 'purge', undefined, () => store.mark([null], false))
 		if (publish) broadcast(null)
 		await enqueue('purge', 'purge', async () => {

@@ -40,14 +40,15 @@ for (const sdk of ['simple', 'react'] as const)
 				delivery: 'sent',
 				sentBy: 'foreign',
 			}
+			const queued: DeliveryWrite = {
+				...sent,
+				id: 'queued',
+				createdAt: 2,
+				delivery: 'queued',
+				sentBy: undefined,
+			}
 			await fixture.store.outbox!('bob', (state) => {
-				state.entries.push(sent, {
-					...sent,
-					id: 'queued',
-					createdAt: 2,
-					delivery: 'queued',
-					sentBy: undefined,
-				})
+				state.entries.push(sent, queued)
 			})
 			await fixture.store.write('alice', key('alice'), JSON.stringify([{ _id: 'saved-alice' }]))
 			let token!: (value: string) => void

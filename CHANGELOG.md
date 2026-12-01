@@ -24,7 +24,7 @@ Fixes the regressions two applications found on rc.11, and what three reviews fo
 ### Changed (experimental sync)
 
 - An accepted write's promise outlives the session that made it. `setScope(null)` or a change of scope no longer rejects it; when the scope opens again the write is sent once and the caller gets its result. The promise does not survive a page reload.
-- `kit.close()` rejects writes that are stored but not yet sent with `error.code === 'WRITE_STORED_ON_CLOSE'`. The write stays stored and is sent on the next open: do not submit it again.
+- `kit.close()`, and `utils.close()` on a standalone `kitCollection`, reject writes that are stored but not yet sent with `error.code === 'WRITE_STORED_ON_CLOSE'`. The write stays stored and is sent on the next open: do not submit it again.
 - A purge of a scope rejects the waiting writes of that scope with `ScopeRetiredError`.
 - A result from Convex settles the caller at once; recording it in storage is retried separately.
 - Several `KitScope` components with the same `identity` and `scope` on one kit share one open scope, which goes pending when the last one unmounts. Components that disagree stay pending and call `onError`.

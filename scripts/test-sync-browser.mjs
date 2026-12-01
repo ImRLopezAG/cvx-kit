@@ -104,6 +104,46 @@ try {
    })
   } finally {await peer.close()}
  })
+ await proof('two browser tabs upgrade or delete storage and recover the same registry kit', async () => {
+  const peer=await context.newPage();await ready(peer)
+  try {
+   for(const mode of ['upgrade','delete']) for(const serverLedger of [false,true]) for(const prepared of [false,true]) {
+    const name='registry-recovery-'+crypto.randomUUID()
+    await page.evaluate(async ({name,serverLedger,prepared})=>{
+     const raw=await syncTest.indexedDbAdapter({name})
+     const registry=syncTest.openedScopeRegistry({adapter:raw,deployment:'test'})
+     await registry.activate('A')
+     let calls=0,repair=false
+     const client={onUpdate(_r,_a,yes){queueMicrotask(()=>yes([{_id:'live'}]));const stop=()=>{};return Object.assign(stop,{unsubscribe:stop,getCurrentValue:()=>[{_id:'live'}]})},async mutation(){calls++;return null}}
+     const kit=syncTest.createKit({client,adapter:registry.adapter,scope:'A',serverLedger,
+      beforeScope:prepared?async(scope,{confirmed})=>{if(repair){if(!confirmed)throw Error('unconfirmed repair');await registry.purgeOtherScopes({keep:scope});await registry.activate(scope)}}:undefined})
+     const rows=kit.collection({id:'rows',query:syncTest.makeFunctionReference('recovery:rows'),mutations:{write:syncTest.makeFunctionReference('recovery:write')}})
+     await rows.preload();await rows.utils.awaitSync()
+     const old=raw.withScopeEpoch('A',await raw.scopeRegistry.epoch('A'))
+     globalThis.registryRecovery={raw,registry,kit,rows,old,calls:()=>calls,repair:()=>{repair=true}}
+    },{name,serverLedger,prepared})
+    await peer.evaluate(async({name,mode})=>{
+     const request=mode==='delete'?indexedDB.deleteDatabase(name):indexedDB.open(name,3)
+     if(mode==='upgrade')request.onupgradeneeded=()=>request.result.createObjectStore('future')
+     await new Promise((yes,no)=>{request.onsuccess=()=>{if(mode==='upgrade')request.result.close();yes()};request.onerror=()=>no(request.error)})
+    },{name,mode})
+    const result=await page.evaluate(async prepared=>{
+     const {raw,registry,kit,rows,old,calls,repair}=globalThis.registryRecovery
+     try {
+      let failures=0
+      for(let i=0;i<2;i++)try{await kit.setScope('A')}catch(e){if(e.name==='ScopeRetiredError')failures++}
+      await rows.utils.retryPersistence().catch(()=>{})
+      if(prepared){await kit.setScope(null);repair()}else await registry.activate('A')
+      await kit.setScope('A');await rows.utils.awaitSync();await rows.mutations.write({})
+      let fenced=false;try{await old.write('A','late','OLD')}catch(e){fenced=e.name==='ScopeRetiredError'}
+      return failures===2&&rows.utils.getState().status==='live'&&rows.toArray[0]?._id==='live'&&calls()===1&&fenced&&await raw.read('A','late')===undefined
+     }finally{await kit.close().catch(()=>{});registry.close();await raw.close();delete globalThis.registryRecovery}
+    },prepared)
+    if(!result)return {mode,serverLedger,prepared}
+   }
+   return true
+  }finally{await peer.close()}
+ })
  await proof('cleanup reports a superseded IndexedDB scope without deleting its newer data', async () => page.evaluate(async () => {
   const raw=await syncTest.indexedDbAdapter({name:'receipt-'+crypto.randomUUID()})
   await raw.scopeRegistry.register('prod','old');await raw.write('old','row','private')

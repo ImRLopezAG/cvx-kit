@@ -295,8 +295,12 @@ export function createKit(inputOptions: KitOptions) {
 				cancelConfirmation = () => {}
 			}
 			if (retry) {
-				// Repair only the retiring scope. Its closed queue cannot hand work off.
-				await retiring.retry()
+				// Retryable failures still own durability work in the outgoing scope.
+				// A retired binding can never repair it or authorize the replacement.
+				if (!(retiring.ledger.error() instanceof ScopeRetiredError))
+					await retiring.retry().catch((cause) => {
+						if (!(cause instanceof ScopeRetiredError)) throw cause
+					})
 				await retiring.close()
 			} else await (closing ?? detach())
 			if (closed || epoch !== generation) return

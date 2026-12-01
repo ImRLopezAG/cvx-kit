@@ -1,5 +1,55 @@
 # Local collections with Convex
 
+## Confirm the viewer before opening a scope
+
+Use **`scope: null` while authentication is loading or unauthenticated**. A pending kit renders live subscription rows, including any cache the shared SDK exposes, but never accesses the supplied adapter or channel: it restores no saved rows, saves no snapshots, acknowledges no durable refusal, delivers no queued command and retires no foreign write. Mutations reject with `LocalClientError` until a confirmed scope is opened; they are not queued for later migration. `resumeWrites()` cannot bypass this gate. Hide pending UI if even the SDK's live cache is too sensitive to show.
+
+`scope` is fixed per kit. Close the old kit and create a new one when the gate or viewer changes; close the confirmed kit **before** starting sign-out or a user switch. A pending kit cannot stop an older kit you left open. Existing string scopes keep their behavior. `scope` was already a required string; omission/`undefined` is not a supported default/anonymous scope. Apps without auth can keep an explicit stable string scope.
+
+```tsx
+import { useConvexAuth } from 'convex/react'
+import { useEffect, useState } from 'react'
+import { createKit } from 'cvx-kit/sync'
+
+function AuthenticatedCollections({ client, adapter, user, children }) {
+	const { isLoading, isAuthenticated } = useConvexAuth()
+	const scope = isLoading || !isAuthenticated ? null : user.id
+	return <ScopeCollections key={scope ?? 'pending'} {...{ client, adapter, scope, children }} />
+}
+function ScopeCollections({ client, adapter, scope, children }) {
+	const [kit] = useState(() => createKit({ client, adapter, scope }))
+	useEffect(
+		() => () => {
+			void kit.close()
+		},
+		[kit],
+	)
+	return children(kit)
+}
+```
+
+Share one host-owned adapter, created with `await indexedDbAdapter()` outside render. Include tenant/effective-grants identity in the confirmed string when needed. Remount the collections with that key; do not mutate the options of an existing kit. In your sign-out/switch handler, await the old kit's close before changing client auth; lifecycle cleanup also closes kits on unmount. If the host must erase saved data, separately await purge of the old confirmed kit before closing it. Purging a pending kit does not erase another scope.
+
+For Expo and other non-React hosts, gate using the public `setAuth(fetchToken, onChange)` callback. Enter pending **before** calling setAuth, not when its callback eventually fires:
+
+```ts
+let kit = createKit({ client, adapter, scope: null })
+async function beginSignIn() {
+	await kit.close()
+	kit = createKit({ client, adapter, scope: null })
+	client.setAuth(fetchToken, (isAuthenticated) => {
+		void replaceAfterAuth(isAuthenticated) // host handles errors and serializes replacements
+	})
+}
+async function replaceAfterAuth(isAuthenticated: boolean) {
+	await kit.close()
+	kit = createKit({ client, adapter, scope: isAuthenticated ? confirmedViewerScope() : null })
+}
+// Before sign-out/user switch: await kit.close(); open a pending kit, then change client auth.
+```
+
+The host must also know the confirmed viewer/scope, not just a boolean. The kit cannot detect an in-progress user switch by itself: while setAuth is fetching a token, the SDK may still report the old identity as confirmed. **An ungated string scope can save the previous viewer's rows, clear its refusal or falsely retire a write.** A development-only warning catches identity-version disagreement already visible to the existing evidence rule; it warns once per client, does not throw, and cannot detect the token-fetch interval. There is no new private authentication-manager inspection or mutation patch.
+
 ```tsx
 import { createKit } from 'cvx-kit/sync'
 import { indexedDbAdapter } from 'cvx-kit/sync/browser'
@@ -8,6 +58,7 @@ import { useSyncExternalStore } from 'react'
 
 // Create once under the authenticated app root; share it between screens.
 const adapter = await indexedDbAdapter()
+// This root is mounted only after public auth confirmation (see gate above).
 const kit = createKit({ client, adapter, scope: `${user.id}:${tenant.id}:${grantsVersion}` })
 const contacts = kit.collection({
 	id: 'contacts',
@@ -71,13 +122,13 @@ Browser bundles never import Node or Expo. Share one adapter per database. Adapt
 
 Saved data is historical, **not evidence of current authorisation**. Scope is a trusted host boundary, never a tenant/viewer value from an untrusted route. The host must change it when effective grants change. Historical rows can be visible until a fresh refusal arrives; a user whose grants were revoked while offline may see the previous scope's saved rows. Do not persist sensitive previews if that is unacceptable. A refusal fences scope + function name + canonical caller args, excluding pagination options; all shapes/collection ids for that call clear synchronously. Local and peer refusals tombstone matching saved entries. Only a successful subscription value satisfying the identity-confirmed server-evidence rule below can acknowledge a refusal; an already-cached value can qualify. This does not detect an asynchronous auth change before the SDK applies the new credentials; the host must gate opening a viewer scope until authentication is confirmed. Every server query error sets this fence by default, including the kit's `UNAUTHENTICATED`, `NOT_FOUND`, arbitrary `ConvexError` data and plain handler errors. Offline, transport, timeout and client-closed failures retain saved rows as `stale`; an error returned by the server is not treated as a transient network failure. This also means a transient **server** internal error or overload clears that query's saved rows. `isRefusal` can exempt codes the app knows are transient. SDK closure is identified at the local client boundary, independently of server error text; a plain handler Error still clears rows. Set `isRefusal(error) => boolean | undefined` on `createKit` or `kitCollection` to override classification; `undefined` keeps the default. Returning `false` for a server failure allows saved data to remain visible and persisted even when that failure means the viewer lost access. A query refusal never holds delivery: the server independently authorises each mutation. The refused source stays cleared, predictions targeting it are silently skipped, and predictions using `tx.in` on other readable sources still apply. Only a session-level **mutation** refusal holds the scope: `UNAUTHENTICATED` by default. Configure `isSessionRefusal(error) => boolean | undefined` on `createKit` or `kitCollection` to classify app-specific session errors; `undefined` uses the default. `FORBIDDEN`, validation and business rejections fail only that write. Correct the session and explicitly resume after a session refusal, or purge on logout. On upgrade, only a positively tagged query hold is cleared automatically. An untagged rc.8 hold stays held and appears as `holdCause: 'legacy'` in write state, because it may have come from a mutation refusal or a manual decision. After confirming the session, an upgrading app may call `resumeWrites()` once to release it. Tagged mutation, manual and retired-scope holds also require their explicit recovery action. Durable marking/removal errors surface as `persistenceError`; retry them. If storage cannot record the tombstone, a later process cannot know: the host must stop using/erase that store before another session restores it. Optimistic rows are never saved as authoritative snapshots.
 
-| Read status        | Meaning                                                                                     |
-| ------------------ | ------------------------------------------------------------------------------------------- |
-| `loading`          | No usable answer; never exposes saved rows in this state                                    |
-| `historical`       | Saved rows; current authorisation and freshness unconfirmed                                 |
-| `live`             | Authoritative result received while connected                                               |
+| Read status        | Meaning                                                                                    |
+| ------------------ | ------------------------------------------------------------------------------------------ |
+| `loading`          | No usable answer; never exposes saved rows in this state                                   |
+| `historical`       | Saved rows; current authorisation and freshness unconfirmed                                |
+| `live`             | Authoritative result received while connected                                              |
 | `stale`            | Last rows retained after disconnect; native SDK resync marks an unchanged range live again |
-| `error` / `closed` | Read failure / closed scope; refusal and scope teardown clear rows                          |
+| `error` / `closed` | Read failure / closed scope; refusal and scope teardown clear rows                         |
 
 `getState()` and `getWriteState()` return stable snapshots with matching subscriptions. The utils are function-valued properties: pass `utils.subscribeState` / `utils.getState` directly to `useSyncExternalStore` without binding. Read state changes alongside collection publication. `persistenceError` is separate from network/read errors.
 
@@ -273,17 +324,20 @@ expect(fixture.mutationCalls('rename')).toEqual([])
 await fixture.close() // in afterEach
 ```
 
+`testKit({ scope: null, ... })` exercises the same pending-viewer gate: live fixtures render, mutations reject and no handler is called. Omit its optional fixture scope to keep the existing `cvx-kit/testing` default. Create a new fixture for a new scope.
+
 For a query that has not answered, use `results: { notes: testKit.loading }`. The first `awaitSync()` remains pending until `await fixture.setQuery('notes', rows)`. `testKit.loading` also works with `setQuery`; after a prior answer it preserves those rows and their current state rather than inventing a new loading transition. Use `testKit.error(new Error('Query failed'))` initially or with `setQuery` to exercise the real error/refusal policy; ordinary server errors clear the source, while errors exempted by `isRefusal` may leave it stale. A direct fixture client query also waits through loading, and helper close rejects pending fixture reads.
 
 Fixtures accept object/null, list or native pagination results; use an args callback for per-record queries or cursor-dependent pages. Mutation handlers can update supplied query results with `setQuery`; missing handlers fail visibly rather than making a real request. This replaces the old `useQuery`/`usePaginatedQuery` stubs at the app's collection provider boundary.
 
 ## Opening from the last known scope
 
-If effective grants arrive from a live auth query, an app may reopen under this deployment/viewer's last confirmed scope and replace it when fresh auth differs. `lastKnownScope` is a convenience storage hint, **not authorization**:
+Only after public authentication confirms the viewer, an app whose effective grants arrive from a live auth query may reopen under this deployment/viewer's last confirmed scope and replace it when fresh grants differ. While authentication is loading or unauthenticated, use a pending kit (`scope: null`); do not open the hinted string scope. `lastKnownScope` is a convenience storage hint, **not authorization**:
 
 ```ts
 import { createKit, lastKnownScope, openedScopeRegistry } from 'cvx-kit/sync'
 const saved = lastKnownScope({ deployment: convexUrl, viewer: authenticatedUser.id })
+// This code runs only after useConvexAuth/onChange confirms this viewer.
 const hint = saved.read()
 // Optional historical, query-only preview. Do not register mutations here.
 let device = openedScopeRegistry({ deployment: convexUrl, adapter })

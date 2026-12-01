@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { expect, test } from 'vite-plus/test'
+import { expect, test, vi } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import { createKit } from '../src/sync'
 import { testKit } from '../src/sync/testing'
@@ -41,7 +41,13 @@ for (const sdk of ['simple', 'react'] as const)
 				sentBy: 'foreign',
 			}
 			await fixture.store.outbox!('bob', (state) => {
-				state.entries.push(sent)
+				state.entries.push(sent, {
+					...sent,
+					id: 'queued',
+					createdAt: 2,
+					delivery: 'queued',
+					sentBy: undefined,
+				})
 			})
 			await fixture.store.write('alice', key('alice'), JSON.stringify([{ _id: 'saved-alice' }]))
 			let token!: (value: string) => void
@@ -66,6 +72,12 @@ for (const sdk of ['simple', 'react'] as const)
 					},
 				},
 			}
+			const disk = [
+				vi.spyOn(fixture.store, 'read'),
+				vi.spyOn(fixture.store, 'write'),
+				vi.spyOn(fixture.store, 'outbox'),
+				vi.spyOn(fixture.store, 'pending'),
+			]
 			let kit = createKit({ client: net.client, adapter: fixture.store, scope: null })
 			try {
 				let rows = kit.collection(declaration)
@@ -74,8 +86,12 @@ for (const sdk of ['simple', 'react'] as const)
 				await expect(rows.mutations.write({})).rejects.toThrow('viewer is not confirmed')
 				await rows.utils.resumeWrites()
 				await rows.utils.flushWrites()
+				for (const operation of disk) {
+					expect(operation).not.toHaveBeenCalled()
+					operation.mockRestore()
+				}
 				expect(await fixture.store.pending('bob')).toContain(refusal)
-				expect(await fixture.store.outbox!('bob', (state) => state.entries.length)).toBe(1)
+				expect(await fixture.store.outbox!('bob', (state) => state.entries.length)).toBe(2)
 				expect(await fixture.store.read('alice', key('alice'))).toBe(
 					JSON.stringify([{ _id: 'saved-alice' }]),
 				)
@@ -92,6 +108,8 @@ for (const sdk of ['simple', 'react'] as const)
 				await rows.preload()
 				await expect.poll(() => rows.toArray.map((row) => row._id)).toEqual(['bob'])
 				await expect.poll(() => fixture.store.pending('bob')).not.toContain(refusal)
+				await expect.poll(() => net.mutations().length).toBe(1)
+				net.rejectMutation() // The queued command reached the real SDK only after confirmation.
 				await expect
 					.poll(() => fixture.store.outbox!('bob', (state) => state.entries.length))
 					.toBe(0)
@@ -99,19 +117,34 @@ for (const sdk of ['simple', 'react'] as const)
 					.poll(() => fixture.store.read('bob', key('bob')))
 					.toBe(JSON.stringify([{ _id: 'bob' }]))
 				await kit.close()
+				confirmed = false
+				net.client.setAuth(
+					() =>
+						new Promise<string>((resolve) => {
+							token = resolve
+						}),
+					(value) => {
+						confirmed = value
+					},
+				)
 				kit = createKit({ client: net.client, adapter: fixture.store, scope: null })
 				rows = kit.collection(declaration)
 				await rows.preload()
 				expect(rows.toArray.map((row) => row._id)).toEqual(['bob'])
 				expect(await fixture.store.read('bob', key('bob'))).toBe(JSON.stringify([{ _id: 'bob' }]))
 				await kit.close()
+				expect(confirmed).toBe(false)
+				token('fixture-carol-token')
+				await tick()
 				net.transition(id, 'success', [{ _id: 'carol' }])
+				await expect.poll(() => confirmed).toBe(true)
 				kit = createKit({ client: net.client, adapter: fixture.store, scope: 'carol' })
 				rows = kit.collection(declaration)
 				await rows.preload()
 				expect(rows.toArray.map((row) => row._id)).toEqual(['carol'])
 				expect(await fixture.store.read('bob', key('bob'))).toBe(JSON.stringify([{ _id: 'bob' }]))
 			} finally {
+				for (const operation of disk) operation.mockRestore()
 				await kit.close()
 				stop()
 				await net.client.close()

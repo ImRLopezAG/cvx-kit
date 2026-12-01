@@ -213,6 +213,9 @@ export type KitCollectionOptions<
 		mutations?: { [K in keyof M]: M[K] | KitMutationOptions<M[K], Extract<Row<Q>, object>> }
 		queries?: P
 		getKey?: (row: Row<Q>) => Key
+		/** Idle subscription retention in milliseconds. Defaults to TanStack DB's 5 minutes.
+		 * Non-positive or non-finite values disable automatic collection. */
+		gcTime?: number
 	} & (FunctionArgs<Q> extends { paginationOpts: object }
 		? { pageSize: number }
 		: { pageSize?: never })
@@ -244,7 +247,7 @@ export function kitCollection<
 	P extends QueryRefs = {},
 >(options: KitCollectionOptions<Q, M, P>): KitCollection<Extract<Row<Q>, object>, M, P> {
 	if (options.beforeScope) {
-		const { id, query, args, mutations, queries, getKey, pageSize } = options
+		const { id, query, args, mutations, queries, getKey, pageSize, gcTime } = options
 		// Preparation needs the same replacement lifecycle as module-level kits.
 		const kit = createKit(options)
 		// SAFETY: these are the collection fields of the already-validated input type.
@@ -256,6 +259,7 @@ export function kitCollection<
 			queries,
 			getKey,
 			pageSize,
+			gcTime,
 		} as Omit<KitCollectionOptions<Q, M, P>, keyof KitOptions>)
 		collection.utils.close = kit.close
 		return collection
@@ -758,8 +762,8 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 			install()
 			// Replace the producer inside the stable TanStack run. reload() coalesces
 			// while an initial run is loading and can strand a newer session.
+			// Idle or garbage-collected handles wait for their next consumer.
 			if (restartSync) restartSync()
-			else collection.startSyncImmediate()
 			notifyState()
 			notifyWrites()
 		},
@@ -1043,7 +1047,7 @@ function collectionForSession<
 		id: options.id + ':' + key,
 		getKey: keyOf,
 		utils: bindUtils?.(utils) ?? utils,
-		gcTime: Infinity,
+		gcTime: options.gcTime,
 		sync: {
 			rowUpdateMode: 'full',
 			sync(params) {

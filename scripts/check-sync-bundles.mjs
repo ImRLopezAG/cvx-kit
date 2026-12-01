@@ -183,7 +183,8 @@ for (const [label, entries] of [
 			for (const input of inputs) assert.doesNotMatch(input, /@tanstack/, 'Adapter and scope entries must exclude TanStack')
 		const bytes = graph.reduce((total, path) => total + outputs[path].bytes, 0)
 		// Measured static closures include peer code: core/fences ~179 KB, React scope ~28 KB, adapter ~3 KB.
-		const budget = browser ? 4000 : scope ? 30000 : 180000
+		// Native display shares the cursor controller with the deferred engine.
+		const budget = browser ? 4000 : scope ? 30000 : 190000
 		assert.ok(bytes <= budget, `Static declaration graph ${bytes} exceeds ${budget} byte budget`)
 		console.log(`${output.entryPoint}: static graph ${bytes}/${budget} bytes, engine excluded${browser || scope ? ', TanStack excluded' : ', real TanStack core retained'}`)
 	}

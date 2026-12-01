@@ -285,6 +285,9 @@ export function cursorPages<R extends object>(config: {
 		get id() {
 			return id
 		},
+		configure(next: typeof config) {
+			config = next
+		},
 		start() {
 			stopped = false
 			if (!pages.length) {

@@ -9,7 +9,12 @@ import {
 	recheckClient,
 	warnUnconfirmedScope,
 	canAdmit,
+	canPublish,
+	canAcknowledge,
 } from './client'
+import { cursorPages } from './pages'
+import { queryRows } from './query-result'
+import { refusalIdentity, queryRefusal } from './refusal'
 import { rejectedDeliveryReply, type DeliveryReply } from './receipt'
 import type { KitWriteState } from './delivery'
 import { mutationArgs } from './mutation-args'
@@ -79,40 +84,64 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 	let failure: unknown
 	let scopeOperation: { epoch: number; promise: Promise<void> } | undefined
 	let earlyEpoch:
-		| { scope: string; promise: Promise<number>; error?: ScopeRetiredError; stop(): void }
+		| {
+				scope: string
+				promise: Promise<number>
+				bound?: number
+				error?: ScopeRetiredError
+				stop(): void
+		  }
 		| undefined
 	const bindInitialEpoch = () => {
-		if (
-			engine ||
-			earlyEpoch ||
-			beforeScope ||
-			requested === null ||
-			!input.adapter ||
-			'then' in input.adapter
-		)
-			return
-		const adapter = input.adapter,
-			scope = requested,
+		if (engine || earlyEpoch || requested === null) return
+		const scope = requested,
 			epoch = generation
+		const readEpoch = (adapter: Awaited<KitOptions['adapter']>) =>
+			adapter?.scopeEpoch?.(scope) ?? adapter?.scopeRegistry?.epoch(scope) ?? Promise.resolve(0)
 		const promise =
-			adapter.scopeEpoch?.(scope) ?? adapter.scopeRegistry?.epoch(scope) ?? Promise.resolve(0)
+			input.adapter && 'then' in input.adapter
+				? Promise.resolve(input.adapter).then(readEpoch)
+				: readEpoch(input.adapter)
 		const retire = (cause: ScopeRetiredError) => {
 			if (closed || epoch !== generation || !earlyEpoch) return
 			earlyEpoch.error = cause
 			initialScope = null
-			if (!engine) for (const binding of bindings.values()) binding.retire(cause)
+			for (const binding of bindings.values()) binding.retire(cause)
 		}
-		const stop =
-			adapter.channel?.subscribe((message) => {
+		let noticed: { epoch: number; replaced: boolean } | undefined
+		const subscribe = (adapter: Awaited<KitOptions['adapter']>) =>
+			(input.channel ?? adapter?.channel)?.subscribe((message) => {
 				if (!validInvalidation(message, scope) || message.kind !== 'retire') return
-				void promise
-					.then((bound) => {
-						if (message.epoch > bound)
-							retire(new ScopeRetiredError(message.storageReplaced === true))
-					})
-					.catch(() => {})
+				if (!noticed || message.epoch > noticed.epoch)
+					noticed = { epoch: message.epoch, replaced: message.storageReplaced === true }
+				if (earlyEpoch?.bound !== undefined && message.epoch > earlyEpoch.bound)
+					retire(new ScopeRetiredError(message.storageReplaced === true))
 			}) ?? (() => {})
-		earlyEpoch = { scope, promise, stop }
+		let stop = () => {}
+		let stopped = false
+		earlyEpoch = {
+			scope,
+			promise,
+			stop() {
+				stopped = true
+				stop()
+			},
+		}
+		if (input.adapter && 'then' in input.adapter) {
+			void Promise.resolve(input.adapter)
+				.then((adapter) => {
+					if (!stopped) stop = subscribe(adapter)
+				})
+				.catch(() => {})
+		} else stop = subscribe(input.adapter)
+		void promise
+			.then((bound) => {
+				if (closed || epoch !== generation || !earlyEpoch) return
+				earlyEpoch.bound = bound
+				if (noticed && noticed.epoch > bound) retire(new ScopeRetiredError(noticed.replaced))
+				else if (!earlyEpoch.error) recheckClient(clientBoundary(input.client, input.auth))
+			})
+			.catch(() => {})
 		void promise.catch((cause) => {
 			if (cause instanceof ScopeRetiredError) retire(cause)
 		})
@@ -197,22 +226,25 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 								earlyEpoch.scope !== requested
 							)
 								return undefined
-							return {
-								scope: earlyEpoch.scope,
-								promise: earlyEpoch.error
-									? Promise.reject<number>(earlyEpoch.error)
-									: earlyEpoch.promise,
-							}
+							const captured = earlyEpoch
+							const promise = captured.promise.then((epoch) => {
+								if (captured.error) throw captured.error
+								return epoch
+							})
+							void promise.catch(() => {})
+							return { scope: captured.scope, promise }
 						},
 						seed: (id) => bindings.get(id)?.collection,
 						subscriptions: (id) => bindings.get(id)?.subscriptions,
 						paginationId: (id) => bindings.get(id)?.pageId,
+						display: (id) => bindings.get(id)?.display(),
 					},
 				)
 				engine.subscribeScopeErrors((cause) => {
 					for (const listener of listeners) observe(() => listener(cause))
 				})
 				for (const binding of bindings.values()) binding.hydrate(engine)
+				earlyEpoch?.stop()
 				return engine
 			})
 			void loading.catch((cause) => {
@@ -242,6 +274,14 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 		let more: (() => Promise<void>) | undefined
 		let released = false
 		let retired = false
+		let displayKeys = new Set<string | number>()
+		let liveObserved = false
+		let displayGeneration = generation
+		let displayScope = requested
+		let displayDenied = false
+		let stopDisplay: (() => void) | undefined
+		let stopDisplayChannel: (() => void) | undefined
+		let displayPages: ReturnType<typeof cursorPages<object>> | undefined
 		let state: KitState = { status: 'loading', hasMore: false }
 		const stateListeners = new Set<() => void>()
 		const writeListeners = new Set<() => void>()
@@ -253,6 +293,67 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 		}
 		const pageId = declaration.pageSize === undefined ? undefined : --paginationId
 		const subscriptions = subscriptionBridge(input.client, 'close' in input.client, input.auth)
+		const keyOf =
+			declaration.getKey ??
+			((row: Parameters<NonNullable<Declaration['getKey']>>[0]) => {
+				if ('_id' in row && (typeof row._id === 'string' || typeof row._id === 'number'))
+					return row._id
+				throw new Error('kitCollection requires getKey for rows without _id')
+			})
+		const displayEligible = () =>
+			!target &&
+			!released &&
+			!closed &&
+			!retired &&
+			start?.active &&
+			displayGeneration === generation &&
+			displayScope === requested &&
+			!(requested === null && hadScope) &&
+			(requested === null || (earlyEpoch?.scope === requested && earlyEpoch.bound !== undefined)) &&
+			!earlyEpoch?.error &&
+			canPublish(clientBoundary(input.client, input.auth))
+		const clearDisplay = () => {
+			if (start?.active && displayKeys.size) {
+				start.params.begin()
+				start.params.truncate({ markReady: false })
+				start.params.commit()
+			}
+			displayKeys = new Set()
+			liveObserved = false
+		}
+		const publishDisplay = (rows: object[], more = false) => {
+			if (
+				!displayEligible() ||
+				(displayDenied && !canAcknowledge(clientBoundary(input.client, input.auth)))
+			)
+				return
+			const keys = new Set<string | number>()
+			for (const row of rows) {
+				const key = keyOf(row)
+				if (keys.has(key)) throw new Error('Duplicate collection row key')
+				keys.add(key)
+			}
+			liveObserved = true
+			const params = start!.params
+			params.begin()
+			for (const key of displayKeys) if (!keys.has(key)) params.write({ type: 'delete', key })
+			for (const row of rows)
+				params.write({ type: displayKeys.has(keyOf(row)) ? 'update' : 'insert', value: row })
+			displayKeys = keys
+			params.commit()
+			state = { status: 'live', hasMore: more }
+			params.markReady()
+			notify()
+		}
+		const failDisplay = (cause: unknown) => {
+			if (!displayEligible()) return
+			if (input.isRefusal?.(cause) ?? queryRefusal(cause)) {
+				displayDenied = true
+				clearDisplay()
+			}
+			state = { status: 'error', error: cause, hasMore: false }
+			notify()
+		}
 		const prime = () => {
 			prepareInitial()
 			bindInitialEpoch()
@@ -269,23 +370,79 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 								paginationOpts: { cursor: null, numItems: declaration.pageSize!, id: pageId },
 							}
 				subscriptions.prime(declaration.query, scopedArgs)
+				if ('close' in input.client && !stopDisplay) {
+					displayGeneration = generation
+					displayScope = requested
+					if (pageId === undefined) {
+						stopDisplay = subscriptions.subscribe(
+							declaration.query,
+							scopedArgs,
+							(value) => {
+								if (!displayEligible()) return
+								try {
+									publishDisplay(queryRows(value))
+								} catch (cause) {
+									failDisplay(cause)
+								}
+							},
+							failDisplay,
+						)
+					} else {
+						displayPages = cursorPages<object>({
+							id: pageId,
+							size: declaration.pageSize!,
+							key: keyOf,
+							maxBytes: Math.min(
+								input.retention?.maxEntryBytes ?? 1024 * 1024,
+								input.retention?.maxBytes ?? 16 * 1024 * 1024,
+							),
+							subscribe: (args, receive, failed) =>
+								subscriptions.subscribe(
+									declaration.query,
+									{ ...initialArgs, ...args },
+									(value) => {
+										if (target || displayEligible()) receive(value)
+									},
+									failed,
+								),
+							publish: (rows, _saved, more) => publishDisplay(rows, more),
+							fail: failDisplay,
+						})
+						displayPages.start()
+						stopDisplay = () => displayPages?.stop()
+					}
+					const adapter = input.adapter && !('then' in input.adapter) ? input.adapter : undefined
+					stopDisplayChannel = (input.channel ?? adapter?.channel)?.subscribe((message) => {
+						if (target || requested === null || !validInvalidation(message, requested)) return
+						if (
+							message.kind !== 'retire' &&
+							(message.identity === null ||
+								message.identity ===
+									refusalIdentity(requested, getFunctionName(declaration.query), initialArgs))
+						) {
+							displayDenied = true
+							clearDisplay()
+						}
+					})
+				}
 			}
-			if (input.beforeScope && requested !== null) {
-				if (preparation) void preparation.promise.then(subscribe).catch(() => {})
-			} else subscribe()
+			subscribe()
 		}
 		const ready = () => {
 			const epoch = generation
+			if (retired) return Promise.reject(state.error)
 			if (released || closed) return Promise.reject(unavailable())
 			prepareInitial()
 			bindInitialEpoch()
 			return load().then(() => {
+				if (retired) throw state.error
 				if (released || closed || epoch !== generation) throw unavailable()
 				if (earlyEpoch?.error) throw earlyEpoch.error
 				return target!
 			})
 		}
 		const action = (invoke: (utils: KitUtils) => Promise<void>) => {
+			if (retired) return Promise.reject(state.error)
 			if (targetUtils && !released && !closed) return invoke(targetUtils)
 			return ready().then(() => {
 				if (released || closed) throw unavailable()
@@ -374,7 +531,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 					start = run
 					void load()
 						.then(() => {
-							if (run.active && !released && !closed)
+							if (run.active && !released && !closed && !retired)
 								run.producer = collection.config.sync.sync(params)
 						})
 						.catch((cause) => {
@@ -396,6 +553,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			Object.keys(declaration.mutations ?? {}).map((alias) => [
 				alias,
 				(...args: never[]) => {
+					if (retired) return rejectedDeliveryReply(state.error)
 					if (released || closed) return rejectedDeliveryReply(unavailable())
 					if (target) return mutations[alias]!(...args)
 					let captured: never[]
@@ -428,12 +586,13 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			Object.keys(declaration.queries ?? {}).map((alias) => [
 				alias,
 				(...args: never[]) =>
-					target && !released && !closed
+					target && !released && !closed && !retired
 						? queries[alias]!(...args)
 						: ready().then(() => queries[alias]!(...args)),
 			]),
 		)
-		const loadMore = () => (target && !released && !closed ? more!() : ready().then(() => more!()))
+		const loadMore = () =>
+			target && !released && !closed && !retired ? more!() : ready().then(() => more!())
 		const install = () => {
 			Object.assign(collection.utils, utils)
 			Object.assign(collection, { mutations: mutationAliases, queries: queryAliases, loadMore })
@@ -445,6 +604,21 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			signature: signature(declaration),
 			subscriptions,
 			pageId,
+			display() {
+				if (displayGeneration !== generation || displayScope !== requested || retired || released)
+					return
+				return { keys: displayKeys, observed: liveObserved, pages: displayPages }
+			},
+			invalidateDisplay() {
+				if (target) return
+				subscriptions.hold()
+				stopDisplay?.()
+				stopDisplay = undefined
+				stopDisplayChannel?.()
+				stopDisplayChannel = undefined
+				displayPages = undefined
+				clearDisplay()
+			},
 			fence() {
 				subscriptions.close()
 			},
@@ -453,6 +627,9 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			},
 			retire(cause: ScopeRetiredError) {
 				retired = true
+				clearDisplay()
+				stopDisplay?.()
+				subscriptions.close()
 				state = { status: 'closed', error: cause, hasMore: false }
 				notify()
 			},
@@ -462,6 +639,8 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			},
 			dispose() {
 				released = true
+				stopDisplay?.()
+				stopDisplayChannel?.()
 				subscriptions.close()
 				if (start) {
 					start.active = false
@@ -473,6 +652,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			},
 			hydrate(kit: Kit) {
 				if (released) return
+				subscriptions.hold()
 				// SAFETY: both engine paths hydrate this declaration's real shell; only generic row evidence is erased internally.
 				target =
 					standalone && !input.beforeScope
@@ -482,6 +662,10 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 									reuse: collection,
 									subscriptions,
 									initialPageId: pageId,
+									initialDisplay:
+										displayGeneration === generation && displayScope === requested
+											? { keys: displayKeys, observed: liveObserved, pages: displayPages }
+											: undefined,
 									initialScopeEpoch: earlyEpoch?.promise.then((epoch) => {
 										if (earlyEpoch?.error) throw earlyEpoch.error
 										return epoch
@@ -490,6 +674,10 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 							) as Shell)
 						: (kit.collection(engineDeclaration) as Shell)
 				if (target !== collection) throw new Error('Collection already belongs to another kit')
+				if (!displayPages) stopDisplay?.()
+				stopDisplay = undefined
+				stopDisplayChannel?.()
+				stopDisplayChannel = undefined
 				attached = true
 				targetUtils = { ...target.utils }
 				mutations = target.mutations
@@ -541,6 +729,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				requested = next
 				hadScope ||= next !== null
 				++generation
+				for (const binding of bindings.values()) binding.invalidateDisplay()
 				earlyEpoch?.stop()
 				earlyEpoch = undefined
 				for (const binding of bindings.values()) binding.clearRetirement()
@@ -550,11 +739,21 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			}
 			if (engine) {
 				const operation = engine.setScope(next)
+				void operation.then(
+					() => {
+						if (!closed && next === requested) {
+							earlyEpoch = undefined
+							for (const binding of bindings.values()) binding.clearRetirement()
+						}
+					},
+					() => {},
+				)
 				void operation.catch(() => {
 					initialScope = null
 				})
 				return operation
 			}
+			bindInitialEpoch()
 			const epoch = generation
 			const operation = load().then((loaded) => {
 				if (!closed && epoch === generation) return loaded.setScope(next)
@@ -586,6 +785,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			if (invokingPreparation) return Promise.reject(reentrant())
 			initialScope = null
 			++generation
+			for (const binding of bindings.values()) binding.invalidateDisplay()
 			return engine ? engine.purge() : load().then((loaded) => loaded.purge())
 		},
 		async close() {

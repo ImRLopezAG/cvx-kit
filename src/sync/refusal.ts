@@ -67,6 +67,7 @@ export function refusalFence(load: () => Promise<(string | null)[]>) {
 			const allows = () => current() && !denied.has(key) && (loaded || granted.has(key))
 			return {
 				key,
+				current,
 				allows,
 				grant() {
 					if (!current()) return false

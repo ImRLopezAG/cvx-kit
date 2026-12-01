@@ -202,7 +202,9 @@ for (const sdk of ['simple', 'react'] as const)
 							await expect.poll(() => confirmedEntered).toBe(true)
 							if (state === 'failed-open') {
 								await tick()
-								expect(rows.toArray).toEqual([])
+								expect(rows.toArray.map((row) => row._id)).toEqual(['A-secret'])
+								expect(rows.utils.getWriteState().canDeliver).toBe(false)
+								expect(net.mutations()).toHaveLength(0)
 							} else expect(rows.toArray.map((row) => row._id)).toEqual(['A-secret'])
 						} else await expect.poll(() => rows.utils.getState().status).toBe('live')
 					}

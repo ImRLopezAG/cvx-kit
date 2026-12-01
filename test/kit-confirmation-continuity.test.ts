@@ -13,7 +13,7 @@ const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
 for (const sdk of ['simple', 'react'] as const)
 	for (const prediction of [false, true])
 		for (const registered of [false, true])
-			test(`${sdk} ${registered ? 'registry' : 'plain'} confirmed preparation keeps saved rows${prediction ? ' and queued predictions' : ''} visible`, async () => {
+			test(`${sdk} ${registered ? 'registry' : 'plain'} confirmed preparation displays current rows${prediction ? ' with queued predictions' : ''}`, async () => {
 				const adapter = memoryAdapter(),
 					net = nativeClient(sdk)
 				await adapter.write('A', key, '[{"_id":"one","name":"saved"}]')
@@ -88,9 +88,9 @@ for (const sdk of ['simple', 'react'] as const)
 					net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', name: 'live' }])
 					await expect.poll(() => preparing).toBe(true)
 					await new Promise((resolve) => setTimeout(resolve, 200))
-					expect(rows.toArray.map((r) => r.name)).toEqual([prediction ? 'predicted' : 'saved'])
-					expect(derived.toArray.map((r) => r.name)).toEqual([prediction ? 'predicted' : 'saved'])
-					expect(rows.utils.getState().status).toBe('historical')
+					expect(rows.toArray.map((r) => r.name)).toEqual([prediction ? 'predicted' : 'live'])
+					expect(derived.toArray.map((r) => r.name)).toEqual([prediction ? 'predicted' : 'live'])
+					expect(rows.utils.getState().status).toBe('live')
 					expect(net.mutations()).toHaveLength(0)
 					await expect(rows.mutations.write({ name: 'blocked' })).rejects.toThrow('switching')
 					expect(await adapter.read('A', key)).toBe('[{"_id":"one","name":"saved"}]')
@@ -118,7 +118,7 @@ for (const sdk of ['simple', 'react'] as const)
 
 for (const sdk of ['simple', 'react'] as const)
 	for (const ending of ['rejected', 'refused', 'switched'] as const)
-		test(`${sdk} confirmed preparation clears its preview when ${ending}`, async () => {
+		test(`${sdk} confirmed preparation ${ending === 'rejected' ? 'retains current native rows on storage failure' : `clears current rows when ${ending}`}`, async () => {
 			const adapter = memoryAdapter(),
 				net = nativeClient(sdk)
 			await adapter.write('A', key, '[{"_id":"one","name":"saved"}]')
@@ -154,14 +154,22 @@ for (const sdk of ['simple', 'react'] as const)
 				await tick()
 				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', name: 'live' }])
 				await expect.poll(() => preparing).toBe(true)
-				expect(rows.toArray[0].name).toBe('saved')
-				expect(derived.toArray[0].name).toBe('saved')
+				expect(rows.toArray[0].name).toBe('live')
+				expect(derived.toArray[0].name).toBe('live')
 				if (ending === 'rejected') reject(new Error('cleanup refused'))
 				else if (ending === 'refused') net.transition(net.adds().at(-1)!.queryId, 'failure')
 				else await kit.setScope(null)
-				await expect.poll(() => rows.size).toBe(0)
-				await expect.poll(() => derived.size).toBe(0)
-				expect(rows.utils.getState().status).not.toBe('live')
+				if (ending === 'rejected') {
+					await tick()
+					expect(rows.toArray.map((row) => row.name)).toEqual(['live'])
+					expect(derived.toArray.map((row) => row.name)).toEqual(['live'])
+					expect(net.mutations()).toHaveLength(0)
+					expect(rows.utils.getWriteState().canDeliver).toBe(false)
+				} else {
+					await expect.poll(() => rows.size).toBe(0)
+					await expect.poll(() => derived.size).toBe(0)
+					expect(rows.utils.getState().status).not.toBe('live')
+				}
 			} finally {
 				release()
 				dependent.unsubscribe()
@@ -172,7 +180,7 @@ for (const sdk of ['simple', 'react'] as const)
 		})
 
 for (const sdk of ['simple', 'react'] as const)
-	test(`${sdk} storage failure attaching a confirmed scope hides the kept preview`, async () => {
+	test(`${sdk} storage failure attaching a confirmed scope retains current native rows without delivery`, async () => {
 		const storage = memoryAdapter(),
 			net = nativeClient(sdk)
 		await storage.write('A', key, '[{"_id":"one","name":"saved"}]')
@@ -205,9 +213,11 @@ for (const sdk of ['simple', 'react'] as const)
 			await tick()
 			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', name: 'live' }])
 			await expect.poll(() => fail).toBe(true)
-			await expect.poll(() => rows.size).toBe(0)
-			await expect.poll(() => derived.size).toBe(0)
-			expect(rows.utils.getState().status).not.toBe('live')
+			await tick()
+			expect(rows.toArray.map((row) => row.name)).toEqual(['live'])
+			expect(derived.toArray.map((row) => row.name)).toEqual(['live'])
+			expect(rows.utils.getWriteState().canDeliver).toBe(false)
+			expect(net.mutations()).toHaveLength(0)
 		} finally {
 			fail = false
 			dependent.unsubscribe()

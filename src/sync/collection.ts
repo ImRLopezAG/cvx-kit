@@ -1,4 +1,5 @@
 import { mutationArgs } from './mutation-args'
+import { queryRows } from './query-result'
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- Convex callbacks, stored JSON and function-or-args options are parsed at this I/O boundary. */
 import { ScopeRetiredError } from './opened-scopes'
 import { deferredPersistence } from './deferred-persistence'
@@ -189,6 +190,11 @@ type SessionOptions = Omit<KitOptions, 'scope'> & {
 	initialPageId?: number
 	initialScopeEpoch?: Promise<number>
 	preserveRows?: boolean
+	initialDisplay?: {
+		keys: Set<Key>
+		observed: boolean
+		pages?: ReturnType<typeof cursorPages<object>>
+	}
 }
 export type KitCollectionOptions<
 	Q extends Query,
@@ -240,6 +246,7 @@ export function kitCollection<
 		subscriptions?: ReturnType<typeof retainedSubscriptions>
 		initialPageId?: number
 		initialScopeEpoch?: Promise<number>
+		initialDisplay?: SessionOptions['initialDisplay']
 	},
 ): KitCollection<Extract<Row<Q>, object>, M, P> {
 	if (options.beforeScope) {
@@ -268,6 +275,7 @@ export function kitCollection<
 			subscriptions: hydration?.subscriptions,
 			initialPageId: hydration?.initialPageId,
 			initialScopeEpoch: hydration?.initialScopeEpoch,
+			initialDisplay: hydration?.initialDisplay,
 		},
 		hydration?.reuse,
 	)
@@ -280,6 +288,7 @@ type KitHydration = {
 	seed(id: string): KitCollection<object> | undefined
 	subscriptions(id: string): ReturnType<typeof retainedSubscriptions> | undefined
 	paginationId(id: string): number | undefined
+	display?(id: string): SessionOptions['initialDisplay']
 }
 export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 	let invokingPreparation = false
@@ -425,13 +434,14 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 						if (!(cause instanceof ScopeRetiredError)) throw cause
 					})
 				await retiring.close()
-			} else await (closing ?? detach())
+			} else if (!confirming || !('close' in inputOptions.client)) await (closing ?? detach())
 			if (closed || epoch !== generation) return
 			options = { ...openOptions(next, confirming), preserveRows: preserve }
-			runtime = shared(options)
+			runtime = shared(options, confirming && 'close' in inputOptions.client)
 			ownedSessions.add(runtime)
 			await runtime.verify()
 			if (closed || epoch !== generation) return
+			if (confirming && 'close' in inputOptions.client) await detach()
 			for (const binding of collections.values()) binding.reopen(options)
 			switching = false
 			failed = false
@@ -440,7 +450,10 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 			if (epoch === generation) {
 				failed = true
 				initialScope = null
-				if (confirming) {
+				if (
+					confirming &&
+					(!('close' in inputOptions.client) || cause instanceof ScopeRetiredError)
+				) {
 					for (const binding of collections.values()) binding.detach()
 					void retiring.close().catch(() => {})
 				}
@@ -484,9 +497,11 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 				return existing.collection as KitCollection<Extract<Row<Q>, object>, M, P>
 			}
 			if (!switching) currentSession()
-			const declarationOptions = switching
-				? { ...sessionOptions({ ...inputOptions, scope: null }), hidePendingRows: true }
-				: options
+			const displayDuringConfirmation = confirmingScope && 'close' in inputOptions.client
+			const declarationOptions =
+				switching && !displayDuringConfirmation
+					? { ...sessionOptions({ ...inputOptions, scope: null }), hidePendingRows: true }
+					: options
 			if (switching) ownedSessions.add(shared(declarationOptions))
 			const binding = switchableCollection<Q, M, P>(
 				input,
@@ -494,6 +509,7 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 					...declarationOptions,
 					subscriptions: hydration?.subscriptions(input.id),
 					initialPageId: hydration?.paginationId(input.id),
+					initialDisplay: hydration?.display?.(input.id),
 				},
 				unavailable,
 				() => {
@@ -506,11 +522,12 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 						if (epoch !== generation) throw new ScopeRetiredError()
 					})
 				},
+				() => (switching ? runtime?.queue.state() : undefined),
 				// SAFETY: the seed is the real shell for this same typed declaration id.
 				hydration?.seed(input.id) as KitCollection<Extract<Row<Q>, object>, M, P> | undefined,
 			)
 			collections.set(input.id, binding)
-			if (switching) {
+			if (switching && !displayDuringConfirmation) {
 				binding.detach()
 				void shared(declarationOptions)
 					.close()
@@ -533,6 +550,7 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 			preparations.clear()
 			++generation
 			failed = true
+			for (const binding of collections.values()) binding.detach()
 			return currentSession().purge()
 		},
 		async close() {
@@ -580,6 +598,7 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	unavailable: () => boolean,
 	onRelease: () => void,
 	confirmation: () => Promise<void> | undefined,
+	pendingWrites: () => KitWriteState | undefined,
 	seed?: KitCollection<Extract<Row<Q>, object>, M, P>,
 ) {
 	const subscriptions =
@@ -651,6 +670,14 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 		},
 		getWriteState: () => {
 			const state = current.getWriteState()
+			const pending = pendingWrites()
+			if (pending)
+				return {
+					...state,
+					canDeliver: false,
+					storageUnavailable: pending.storageUnavailable,
+					error: pending.error,
+				}
 			if (!detached) return state
 			if (
 				switchingWrites.storageUnavailable !== state.storageUnavailable ||
@@ -873,7 +900,7 @@ function collectionForSession<
 	): (() => void) => {
 		const attach = () =>
 			(options.subscriptions?.subscribe ?? subscribe.bind(null, client))(ref, args, receive, failed)
-		if (!options.beforeScope) return attach()
+		if (!options.beforeScope || 'close' in options.client) return attach()
 		let active = true
 		let off = () => {}
 		void runtime.prepared
@@ -888,16 +915,17 @@ function collectionForSession<
 	}
 	const registrations: string[] = []
 	let permit = runtime.fence.acquire(refusal),
-		status: KitState['status'] = 'loading',
+		status: KitState['status'] = options.initialDisplay?.observed ? 'live' : 'loading',
 		error: unknown,
 		hasMore = false
 	let scopeDetached = false
-	let received = false,
+	let received = options.initialDisplay?.observed ?? false,
 		stopped = false,
 		refused = false,
 		evicted = false,
 		lastSnapshot: string | undefined,
 		deferredSnapshot: string | undefined
+	let adoptingDisplay = received
 	let readOwner = new AbortController()
 	let queryOwner = new AbortController()
 	const replaceRead = () => {
@@ -940,10 +968,10 @@ function collectionForSession<
 		if ('_id' in row && (typeof row._id === 'string' || typeof row._id === 'number')) return row._id
 		throw new Error('kitCollection requires getKey for rows without _id')
 	}
-	const paginated =
+	const pageConfig =
 		pageSize === undefined
 			? undefined
-			: cursorPages<R>({
+			: ({
 					id:
 						options.initialPageId ??
 						(reuse && (options.preserveRows || pageSessions.get(reuse)?.pending)
@@ -958,8 +986,9 @@ function collectionForSession<
 					subscribe: (input, receive, failed) =>
 						scopedSubscribe(options.query, { ...initialArgs, ...input }, receive, failed),
 					publish(rows, saved, more) {
-						if (stopped || runtime.closed || !runtime.grant(permit)) return
+						if (stopped || runtime.closed || !runtime.display(permit)) return
 						received = true
+						runtime.grant(permit)
 						hasMore = more
 						publish(rows)
 						if (saved) {
@@ -988,9 +1017,15 @@ function collectionForSession<
 							)
 							.catch(() => {})
 					},
-				})
+				} satisfies Parameters<typeof cursorPages<R>>[0])
+	// SAFETY: a hydrated controller belongs to this same query and validated row declaration.
+	const adoptedPages = options.initialDisplay?.pages as
+		| ReturnType<typeof cursorPages<R>>
+		| undefined
+	if (adoptedPages && pageConfig) adoptedPages.configure(pageConfig)
+	const paginated = pageConfig ? (adoptedPages ?? cursorPages<R>(pageConfig)) : undefined
 	function saveSnapshot(value: unknown) {
-		if (options.pending || !canAcknowledge(client)) return
+		if (options.pending || !runtime.grant(permit) || !canAcknowledge(client)) return
 		const bytes = encode(value)
 		if (bytes !== lastSnapshot) evicted = false
 		lastSnapshot = bytes
@@ -1103,7 +1138,8 @@ function collectionForSession<
 				runtime.start()
 				first = deferred<void>()
 				lifetimeEnded = deferred<never>()
-				received = false
+				received = adoptingDisplay
+				adoptingDisplay = false
 				let active = true
 				const valid = () => active && !stopped && !runtime.closed
 				clear = () => {
@@ -1114,7 +1150,7 @@ function collectionForSession<
 					state.notify()
 				}
 				publish = (rows, historical = false) => {
-					if (!valid() || !permit.allows()) return
+					if (!valid() || !(historical ? permit.allows() : runtime.display(permit))) return
 					const keys = new Set<Key>()
 					for (const row of rows) {
 						const k = keyOf(row)
@@ -1123,10 +1159,17 @@ function collectionForSession<
 					}
 					const publication = collection._deferPublication()
 					publications++
-					const previousKeys =
-						options.preserveRows || collection.status === 'loading'
-							? baseKeys.get(collection)
-							: undefined
+					let published = false
+					const releasePublication = () => {
+						if (published) return
+						published = true
+						publications--
+						publication.publish()
+						if (publications !== 0) return
+						notifyState()
+						if (valid() && (!historical || !runtime.ledger.error())) params.markReady()
+					}
+					const previousKeys = baseKeys.get(collection)
 					// A first load has no base to replace. A snapshot during reload
 					// would mark it ready before held row events reach dependents.
 					params.begin({ snapshot: previousKeys === undefined && collection.status !== 'loading' })
@@ -1148,17 +1191,10 @@ function collectionForSession<
 							if (!valid()) return
 							baseReady = true
 							base.resolve()
+							if ('close' in options.client) releasePublication()
 							await runtime.queue.prepare()
 						})
-						.finally(() => {
-							publications--
-							publication.publish()
-							if (publications !== 0) return
-							notifyState()
-							// Readiness wakes dependent live queries. Deliver their source rows
-							// first so their initial ready frame cannot contain an empty range.
-							if (valid() && (!historical || !runtime.ledger.error())) params.markReady()
-						})
+						.finally(releasePublication)
 					void accepted.catch(() => {})
 				}
 				stop = () => {
@@ -1183,7 +1219,8 @@ function collectionForSession<
 							// restoration before this client has confirmed its viewer.
 							if (options.requireEvidence && !canAdmit(client)) return
 							const bytes = await runtime.store.read(key)
-							if (!bytes || !valid() || epoch !== refreshEpoch || !permit.allows()) return
+							if (!bytes || !valid() || epoch !== refreshEpoch || !permit.allows() || received)
+								return
 							try {
 								const decoded = decode(bytes)
 								const rows = paginated ? paginated.restore(decoded) : decoded
@@ -1235,6 +1272,7 @@ function collectionForSession<
 	if (bindSync) config.sync.sync = bindSync(config.sync.sync)
 	// SAFETY: aliases and loadMore are assigned before the collection is exposed.
 	const collection = reuse ?? (createCollection<R, Key, KitUtils>(config) as KitCollection<R, M, P>)
+	if (options.initialDisplay?.observed) baseKeys.set(collection, options.initialDisplay.keys)
 	if (paginated)
 		pageSessions.set(collection, {
 			get id() {
@@ -1277,7 +1315,7 @@ function collectionForSession<
 		pages.push(page)
 		let active = true
 		page.accept = (result: unknown) => {
-			if (!active || stopped || runtime.closed || result === undefined || !runtime.grant(permit))
+			if (!active || stopped || runtime.closed || result === undefined || !runtime.display(permit))
 				return
 			try {
 				let rows: unknown = result
@@ -1292,12 +1330,13 @@ function collectionForSession<
 					rows = result.page
 					page.cursor = result.continueCursor
 					page.done = result.isDone
-				} else if (!Array.isArray(result)) rows = result === null ? [] : [result]
+				} else rows = queryRows(result)
 				if (!Array.isArray(rows) || !rows.every(isRow))
 					throw new Error(
 						'kitCollection query must return objects, an object, null or a native page',
 					)
 				received = true
+				runtime.grant(permit)
 				// SAFETY: native query rows passed structural validation above; Q supplies their projection.
 				page.rows = rows as R[]
 				hasMore = pageSize !== undefined && !pages.at(-1)!.done
@@ -1752,7 +1791,7 @@ function collectionForSession<
 	})
 	return collection
 }
-function shared(options: SessionOptions) {
+function shared(options: SessionOptions, replace = false) {
 	let adapter = options.adapter ?? defaultAdapters.get(options.client)
 	if (!adapter) {
 		adapter = memoryAdapter()
@@ -1763,7 +1802,7 @@ function shared(options: SessionOptions) {
 	let scopes = clients.get(options.client)
 	if (!scopes) clients.set(options.client, (scopes = new Map()))
 	let current = scopes.get(options.scope)
-	if (!current || current.closed) {
+	if (!current || current.closed || replace) {
 		const created = session({ ...options, adapter }, () => {
 			if (scopes.get(options.scope) === created) scopes.delete(options.scope)
 		})
@@ -1804,6 +1843,14 @@ function session(
 	)
 	const { adapter } = persistence
 	const client = clientBoundary(options.client, options.auth)
+	let durablePrepared = false
+	void persistence.prepared
+		.then(() => {
+			durablePrepared = true
+			queue.changed()
+			recheckClient(client)
+		})
+		.catch(() => {})
 	if (!options.pending) warnUnconfirmedScope(options.client)
 	const journal = optimisticWrites()
 	const ledger = durabilityLedger(),
@@ -1819,6 +1866,7 @@ function session(
 	void scopeEpoch
 		.then((epoch) => {
 			boundEpoch = epoch
+			recheckClient(client)
 		})
 		.catch((cause) => {
 			// A lifetime without a bound epoch cannot safely accept retirement messages.
@@ -1879,6 +1927,7 @@ function session(
 			platformOnline() && (client.connectionState?.().isWebSocketConnected ?? true),
 		online: () =>
 			verificationError === undefined &&
+			durablePrepared &&
 			!options.pending &&
 			evidenceReady &&
 			canAcknowledge(client) &&
@@ -2027,8 +2076,21 @@ function session(
 		get awaitingEvidence() {
 			return !canAdmit(client)
 		},
+		display(permit: ReturnType<typeof fence.acquire>) {
+			if (!('close' in options.client)) return this.grant(permit)
+			confirmPreparation()
+			return (
+				!closed &&
+				boundEpoch !== undefined &&
+				!(options.pending && options.hidePendingRows) &&
+				permit.current() &&
+				canPublish(client) &&
+				(!fence.has(permit.key) || canAcknowledge(client))
+			)
+		},
 		grant(permit: ReturnType<typeof fence.acquire>) {
 			confirmPreparation()
+			if ('close' in options.client && !durablePrepared) return false
 			if (provisionalPreparation && options.onConfirmed && canPublish(client)) return false
 			if (options.pending && options.hidePendingRows) return false
 			if (!canPublish(client)) return false

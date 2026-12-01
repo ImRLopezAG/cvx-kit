@@ -68,7 +68,8 @@ for (const sdk of ['simple', 'react'] as const)
 						if (reuseRegistry || target !== 's') await kit.setScope(target)
 						await expect.poll(() => rows.toArray.map((r) => r._id)).toEqual(['new'])
 						await expect.poll(() => derived.toArray.map((r) => r._id)).toEqual(['new'])
-						expect(before).toHaveBeenCalledWith(target, { confirmed: true })
+						await expect.poll(() => before.mock.calls).toContainEqual([target, { confirmed: true }])
+						await kit.setScope(target)
 						expect(rows.utils.getState().status).toBe('live')
 					} finally {
 						stopConfirmation?.()
@@ -82,7 +83,7 @@ for (const sdk of ['simple', 'react'] as const)
 				},
 			)
 for (const sdk of ['simple', 'react'] as const)
-	test(`${sdk} fresh preparation repeats confirmed and rejection hides rows`, async () => {
+	test(`${sdk} fresh preparation repeats confirmed and rejection retains current native rows`, async () => {
 		const fixture = await testStorage('memory'),
 			net = nativeClient(sdk)
 		const before = vi.fn((_scope: string, { confirmed }: { confirmed: boolean }) => {
@@ -111,8 +112,10 @@ for (const sdk of ['simple', 'react'] as const)
 			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'server' }])
 			await expect.poll(() => before.mock.calls.length).toBe(2)
 			expect(before).toHaveBeenLastCalledWith('s', { confirmed: true })
-			expect(rows.size).toBe(0)
-			expect(rows.utils.getState().status).not.toBe('live')
+			expect(rows.toArray.map((row) => row._id)).toEqual(['server'])
+			expect(rows.utils.getState().status).toBe('live')
+			expect(rows.utils.getWriteState().canDeliver).toBe(false)
+			expect(net.mutations()).toHaveLength(0)
 		} finally {
 			await kit.close().catch(() => {})
 			await net.client.close()

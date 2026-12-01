@@ -274,3 +274,44 @@ test('KitScope separates confirmed token identity from a query-derived partition
 		await client.close()
 	}
 })
+
+test('KitScope invalidates initial preservation when token identity changes during loading', async () => {
+	const net = nativeClient('react')
+	// SAFETY: the React fixture constructs a ConvexReactClient.
+	const client = net.client as ConvexReactClient
+	const calls: (string | null)[] = []
+	const kit = {
+		initialScope: 'shared',
+		setScope: async (scope: string | null) => {
+			calls.push(scope)
+		},
+	}
+	const useAuth = () => ({
+		isLoading: true,
+		isAuthenticated: false,
+		fetchAccessToken: async () => null,
+	})
+	const root = createRoot(document.createElement('div'))
+	const render = (identity: string) =>
+		act(async () => {
+			root.render(
+				createElement(
+					ConvexProviderWithAuth,
+					{ client, useAuth },
+					createElement(KitScope, { kit, scope: 'shared', identity }),
+				),
+			)
+			await pause()
+		})
+	try {
+		await render('a')
+		expect(calls.at(-1)).toBe('shared')
+		calls.length = 0
+		await render('b')
+		expect(calls.at(-1)).toBeNull()
+	} finally {
+		await act(async () => root.unmount())
+		net.open()
+		await client.close()
+	}
+})

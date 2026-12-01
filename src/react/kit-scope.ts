@@ -30,7 +30,11 @@ export function KitScope({ kit, scope, identity }: KitScopeProps) {
 				: previous.kit === kit && previous.waiting
 		const confirmed = !isLoading && isAuthenticated
 		const initial =
-			previous.initial && previous.kit === kit && previous.scope === scope && isLoading
+			previous.initial &&
+			previous.kit === kit &&
+			previous.scope === scope &&
+			previous.identity === identity &&
+			isLoading
 		committed.current = { kit, scope, identity, waiting: waiting && confirmed, initial }
 		let active = true
 		const warning =

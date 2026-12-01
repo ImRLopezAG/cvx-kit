@@ -6,6 +6,7 @@ import { ScopeRetiredError } from './opened-scopes'
 export function deferredPersistence(
 	input: SyncPersistence | Promise<SyncPersistence>,
 	channel?: SyncInvalidationChannel,
+	beforeOpen?: () => void | Promise<void>,
 ) {
 	// Native promises already run independently. Observe failures without consuming lazy thenables.
 	if (input instanceof Promise) void input.catch(() => {})
@@ -14,6 +15,7 @@ export function deferredPersistence(
 	let driver: SyncPersistence | undefined
 	let started = false
 	let cancelled = false
+	let preparationFailed = false
 	const ready = new Promise<SyncPersistence>((yes, no) => {
 		resolve = yes
 		reject = no
@@ -63,21 +65,37 @@ export function deferredPersistence(
 		pending: (...args) => ready.then((value) => value.pending(...args)),
 		unmark: (...args) => ready.then((value) => value.unmark(...args)),
 	}
+	const prepared = ready.then(() => {})
+	void prepared.catch(() => {})
 	return {
+		get preparationFailed() {
+			return preparationFailed
+		},
 		adapter,
+		prepared,
 		start() {
 			if (started || cancelled) return
 			started = true
-			void Promise.resolve(input).then((value) => {
-				try {
-					for (const connect of subscribers) connect(value)
-					subscribers.clear()
-					driver = value
-					resolve(value)
-				} catch (cause) {
-					reject(cause)
-				}
-			}, reject)
+			void Promise.resolve()
+				.then(async () => {
+					try {
+						await beforeOpen?.()
+					} catch (cause) {
+						preparationFailed = true
+						throw cause
+					}
+				})
+				.then(() => input)
+				.then((value) => {
+					try {
+						for (const connect of subscribers) connect(value)
+						subscribers.clear()
+						driver = value
+						resolve(value)
+					} catch (cause) {
+						reject(cause)
+					}
+				}, reject)
 		},
 		cancelUnused() {
 			if (started || cancelled) return false

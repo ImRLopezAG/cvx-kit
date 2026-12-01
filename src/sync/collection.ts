@@ -134,6 +134,8 @@ export type KitOptions = {
 	isSessionRefusal?: (error: unknown) => boolean | undefined
 	/** All declared mutations use the server wrapper; sent writes can then be safely resent. */
 	serverLedger?: boolean
+	/** Await authoritative scope cleanup before storage or scoped publication. */
+	beforeScope?: (scope: string) => void | Promise<void>
 	adapter?: SyncPersistence | Promise<SyncPersistence>
 	retention?: Partial<SyncRetention>
 	channel?: SyncInvalidationChannel
@@ -295,6 +297,7 @@ function sessionOptions(options: KitOptions): SessionOptions {
 				pending: true,
 				adapter: memoryAdapter(),
 				channel: undefined,
+				beforeScope: undefined,
 			}
 		: { ...options, scope: options.scope, pending: false }
 }
@@ -489,6 +492,27 @@ function collectionForSession<
 		// SAFETY: a session id binds its first declaration; repeated callers share that collection.
 		return existing.collection as KitCollection<R, M, P>
 	}
+	const scopedSubscribe = (
+		ref: Query,
+		args: DefaultFunctionArgs,
+		receive: (result: unknown) => void,
+		failed: (cause: unknown) => void,
+	): (() => void) => {
+		const attach = () =>
+			(options.subscriptions?.subscribe ?? subscribe.bind(null, client))(ref, args, receive, failed)
+		if (!options.beforeScope) return attach()
+		let active = true
+		let off = () => {}
+		void runtime.prepared
+			.then(() => {
+				if (active) off = attach()
+			})
+			.catch(() => {})
+		return () => {
+			active = false
+			off()
+		}
+	}
 	const registrations: string[] = []
 	let permit = runtime.fence.acquire(refusal),
 		status: KitState['status'] = 'loading',
@@ -551,12 +575,7 @@ function collectionForSession<
 						options.retention?.maxBytes ?? defaultRetention.maxBytes,
 					),
 					subscribe: (input, receive, failed) =>
-						(options.subscriptions?.subscribe ?? subscribe.bind(null, client))(
-							options.query,
-							{ ...initialArgs, ...input },
-							receive,
-							failed,
-						),
+						scopedSubscribe(options.query, { ...initialArgs, ...input }, receive, failed),
 					publish(rows, saved, more) {
 						if (stopped || runtime.closed || !runtime.grant(permit)) return
 						received = true
@@ -851,14 +870,9 @@ function collectionForSession<
 			}
 		}
 
-		const release = (options.subscriptions?.subscribe ?? subscribe.bind(null, client))(
-			options.query,
-			input,
-			page.accept,
-			(cause) => {
-				if (active && !stopped) fail(cause)
-			},
-		)
+		const release = scopedSubscribe(options.query, input, page.accept, (cause) => {
+			if (active && !stopped) fail(cause)
+		})
 		page.release = () => {
 			active = false
 			release()
@@ -1269,7 +1283,11 @@ function session(
 	onClose = () => {},
 ) {
 	const { scope } = options
-	const persistence = deferredPersistence(options.adapter, options.channel)
+	const persistence = deferredPersistence(
+		options.adapter,
+		options.channel,
+		options.beforeScope ? () => options.beforeScope!(scope) : undefined,
+	)
 	const { adapter } = persistence
 	const client = clientBoundary(options.client)
 	if (!options.pending) warnUnconfirmedScope(options.client)
@@ -1424,6 +1442,12 @@ function session(
 			unplatform()
 			for (const s of sources) s.stop(new Error('Collection is closed'))
 		}
+		if (persistence.preparationFailed) {
+			// Preparation never crossed the host storage boundary; there is no durability to repair.
+			await queue.close().catch(() => {})
+			onClose()
+			return
+		}
 		await queue.close()
 		await ledger.wait(
 			undefined,
@@ -1433,6 +1457,7 @@ function session(
 	}
 	return {
 		start: persistence.start,
+		prepared: persistence.prepared,
 		journal,
 		serverLedger: !!options.serverLedger,
 		queue,
@@ -1484,6 +1509,7 @@ function session(
 		close,
 	}
 	async function retry() {
+		if (persistence.preparationFailed) return
 		persistence.start()
 		const through = ledger.checkpoint()
 		await ledger.run('retry', 'retry', undefined, async () => {

@@ -198,6 +198,21 @@ export function kitCollection<
 	return collectionForSession({ ...options, ...sessionOptions(options) })
 }
 export function createKit(inputOptions: KitOptions) {
+	let invokingPreparation = false
+	const beforeScope = inputOptions.beforeScope
+	if (beforeScope)
+		inputOptions = {
+			...inputOptions,
+			beforeScope: (scope) => {
+				invokingPreparation = true
+				try {
+					return beforeScope(scope)
+				} finally {
+					invokingPreparation = false
+				}
+			},
+		}
+	const reentrant = () => new LocalClientError('beforeScope must not call kit lifecycle methods')
 	if (inputOptions.adapter instanceof Promise) void inputOptions.adapter.catch(() => {})
 	const initialScope =
 		inputOptions.scope !== null && freshClient(inputOptions.client) ? inputOptions.scope : null
@@ -243,6 +258,7 @@ export function createKit(inputOptions: KitOptions) {
 			return binding.collection
 		},
 		setScope(next: string | null): Promise<void> {
+			if (invokingPreparation) return Promise.reject(reentrant())
 			if (closed) return Promise.reject(new LocalClientError('The kit is closed'))
 			if (next === requested && !failed && !currentSession().closed)
 				return completion.then(() => (next === null ? undefined : currentSession().verify()))
@@ -279,6 +295,7 @@ export function createKit(inputOptions: KitOptions) {
 				switching = false
 				failed = false
 			})().catch((cause) => {
+				if (cause instanceof ScopeRetiredError && (closed || epoch !== generation)) return
 				if (epoch === generation) failed = true
 				throw cause
 			})
@@ -286,6 +303,7 @@ export function createKit(inputOptions: KitOptions) {
 		},
 		purge: () => currentSession().purge(),
 		async close() {
+			if (invokingPreparation) throw reentrant()
 			closed = true
 			for (const binding of collections.values()) binding.dispose()
 			++generation
@@ -1517,7 +1535,7 @@ function session(
 		close,
 	}
 	async function retry() {
-		if (persistence.preparationFailed) return
+		if (persistence.preparationFailed || persistence.cancelled) return
 		persistence.start()
 		const through = ledger.checkpoint()
 		await ledger.run('retry', 'retry', undefined, async () => {

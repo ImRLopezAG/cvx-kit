@@ -86,3 +86,81 @@ test.each(storageKinds)(
 		}
 	},
 )
+
+const client = {
+	onUpdate(_ref: unknown, _args: unknown, receive: (value: { _id: string }[]) => void) {
+		queueMicrotask(() => receive([{ _id: 'server' }]))
+		return () => {}
+	},
+}
+const settles = <T>(promise: Promise<T>) =>
+	Promise.race([
+		promise,
+		new Promise<never>((_resolve, reject) =>
+			setTimeout(() => reject(new Error('lifecycle stayed pending')), 200),
+		),
+	])
+for (const method of ['setScope', 'close'] as const)
+	test(`beforeScope rejects reentrant ${method} without deadlocking`, async () => {
+		let kit: ReturnType<typeof createKit>
+		kit = createKit({
+			scope: null,
+			client,
+			beforeScope: async () => {
+				if (method === 'close') await kit.close()
+				else await kit.setScope(null)
+			},
+		})
+		try {
+			await expect(settles(kit.setScope('a'))).rejects.toThrow(
+				'beforeScope must not call kit lifecycle methods',
+			)
+		} finally {
+			void kit.close().catch(() => {})
+		}
+	})
+for (const next of [null, 'b', 'close'] as const)
+	test(`outside ${next} supersedes pending preparation without waiting`, async () => {
+		let release!: () => void, entered!: () => void
+		const holding = new Promise<void>((resolve) => {
+				release = resolve
+			}),
+			started = new Promise<void>((resolve) => {
+				entered = resolve
+			})
+		const fixture = await testStorage('memory'),
+			pending = vi.spyOn(fixture.store, 'pending')
+		const kit = createKit({
+			scope: null,
+			adapter: fixture.store,
+			client,
+			beforeScope: (scope) => {
+				if (scope === 'a') {
+					entered()
+					return holding
+				}
+			},
+		})
+		const rows = kit.collection({ id: 'rows', query })
+		await rows.preload()
+		const opening = kit.setScope('a')
+		void opening.catch(() => {})
+		try {
+			await started
+			await settles(next === 'close' ? kit.close() : kit.setScope(next))
+			await settles(opening)
+			expect(pending.mock.calls.some(([scope]) => scope === 'a')).toBe(false)
+			release()
+			await tick()
+			await tick()
+			expect(pending.mock.calls.some(([scope]) => scope === 'a')).toBe(false)
+			if (next === 'b') {
+				await rows.utils.awaitSync()
+				expect(rows.toArray.map((row) => row._id)).toEqual(['server'])
+			} else expect(rows.toArray).toEqual([])
+		} finally {
+			release()
+			void kit.close().catch(() => {})
+			await fixture.cleanup()
+		}
+	})

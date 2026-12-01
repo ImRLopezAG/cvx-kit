@@ -68,6 +68,9 @@ export function deferredPersistence(
 	const prepared = ready.then(() => {})
 	void prepared.catch(() => {})
 	return {
+		get cancelled() {
+			return cancelled
+		},
 		get preparationFailed() {
 			return preparationFailed
 		},
@@ -79,15 +82,20 @@ export function deferredPersistence(
 			void Promise.resolve()
 				.then(async () => {
 					try {
+						if (cancelled) return
 						await beforeOpen?.()
 					} catch (cause) {
 						preparationFailed = true
 						throw cause
 					}
 				})
-				.then(() => input)
+				.then(() => {
+					if (cancelled) throw new ScopeRetiredError()
+					return input
+				})
 				.then((value) => {
 					try {
+						if (cancelled) return
 						for (const connect of subscribers) connect(value)
 						subscribers.clear()
 						driver = value
@@ -98,7 +106,7 @@ export function deferredPersistence(
 				}, reject)
 		},
 		cancelUnused() {
-			if (started || cancelled) return false
+			if (driver || cancelled) return false
 			cancelled = true
 			reject(new ScopeRetiredError())
 			return true

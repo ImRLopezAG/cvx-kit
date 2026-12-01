@@ -65,6 +65,45 @@ try {
 		results.push(name)
 		console.log('PASS ' + name)
 	}
+ await proof('two independent browser tabs reject old lifetime writes and snapshots before retirement notification', async () => {
+  // Separate contexts do not share IndexedDB. Two tabs in the SAME browser context
+  // are the real cross-tab storage boundary; they have independent JavaScript heaps.
+  const peer = await context.newPage()
+  await ready(peer)
+  const name='epoch-tabs-'+crypto.randomUUID()
+  try {
+   await page.evaluate(async name => {
+    const raw=await syncTest.indexedDbAdapter({name})
+    const channel={publish(){},subscribe(){return()=>{}}}
+    const registry=syncTest.openedScopeRegistry({adapter:raw,deployment:'test',channel})
+    await registry.activate('A')
+    const sent=[];let receive
+    const client={onUpdate(ref,args,cb){receive=cb;queueMicrotask(()=>cb([{_id:'old'}]));const off=()=>{};return Object.assign(off,{unsubscribe:off,getCurrentValue:()=>[{_id:'old'}]})},async mutation(ref,args){sent.push(args);return null}}
+    const kit=syncTest.createKit({client,adapter:registry.adapter,scope:'A',serverLedger:true})
+    const rows=kit.collection({id:'rows',query:syncTest.makeFunctionReference('tabs:rows'),mutations:{write:{mutation:syncTest.makeFunctionReference('tabs:write')}}})
+    await rows.preload();await rows.utils.awaitSync()
+    globalThis.epochTabs={raw,registry,kit,rows,sent,receive}
+   },name)
+   await peer.evaluate(async name => {
+    const raw=await syncTest.indexedDbAdapter({name})
+    const registry=syncTest.openedScopeRegistry({adapter:raw,deployment:'test',channel:{publish(){},subscribe(){return()=>{}}}})
+    await registry.purgeOtherScopes({keep:'B'});await registry.activate('A')
+    await registry.adapter.write('A','fresh','NEW')
+    registry.close();await raw.close()
+   },name)
+   return await page.evaluate(async()=>{
+    const {raw,registry,kit,rows,sent,receive}=globalThis.epochTabs
+    let rejected=false,snapshotRejected=false
+    try{await rows.mutations.write({value:'late-old'})}catch{rejected=true}
+    try{await registry.adapter.write('A','late','OLD')}catch{snapshotRejected=true}
+    receive([{_id:'late-snapshot'}]);await new Promise(r=>setTimeout(r,20))
+    const keys=(await raw.entries('A')).map(e=>e.key)
+    const passed=rejected&&snapshotRejected&&sent.length===0&&rows.utils.getState().status==='closed'&&keys.join(',')==='fresh'&&await raw.read('A','fresh')==='NEW'
+    await kit.close().catch(()=>{});registry.close();await raw.close();delete globalThis.epochTabs
+    return passed
+   })
+  } finally {await peer.close()}
+ })
  await proof('cleanup reports a superseded IndexedDB scope without deleting its newer data', async () => page.evaluate(async () => {
   const raw=await syncTest.indexedDbAdapter({name:'receipt-'+crypto.randomUUID()})
   await raw.scopeRegistry.register('prod','old');await raw.write('old','row','private')

@@ -32,7 +32,20 @@ export function deferredPersistence(
 			let active = true
 			let off: (() => void) | undefined
 			const connect = (value: SyncPersistence) => {
-				if (active) off = (channel ?? value.channel)?.subscribe(receive)
+				if (active) {
+					const primary = (channel ?? value.channel)?.subscribe(receive)
+					// A host channel override must not hide a driver's local lifetime fence.
+					const retirement =
+						channel && value.channel !== channel
+							? value.channel?.subscribe((message) => {
+									if (message.kind === 'retire') receive(message)
+								})
+							: undefined
+					off = () => {
+						primary?.()
+						retirement?.()
+					}
+				}
 			}
 			if (driver) connect(driver)
 			else subscribers.add(connect)

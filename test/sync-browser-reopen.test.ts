@@ -306,3 +306,45 @@ test('uncancellable transaction timeout stays terminal instead of automatically 
 		await driver.close()
 	}
 })
+
+test('old epoch binding cannot regain authority after database deletion recycles its epoch', async () => {
+	const { openedScopeRegistry, bindScopePersistence, ScopeRetiredError } =
+		await import('../src/sync/opened-scopes')
+	const indexedDB = new IDBFactory(),
+		name = crypto.randomUUID()
+	const channel = {
+		publish() {},
+		subscribe() {
+			return () => {}
+		},
+	}
+	const raw = await indexedDbAdapter({ indexedDB, name, channel })
+	const one = openedScopeRegistry({ adapter: raw, deployment: 'test', channel })
+	await one.activate('A')
+	const old = bindScopePersistence(one.adapter, 'A')
+	await old.write('A', 'old', 'OLD')
+	const cleaner = openedScopeRegistry({ adapter: raw, deployment: 'test', channel })
+	await cleaner.purgeOtherScopes({ keep: 'B' })
+	await completed(indexedDB.deleteDatabase(name))
+	const fresh = await indexedDbAdapter({ indexedDB, name, channel })
+	const two = openedScopeRegistry({ adapter: fresh, deployment: 'test', channel })
+	try {
+		await two.activate('A')
+		await two.adapter.write('A', 'fresh', 'NEW')
+		await raw.reopen()
+		await expect(old.write('A', 'fresh', 'STALE')).rejects.toBeInstanceOf(ScopeRetiredError)
+		await expect(
+			old.outbox!('A', (s) => {
+				s.engine = { clientId: 'stale', next: 99 }
+			}),
+		).rejects.toBeInstanceOf(ScopeRetiredError)
+		expect(await fresh.read('A', 'fresh')).toBe('NEW')
+		expect(await fresh.outbox!('A', (s) => s.engine)).toBeUndefined()
+	} finally {
+		one.close()
+		cleaner.close()
+		two.close()
+		await raw.close()
+		await fresh.close()
+	}
+})

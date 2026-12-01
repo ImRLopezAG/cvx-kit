@@ -10,6 +10,7 @@ import {
 	type OutboxMeta,
 } from './outbox-records'
 import { refusalForStorage } from './refusal'
+import { ScopeRetiredError } from './opened-scopes'
 import { DatabaseSync } from 'node:sqlite'
 import {
 	admission,
@@ -79,124 +80,183 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 		// SAFETY: these columns are TEXT, integer byte length and a numeric timestamp.
 		return list.all(scope) as SnapshotEntry[]
 	}
-	return {
-		durability: path === ':memory:' ? 'memory' : 'persistent',
-		scopeRegistry: {
-			async transition(scope, kind, expectedEpoch) {
-				database.exec('BEGIN IMMEDIATE')
-				try {
-					const epoch = Number(
+	function makeAdapter(bound?: {
+		scope: string
+		epoch: number
+	}): SyncPersistence & { close(): Promise<void> } {
+		function assertEpoch(scope: string) {
+			if (
+				bound &&
+				(scope !== bound.scope ||
+					Number(
+						database.prepare('SELECT epoch FROM cvx_sync_epochs WHERE scope=?').get(scope)?.epoch ??
+							0,
+					) !== bound.epoch)
+			)
+				throw new ScopeRetiredError()
+		}
+		function mutate(scope: string, work: () => void) {
+			if (!bound) return work()
+			database.exec('BEGIN IMMEDIATE')
+			try {
+				assertEpoch(scope)
+				work()
+				database.exec('COMMIT')
+			} catch (error) {
+				database.exec('ROLLBACK')
+				throw error
+			}
+		}
+		return {
+			withScopeEpoch: (scope, epoch) => makeAdapter({ scope, epoch }),
+			durability: path === ':memory:' ? 'memory' : 'persistent',
+			scopeRegistry: {
+				async transition(scope, kind, expectedEpoch) {
+					database.exec('BEGIN IMMEDIATE')
+					try {
+						const epoch = Number(
+							database.prepare('SELECT epoch FROM cvx_sync_epochs WHERE scope=?').get(scope)
+								?.epoch ?? 0,
+						)
+						if (expectedEpoch !== undefined && epoch !== expectedEpoch) {
+							database.exec('COMMIT')
+							return
+						}
+						const row = database
+							.prepare('SELECT state FROM cvx_sync_queue_meta WHERE scope=?')
+							.get(scope)
+						const meta: OutboxMeta = row ? JSON.parse(String(row.state)) : emptyOutboxMeta()
+						const marked = !!database
+							.prepare('SELECT identity FROM cvx_sync_pending WHERE scope=? AND identity=?')
+							.get(scope, 'null')
+						const plan = planScopeTransition(epoch, kind, marked, meta)
+						if (plan.purge) {
+							purge.run(scope)
+							database.prepare('DELETE FROM cvx_sync_writes WHERE scope=?').run(scope)
+							database.prepare(putOutboxMeta).run(scope, JSON.stringify(meta))
+							if (kind === 'retire')
+								database
+									.prepare(
+										'INSERT INTO cvx_sync_pending(scope,identity,generation) VALUES(?,?,?) ON CONFLICT(scope,identity) DO UPDATE SET generation=excluded.generation',
+									)
+									.run(scope, 'null', crypto.randomUUID())
+							else
+								database
+									.prepare('DELETE FROM cvx_sync_pending WHERE scope=? AND identity=?')
+									.run(scope, 'null')
+						}
+						database
+							.prepare(
+								'INSERT INTO cvx_sync_epochs(scope,epoch) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET epoch=excluded.epoch',
+							)
+							.run(scope, plan.epoch)
+						database.exec('COMMIT')
+						return { epoch: plan.epoch, retirementEpoch: plan.retirementEpoch }
+					} catch (error) {
+						database.exec('ROLLBACK')
+						throw error
+					}
+				},
+				async epoch(scope) {
+					return Number(
 						database.prepare('SELECT epoch FROM cvx_sync_epochs WHERE scope=?').get(scope)?.epoch ??
 							0,
 					)
-					if (expectedEpoch !== undefined && epoch !== expectedEpoch) {
-						database.exec('COMMIT')
-						return
-					}
+				},
+				async advanceEpoch(scope) {
+					return Number(
+						database
+							.prepare(
+								'INSERT INTO cvx_sync_epochs(scope,epoch) VALUES(?,1) ON CONFLICT(scope) DO UPDATE SET epoch=epoch+1 RETURNING epoch',
+							)
+							.get(scope)!.epoch,
+					)
+				},
+				async register(deployment, scope) {
+					database
+						.prepare('INSERT OR IGNORE INTO cvx_sync_opened(deployment,scope) VALUES(?,?)')
+						.run(deployment, scope)
+				},
+				async list(deployment) {
+					return database
+						.prepare('SELECT scope FROM cvx_sync_opened WHERE deployment=?')
+						.all(deployment)
+						.map((row) => String(row.scope))
+				},
+			},
+			async outbox(scope, change, select) {
+				database.exec('BEGIN IMMEDIATE')
+				try {
+					assertEpoch(scope)
 					const row = database
 						.prepare('SELECT state FROM cvx_sync_queue_meta WHERE scope=?')
 						.get(scope)
 					const meta: OutboxMeta = row ? JSON.parse(String(row.state)) : emptyOutboxMeta()
-					const marked = !!database
-						.prepare('SELECT identity FROM cvx_sync_pending WHERE scope=? AND identity=?')
-						.get(scope, 'null')
-					const plan = planScopeTransition(epoch, kind, marked, meta)
-					if (plan.purge) {
-						purge.run(scope)
-						database.prepare('DELETE FROM cvx_sync_writes WHERE scope=?').run(scope)
-						database.prepare(putOutboxMeta).run(scope, JSON.stringify(meta))
-						if (kind === 'retire')
-							database
-								.prepare(
-									'INSERT INTO cvx_sync_pending(scope,identity,generation) VALUES(?,?,?) ON CONFLICT(scope,identity) DO UPDATE SET generation=excluded.generation',
-								)
-								.run(scope, 'null', crypto.randomUUID())
-						else
-							database
-								.prepare('DELETE FROM cvx_sync_pending WHERE scope=? AND identity=?')
-								.run(scope, 'null')
-					}
-					database
+					const where = outboxWhere(select)
+					const rows = database
 						.prepare(
-							'INSERT INTO cvx_sync_epochs(scope,epoch) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET epoch=excluded.epoch',
+							'SELECT record FROM cvx_sync_writes WHERE scope=?' + where.sql + ' ORDER BY sequence',
 						)
-						.run(scope, plan.epoch)
+						.all(scope, ...(select?.head ? [scope] : []), ...where.params)
+					// SAFETY: the private record column is written only with OutboxRecord envelopes.
+					const records = rows.map((row) => JSON.parse(String(row.record)) as OutboxRecord)
+					const plan = planOutbox(meta, records, change)
+					for (const id of plan.removed)
+						database.prepare('DELETE FROM cvx_sync_writes WHERE scope=? AND id=?').run(scope, id)
+					for (const record of plan.writes)
+						database.prepare(putOutboxRecord).run(...outboxRecordParams(scope, record))
+					database.prepare(putOutboxMeta).run(scope, JSON.stringify(plan.meta))
 					database.exec('COMMIT')
-					return { epoch: plan.epoch, retirementEpoch: plan.retirementEpoch }
+					return plan.result
 				} catch (error) {
 					database.exec('ROLLBACK')
 					throw error
 				}
 			},
-			async epoch(scope) {
-				return Number(
-					database.prepare('SELECT epoch FROM cvx_sync_epochs WHERE scope=?').get(scope)?.epoch ??
-						0,
-				)
-			},
-			async advanceEpoch(scope) {
-				return Number(
-					database
-						.prepare(
-							'INSERT INTO cvx_sync_epochs(scope,epoch) VALUES(?,1) ON CONFLICT(scope) DO UPDATE SET epoch=epoch+1 RETURNING epoch',
-						)
-						.get(scope)!.epoch,
-				)
-			},
-			async register(deployment, scope) {
-				database
-					.prepare('INSERT OR IGNORE INTO cvx_sync_opened(deployment,scope) VALUES(?,?)')
-					.run(deployment, scope)
-			},
-			async list(deployment) {
-				return database
-					.prepare('SELECT scope FROM cvx_sync_opened WHERE deployment=?')
-					.all(deployment)
-					.map((row) => String(row.scope))
-			},
-		},
-		async outbox(scope, change, select) {
-			database.exec('BEGIN IMMEDIATE')
-			try {
-				const row = database
-					.prepare('SELECT state FROM cvx_sync_queue_meta WHERE scope=?')
-					.get(scope)
-				const meta: OutboxMeta = row ? JSON.parse(String(row.state)) : emptyOutboxMeta()
-				const where = outboxWhere(select)
-				const rows = database
-					.prepare(
-						'SELECT record FROM cvx_sync_writes WHERE scope=?' + where.sql + ' ORDER BY sequence',
+			async read(scope, key, policy) {
+				if (policy || bound) database.exec('BEGIN IMMEDIATE')
+				try {
+					assertEpoch(scope)
+					if (policy) policy = { ...policy, now: clock(scope, policy.now) }
+					let row = read.get(scope, key)
+					const refusal = refusalForStorage(key)
+					if (
+						refusal &&
+						database
+							.prepare('SELECT identity FROM cvx_sync_pending WHERE scope = ? AND identity = ?')
+							.get(scope, JSON.stringify(refusal))
 					)
-					.all(scope, ...(select?.head ? [scope] : []), ...where.params)
-				// SAFETY: the private record column is written only with OutboxRecord envelopes.
-				const records = rows.map((row) => JSON.parse(String(row.record)) as OutboxRecord)
-				const plan = planOutbox(meta, records, change)
-				for (const id of plan.removed)
-					database.prepare('DELETE FROM cvx_sync_writes WHERE scope=? AND id=?').run(scope, id)
-				for (const record of plan.writes)
-					database.prepare(putOutboxRecord).run(...outboxRecordParams(scope, record))
-				database.prepare(putOutboxMeta).run(scope, JSON.stringify(plan.meta))
-				database.exec('COMMIT')
-				return plan.result
-			} catch (error) {
-				database.exec('ROLLBACK')
-				throw error
-			}
-		},
-		async read(scope, key, policy) {
-			if (policy) database.exec('BEGIN IMMEDIATE')
-			try {
-				if (policy) policy = { ...policy, now: clock(scope, policy.now) }
-				let row = read.get(scope, key)
-				const refusal = refusalForStorage(key)
-				if (
-					refusal &&
-					database
-						.prepare('SELECT identity FROM cvx_sync_pending WHERE scope = ? AND identity = ?')
-						.get(scope, JSON.stringify(refusal))
-				)
-					row = undefined
-				if (policy && row) {
+						row = undefined
+					if (policy && row) {
+						if (
+							marked.all(
+								scope,
+								JSON.stringify(null),
+								JSON.stringify(key),
+								JSON.stringify(refusalForStorage(key) ?? key),
+							).length
+						)
+							row = undefined
+						else if (policy.now - Number(row.usedAt) >= policy.ttlMs) {
+							remove.run(scope, key)
+							row = undefined
+						} else
+							database
+								.prepare('UPDATE cvx_sync SET usedAt = ? WHERE scope = ? AND key = ?')
+								.run(policy.now, scope, key)
+					}
+					if (policy || bound) database.exec('COMMIT')
+					// SAFETY: snapshot is a non-null TEXT column.
+					return row?.snapshot as string | undefined
+				} catch (error) {
+					if (policy || bound) database.exec('ROLLBACK')
+					throw error
+				}
+			},
+			async write(scope, key, snapshot, policy) {
+				database.exec('BEGIN IMMEDIATE')
+				try {
+					assertEpoch(scope)
 					if (
 						marked.all(
 							scope,
@@ -204,129 +264,113 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 							JSON.stringify(key),
 							JSON.stringify(refusalForStorage(key) ?? key),
 						).length
-					)
-						row = undefined
-					else if (policy.now - Number(row.usedAt) >= policy.ttlMs) {
-						remove.run(scope, key)
-						row = undefined
-					} else
-						database
-							.prepare('UPDATE cvx_sync SET usedAt = ? WHERE scope = ? AND key = ?')
-							.run(policy.now, scope, key)
-				}
-				if (policy) database.exec('COMMIT')
-				// SAFETY: snapshot is a non-null TEXT column.
-				return row?.snapshot as string | undefined
-			} catch (error) {
-				if (policy) database.exec('ROLLBACK')
-				throw error
-			}
-		},
-		async write(scope, key, snapshot, policy) {
-			database.exec('BEGIN IMMEDIATE')
-			try {
-				if (
-					marked.all(
-						scope,
-						JSON.stringify(null),
-						JSON.stringify(key),
-						JSON.stringify(refusalForStorage(key) ?? key),
-					).length
-				) {
-					database.exec('COMMIT')
-					return { admitted: false, evicted: [] }
-				}
-				if (policy) policy = { ...policy, now: clock(scope, policy.now) }
-				const plan = admission(
-					entries(scope),
-					key,
-					new TextEncoder().encode(snapshot).byteLength,
-					policy,
-				)
-				for (const victim of plan.evicted) remove.run(scope, victim)
-				if (plan.admitted) write.run(scope, key, snapshot, policy?.now ?? Date.now())
-				database.exec('COMMIT')
-				return plan
-			} catch (error) {
-				database.exec('ROLLBACK')
-				throw error
-			}
-		},
-		async remove(scope, key) {
-			remove.run(scope, key)
-		},
-		async purge(scope) {
-			purge.run(scope)
-		},
-		async entries(scope) {
-			return entries(scope)
-		},
-
-		async mark(scope, ...keys) {
-			database.exec('BEGIN IMMEDIATE')
-			try {
-				const mark = database.prepare(
-					'INSERT INTO cvx_sync_pending (scope,identity,generation) VALUES (?,?,?) ON CONFLICT(scope,identity) DO UPDATE SET generation=excluded.generation',
-				)
-				const receipt = Array.from(new Set(keys), (key) => ({
-					key,
-					generation: crypto.randomUUID(),
-				}))
-				for (const { key, generation } of receipt) mark.run(scope, JSON.stringify(key), generation)
-				database.exec('COMMIT')
-				return receipt
-			} catch (error) {
-				database.exec('ROLLBACK')
-				throw error
-			}
-		},
-		async pending(scope) {
-			return database
-				.prepare('SELECT identity FROM cvx_sync_pending WHERE scope = ?')
-				.all(scope)
-				.map((row) => {
-					// SAFETY: identities are JSON-encoded string or null values written by mark.
-					return JSON.parse(row.identity as string) as string | null
-				})
-		},
-		async markerVersions(scope) {
-			// SAFETY: the private marker table contains JSON string/null identities and generated text tokens.
-			return database
-				.prepare('SELECT identity,generation FROM cvx_sync_pending WHERE scope=?')
-				.all(scope)
-				.map((row) => ({
-					key: JSON.parse(String(row.identity)),
-					generation: String(row.generation),
-				})) as MarkerVersion[]
-		},
-		async unmark(scope, key, expected) {
-			if (expected !== undefined) {
-				database.exec('BEGIN IMMEDIATE')
-				try {
-					const row = database
-						.prepare('SELECT generation FROM cvx_sync_pending WHERE scope=? AND identity=?')
-						.get(scope, JSON.stringify(key))
-					if ((row?.generation ?? null) !== expected) {
+					) {
 						database.exec('COMMIT')
-						return
+						return { admitted: false, evicted: [] }
 					}
-					database
-						.prepare('DELETE FROM cvx_sync_pending WHERE scope=? AND identity=?')
-						.run(scope, JSON.stringify(key))
+					if (policy) policy = { ...policy, now: clock(scope, policy.now) }
+					const plan = admission(
+						entries(scope),
+						key,
+						new TextEncoder().encode(snapshot).byteLength,
+						policy,
+					)
+					for (const victim of plan.evicted) remove.run(scope, victim)
+					if (plan.admitted) write.run(scope, key, snapshot, policy?.now ?? Date.now())
 					database.exec('COMMIT')
-					return
+					return plan
 				} catch (error) {
 					database.exec('ROLLBACK')
 					throw error
 				}
-			}
+			},
+			async remove(scope, key) {
+				mutate(scope, () => {
+					remove.run(scope, key)
+				})
+			},
+			async purge(scope) {
+				mutate(scope, () => {
+					purge.run(scope)
+				})
+			},
+			async entries(scope) {
+				assertEpoch(scope)
+				return entries(scope)
+			},
 
-			database
-				.prepare('DELETE FROM cvx_sync_pending WHERE scope = ? AND identity = ?')
-				.run(scope, JSON.stringify(key))
-		},
-		async close() {
-			database.close()
-		},
+			async mark(scope, ...keys) {
+				database.exec('BEGIN IMMEDIATE')
+				try {
+					assertEpoch(scope)
+					const mark = database.prepare(
+						'INSERT INTO cvx_sync_pending (scope,identity,generation) VALUES (?,?,?) ON CONFLICT(scope,identity) DO UPDATE SET generation=excluded.generation',
+					)
+					const receipt = Array.from(new Set(keys), (key) => ({
+						key,
+						generation: crypto.randomUUID(),
+					}))
+					for (const { key, generation } of receipt)
+						mark.run(scope, JSON.stringify(key), generation)
+					database.exec('COMMIT')
+					return receipt
+				} catch (error) {
+					database.exec('ROLLBACK')
+					throw error
+				}
+			},
+			async pending(scope) {
+				assertEpoch(scope)
+				return database
+					.prepare('SELECT identity FROM cvx_sync_pending WHERE scope = ?')
+					.all(scope)
+					.map((row) => {
+						// SAFETY: identities are JSON-encoded string or null values written by mark.
+						return JSON.parse(row.identity as string) as string | null
+					})
+			},
+			async markerVersions(scope) {
+				assertEpoch(scope)
+				// SAFETY: the private marker table contains JSON string/null identities and generated text tokens.
+				return database
+					.prepare('SELECT identity,generation FROM cvx_sync_pending WHERE scope=?')
+					.all(scope)
+					.map((row) => ({
+						key: JSON.parse(String(row.identity)),
+						generation: String(row.generation),
+					})) as MarkerVersion[]
+			},
+			async unmark(scope, key, expected) {
+				if (expected !== undefined || bound) {
+					database.exec('BEGIN IMMEDIATE')
+					try {
+						assertEpoch(scope)
+						const row = database
+							.prepare('SELECT generation FROM cvx_sync_pending WHERE scope=? AND identity=?')
+							.get(scope, JSON.stringify(key))
+						if (expected !== undefined && (row?.generation ?? null) !== expected) {
+							database.exec('COMMIT')
+							return
+						}
+						database
+							.prepare('DELETE FROM cvx_sync_pending WHERE scope=? AND identity=?')
+							.run(scope, JSON.stringify(key))
+						database.exec('COMMIT')
+						return
+					} catch (error) {
+						database.exec('ROLLBACK')
+						throw error
+					}
+				}
+
+				database
+					.prepare('DELETE FROM cvx_sync_pending WHERE scope = ? AND identity = ?')
+					.run(scope, JSON.stringify(key))
+			},
+			async close() {
+				database.close()
+			},
+		}
 	}
+	return makeAdapter()
 }

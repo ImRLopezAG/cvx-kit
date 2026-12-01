@@ -10,6 +10,7 @@ import {
 	type OutboxMeta,
 	type OutboxSelection,
 } from './outbox-records'
+import { ScopeRetiredError } from './opened-scopes'
 import type { SyncOutboxState } from './outbox-state'
 import { emptySnapshotState, transactionalPersistence, type SnapshotState } from './transactional'
 import {
@@ -44,157 +45,176 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 	await database.execAsync(
 		'CREATE TABLE IF NOT EXISTS cvx_sync_epochs (scope TEXT PRIMARY KEY, epoch INTEGER NOT NULL)',
 	)
-	const snapshots = transactionalPersistence({
-		async run<T>(scope: string, change: (state: SnapshotState) => T) {
-			let result!: T
-			await database.withExclusiveTransactionAsync(async (tx) => {
-				const row = await tx.getFirstAsync<{ state: string }>(
-					'SELECT state FROM cvx_sync_scopes WHERE scope=?',
-					scope,
-				)
-				// SAFETY: private driver table stores only SnapshotState JSON envelopes.
-				const state: SnapshotState = row
-					? (JSON.parse(row.state) as SnapshotState)
-					: emptySnapshotState()
-				const before = JSON.stringify(state)
-				result = change(state)
-				const after = JSON.stringify(state)
-				if (after !== before)
-					await tx.runAsync(
-						'INSERT INTO cvx_sync_scopes(scope,state) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET state=excluded.state',
-						scope,
-						after,
-					)
-			})
-			return result
-		},
-	})
-	return {
-		...snapshots,
-		scopeRegistry: {
-			async transition(scope, kind, expectedEpoch) {
-				let result: ScopeTransitionResult | undefined
+	function makeAdapter(bound?: { scope: string; epoch: number }): SyncPersistence {
+		async function assertEpoch(tx: SQLiteTransaction, scope: string) {
+			if (
+				bound &&
+				(scope !== bound.scope ||
+					((
+						await tx.getFirstAsync<{ epoch: number }>(
+							'SELECT epoch FROM cvx_sync_epochs WHERE scope=?',
+							scope,
+						)
+					)?.epoch ?? 0) !== bound.epoch)
+			)
+				throw new ScopeRetiredError()
+		}
+		const snapshots = transactionalPersistence({
+			async run<T>(scope: string, change: (state: SnapshotState) => T) {
+				let result!: T
 				await database.withExclusiveTransactionAsync(async (tx) => {
-					const epoch =
-						(
-							await tx.getFirstAsync<{ epoch: number }>(
-								'SELECT epoch FROM cvx_sync_epochs WHERE scope=?',
-								scope,
-							)
-						)?.epoch ?? 0
-					if (expectedEpoch !== undefined && epoch !== expectedEpoch) return
+					if (bound) await assertEpoch(tx, scope)
 					const row = await tx.getFirstAsync<{ state: string }>(
 						'SELECT state FROM cvx_sync_scopes WHERE scope=?',
 						scope,
 					)
-					const state: SnapshotState = row ? JSON.parse(row.state) : emptySnapshotState()
-					const queue = await tx.getFirstAsync<{ state: string }>(
-						'SELECT state FROM cvx_sync_queue_meta WHERE scope=?',
-						scope,
-					)
-					const meta: OutboxMeta = queue ? JSON.parse(queue.state) : emptyOutboxMeta()
-					const plan = planScopeTransition(
-						epoch,
-						kind,
-						state.markers.some((m) => m.key === null),
-						meta,
-					)
-					if (plan.purge) {
-						state.rows = []
-						state.markers = state.markers.filter((m) => m.key !== null)
-						if (kind === 'retire')
-							state.markers.push({ key: null, generation: crypto.randomUUID() })
+					// SAFETY: private driver table stores only SnapshotState JSON envelopes.
+					const state: SnapshotState = row
+						? (JSON.parse(row.state) as SnapshotState)
+						: emptySnapshotState()
+					const before = JSON.stringify(state)
+					result = change(state)
+					const after = JSON.stringify(state)
+					if (after !== before)
 						await tx.runAsync(
 							'INSERT INTO cvx_sync_scopes(scope,state) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET state=excluded.state',
 							scope,
-							JSON.stringify(state),
+							after,
 						)
-						await tx.runAsync('DELETE FROM cvx_sync_writes WHERE scope=?', scope)
-						await tx.runAsync(putOutboxMeta, scope, JSON.stringify(meta))
-					}
-					await tx.runAsync(
-						'INSERT INTO cvx_sync_epochs(scope,epoch) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET epoch=excluded.epoch',
-						scope,
-						plan.epoch,
-					)
-					result = { epoch: plan.epoch, retirementEpoch: plan.retirementEpoch }
 				})
 				return result
 			},
-			async epoch(scope) {
-				return (
-					(
-						await database.getFirstAsync<{ epoch: number }>(
-							'SELECT epoch FROM cvx_sync_epochs WHERE scope=?',
+		})
+		return {
+			...snapshots,
+			withScopeEpoch: (scope, epoch) => makeAdapter({ scope, epoch }),
+			scopeRegistry: {
+				async transition(scope, kind, expectedEpoch) {
+					let result: ScopeTransitionResult | undefined
+					await database.withExclusiveTransactionAsync(async (tx) => {
+						const epoch =
+							(
+								await tx.getFirstAsync<{ epoch: number }>(
+									'SELECT epoch FROM cvx_sync_epochs WHERE scope=?',
+									scope,
+								)
+							)?.epoch ?? 0
+						if (expectedEpoch !== undefined && epoch !== expectedEpoch) return
+						const row = await tx.getFirstAsync<{ state: string }>(
+							'SELECT state FROM cvx_sync_scopes WHERE scope=?',
 							scope,
 						)
-					)?.epoch ?? 0
-				)
-			},
-			async advanceEpoch(scope) {
-				let epoch = 0
-				await database.withExclusiveTransactionAsync(async (tx) => {
-					await tx.runAsync(
-						'INSERT INTO cvx_sync_epochs(scope,epoch) VALUES(?,1) ON CONFLICT(scope) DO UPDATE SET epoch=epoch+1',
-						scope,
+						const state: SnapshotState = row ? JSON.parse(row.state) : emptySnapshotState()
+						const queue = await tx.getFirstAsync<{ state: string }>(
+							'SELECT state FROM cvx_sync_queue_meta WHERE scope=?',
+							scope,
+						)
+						const meta: OutboxMeta = queue ? JSON.parse(queue.state) : emptyOutboxMeta()
+						const plan = planScopeTransition(
+							epoch,
+							kind,
+							state.markers.some((m) => m.key === null),
+							meta,
+						)
+						if (plan.purge) {
+							state.rows = []
+							state.markers = state.markers.filter((m) => m.key !== null)
+							if (kind === 'retire')
+								state.markers.push({ key: null, generation: crypto.randomUUID() })
+							await tx.runAsync(
+								'INSERT INTO cvx_sync_scopes(scope,state) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET state=excluded.state',
+								scope,
+								JSON.stringify(state),
+							)
+							await tx.runAsync('DELETE FROM cvx_sync_writes WHERE scope=?', scope)
+							await tx.runAsync(putOutboxMeta, scope, JSON.stringify(meta))
+						}
+						await tx.runAsync(
+							'INSERT INTO cvx_sync_epochs(scope,epoch) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET epoch=excluded.epoch',
+							scope,
+							plan.epoch,
+						)
+						result = { epoch: plan.epoch, retirementEpoch: plan.retirementEpoch }
+					})
+					return result
+				},
+				async epoch(scope) {
+					return (
+						(
+							await database.getFirstAsync<{ epoch: number }>(
+								'SELECT epoch FROM cvx_sync_epochs WHERE scope=?',
+								scope,
+							)
+						)?.epoch ?? 0
 					)
-					epoch = (await tx.getFirstAsync<{ epoch: number }>(
-						'SELECT epoch FROM cvx_sync_epochs WHERE scope=?',
-						scope,
-					))!.epoch
-				})
-				return epoch
-			},
-			async register(deployment, scope) {
-				await database.withExclusiveTransactionAsync(async (tx) => {
-					await tx.runAsync(
-						'INSERT OR IGNORE INTO cvx_sync_opened(deployment,scope) VALUES(?,?)',
+				},
+				async advanceEpoch(scope) {
+					let epoch = 0
+					await database.withExclusiveTransactionAsync(async (tx) => {
+						await tx.runAsync(
+							'INSERT INTO cvx_sync_epochs(scope,epoch) VALUES(?,1) ON CONFLICT(scope) DO UPDATE SET epoch=epoch+1',
+							scope,
+						)
+						epoch = (await tx.getFirstAsync<{ epoch: number }>(
+							'SELECT epoch FROM cvx_sync_epochs WHERE scope=?',
+							scope,
+						))!.epoch
+					})
+					return epoch
+				},
+				async register(deployment, scope) {
+					await database.withExclusiveTransactionAsync(async (tx) => {
+						await tx.runAsync(
+							'INSERT OR IGNORE INTO cvx_sync_opened(deployment,scope) VALUES(?,?)',
+							deployment,
+							scope,
+						)
+					})
+				},
+				async list(deployment) {
+					const row = await database.getFirstAsync<{ scopes: string }>(
+						'SELECT json_group_array(scope) AS scopes FROM cvx_sync_opened WHERE deployment=?',
 						deployment,
+					)
+					// SAFETY: the registry contains only TEXT scope IDs.
+					return JSON.parse(row?.scopes ?? '[]') as string[]
+				},
+			},
+			async outbox<T>(
+				scope: string,
+				change: (state: SyncOutboxState) => T,
+				select?: OutboxSelection,
+			): Promise<T> {
+				let result!: T
+				await database.withExclusiveTransactionAsync(async (tx) => {
+					if (bound) await assertEpoch(tx, scope)
+					const row = await tx.getFirstAsync<{ state: string }>(
+						'SELECT state FROM cvx_sync_queue_meta WHERE scope=?',
 						scope,
 					)
+					const meta: OutboxMeta = row ? JSON.parse(row.state) : emptyOutboxMeta()
+					const where = outboxWhere(select)
+					const rows = await tx.getFirstAsync<{ records: string }>(
+						'SELECT json_group_array(json(record)) AS records FROM (SELECT record FROM cvx_sync_writes WHERE scope=?' +
+							where.sql +
+							' ORDER BY sequence)',
+						scope,
+						...(select?.head ? [scope] : []),
+						...where.params,
+					)
+					// SAFETY: the private JSON aggregation contains only stored OutboxRecord envelopes.
+					const records = JSON.parse(rows?.records ?? '[]') as OutboxRecord[]
+					const plan = planOutbox(meta, records, change)
+					for (const id of plan.removed)
+						await tx.runAsync('DELETE FROM cvx_sync_writes WHERE scope=? AND id=?', scope, id)
+					for (const record of plan.writes)
+						await tx.runAsync(putOutboxRecord, ...outboxRecordParams(scope, record))
+					await tx.runAsync(putOutboxMeta, scope, JSON.stringify(plan.meta))
+					result = plan.result
 				})
+				return result
 			},
-			async list(deployment) {
-				const row = await database.getFirstAsync<{ scopes: string }>(
-					'SELECT json_group_array(scope) AS scopes FROM cvx_sync_opened WHERE deployment=?',
-					deployment,
-				)
-				// SAFETY: the registry contains only TEXT scope IDs.
-				return JSON.parse(row?.scopes ?? '[]') as string[]
-			},
-		},
-		async outbox<T>(
-			scope: string,
-			change: (state: SyncOutboxState) => T,
-			select?: OutboxSelection,
-		): Promise<T> {
-			let result!: T
-			await database.withExclusiveTransactionAsync(async (tx) => {
-				const row = await tx.getFirstAsync<{ state: string }>(
-					'SELECT state FROM cvx_sync_queue_meta WHERE scope=?',
-					scope,
-				)
-				const meta: OutboxMeta = row ? JSON.parse(row.state) : emptyOutboxMeta()
-				const where = outboxWhere(select)
-				const rows = await tx.getFirstAsync<{ records: string }>(
-					'SELECT json_group_array(json(record)) AS records FROM (SELECT record FROM cvx_sync_writes WHERE scope=?' +
-						where.sql +
-						' ORDER BY sequence)',
-					scope,
-					...(select?.head ? [scope] : []),
-					...where.params,
-				)
-				// SAFETY: the private JSON aggregation contains only stored OutboxRecord envelopes.
-				const records = JSON.parse(rows?.records ?? '[]') as OutboxRecord[]
-				const plan = planOutbox(meta, records, change)
-				for (const id of plan.removed)
-					await tx.runAsync('DELETE FROM cvx_sync_writes WHERE scope=? AND id=?', scope, id)
-				for (const record of plan.writes)
-					await tx.runAsync(putOutboxRecord, ...outboxRecordParams(scope, record))
-				await tx.runAsync(putOutboxMeta, scope, JSON.stringify(plan.meta))
-				result = plan.result
-			})
-			return result
-		},
+		}
 	}
+	return makeAdapter()
 }

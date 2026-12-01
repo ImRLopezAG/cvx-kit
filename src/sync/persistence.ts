@@ -1,3 +1,4 @@
+import { ScopeRetiredError } from './opened-scopes'
 import { MemoryOutbox, outboxCharge, type OutboxSelection } from './outbox-records'
 import { type SyncOutboxState } from './outbox-state'
 import type { SyncInvalidationChannel } from './channel'
@@ -29,6 +30,9 @@ export interface SyncPersistence {
 	reopen?(): Promise<void>
 	/** Device-wide IDs only, partitioned by deployment within this adapter's storage. */
 	readonly scopeRegistry?: ScopeRegistryPersistence
+	/** Return a driver whose scope effects atomically compare this durable lifetime.
+	 * A mismatch rolls back and rejects with ScopeRetiredError. No pre-read approximation. */
+	withScopeEpoch?(scope: string, epoch: number): SyncPersistence
 	/** Bind once to the epoch of the wrapper lifetime. */
 	readonly scopeEpoch?: (scope: string) => Promise<number>
 	/** Persistent means committed queue bytes survive reopening this driver; hosts still own encryption/backup. Omitted is conservatively memory-only. */
@@ -146,131 +150,155 @@ export function memoryAdapter(): SyncPersistence {
 		clocks.set(scope, current)
 		return current
 	}
-	return {
-		durability: 'memory',
-		scopeRegistry: {
-			async transition(scope, kind, expectedEpoch) {
-				const epoch = epochs.get(scope) ?? 0
-				if (expectedEpoch !== undefined && epoch !== expectedEpoch) return
+	function driver(boundScope?: string, boundEpoch?: number): SyncPersistence {
+		function check(scope: string) {
+			if (
+				boundScope !== undefined &&
+				(scope !== boundScope || (epochs.get(scope) ?? 0) !== boundEpoch)
+			)
+				throw new ScopeRetiredError()
+		}
+		return {
+			withScopeEpoch: (scope, epoch) => driver(scope, epoch),
+			durability: 'memory',
+			scopeRegistry: {
+				async transition(scope, kind, expectedEpoch) {
+					const epoch = epochs.get(scope) ?? 0
+					if (expectedEpoch !== undefined && epoch !== expectedEpoch) return
+					let queue = queues.get(scope)
+					if (!queue) queues.set(scope, (queue = new MemoryOutbox()))
+					// MemoryOutbox.run and every map change below are synchronous, with no await.
+					return queue.run(undefined, (state) => {
+						const plan = planScopeTransition(
+							epoch,
+							kind,
+							markers.get(scope)?.has(null) ?? false,
+							state,
+						)
+						if (plan.purge) {
+							state.entries = []
+							state.failed = []
+							scopes.delete(scope)
+							if (kind === 'retire') {
+								let pending = markers.get(scope)
+								if (!pending) markers.set(scope, (pending = new Map()))
+								pending.set(null, crypto.randomUUID())
+							} else markers.get(scope)?.delete(null)
+						}
+						epochs.set(scope, plan.epoch)
+						return { epoch: plan.epoch, retirementEpoch: plan.retirementEpoch }
+					})
+				},
+				async epoch(scope) {
+					return epochs.get(scope) ?? 0
+				},
+				async advanceEpoch(scope) {
+					const epoch = (epochs.get(scope) ?? 0) + 1
+					epochs.set(scope, epoch)
+					return epoch
+				},
+				async register(deployment, scope) {
+					let scopes = opened.get(deployment)
+					if (!scopes) opened.set(deployment, (scopes = new Set()))
+					scopes.add(scope)
+				},
+				async list(deployment) {
+					return [...(opened.get(deployment) ?? [])]
+				},
+			},
+			async outbox(scope, change, select) {
+				check(scope)
 				let queue = queues.get(scope)
 				if (!queue) queues.set(scope, (queue = new MemoryOutbox()))
-				// MemoryOutbox.run and every map change below are synchronous, with no await.
-				return queue.run(undefined, (state) => {
-					const plan = planScopeTransition(
-						epoch,
-						kind,
-						markers.get(scope)?.has(null) ?? false,
-						state,
-					)
-					if (plan.purge) {
-						state.entries = []
-						state.failed = []
-						scopes.delete(scope)
-						if (kind === 'retire') {
-							let pending = markers.get(scope)
-							if (!pending) markers.set(scope, (pending = new Map()))
-							pending.set(null, crypto.randomUUID())
-						} else markers.get(scope)?.delete(null)
+				return queue.run(select, change)
+			},
+			async read(scope, key, policy) {
+				check(scope)
+				if (markers.get(scope)?.has(refusalForStorage(key)!)) return
+				if (policy) policy = { ...policy, now: clock(scope, policy.now) }
+				const entry = scopes.get(scope)?.get(key)
+				if (entry && policy) {
+					if (markers.get(scope)?.has(null) || markers.get(scope)?.has(key)) return
+					if (policy.now - entry.usedAt >= policy.ttlMs) {
+						const entries = scopes.get(scope)
+						entries?.delete(key)
+						if (entries?.size === 0) scopes.delete(scope)
+						return
 					}
-					epochs.set(scope, plan.epoch)
-					return { epoch: plan.epoch, retirementEpoch: plan.retirementEpoch }
-				})
-			},
-			async epoch(scope) {
-				return epochs.get(scope) ?? 0
-			},
-			async advanceEpoch(scope) {
-				const epoch = (epochs.get(scope) ?? 0) + 1
-				epochs.set(scope, epoch)
-				return epoch
-			},
-			async register(deployment, scope) {
-				let scopes = opened.get(deployment)
-				if (!scopes) opened.set(deployment, (scopes = new Set()))
-				scopes.add(scope)
-			},
-			async list(deployment) {
-				return [...(opened.get(deployment) ?? [])]
-			},
-		},
-		async outbox(scope, change, select) {
-			let queue = queues.get(scope)
-			if (!queue) queues.set(scope, (queue = new MemoryOutbox()))
-			return queue.run(select, change)
-		},
-		async read(scope, key, policy) {
-			if (markers.get(scope)?.has(refusalForStorage(key)!)) return
-			if (policy) policy = { ...policy, now: clock(scope, policy.now) }
-			const entry = scopes.get(scope)?.get(key)
-			if (entry && policy) {
-				if (markers.get(scope)?.has(null) || markers.get(scope)?.has(key)) return
-				if (policy.now - entry.usedAt >= policy.ttlMs) {
-					const entries = scopes.get(scope)
-					entries?.delete(key)
-					if (entries?.size === 0) scopes.delete(scope)
-					return
+					entry.usedAt = policy.now
 				}
-				entry.usedAt = policy.now
-			}
-			return entry?.snapshot
-		},
-		async write(scope, key, snapshot, policy) {
-			if (
-				markers.get(scope)?.has(null) ||
-				markers.get(scope)?.has(key) ||
-				markers.get(scope)?.has(refusalForStorage(key)!)
-			)
-				return { admitted: false, evicted: [] }
-			if (policy) policy = { ...policy, now: clock(scope, policy.now) }
-			const entries = new Map(scopes.get(scope))
-			const bytes = new TextEncoder().encode(snapshot).byteLength
-			const plan = admission([...entries.values()], key, bytes, policy)
-			for (const victim of plan.evicted) entries.delete(victim)
-			if (plan.admitted)
-				entries.set(key, { key, snapshot, bytes, usedAt: policy?.now ?? Date.now() })
-			if (entries.size) scopes.set(scope, entries)
-			else scopes.delete(scope)
-			return plan
-		},
-		async remove(scope, key) {
-			const entries = scopes.get(scope)
-			entries?.delete(key)
-			if (entries?.size === 0) scopes.delete(scope)
-		},
-		async purge(scope) {
-			scopes.delete(scope)
-		},
-		async entries(scope) {
-			return [...(scopes.get(scope)?.values() ?? [])].map(({ key, bytes, usedAt }) => ({
-				key,
-				bytes,
-				usedAt,
-			}))
-		},
+				return entry?.snapshot
+			},
+			async write(scope, key, snapshot, policy) {
+				check(scope)
+				if (
+					markers.get(scope)?.has(null) ||
+					markers.get(scope)?.has(key) ||
+					markers.get(scope)?.has(refusalForStorage(key)!)
+				)
+					return { admitted: false, evicted: [] }
+				if (policy) policy = { ...policy, now: clock(scope, policy.now) }
+				const entries = new Map(scopes.get(scope))
+				const bytes = new TextEncoder().encode(snapshot).byteLength
+				const plan = admission([...entries.values()], key, bytes, policy)
+				for (const victim of plan.evicted) entries.delete(victim)
+				if (plan.admitted)
+					entries.set(key, { key, snapshot, bytes, usedAt: policy?.now ?? Date.now() })
+				if (entries.size) scopes.set(scope, entries)
+				else scopes.delete(scope)
+				return plan
+			},
+			async remove(scope, key) {
+				check(scope)
+				const entries = scopes.get(scope)
+				entries?.delete(key)
+				if (entries?.size === 0) scopes.delete(scope)
+			},
+			async purge(scope) {
+				check(scope)
+				scopes.delete(scope)
+			},
+			async entries(scope) {
+				check(scope)
+				return [...(scopes.get(scope)?.values() ?? [])].map(({ key, bytes, usedAt }) => ({
+					key,
+					bytes,
+					usedAt,
+				}))
+			},
 
-		async mark(scope, ...keys) {
-			let pending = markers.get(scope)
-			if (!pending) {
-				pending = new Map()
-				markers.set(scope, pending)
-			}
-			const result = Array.from(new Set(keys), (key) => ({ key, generation: crypto.randomUUID() }))
-			for (const { key, generation } of result) pending.set(key, generation)
-			return result
-		},
-		async pending(scope) {
-			return [...(markers.get(scope)?.keys() ?? [])]
-		},
-		async markerVersions(scope) {
-			return [...(markers.get(scope) ?? [])].map(([key, generation]) => ({ key, generation }))
-		},
-		async unmark(scope, key, expected) {
-			const pending = markers.get(scope)
-			if (expected !== undefined && (pending?.get(key) ?? null) !== expected) return
-			pending?.delete(key)
-			if (pending?.size === 0) markers.delete(scope)
-		},
+			async mark(scope, ...keys) {
+				check(scope)
+				let pending = markers.get(scope)
+				if (!pending) {
+					pending = new Map()
+					markers.set(scope, pending)
+				}
+				const result = Array.from(new Set(keys), (key) => ({
+					key,
+					generation: crypto.randomUUID(),
+				}))
+				for (const { key, generation } of result) pending.set(key, generation)
+				return result
+			},
+			async pending(scope) {
+				check(scope)
+				return [...(markers.get(scope)?.keys() ?? [])]
+			},
+			async markerVersions(scope) {
+				check(scope)
+				return [...(markers.get(scope) ?? [])].map(([key, generation]) => ({ key, generation }))
+			},
+			async unmark(scope, key, expected) {
+				check(scope)
+				const pending = markers.get(scope)
+				if (expected !== undefined && (pending?.get(key) ?? null) !== expected) return
+				pending?.delete(key)
+				if (pending?.size === 0) markers.delete(scope)
+			},
+		}
 	}
+	return driver()
 }
 
 /** Run against a disposable store. Throws when a driver violates the contract.

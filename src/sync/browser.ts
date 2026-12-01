@@ -1,3 +1,4 @@
+import { ScopeRetiredError } from './opened-scopes'
 import {
 	emptyOutboxMeta,
 	planOutbox,
@@ -101,6 +102,7 @@ async function openIndexedDbAdapter(options: BrowserPersistenceOptions): Promise
 	let terminal: PersistenceUnavailableError | undefined
 	let closed = false
 	let reopening: Promise<void> | undefined
+	let connectionGeneration = 0
 	function validateSchema(connection: IDBDatabase) {
 		const tx = connection.transaction(['scopes', 'outbox'], 'readonly')
 		for (const name of ['scopes', 'outbox']) {
@@ -246,6 +248,7 @@ async function openIndexedDbAdapter(options: BrowserPersistenceOptions): Promise
 				connection.close()
 				throw terminal
 			}
+			connectionGeneration++
 			database = connection
 			watch(connection)
 			terminal = undefined
@@ -259,6 +262,7 @@ async function openIndexedDbAdapter(options: BrowserPersistenceOptions): Promise
 	async function run<T>(
 		scope: IDBValidKey,
 		change: (state: SnapshotState & { opened?: string[]; epoch?: number }) => T,
+		bound?: { scope: string; epoch: number; generation: number },
 	): Promise<T> {
 		if (terminal) await recoverConnection()
 		return new Promise<T>((resolve, reject) => {
@@ -315,23 +319,39 @@ async function openIndexedDbAdapter(options: BrowserPersistenceOptions): Promise
 			}
 			tx.onerror = () => {}
 			const store = tx.objectStore('scopes')
-			const read = store.get(scope)
-			read.onsuccess = () => {
-				if (settled) return
-				try {
-					// SAFETY: this database's private store is written only with SnapshotState envelopes.
-					const state =
-						(read.result as (SnapshotState & { opened?: string[]; epoch?: number }) | undefined) ??
-						emptySnapshotState()
-					const before = JSON.stringify(state)
-					result = change(state)
-					if (JSON.stringify(state) !== before) store.put(state, scope)
-				} catch (cause) {
-					failure =
-						cause instanceof Error ? cause : new Error('IndexedDB callback failed', { cause })
-					tx.abort()
+			const apply = () => {
+				const read = store.get(scope)
+				read.onsuccess = () => {
+					if (settled) return
+					try {
+						// SAFETY: this database's private store is written only with SnapshotState envelopes.
+						const state =
+							(read.result as
+								| (SnapshotState & { opened?: string[]; epoch?: number })
+								| undefined) ?? emptySnapshotState()
+						const before = JSON.stringify(state)
+						result = change(state)
+						if (JSON.stringify(state) !== before) store.put(state, scope)
+					} catch (cause) {
+						failure =
+							cause instanceof Error ? cause : new Error('IndexedDB callback failed', { cause })
+						tx.abort()
+					}
 				}
 			}
+			if (bound) {
+				const epoch = store.get(['scope-epoch', bound.scope])
+				epoch.onsuccess = () => {
+					if (
+						connectionGeneration !== bound.generation ||
+						scope !== bound.scope ||
+						(epoch.result?.epoch ?? 0) !== bound.epoch
+					) {
+						failure = new ScopeRetiredError()
+						tx.abort()
+					} else apply()
+				}
+			} else apply()
 		})
 	}
 	const driver = transactionalPersistence({ run })
@@ -345,6 +365,7 @@ async function openIndexedDbAdapter(options: BrowserPersistenceOptions): Promise
 		change: (state: SyncOutboxState) => T,
 		select?: OutboxSelection,
 		transition?: ScopeTransitionOperation,
+		bound?: { scope: string; epoch: number; generation: number },
 	): Promise<T> {
 		if (terminal) await recoverConnection()
 		return new Promise<T>((resolve, reject) => {
@@ -405,6 +426,15 @@ async function openIndexedDbAdapter(options: BrowserPersistenceOptions): Promise
 					r.onerror = () => no(r.error)
 				})
 			void (async () => {
+				if (bound) {
+					const state = await request(store.get(['scope-epoch', bound.scope]))
+					if (
+						connectionGeneration !== bound.generation ||
+						scope !== bound.scope ||
+						(state?.epoch ?? 0) !== bound.epoch
+					)
+						throw new ScopeRetiredError()
+				}
 				const meta: OutboxMeta =
 					(await request(store.get([scope, 'outbox-meta']))) ?? emptyOutboxMeta()
 				if (transition) {
@@ -500,6 +530,19 @@ async function openIndexedDbAdapter(options: BrowserPersistenceOptions): Promise
 	}
 	return {
 		...driver,
+		withScopeEpoch(scope: string, epoch: number): SyncPersistence {
+			const bound = { scope, epoch, generation: connectionGeneration }
+			return {
+				...transactionalPersistence({ run: (target, change) => run(target, change, bound) }),
+				outbox: (target, change, select) => outbox(target, change, select, undefined, bound),
+				channel,
+				async reopen() {
+					await reopen()
+					if (connectionGeneration !== bound.generation) throw new ScopeRetiredError()
+				},
+				durability: driver.durability,
+			}
+		},
 		scopeRegistry: {
 			async transition(scope, kind, expectedEpoch) {
 				const operation: ScopeTransitionOperation = { kind, expectedEpoch }

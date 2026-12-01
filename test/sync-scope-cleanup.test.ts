@@ -216,7 +216,7 @@ test.each(storageKinds)(
 			expect((await fixture.store.write('old', 'late-raw-write', 'private-row')).admitted).toBe(
 				false,
 			)
-			await registry.adapter.unmark('old', null)
+			await expect(registry.adapter.unmark('old', null)).rejects.toThrow('retired')
 			expect(await fixture.store.pending('old')).toContain(null)
 		} finally {
 			registry.close()

@@ -35,7 +35,8 @@ export function openedScopeRegistry(options: {
 }) {
 	const { adapter: raw, deployment } = options
 	const registry = raw.scopeRegistry
-	if (!registry) throw new Error('The adapter must support the opened scope registry')
+	if (!registry || !raw.withScopeEpoch)
+		throw new Error('The adapter must support atomic scope epoch binding')
 	let channel = options.channel ?? raw.channel ?? localChannels.get(raw)
 	if (!channel) {
 		channel = createMemoryInvalidationChannel()
@@ -50,6 +51,7 @@ export function openedScopeRegistry(options: {
 		return value
 	}
 	const epochs = new Map<string, number>()
+	const drivers = new Map<string, { epoch: number; driver: SyncPersistence }>()
 	const retirements = new Map<string, number>()
 	const origin = crypto.randomUUID()
 	const unsubscribe = channel.subscribe((message) => {
@@ -79,6 +81,7 @@ export function openedScopeRegistry(options: {
 				})
 				.then(async (epoch) => {
 					epochs.set(scope, epoch)
+					drivers.set(scope, { epoch, driver: raw.withScopeEpoch!(scope, epoch) })
 					if ((retirements.get(scope) ?? 0) > epoch) retired.add(scope)
 					await registry!.register(deployment, scope)
 				})
@@ -95,71 +98,68 @@ export function openedScopeRegistry(options: {
 		await register(scope)
 		assertActive(scope, token)
 	}
+	const localRetirements = new Set<Parameters<SyncInvalidationChannel['subscribe']>[0]>()
+	const sessionChannel: SyncInvalidationChannel = {
+		publish: (message) => channel.publish(message),
+		subscribe(receive) {
+			localRetirements.add(receive)
+			const off = channel.subscribe(receive)
+			return () => {
+				localRetirements.delete(receive)
+				off()
+			}
+		},
+	}
 	function makeAdapter(boundScope?: string) {
 		const token = boundScope === undefined ? undefined : lifetime(boundScope)
+		let bound: { epoch: number; driver: SyncPersistence } | undefined
+		async function effect<T>(
+			scope: string,
+			run: (value: SyncPersistence) => Promise<T>,
+		): Promise<T> {
+			await ready(scope, token ?? lifetime(scope))
+			const binding =
+				boundScope === undefined ? drivers.get(scope)! : (bound ??= drivers.get(boundScope)!)
+			const expected = binding.epoch
+			const value = binding.driver
+			try {
+				return await run(value)
+			} catch (cause) {
+				if (cause instanceof ScopeRetiredError) {
+					if (epochs.get(scope) === expected) retired.add(scope)
+					const message = {
+						scope,
+						identity: null,
+						kind: 'retire' as const,
+						origin,
+						epoch: expected + 1,
+					}
+					for (const receive of localRetirements) receive(message)
+				}
+				throw cause
+			}
+		}
 		const adapter: SyncPersistence = {
 			...raw,
-			channel,
+			channel: sessionChannel,
 			scopeEpoch: async (scope) => {
 				await register(scope)
 				return epochs.get(scope)!
 			},
-			async read(scope, ...args) {
-				await register(scope)
-				if (retired.has(scope) || (token && token !== lifetime(scope))) return
-				const result = await raw.read(scope, ...args)
-				return retired.has(scope) || (token && token !== lifetime(scope)) ? undefined : result
-			},
-			async write(scope, ...args) {
-				await ready(scope, token ?? lifetime(scope))
-				return raw.write(scope, ...args)
-			},
-			async remove(scope, ...args) {
-				await ready(scope, token ?? lifetime(scope))
-				return raw.remove(scope, ...args)
-			},
-			async purge(scope) {
-				await ready(scope, token ?? lifetime(scope))
-				return raw.purge(scope)
-			},
-			async entries(scope) {
-				await register(scope)
-				if (retired.has(scope) || (token && token !== lifetime(scope))) return []
-				const result = await raw.entries(scope)
-				return retired.has(scope) || (token && token !== lifetime(scope)) ? [] : result
-			},
-			async mark(scope, ...args) {
-				await ready(scope, token ?? lifetime(scope))
-				return raw.mark(scope, ...args)
-			},
-			async markerVersions(scope) {
-				await register(scope)
-				return raw.markerVersions(scope)
-			},
-			async pending(scope) {
-				await register(scope)
-				return raw.pending(scope)
-			},
-			async unmark(scope, ...args) {
-				await register(scope)
-				if (!retired.has(scope) && (!token || token === lifetime(scope)))
-					return raw.unmark(scope, ...args)
-			},
+			read: (scope, ...args) => effect(scope, (value) => value.read(scope, ...args)),
+			write: (scope, ...args) => effect(scope, (value) => value.write(scope, ...args)),
+			remove: (scope, ...args) => effect(scope, (value) => value.remove(scope, ...args)),
+			purge: (scope) => effect(scope, (value) => value.purge(scope)),
+			entries: (scope) => effect(scope, (value) => value.entries(scope)),
+			mark: (scope, ...args) => effect(scope, (value) => value.mark(scope, ...args)),
+			markerVersions: (scope) => effect(scope, (value) => value.markerVersions(scope)),
+			pending: (scope) => effect(scope, (value) => value.pending(scope)),
+			unmark: (scope, ...args) => effect(scope, (value) => value.unmark(scope, ...args)),
 		}
-		// Retain the generic callback result without changing optional outbox capability.
 		if (raw.outbox)
-			adapter.outbox = async (scope, change, select) => {
-				const current = token ?? lifetime(scope)
-				await ready(scope, current)
-				return raw.outbox!(
-					scope,
-					(state) => {
-						assertActive(scope, current)
-						return change(state)
-					},
-					select,
-				)
-			}
+			adapter.outbox = (scope, change, select) =>
+				effect(scope, (value) => value.outbox!(scope, change, select))
+
 		return adapter
 	}
 	const adapter = makeAdapter()
@@ -177,6 +177,7 @@ export function openedScopeRegistry(options: {
 				retired.delete(scope)
 			}
 			epochs.set(scope, result.epoch)
+			drivers.set(scope, { epoch: result.epoch, driver: raw.withScopeEpoch!(scope, result.epoch) })
 			if (result.retirementEpoch !== undefined)
 				channel.publish({
 					scope,

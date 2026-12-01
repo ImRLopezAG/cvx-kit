@@ -30,11 +30,12 @@ for (const delivered of [false, true])
 				calls = 0
 			const cleaner = openedScopeRegistry({ adapter: fixture.store, deployment: 'prod', channel })
 			const raw = fixture.store
-			const storage: SyncPersistence = {
-				...raw,
+			const intercept = (driver: SyncPersistence): SyncPersistence => ({
+				...driver,
+				withScopeEpoch: (scope, epoch) => intercept(raw.withScopeEpoch!(scope, epoch)),
 				async outbox(id, change, selection) {
 					let sent = false
-					const result = await raw.outbox!(
+					const result = await driver.outbox!(
 						id,
 						(state) => {
 							const value = change(state)
@@ -56,7 +57,8 @@ for (const delivered of [false, true])
 					}
 					return result
 				},
-			}
+			})
+			const storage = intercept(raw)
 			const registry = openedScopeRegistry({ adapter: storage, deployment: 'prod', channel })
 			const kit = createKit({
 				adapter: registry.adapter,

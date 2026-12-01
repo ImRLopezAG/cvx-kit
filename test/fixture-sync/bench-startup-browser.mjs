@@ -9,6 +9,7 @@ export async function startupBrowser(api, options) {
 	const later = (fn, delay = rtt) => delay ? setTimeout(fn, delay) : queueMicrotask(fn)
 	const errors = [], frames = []
 	const active = new Map()
+	const issuedTokens = new Map()
 	let socket, scheduled = false, querySet = 0, identity = 0, tick = 0
 	const ts = () => btoa(String.fromCharCode(++tick & 255, 0, 0, 0, 0, 0, 0, 0))
 	let version = { querySet: 0, identity: 0, ts: 'AAAAAAAAAAA=' }
@@ -36,7 +37,9 @@ export async function startupBrowser(api, options) {
 		send(raw) {
 			const m = JSON.parse(raw)
 			// Never retain bearer tokens in benchmark output.
-			mark(m.type, { baseVersion: m.baseVersion, mods: m.modifications?.map(({type, queryId, udfPath}) => ({ type, queryId, path: udfPath })) })
+			const frame = { baseVersion: m.baseVersion, mods: m.modifications?.map(({type, queryId, udfPath}) => ({ type, queryId, path: udfPath })) }
+			if (m.type === 'Authenticate') frame.forceRefreshToken = issuedTokens.get(m.value)
+			mark(m.type, frame)
 			if (m.type === 'Authenticate') identity = m.baseVersion + 1
 			else if (m.type === 'ModifyQuerySet') {
 				querySet = m.newVersion
@@ -93,7 +96,9 @@ export async function startupBrowser(api, options) {
 		mark('tokenRequest', { forceRefreshToken })
 		// AuthKit-like cached first token and distinct forced-refresh token. This does
 		// not call WorkOS or validate JWTs; native SDK auth state transitions are real.
-		return `e30.${btoa(JSON.stringify({iat:Math.floor(Date.now()/1000),exp:Math.floor(Date.now()/1000)+3600,refresh:forceRefreshToken}))}.signature`
+		const token = `e30.${btoa(JSON.stringify({iat:Math.floor(Date.now()/1000),exp:Math.floor(Date.now()/1000)+3600,refresh:forceRefreshToken}))}.signature`
+		issuedTokens.set(token,forceRefreshToken)
+		return token
 	}
 	const useAuth = () => ({isLoading:false, isAuthenticated:true, fetchAccessToken})
 	const h = React.createElement

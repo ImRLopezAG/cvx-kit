@@ -89,6 +89,22 @@ for (const kind of storageKinds)
 					await rows.preload()
 					expect(rows.toArray).toHaveLength(4)
 					net.open()
+					// Recovery stays read-only until the native client has confirmed its identity/resync.
+					// Answer the restored watches before expecting an uncertain-write fresh check.
+					for (const add of net.adds()) {
+						const opts = add.args[0]!.paginationOpts!
+						const from = opts.cursor === null ? -1 : Number(opts.cursor)
+						const page = seedNet.rows.filter(
+							(row) =>
+								row.value > from &&
+								(opts.endCursor === undefined || row.value <= Number(opts.endCursor)),
+						)
+						net.transition(add.queryId, 'success', {
+							page,
+							continueCursor: opts.endCursor ?? String(page.at(-1)?.value ?? from),
+							isDone: page.at(-1)?.value === 3,
+						})
+					}
 					await expect
 						.poll(() => net.adds().filter((add) => !('id' in add.args[0]!.paginationOpts!)).length)
 						.toBe(1)

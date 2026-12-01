@@ -84,9 +84,12 @@ savedLazyBrowser({React,createRoot,ConvexReactClient,ConvexProviderWithAuth,useQ
 			assert(await wait(page,()=>savedProof.trace.some(event=>event.type==='wire'&&event.message.type==='ModifyQuerySet'),10000),'No native query batch')
 			if(scenario!=='anonymous')assert(await wait(page,()=>savedProof.trace.some(event=>event.type==='wire'&&event.message.type==='Authenticate'&&event.forced===true),10000),'No forced native Authenticate')
 			assert(held,'Actual collection chunk was not held')
-			const readAvailable=await wait(page,()=>savedProof.trace.some(event=>event.type==='read:physical'))
-			if(!readAvailable)expectedFail('No pre-engine saved read',{engineHeld:held})
-			else assert((await facts(page)).trace.some(event=>event.type==='read:physical'&&event.present),'Seeded snapshot was absent from real storage')
+			cell.savedReadEligibility={eligible:scenario!=='anonymous',reason:scenario==='anonymous'?'KitScope clears the unauthenticated viewer scope; its saved cache is ineligible':null}
+			if(cell.savedReadEligibility.eligible){
+				const readAvailable=await wait(page,()=>savedProof.trace.some(event=>event.type==='read:physical'))
+				if(!readAvailable)expectedFail('No pre-engine saved read',{engineHeld:held})
+				else assert((await facts(page)).trace.some(event=>event.type==='read:physical'&&event.present),'Seeded snapshot was absent from real storage')
+			}
 			if(scenario==='saved-first'){
 				const displayed=await wait(page,()=>savedProof.frames.some(frame=>frame.rows.includes('Saved row')&&frame.status==='historical'))
 				const before=await snap(page,'saved-before-answer-and-engine')

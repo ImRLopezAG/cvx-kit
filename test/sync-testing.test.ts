@@ -246,3 +246,21 @@ function fixtureTypes() {
 	void f.client.mutation(rename, { id: 123, title: 'New' })
 }
 void fixtureTypes
+
+test('pending after a scoped fixture never republishes the previous viewer', async () => {
+	const f = testKit({ scope: 'a', queries: { list }, results: { list: rows } })
+	const tasks = f.collection({ id: 'scope-gate', query: list, args: { team: 'one' } })
+	try {
+		await tasks.utils.awaitSync()
+		await f.setScope(null)
+		await f.setQuery('list', [{ _id: 'a', title: 'Old viewer cache' }])
+		expect(tasks.toArray).toEqual([])
+		expect(tasks.utils.getState().status).not.toBe('live')
+		await f.setQuery('list', [{ _id: 'b', title: 'Next viewer' }])
+		await f.setScope('b')
+		await tasks.utils.awaitSync()
+		expect(tasks.toArray).toMatchObject([{ _id: 'b', title: 'Next viewer' }])
+	} finally {
+		await f.close()
+	}
+})

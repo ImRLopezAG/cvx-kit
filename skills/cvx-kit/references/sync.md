@@ -2,8 +2,9 @@
 
 ## Confirm the viewer before opening a scope
 
-Use **`scope: null` while authentication is loading or unauthenticated**. A pending kit renders live subscription rows, including any cache the shared SDK exposes, but never accesses the supplied adapter or channel: it restores no saved rows, saves no snapshots, acknowledges no durable refusal, delivers no queued command and retires no foreign write. Mutations reject with `LocalClientError` until a confirmed scope is opened; they are not queued for later migration. `resumeWrites()` cannot bypass this gate. Hide pending UI if even the SDK's live cache is too sensitive to show.
+Use **`scope: null` during an in-page user/organisation switch or sign-out**. After a kit has had a string scope, pending collections are empty and non-live; the shared SDK's cached rows cannot repaint them. Pending never accesses the supplied adapter or channel: it restores no saved rows, saves no snapshots, acknowledges no durable refusal, delivers no queued command and retires no foreign write. An initially pending kit that has never opened a scope may display the SDK's live rows. Mutations reject locally while pending; they are not queued for another viewer. `resumeWrites()` cannot bypass this gate.
 
+For a **fresh page load with a new Convex client**, construct the kit with the host's server-session scope. Saved rows and queued predictions restore immediately, including offline, as historical data. They may reflect permissions from the last visit. Until this client's source has server evidence, nothing new is saved, no refusal is cleared, no write is delivered or foreign write retired, and new mutations reject. A server refusal clears the historical rows. The native fast path checks that the socket has never connected, both applied identity versions are zero and there are no remote query results. This establishes absence of a previous server viewer, not that the host's scope string is correct or that token fetching finished. Custom transports retain their explicit host-owned semantics. A previously used client is not a fresh-page proof. Apps that cannot show saved permissions offline must wait for current grants instead.
 Create the kit and its collections once in a plain module or router context. `scope` is the initial viewer; call **`await kit.setScope(next)`** wherever the host learns the confirmed identity. No hook, keyed component or replacement collection is required. Existing string scopes work unchanged when `setScope` is never called. `scope` remains required; omission/`undefined` is not an anonymous scope. Apps without auth can keep an explicit stable string.
 
 ```ts
@@ -15,23 +16,28 @@ export const contacts = kit.collection({ id: 'contacts', query: api.contacts.lis
 await kit.setScope(`${user.id}:${organisation.id}`)
 ```
 
-The same collection objects, mutation aliases and state subscriptions remain usable across switches. A changed scope synchronously fences writes, cancels old reads and clears old kit rows; it then closes the old session and starts the next scope's restore/subscriptions, or enters pending for `null`. The promise waits for old-session durability and installation of the replacement source, not for a server answer: use `contacts.utils.awaitSync()` to await rows. Calls are serialized and the last request wins; superseded scopes are not opened. The same value is a no-op after a successful switch. If storage rejects a switch, the kit stays fenced and empty; a later `setScope` (including the same value) retries the old scope’s durability before opening the requested scope. Writes during switching or pending reject locally. Saved rows and queued commands stay in their original scope; nothing migrates, and reopening that scope can resume its queue. A native call already handed to Convex cannot be undone.
+The same collection objects, mutation aliases and state subscriptions remain usable across switches. A changed scope synchronously fences writes, cancels old reads and clears old kit rows; it then closes the old session and starts the next scope's restore/subscriptions, or enters pending for `null`. The promise waits for old-session durability and installation of the replacement source, not for a server answer: use `contacts.utils.awaitSync()` to await rows. Calls are serialized and the last request wins; superseded scopes are not opened. The same value keeps the session and verifies that storage is usable. If storage rejects a switch, the kit stays fenced and empty; a later `setScope` (including the same value) retries the old scope’s durability before opening the requested scope. Writes during switching or pending reject locally. Saved rows and queued commands stay in their original scope; nothing migrates, and reopening that scope can resume its queue. A native call already handed to Convex cannot be undone.
 
-**Set `null` before starting a user or organisation switch on a client that stays alive.** Await that switch before changing client auth, then confirm the new viewer before opening their string scope. Include the organisation in the scope whenever rows differ by organisation (and an effective-grants revision when needed). A full page reload creates a new client and has no previous-viewer SDK cache. Pending still renders whatever live cache the SDK exposes; hide that UI if necessary. `setScope` clears kit state, not the app's shared SDK cache. Use `kit.purge()` separately when the host needs durable erasure; scope switching deliberately preserves queued work.
+**Set `null` before starting a user or organisation switch on a client that stays alive.** Await that switch before changing client auth, then confirm the new viewer before opening their string scope. Include the organisation in the scope whenever rows differ by organisation (and an effective-grants revision when needed). A full page reload creates a new client and has no previous-viewer SDK cache. After leaving a string scope, pending stays empty until the next scope opens. `setScope` clears kit state, not the app's shared SDK cache. Use `kit.purge()` separately when the host needs durable erasure; scope switching deliberately preserves queued work. The kit retains matching native query/argument subscriptions while attaching the next scope; saved-to-confirmed does not restart the subscription. Paginated range changes can still require their own subscriptions.
 
-React: render **`KitScope` underneath `ConvexProviderWithAuth`**, alongside your screens. It reads `useConvexAuth()` from that provider and drives the module-level kit; it renders nothing and takes only `kit` and `scope`.
+React: render **`KitScope` underneath `ConvexProviderWithAuth`**, alongside your screens. It reads `useConvexAuth()` from that provider and drives the module-level kit; it renders nothing and accepts `kit`, `scope` and optional `identity`.
 
 ```tsx
 import { KitScope } from 'cvx-kit/react'
 
 ;<ConvexProviderWithAuth client={client} useAuth={useAuthAdapter}>
-	<KitScope kit={kit} scope={user ? `${user.id}:${organisation.id}` : null} />
+	<KitScope
+		kit={kit}
+		identity={user ? `${user.id}:${organisation.id}` : null}
+		scope={user ? `${user.id}:${organisation.id}:${grants.revision}` : null}
+	/>
 	<App />
 </ConvexProviderWithAuth>
 ```
 
-`KitScope` opens the string only when Convex reports `!isLoading && isAuthenticated`, and returns to pending on sign-out or unmount. When a string scope changes, it sets null first and requires a newly observed loading/unauthenticated state followed by authentication; a stale authenticated render cannot open the new scope. Routine same-viewer token refresh that keeps Convex authenticated does not close the scope. Storage failures surface to the nearest React error boundary.
+`KitScope` preserves a matching fresh initial scope while Convex is loading, so its saved rows can render before confirmation. If auth finishes unauthenticated, it sets null and hides those rows. Subsequent opens require `!isLoading && isAuthenticated`; sign-out and unmount set null.
 
+`identity` names only the token's viewer/organisation. A change requires a newly observed loading/unauthenticated state followed by authentication; a stale authenticated render cannot open it. With identity unchanged, changes to the full partition (for example, a query-derived grants revision) switch immediately without another token-confirmation cycle. Omit `identity` for rc.9 behavior: every string scope change requires reconfirmation. Same-viewer refresh that keeps Convex authenticated does not close the scope. A development warning after three seconds authenticated-but-waiting names the token-fetcher identity requirement. Storage failures surface to the nearest React error boundary.
 **For a user or organisation change, the host must change the `fetchAccessToken` function identity returned by its auth adapter (or explicitly drive the provider through loading/unauthenticated).** Convex’s provider resets confirmation on those changes. If the function identity stays the same during an organisation switch, Convex may never emit loading: `KitScope` deliberately stays pending until a new confirmation cycle occurs. Stabilize the function within one identity and replace it when that identity/organisation changes. Do not call `useConvexAuth()` inside the provider’s own `useAuth` adapter: that hook runs outside the context it is creating. Set the kit to null before starting an in-page switch, even when using `KitScope`; the prop cannot detect an auth operation before the host tells it about the switch.
 
 Router loader / `beforeLoad` (ordinary functions, host-defined helpers):
@@ -72,7 +78,7 @@ import { useLiveQuery } from '@tanstack/react-db'
 import { useSyncExternalStore } from 'react'
 
 // Create once in a module; share it between screens.
-const adapter = await indexedDbAdapter()
+const adapter = indexedDbAdapter() // lazy Promise; no top-level await required
 const kit = createKit({ client, adapter, scope: null })
 const contacts = kit.collection({
 	id: 'contacts',
@@ -146,6 +152,31 @@ Saved data is historical, **not evidence of current authorisation**. Scope is a 
 | `error` / `closed` | Read failure / closed scope; refusal and scope teardown clear rows                         |
 
 `getState()` and `getWriteState()` return stable snapshots with matching subscriptions. The utils are function-valued properties: pass `utils.subscribeState` / `utils.getState` directly to `useSyncExternalStore` without binding. Read state changes alongside collection publication. `persistenceError` is separate from network/read errors.
+
+## Storage readiness and ordered scope cleanup
+
+`adapter` accepts a concrete adapter or a Promise. `indexedDbAdapter()` is lazy: calling it in a module or during server rendering does not access IndexedDB. Collection use (or explicit scope/storage lifecycle work) starts initialization. Declaring and closing an unused kit leaves its supplied storage and channel untouched. Saved rows can render as soon as the adapter resolves; they do not wait for Convex authentication on the fresh-load path above.
+
+After IndexedDB deletion or a version change, the next fresh operation opens the database again. Compatible higher versions retain their data; an incompatible schema rejects with an `unsupported` persistence error. Failed transactions are never automatically replayed. `kit.setScope(...)` verifies the scope's storage before resolving; failures keep the kit fenced, and a later call can retry. `utils.retryPersistence()` retries durability work. `utils.getWriteState().storageUnavailable` tells a screen that storage failure is refusing writes; `persistenceError` provides the cause. Explicit adapter close and an operation with an uncertain timeout remain terminal.
+
+For cleanup that must finish before opening, supply `beforeScope`. It runs once per opened session, before touching its adapter/channel or publishing its rows; pending never calls it. A rejection prevents the open and can be retried with `setScope`. The scope supplied to destructive cleanup must already be authoritative; omit this callback on a historical hint or an offline preview.
+
+```ts
+const kit = createKit({
+	client,
+	adapter: device.adapter,
+	scope: null,
+	async beforeScope(confirmedScope) {
+		const receipt = await device.purgeOtherScopes({ keep: confirmedScope })
+		if (receipt.superseded.length)
+			throw new Error('Another tab signed in as a different viewer; resolve sign-in')
+		await device.activate(confirmedScope)
+	},
+})
+// KitScope or a host-confirmed setScope now awaits this cleanup before opening.
+```
+
+Create a fresh registry for a new sign-in if its previous wrapper retired that scope. Do not delete a superseding tab's scope to retry a conflict. Cleanup delays the saved-row fast path, so use it only when that ordering is required.
 
 ## Predictions and delivery
 
@@ -347,7 +378,7 @@ Fixtures accept object/null, list or native pagination results; use an args call
 
 ## Opening from the last known scope
 
-Only after public authentication confirms the viewer, an app whose effective grants arrive from a live auth query may reopen under this deployment/viewer's last confirmed scope and replace it when fresh grants differ. While authentication is loading or unauthenticated, use a pending kit (`scope: null`); do not open the hinted string scope. `lastKnownScope` is a convenience storage hint, **not authorization**:
+Only after public authentication confirms the viewer, an app whose effective grants arrive from a live auth query may reopen under this deployment/viewer's last confirmed scope and replace it when fresh grants differ. On a surviving client, use a pending kit (`scope: null`) while authentication is loading or unauthenticated; do not open the hinted string scope. The fresh-page server-session path above may restore that viewer's historical partition before Convex confirmation, with its stated offline permissions limit; a bare storage hint never identifies the viewer. `lastKnownScope` is a convenience storage hint, **not authorization**:
 
 ```ts
 import { createKit, lastKnownScope, openedScopeRegistry } from 'cvx-kit/sync'

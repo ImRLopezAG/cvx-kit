@@ -199,6 +199,7 @@ export function kitCollection<
 }
 export function createKit(inputOptions: KitOptions) {
 	let invokingPreparation = false
+	let preparing = 0
 	const beforeScope = inputOptions.beforeScope
 	if (beforeScope)
 		inputOptions = {
@@ -206,7 +207,15 @@ export function createKit(inputOptions: KitOptions) {
 			beforeScope: (scope, state) => {
 				invokingPreparation = true
 				try {
-					return beforeScope(scope, state)
+					preparing++
+					try {
+						return Promise.resolve(beforeScope(scope, state)).finally(() => {
+							preparing--
+						})
+					} catch (cause) {
+						preparing--
+						throw cause
+					}
 				} finally {
 					invokingPreparation = false
 				}
@@ -258,7 +267,8 @@ export function createKit(inputOptions: KitOptions) {
 			return binding.collection
 		},
 		setScope(next: string | null): Promise<void> {
-			if (invokingPreparation) return Promise.reject(reentrant())
+			if (invokingPreparation || (preparing > 0 && next === requested))
+				return Promise.reject(reentrant())
 			if (closed) return Promise.reject(new LocalClientError('The kit is closed'))
 			if (next === requested && !failed && !currentSession().closed)
 				return completion.then(() => (next === null ? undefined : currentSession().verify()))
@@ -301,7 +311,7 @@ export function createKit(inputOptions: KitOptions) {
 			})
 			return completion
 		},
-		purge: () => currentSession().purge(),
+		purge: () => (preparing > 0 ? Promise.reject(reentrant()) : currentSession().purge()),
 		async close() {
 			if (invokingPreparation) throw reentrant()
 			closed = true
@@ -1337,7 +1347,7 @@ function session(
 			// A lifetime without a bound epoch cannot safely accept retirement messages.
 			void close().catch(() => {})
 		})
-	let verificationError: unknown
+	let verificationError: Error | undefined
 	let evidenceReady = !options.waitForEvidence
 	let closed = false,
 		retired = false,
@@ -1543,7 +1553,10 @@ function session(
 					verificationError = undefined
 				} catch (cause) {
 					if (!persistence.preparationFailed && !(cause instanceof ScopeRetiredError))
-						verificationError = cause
+						verificationError =
+							cause instanceof Error
+								? cause
+								: new Error('Scope storage verification failed', { cause })
 					throw cause
 				} finally {
 					queue.changed()

@@ -221,8 +221,10 @@ for (const sdk of ['simple', 'react'] as const)
 			try {
 				void rows.preload().catch(() => {})
 				void refused.preload().catch(() => {})
-				await expect.poll(() => rows.toArray.map((row) => row._id)).toEqual(['landed'])
 				await expect.poll(() => rows.utils.getWriteState().pending.length).toBe(1)
+				// Non-fresh scopes cannot publish native cache without supported evidence.
+				expect(rows.toArray).toEqual([])
+				expect(rows.utils.getState().status).not.toBe('live')
 				await expect(rows.utils.refresh()).rejects.toThrow('unsupported for fresh reads')
 				expect(await fixture.store.entries('unsupported')).toEqual([])
 				expect(await fixture.store.outbox!('unsupported', (state) => state.entries.length)).toBe(1)

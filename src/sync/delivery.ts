@@ -129,7 +129,7 @@ export function deliveryQueue(config: {
 	storage: SyncPersistence
 	serverLedger?: boolean
 	scope: string
-	admissionError?(): unknown
+	admissionError?(): Error | undefined
 	online(): boolean
 	execute(
 		ref: ReturnType<typeof makeFunctionReference<'mutation'>>,

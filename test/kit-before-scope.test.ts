@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { expect, test, vi } from 'vite-plus/test'
+import type { ConvexClient } from 'convex/browser'
 import { makeFunctionReference } from 'convex/server'
 import { createKit } from '../src/sync'
 import { storageKinds, testStorage } from './fixture-sync/stores'
@@ -88,7 +89,11 @@ test.each(storageKinds)(
 )
 
 const client = {
-	onUpdate(_ref: unknown, _args: unknown, receive: (value: { _id: string }[]) => void) {
+	onUpdate(
+		_ref: Parameters<NonNullable<ConvexClient['onUpdate']>>[0],
+		_args: Parameters<NonNullable<ConvexClient['onUpdate']>>[1],
+		receive: (value: { _id: string }[]) => void,
+	) {
 		queueMicrotask(() => receive([{ _id: 'server' }]))
 		const stop = () => {}
 		return Object.assign(stop, { unsubscribe: stop, getCurrentValue: () => [{ _id: 'server' }] })
@@ -101,14 +106,15 @@ const settles = <T>(promise: Promise<T>) =>
 			setTimeout(() => reject(new Error('lifecycle stayed pending')), 200),
 		),
 	])
-for (const method of ['setScope', 'close'] as const)
+for (const method of ['setScope', 'close', 'purge'] as const)
 	test(`beforeScope rejects reentrant ${method} without deadlocking`, async () => {
 		let kit: ReturnType<typeof createKit>
 		kit = createKit({
 			scope: null,
 			client,
 			beforeScope: async () => {
-				if (method === 'close') await kit.close()
+				if (method === 'purge') await kit.purge()
+				else if (method === 'close') await kit.close()
 				else await kit.setScope(null)
 			},
 		})
@@ -165,3 +171,22 @@ for (const next of [null, 'b', 'close'] as const)
 			await fixture.cleanup()
 		}
 	})
+
+test('beforeScope rejects same-scope reentry after await without a completion cycle', async () => {
+	let kit: ReturnType<typeof createKit>
+	kit = createKit({
+		scope: null,
+		client,
+		beforeScope: async (scope) => {
+			await Promise.resolve()
+			await kit.setScope(scope)
+		},
+	})
+	try {
+		await expect(settles(kit.setScope('a'))).rejects.toThrow(
+			'beforeScope must not call kit lifecycle methods',
+		)
+	} finally {
+		await kit.close().catch(() => {})
+	}
+})

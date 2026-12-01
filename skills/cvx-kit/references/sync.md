@@ -1,5 +1,9 @@
 # Local collections with Convex
 
+`createKit`, `kit.collection(...)`, `indexedDbAdapter()` and `KitScope` keep synchronous declarations. A collection is a real TanStack DB collection immediately, so existing `useLiveQuery`, joins and `createLiveQueryCollection` consumers keep their imports. In browsers, creating the kit starts loading the sync engine in parallel with Convex connection/authentication; creating the adapter starts loading and opening IndexedDB separately. Neither is awaited on the authentication path. A failed engine load reports collection error state and the scope error channel used by `KitScope onError`.
+
+The engine is deferred; TanStack DB's collection core remains in the declaration entry, and an app's static `useLiveQuery` import retains its query engine too. To defer those dependencies, place the consumer and its imports in an application lazy module. Server imports and unused declarations do not start loading the sync engine; using a collection starts it. Adapter construction may open the database independently of scope selection; pending scopes still perform no scoped storage operations.
+
 ## Confirm the viewer before opening a scope
 
 Use **`scope: null` during an in-page user/organisation switch or sign-out**. After a kit has had a string scope, pending collections are empty and non-live; the shared SDK's cached rows cannot repaint them. Pending never accesses the supplied adapter or channel: it restores no saved rows, saves no snapshots, acknowledges no durable refusal, delivers no queued command and retires no foreign write. An initially pending kit that has never opened a scope may display the SDK's live rows. Mutations reject locally while pending; they are not queued for another viewer. `resumeWrites()` cannot bypass this gate.

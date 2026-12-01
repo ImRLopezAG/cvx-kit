@@ -142,6 +142,18 @@ export function openedScopeRegistry(options: {
 		const adapter: SyncPersistence = {
 			...raw,
 			channel: sessionChannel,
+			handoff: (scope, invoke) =>
+				effect(scope, async (value) => {
+					let result!: ReturnType<typeof invoke>
+					await value.outbox!(
+						scope,
+						() => {
+							result = invoke()
+						},
+						{},
+					)
+					return result
+				}),
 			scopeEpoch: async (scope) => {
 				await register(scope)
 				return epochs.get(scope)!
@@ -192,8 +204,8 @@ export function openedScopeRegistry(options: {
 		scopes: () => registry.list(deployment),
 		/** Keep only authoritatively confirmed scopes. Never pass a convenience hint.
 		 * Do not open if superseded is nonempty: resolve the competing sign-in instead.
-		 * Purged scopes are fenced on disk and notified through the channel. A tab with
-		 * a reserved send can still deliver it before receiving that notification.
+		 * Purged scopes are fenced on disk and notified through the channel. Native
+		 * invocation holds the epoch-checked transaction; only already invoked work survives.
 		 */
 		async purgeOtherScopes(options: {
 			keep: string | readonly [string, ...string[]]

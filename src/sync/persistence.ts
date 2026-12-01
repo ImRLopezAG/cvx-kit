@@ -33,6 +33,10 @@ export interface SyncPersistence {
 	/** Return a driver whose scope effects atomically compare this durable lifetime.
 	 * A mismatch rolls back and rejects with ScopeRetiredError. No pre-read approximation. */
 	withScopeEpoch?(scope: string, epoch: number): SyncPersistence
+	/** Registry-bound native invocation: keep retirement excluded until the synchronous
+	 * callback returns. The command's sent intent must already have committed. Never
+	 * await the native result in the callback. Absent for registry-free sessions. */
+	handoff?<T>(scope: string, invoke: () => T): Promise<T>
 	/** Bind once to the epoch of the wrapper lifetime. */
 	readonly scopeEpoch?: (scope: string) => Promise<number>
 	/** Persistent means committed queue bytes survive reopening this driver; hosts still own encryption/backup. Omitted is conservatively memory-only. */

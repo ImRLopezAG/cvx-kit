@@ -61,6 +61,9 @@ export function deferredPersistence(
 			return driver?.durability
 		},
 		channel: invalidations,
+		get handoff() {
+			return driver?.handoff
+		},
 		scopeEpoch: (scope) =>
 			ready.then((value) => value.scopeEpoch?.(scope) ?? value.scopeRegistry?.epoch(scope) ?? 0),
 		reopen: () => ready.then((value) => value.reopen?.()),

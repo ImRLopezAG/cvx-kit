@@ -1017,7 +1017,14 @@ export function deliveryQueue(config: {
 				if (!sent || !active(entry.id, current) || cached.held || !config.online()) return
 				item.owner = 'send'
 				notify()
-				const call = knownCall(entry) ?? handoff(entry, current)
+				// The sent intent has committed. Registry-bound storage keeps its existing
+				// transaction lock across this synchronous SDK invocation, so retirement
+				// cannot commit between the epoch comparison and native handoff.
+				const call =
+					knownCall(entry) ??
+					(config.storage.handoff
+						? await config.storage.handoff(config.scope, () => handoff(entry, current))
+						: handoff(entry, current))
 				if (!call) return
 				const waiting = { call, revision: current.revision }
 				waitingCalls.set(entry.id, waiting)

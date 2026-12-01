@@ -221,3 +221,56 @@ test.each(storageKinds)(
 		}
 	},
 )
+
+test('KitScope separates confirmed token identity from a query-derived partition', async () => {
+	const net = nativeClient('react')
+	// SAFETY: nativeClient('react') constructs a ConvexReactClient.
+	const client = net.client as ConvexReactClient
+	const calls: (string | null)[] = []
+	const kit = {
+		setScope: async (scope: string | null) => {
+			calls.push(scope)
+		},
+	}
+	const root = createRoot(document.createElement('div'))
+	const fetchAccessToken = async () => 'token'
+	const useAuth = () => ({ isLoading: false, isAuthenticated: true, fetchAccessToken })
+	let scope = 'a:grants1',
+		identity = 'a'
+	const render = () =>
+		act(async () => {
+			root.render(
+				createElement(
+					ConvexProviderWithAuth,
+					{ client, useAuth },
+					createElement(KitScope, { kit, scope, identity }),
+				),
+			)
+			await pause()
+		})
+	try {
+		await render()
+		net.open()
+		await pause()
+		// A real query transition confirms the provider's token.
+		const stop = client.watchQuery(query, {}).onUpdate(() => {})
+		net.transition(net.adds().at(-1)!.queryId, 'success', [])
+		await act(async () => {
+			await pause()
+		})
+		expect(calls.at(-1)).toBe('a:grants1')
+		calls.length = 0
+		scope = 'a:grants2'
+		await render()
+		expect(calls).toEqual(['a:grants2'])
+		calls.length = 0
+		identity = 'b'
+		scope = 'b:grants1'
+		await render()
+		expect(calls).toEqual([null])
+		stop()
+	} finally {
+		await act(async () => root.unmount())
+		await client.close()
+	}
+})

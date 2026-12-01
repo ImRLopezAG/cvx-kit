@@ -4,7 +4,7 @@
 
 Use **`scope: null` during an in-page user/organisation switch or sign-out**. After a kit has had a string scope, pending collections are empty and non-live; the shared SDK's cached rows cannot repaint them. Pending never accesses the supplied adapter or channel: it restores no saved rows, saves no snapshots, acknowledges no durable refusal, delivers no queued command and retires no foreign write. An initially pending kit that has never opened a scope may display the SDK's live rows. Mutations reject locally while pending; they are not queued for another viewer. `resumeWrites()` cannot bypass this gate.
 
-For a **fresh page load with a new Convex client**, construct the kit with the host's server-session scope. Saved rows and queued predictions restore immediately, including offline, as historical data. They may reflect permissions from the last visit. New mutations on this fresh-load preview are admitted into that scope’s durable outbox, show their optimistic predictions and leave their caller promises pending, including offline. Until this client’s source has the required server evidence, no new source snapshot is saved, no refusal is cleared, no write is delivered and no foreign write is retired. Delivery waits for connectivity, resynchronization, confirmed identity and completion of `beforeScope(scope, { confirmed: true })`, when configured. `flushWrites()`, `resumeWrites()` and `retryWrite()` cannot bypass that wait. A first refusal with the required identity evidence clears the historical rows and predictions without sending the queued writes. Anonymous failures during authenticated initialization do not authorize scoped changes; the host must still close the scope when authentication fails. If authentication ends unauthenticated, `KitScope` sets null and also hides them. The records remain in their original scope: detachment leaves callers pending, a later confirmed open of the same scope adopts them, terminal close rejects with `WRITE_STORED_ON_CLOSE`, and explicit unsent purge rejects with `WRITES_PURGED`. The native preview test accepts the client's current blank state before connecting or on its first connection: both identity versions are zero, no token is applied, and no remote outcomes remain. This includes an initial token fetch that is still pending. Applied tokens, current remote outcomes and reconnects exclude preview. This is a current-state predicate, not lifetime proof: removed anonymous results or a token applied and cleared before the first connection can leave that blank state again. The kit separately retains one matching initial designation; a failed or superseded first string request, leaving that scope, purge, or reconnect revokes preview and provisional mutation admission. A later blank client state does not restore the designation. Custom transports retain their explicit host-owned semantics. Apps that cannot show saved permissions offline must wait for current grants instead.
+For a **fresh page load with a new Convex client**, create the client and kit together in router context with `scope: null`, then make the first `setScope(sessionScope)` request from the host's server session. Saved rows and queued predictions restore immediately, including offline, as historical data. They may reflect permissions from the last visit. New mutations on this fresh-load preview are admitted into that scope’s durable outbox, show their optimistic predictions and leave their caller promises pending, including offline. Until this client’s source has the required server evidence, no new source snapshot is saved, no refusal is cleared, no write is delivered and no foreign write is retired. Delivery waits for connectivity, resynchronization, confirmed identity and completion of `beforeScope(scope, { confirmed: true })`, when configured. `flushWrites()`, `resumeWrites()` and `retryWrite()` cannot bypass that wait. A first refusal with the required identity evidence clears the historical rows and predictions without sending the queued writes. Anonymous failures during authenticated initialization do not authorize scoped changes; the host must still close the scope when authentication fails. If authentication ends unauthenticated, `KitScope` sets null and also hides them. The records remain in their original scope: detachment leaves callers pending, a later confirmed open of the same scope adopts them, terminal close rejects with `WRITE_STORED_ON_CLOSE`, and explicit unsent purge rejects with `WRITES_PURGED`. The native preview test accepts the client's current blank state before connecting or on its first connection: both identity versions are zero, no token is applied, and no remote outcomes remain. This includes an initial token fetch that is still pending. Applied tokens, current remote outcomes and reconnects exclude preview. This is a current-state predicate, not lifetime proof: removed anonymous results or a token applied and cleared before the first connection can leave that blank state again. The kit separately retains one matching initial designation; a failed or superseded first string request, leaving that scope, purge, or reconnect revokes preview and provisional mutation admission. A later blank client state does not restore the designation. Custom transports retain their explicit host-owned semantics. Apps that cannot show saved permissions offline must wait for current grants instead.
 
 Native SDK string scopes default to **`auth: true`**. Publication, snapshot persistence, refusal acknowledgement, foreign-write retirement and native mutation handoff require an applied token (`hasAuth() === true`), a positive local identity version matching the remote version, and synchronized source evidence. Anonymous success during a pending or failed token fetch cannot confirm an authenticated scope or release its queued writes. The initial historical preview can still admit writes locally; those writes wait for authenticated confirmation and confirmed preparation.
 
@@ -26,29 +26,26 @@ While waiting, `getWriteState()` exposes `online: false`, `pendingCount > 0` and
 
 A valid `kit.collection(...)` declaration is safe during pending, scope switching and confirmed `beforeScope` preparation, including when a screen first mounts in that window. Repeating the same id and definition returns the same handle; a new handle stays empty/loading until it can attach to the opened scope. Declarations and live-query subscriptions do not require the host to catch a transient switching error. Terminal `kit.close()` prevents further declarations. Reusing an id with a different definition remains a declaration error.
 
-Create the kit and its collections once in a plain module or router context. `scope` is the initial viewer; call **`await kit.setScope(next)`** wherever the host learns the confirmed identity. No hook, keyed component or replacement collection is required. String scopes use the authenticated native policy by default, including fixed scopes that never call `setScope`. `scope` remains required; omission/`undefined` is not an anonymous scope. Apps without auth must pass `auth: false` and keep an explicit stable anonymous string partition.
+For TanStack Start, **create the Convex client and kit together in router context (`getContext`)**, before screen rendering. Start with `scope: null`; make the first `setScope(sessionScope)` request from the same server session that issues the Convex token. This keeps the initial saved-row path available while that first token is loading. Create collections once in that context and share their handles between screens. Pass only serializable session data through `beforeLoad`; keep the client, kit and adapter in the non-serializing context.
 
 ```ts
-// lib/collections.ts — the client and adapter are host-owned singletons
-export const kit = createKit({ client, adapter, scope: null })
-export const contacts = kit.collection({ id: 'contacts', query: api.contacts.list })
-
-// The host has confirmed this viewer on the same Convex client:
-await kit.setScope(`${user.id}:${organisation.id}`)
+// Host router-context factory: once per browser router, never a server process singleton.
+function getContext() {
+	const client = new ConvexReactClient(convexUrl)
+	const kit = createKit({ client, adapter: indexedDbAdapter(), scope: null })
+	const contacts = kit.collection({ id: 'contacts', query: api.contacts.list })
+	return { client, kit, contacts }
+}
+// beforeLoad: return only the scope string derived from the token's server session.
+async function beforeLoad() {
+	const session = await getAuth()
+	return { scope: session.user ? scopeFromSession(session) : null }
+}
+// Client router initialization, once the serialized session scope is available:
+await context.kit.setScope(sessionScope)
 ```
 
-For TanStack Start, create the Convex client and kit together in the router context (`getContext`), rather than first constructing the kit in a screen render. Pass only the scope string through the serializing `beforeLoad` boundary. The kit itself stays in the client-side context:
-
-```ts
-// Router context: create once per browser router, never a server process singleton.
-const client = new ConvexReactClient(convexUrl)
-const kit = createKit({ client, adapter: indexedDbAdapter(), scope: null })
-const context = { client, kit }
-
-// beforeLoad returns serializable data from the same session that issues the token.
-// Once that serverSessionScope is available in the client router:
-await context.kit.setScope(serverSessionScope)
-```
+`getContext`, `getAuth` and `scopeFromSession` are host-defined helpers. Use one canonical scope builder for the initial session and subsequent confirmed scopes. String scopes use the authenticated native policy by default. Apps without authentication must explicitly pass `auth: false` and use a stable anonymous storage partition. `scope` remains required; omission/`undefined` is not an anonymous scope.
 
 The first non-null `setScope` can establish the initial preview if this kit has never requested a string scope and the client still passes the fresh-client test. `KitScope` preserves that matching initial scope during auth loading. It does not restore this privilege after a failed first string open, sign-out, a different scope or reconnect. If the token is already applied, construct the client and kit earlier to use the blank-state preview; a later call cannot infer the client’s lifetime history. `scope` remains required: use explicit `null` while waiting for the scope string. Do not put client objects, kits or adapters in the serialized loader result.
 
@@ -58,17 +55,27 @@ The same collection objects, mutation aliases and state subscriptions remain usa
 
 **Set `null` before starting a user or organisation switch on a client that stays alive.** Await that switch before changing client auth, then confirm the new viewer before opening their string scope. Include the organisation in the scope whenever rows differ by organisation (and an effective-grants revision when needed). A full page reload creates a new client and has no previous-viewer SDK cache. After leaving a string scope, pending stays empty until the next scope opens. `setScope` clears kit state, not the app's shared SDK cache. A deliberate local purge followed by pending sign-out clears rows with `loading`, without a read-error flash. Use `kit.purge()` separately when the host needs durable erasure; scope switching deliberately preserves queued work. The kit retains matching native query/argument subscriptions while attaching the next scope; saved-to-confirmed does not restart the subscription. Paginated range changes can still require their own subscriptions.
 
-React: render **`KitScope` underneath `ConvexProviderWithAuth`**, alongside your screens. It reads `useConvexAuth()` from that provider and drives the module-level kit; it renders nothing and accepts `kit`, `scope`, optional `identity` and `onError`.
+React: render **`KitScope` underneath `ConvexProviderWithAuth`**, alongside your screens. It reads `useConvexAuth()` from that provider and drives the router-context kit; it renders nothing and accepts `kit`, `scope`, optional `identity` and `onError`.
 
 ```tsx
 import { KitScope } from 'cvx-kit/react'
+import { useState } from 'react'
+
+// In the authenticated router shell; identity and sessionScope come from the token's session.
+const [scopeError, setScopeError] = useState<unknown>(null)
+const retryScope = () =>
+	void kit.setScope(sessionScope).then(() => setScopeError(null), setScopeError)
 
 ;<ConvexProviderWithAuth client={client} useAuth={useAuthAdapter}>
 	<KitScope
 		kit={kit}
-		identity={user ? `${user.id}:${organisation.id}` : null}
-		scope={user ? `${user.id}:${organisation.id}:${grants.revision}` : null}
+		identity={sessionIdentity} // viewer + organisation; null when signed out
+		scope={sessionScope} // may also include the effective-grants revision
+		onError={setScopeError}
 	/>
+	{scopeError !== null && (
+		<div role="alert">Local data unavailable. <button onClick={retryScope}>Retry</button></div>
+	)}
 	<App />
 </ConvexProviderWithAuth>
 ```
@@ -78,27 +85,15 @@ import { KitScope } from 'cvx-kit/react'
 `identity` names only the token's viewer/organisation. A change requires a newly observed loading/unauthenticated state followed by authentication; a stale authenticated render cannot open it. With identity unchanged, changes to the full partition (for example, a query-derived grants revision) switch immediately without another token-confirmation cycle. Omit `identity` to retain rc.9’s scope-change reconfirmation: every string scope change requires it. Preserving a matching initial scope while loading is new. `identity` must include the organisation and change in the same render as `scope`. Same-viewer refresh that keeps Convex authenticated does not close the scope. A development warning after three seconds authenticated-but-waiting names the token-fetcher identity requirement. `KitScope` does not throw scope-open failures into render. It requests pending and calls `onError(cause)`; without a handler it logs in development. In production, a failed open without `onError` is silent and stays pending until a prop or authentication change; production apps should pass `onError` and provide a retry interaction.
 **For a user or organisation change, the host must change the `fetchAccessToken` function identity returned by its auth adapter (or explicitly drive the provider through loading/unauthenticated).** Convex’s provider resets confirmation on those changes. If the function identity stays the same during an organisation switch, Convex may never emit loading: `KitScope` deliberately stays pending until a new confirmation cycle occurs. Stabilize the function within one identity and replace it when that identity/organisation changes. Do not call `useConvexAuth()` inside the provider’s own `useAuth` adapter: that hook runs outside the context it is creating. Set the kit to null before starting an in-page switch, even when using `KitScope`; the prop cannot detect an auth operation before the host tells it about the switch.
 
-Router loader / `beforeLoad` (ordinary functions, host-defined helpers):
+The router setup above is for the first scope on a fresh page. An in-page switch on the same client needs null first and Convex confirmation:
 
 ```ts
-// Route loader: return serializable data, never a kit or collection.
-async function beforeLoad() {
-	const session = await getAuth() // host server function, e.g. a WorkOS session
-	return { scope: session.user ? scopeFromSession(session) : null }
-}
-// Host router-context factory, once per fresh Convex client:
-function getContext(client, initialScope) {
-	const kit = createKit({ client, adapter: indexedDbAdapter(), scope: initialScope })
-	const contacts = kit.collection({ id: 'contacts', query: api.contacts.list })
-	return { kit, contacts }
-}
-// An in-page switch on the same client needs null first and Convex confirmation:
 await kit.setScope(null)
-await confirmConvexSession(session) // host-defined helper using public setAuth/onChange
+await confirmConvexSession(session) // host helper using public setAuth/onChange
 await kit.setScope(scopeFromSession(session))
 ```
 
-The kit is a live object and cannot be returned from a serializing loader such as TanStack Start `beforeLoad`. Return the scope string and create the kit in the host's non-serializing router context. `getAuth`, `scopeFromSession`, `getContext` and `confirmConvexSession` above are host-defined functions. `beforeLoad` resolving a WorkOS session alone is not Convex confirmation. A fresh page with a new client may use the one-time initial saved-row path while its current native state is blank; an in-page switch requires null first and Convex confirmation. If the partition includes roles, permissions or departments missing from the session user object, derive those parts from the same server-verified access-token claims that Convex receives, using one canonical scope builder for initial and confirmed scopes. Decoding a token alone does not verify it. Discard obsolete loader/auth results so an older navigation cannot reopen its viewer.
+A serializing loader such as TanStack Start `beforeLoad` cannot return a kit or collection. Resolving its server session alone is not Convex confirmation. If the partition includes roles, permissions or departments missing from the session user object, derive those parts from the same server-verified access-token claims that Convex receives. Decoding a token alone does not verify it. Discard obsolete loader/auth results so an older navigation cannot reopen its viewer.
 
 Expo / non-React public `setAuth(fetchToken, onChange)`:
 
@@ -122,7 +117,7 @@ import { indexedDbAdapter } from 'cvx-kit/sync/browser'
 import { useLiveQuery } from '@tanstack/react-db'
 import { useSyncExternalStore } from 'react'
 
-// Create once in a module; share it between screens.
+// Inside the router-context factory above; share these handles between screens.
 const adapter = indexedDbAdapter() // lazy Promise; no top-level await required
 const kit = createKit({ client, adapter, scope: null })
 const contacts = kit.collection({
@@ -234,26 +229,27 @@ Reuse the registry across sign-ins and grants changes. `activate(scope)` explici
 
 ## Save on this device without waiting for the server
 
-An optimistic row appears synchronously; it is not yet proof of durable storage. Do not keep an offline save button waiting for the mutation's server promise. Await `.stored` for “saved on this device”, and use `getWriteState()` / `subscribeWrites()` to show whether it is still queued or offline. A queued write is not a server-confirmed save.
+An optimistic row appears synchronously; it is not yet proof of durable storage. The main mutation promise resolves on server confirmation and stays pending offline. `.stored` resolves when the command's local admission transaction commits. For an online form, await the main promise (normally one server round trip) before closing: a server refusal can arrive after `.stored`, and the user should keep their typed input. For an offline/queued write, close after `.stored` and show “Saved on this device, not sent yet.”
 
 ```ts
-const write = contacts.mutations.rename({ id, name })
-// Observe server failure separately, including a later session-close outcome.
-void write.catch(showDeliveryError)
+const reply = save(input) // wrapper may return a kit reply or a plain Convex promise
 try {
-	await write.stored
-	showSavedOnDevice()
-} catch (error) {
-	showLocalSaveError(error)
-}
-// Subscribe once in the screen and unsubscribe on teardown.
-const unsubscribe = contacts.utils.subscribeWrites(() => {
-	const state = contacts.utils.getWriteState()
-	showWaiting(state.pendingCount > 0 && !state.online)
-})
+	if (!contacts.utils.getWriteState().online && 'stored' in reply) {
+		void reply.catch(showDeliveryError) // includes a later server refusal
+		await reply.stored
+		showSavedOnDevice() // not sent yet
+	} else await reply // online or plain Convex fallback: retain input on refusal
+	closeForm()
+} catch (error) { showSaveError(error) }
 ```
 
-Keep the original returned promise to access `.stored`: `.then()`, `.catch()` and an `async` wrapper return ordinary promises. `.stored` confirms this command's admission, not snapshot persistence or retention after an explicit purge. Memory adapters retain admitted work only for their in-process lifetime.
+Use `getWriteState()` / `subscribeWrites()` to keep the unsent indicator current (`pendingCount > 0 && !online`); `online` means delivery is permitted, including identity and preparation gates. Sampling it chooses the form's completion policy, not a connectivity guarantee: a write can go offline while its main promise is pending. A queued write is not a server-confirmed save.
+
+`.stored` rejects on storage failure, hold or queue-bounds refusal, unconfirmed-viewer refusal outside the permitted initial preview, or purge before admission commits. Other local admission refusals/cancellations also reject it. These admission failures reject the main promise too: if the app already handles that promise, it does not need a second handler merely to report the same failure. Both original promises have internal rejection observers, so ignoring `.stored` does not itself cause an unhandled rejection, even if the main promise is also ignored. If the UI uses `.stored` as its completion path, handle its rejection there so a local failure cannot close the form as saved; still report later server failures through the main promise or write state. Promises created by app chains/wrappers need normal rejection handling.
+
+Keep the original returned promise to access `.stored`: `.then()`, `.catch()` and an `async` wrapper return ordinary promises and drop that property. A wrapper that can fall back to a plain Convex mutation should preserve the return type `DeliveryReply<T> | Promise<T>` and check `'stored' in reply`, as above. `.stored` confirms this command's admission, not snapshot persistence or retention after an explicit purge. Purge after commit does not undo the resolved receipt. Memory adapters retain admitted work only for their in-process lifetime.
+
+Screens that must work on an offline load need their inputs in kit collections too, including dependencies such as permissions used to enable a form. A plain Convex hook has no saved value offline; saving the form's output alone cannot make that screen usable before reconnecting. Saved permissions are historical and do not replace server authorization.
 
 ## Predictions and delivery
 

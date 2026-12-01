@@ -1,0 +1,184 @@
+// node scripts/bench-sync-startup-browser.mjs --correctness --out /tmp/sync/startup-proof.json
+// Timing requires an explicit quiet window: --samples 30 --rtt 0 (also 20/80).
+import { createHash } from 'node:crypto'
+import { gzipSync } from 'node:zlib'
+import { readFileSync, mkdirSync, writeFileSync } from 'node:fs'
+import { resolve, dirname, relative } from 'node:path'
+import { createRequire } from 'node:module'
+import { chromium } from '@playwright/test'
+const { build } = createRequire(import.meta.url)('esbuild')
+const arg = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name)+1] : fallback
+const source = resolve(arg('--source','src'))
+const correctness = process.argv.includes('--correctness')
+const assertBudget = process.argv.includes('--assert-startup-budget')
+if (assertBudget && correctness) throw Error('Timing budget assertions require a quiet >=30-sample run')
+const failures = []
+const samples = Number(arg('--samples', correctness ? '1' : '30'))
+const rtt = Number(arg('--rtt','0'))
+const output = resolve(arg('--out','/tmp/sync/startup-benchmark.json'))
+if (!Number.isInteger(samples)|| samples < (correctness ? 1 : 30)||!Number.isFinite(rtt)||rtt<0) throw Error('Require >=30 timing samples (or --correctness) and nonnegative RTT')
+const inputHashes = {}
+const bundles = {}
+const served = new Map()
+const modes = ['kit','hooks']
+const shape = arg('--shape','single')
+const cleanup = arg('--cleanup','on') === 'on'
+const held = process.argv.includes('--hold-confirmed')
+const holdEngine = process.argv.includes('--hold-engine')
+if (!['single','array','paginated'].includes(shape)) throw Error('Unknown shape')
+if ((held || holdEngine) && !correctness) throw Error('Held gates are correctness-only')
+for (const mode of modes) {
+	const kitImports = mode === 'kit'
+	const contents = `import React from 'react';import {createRoot} from 'react-dom/client';
+import {ConvexReactClient,ConvexProviderWithAuth,useConvexAuth,useQuery,usePaginatedQuery} from 'convex/react';
+import {makeFunctionReference} from 'convex/server';
+import {accordBrowser} from './test/fixture-sync/bench-accord-browser.mjs';
+${kitImports ? `import {useLiveQuery} from '@tanstack/react-db';import {createKit,openedScopeRegistry} from './src/sync.ts';import {indexedDbAdapter} from './src/sync/browser.ts';import {KitScope} from './src/react/kit-scope.ts';` : ''}
+globalThis.startupDone=accordBrowser({React,createRoot,ConvexReactClient,ConvexProviderWithAuth,useConvexAuth,useQuery,usePaginatedQuery,makeFunctionReference${kitImports ? ',useLiveQuery,createKit,openedScopeRegistry,indexedDbAdapter,KitScope' : ''}},globalThis.startupOptions).then(result=>globalThis.startupResult=result).catch(error=>{globalThis.startupError=String(error);throw error});globalThis.startupTrace.push({type:'entryModuleReady',at:performance.now()});`
+	const bundle = await build({
+		stdin:{contents,resolveDir:process.cwd(),sourcefile:'startup-'+mode+'.js'},
+		plugins:[{name:'source',setup(b){b.onResolve({filter:/^\.\/src\//},args=>({path:resolve(source,args.path.slice(6))}))}}],
+		nodePaths:[resolve('node_modules')],bundle:true,write:false,metafile:true,platform:'browser',format:'esm',splitting:true,minify:true,
+		outdir:resolve('/tmp/sync/startup-esm',mode),entryNames:'entry',chunkNames:'chunks/[name]-[hash]',
+		define:{'process.env.NODE_ENV':'"production"'},
+		banner:{js:'globalThis.startupTrace.push({type:"moduleEvaluationStart",url:import.meta.url,at:performance.now()});'},
+		footer:{js:'globalThis.startupTrace.push({type:"moduleEvaluationEnd",url:import.meta.url,at:performance.now()});'},
+	})
+	const outputs = Object.fromEntries(Object.entries(bundle.metafile.outputs).map(([path, meta]) => [resolve(path),meta]))
+	const entryPath = Object.keys(outputs).find(path=>outputs[path].entryPoint?.startsWith('startup-'))
+	if (!entryPath) throw Error('Missing entry output for '+mode)
+	const staticPaths = new Set()
+	const walk = path => {
+		if (staticPaths.has(path)) return
+		staticPaths.add(path)
+		for (const edge of outputs[path].imports) if (edge.kind !== 'dynamic-import' && !edge.external) walk(resolve(edge.path))
+	}
+	walk(entryPath)
+	const files = bundle.outputFiles.map(file => {
+		const meta = outputs[file.path]
+		const path = relative(dirname(entryPath),file.path)
+		served.set('/'+mode+'/'+path,file.text)
+		return {path,bytes:file.contents.length,gzipBytes:gzipSync(file.contents).length,
+			sha256:createHash('sha256').update(file.contents).digest('hex'),static:staticPaths.has(file.path),
+			imports:meta.imports.map(edge=>({path:relative(dirname(entryPath),resolve(edge.path)),kind:edge.kind,external:edge.external??false})),
+			inputs:Object.entries(meta.inputs).map(([path,{bytesInOutput}])=>({path,bytes:bytesInOutput})).sort((a,b)=>b.bytes-a.bytes)}
+	})
+	const sum = (items,key)=>items.reduce((total,file)=>total+file[key],0)
+	const initial = files.filter(file=>file.static)
+	bundles[mode] = {entry:relative(dirname(entryPath),entryPath),bytes:sum(files,'bytes'),gzipBytes:sum(files,'gzipBytes'),
+		entryBytes:files.find(file=>file.path===relative(dirname(entryPath),entryPath)).bytes,
+		staticBytes:sum(initial,'bytes'),staticGzipBytes:sum(initial,'gzipBytes'),
+		dynamicBytes:sum(files.filter(file=>!file.static),'bytes'),dynamicGzipBytes:sum(files.filter(file=>!file.static),'gzipBytes'),files,
+		staticInputs:[...new Set(initial.flatMap(file=>file.inputs.map(input=>input.path)))],
+		dynamicInputs:[...new Set(files.filter(file=>!file.static).flatMap(file=>file.inputs.map(input=>input.path)))]}
+
+	for (const path of Object.keys(bundle.metafile.inputs)) {
+		if (!path.startsWith('node_modules/') && !path.startsWith('startup-')) {
+			const absolute = resolve(path)
+			inputHashes[relative(process.cwd(),absolute)] = createHash('sha256').update(readFileSync(absolute)).digest('hex')
+		}
+	}
+}
+const browser = await chromium.launch({headless:true})
+const observations=[], pairs=[]
+const stats=values=>{const sorted=values.filter(Number.isFinite).sort((a,b)=>a-b);return{n:sorted.length,p50:sorted[Math.ceil(sorted.length*.5)-1]??null,p99:sorted[Math.ceil(sorted.length*.99)-1]??null}}
+try {
+	const context=await browser.newContext()
+	let options
+	await context.route('https://startup.test/**',async route=>{
+		const url=new URL(route.request().url())
+		if(url.pathname.endsWith('.js')){
+			const body=served.get(url.pathname)
+			if(body===undefined)return route.fulfill({status:404,body:'Unknown chunk'})
+			const bundleFile=bundles[options.mode].files.find(file=>url.pathname==='/'+options.mode+'/'+file.path)
+			const isEngine=bundleFile?.inputs.some(input=> /[/\\]sync[/\\]collection\.ts$/.test(input.path))&&!bundleFile.static
+			if(holdEngine&&!options.seed&&isEngine){
+				await route.request().frame().page().evaluate(()=>{globalThis.accordEngineHeld=true;globalThis.accordEngineArrived?.();startupTrace.push({type:'engine:held',at:performance.now()})})
+				await route.request().frame().page().waitForFunction(()=>globalThis.accordReleaseEngine,{},{timeout:15000})
+			}
+			return route.fulfill({contentType:'text/javascript',body,headers:{'cache-control':'no-store'}})
+		}
+		return route.fulfill({contentType:'text/html',body:`<!doctype html><div id="root"></div><script>globalThis.startupTrace=[];globalThis.startupOptions=${JSON.stringify(options)};startupTrace.push({type:'scriptRequestStart',at:performance.now()});addEventListener('unhandledrejection',e=>startupTrace.push({type:'unhandledrejection',message:String(e.reason),at:performance.now()}));</script><script type="module" src="/${options.mode}/${bundles[options.mode].entry}"></script>`})
+	})
+	const run=async(mode,name,seed=false)=>{
+		options={mode,rtt,name,shape,cleanup,seed,held,holdEngine}
+		const page=await context.newPage(), pageErrors=[]
+		page.on('pageerror',error=>pageErrors.push(error.message))
+		try{
+			await page.goto('https://startup.test/')
+			if(!seed&&(held||holdEngine)){
+				await page.waitForFunction(({held,holdEngine,mode})=>globalThis.startupError||(globalThis.accordAnswered&&(mode==='hooks'||((!held||globalThis.accordBeforeHeld)&&(!holdEngine||globalThis.accordEngineHeld)))) ,{held,holdEngine,mode},{timeout:15000})
+				await page.evaluate(()=>globalThis.accordCheckpoint?.())
+			}
+			await page.waitForFunction(()=>globalThis.startupResult||globalThis.startupError,{},{timeout:20000})
+			const result=await page.evaluate(()=>({...globalThis.startupResult,error:globalThis.startupError,trace:globalThis.startupResult?.trace??globalThis.startupTrace}))
+			if(result.error||pageErrors.length)throw Error(JSON.stringify({error:result.error,pageErrors,trace:result.trace}))
+			return result
+		}finally{await page.close()}
+	}
+	for(let round=0;round<samples;round++){
+		const name='accord-'+shape+'-'+cleanup+'-'+round
+		await run('kit',name,true)
+		const pair={round,order:round%2?['kit','hooks']:['hooks','kit'],metrics:{}}
+		for(const mode of pair.order){
+			const result=await run(mode,name), trace=result.trace.slice(0,result.beforeCleanup)
+			const fail=(reason,detail={})=>failures.push({round,mode,reason,...detail})
+			const at=type=>trace.find(event=>event.type===type)?.at
+			for(const forced of [false,true]){
+				if(!trace.some(event=>event.type==='Authenticate'&&event.forceRefreshToken===forced))fail('Missing native Authenticate',{forced})
+				if(!trace.some(event=>event.type==='tokenRequest'&&event.forceRefreshToken===forced))fail('Missing provider token request',{forced})
+			}
+			const mods=trace.flatMap(event=>event.mods??[]), allowed=new Set([result.path,'tasks:viewer','tasks:sentinel'])
+			const unused=mods.filter(mod=>mod.type==='Add'&&(!allowed.has(mod.path)||(mod.path==='notifications:feed'&&(mod.args?.[0]?.tier!==undefined||mod.args?.[0]?.unreadOnly!==undefined))))
+			if(unused.length)fail('Unused declaration subscribed',{unused})
+			const firstBatch=trace.find(event=>event.type==='ModifyQuerySet'&&event.mods?.some(mod=>mod.type==='Add'))
+			const batchPaths=firstBatch?.mods.filter(mod=>mod.type==='Add').map(mod=>mod.path)??[]
+			if(![result.path,'tasks:viewer','tasks:sentinel'].every(path=>batchPaths.includes(path)))fail('Consumed query and sentinels must join FIRST same SDK batch',{batchPaths})
+			const first=result.frames.find(frame=>frame.count), live=result.frames.find(frame=>frame.names.includes('Current row'))
+			const saved=result.frames.find(frame=>frame.names.includes('Saved row'))
+			const firstCurrentAnswer=trace.find(event=>event.type==='SDK:answer:start'&&event.paths.includes(result.path))
+			const syncExit=trace.find(event=>event.type==='SDK:answer:syncExit'&&event.task===firstCurrentAnswer?.task)
+			const taskCheckpoint=trace.find(event=>event.type==='SDK:answer:taskCheckpoint'&&event.task===firstCurrentAnswer?.task)
+			const publication=result.publications.find(item=>item.names.includes('Current row'))
+			const lateCache=result.frames.filter(frame=>frame.names.includes('Saved row')&&frame.at>=firstCurrentAnswer?.at)
+			const lateCachePublications=result.publications.filter(item=>item.names.includes('Saved row')&&item.at>=firstCurrentAnswer?.at)
+			if(mode==='kit'&&(lateCache.length||lateCachePublications.length))fail('Saved rows committed after valid current SDK answer',{lateCache,lateCachePublications})
+			if(mode==='kit'&&!taskCheckpoint?.rows.includes('Current row'))fail('Current answer not published by SOURCE task microtask checkpoint',{syncExit,taskCheckpoint,firstCurrentAnswer})
+			if(!taskCheckpoint?.sdkRows.includes('Current row'))fail('Native SDK counterpart missing current answer at task checkpoint',{taskCheckpoint})
+			if(mode==='kit'&&holdEngine){
+				const engineHeldAt=at('engine:held')
+				if(!Number.isFinite(engineHeldAt)||engineHeldAt>firstCurrentAnswer?.at)fail('Engine chunk must be held BEFORE current answer')
+				const checkpoint=trace.findIndex(event=>event.type==='heldCheckpoint')
+				if(trace.slice(0,checkpoint).some(event=>event.type==='IDB:write:start'||event.type==='Mutation'))fail('Display proof used persistence write or mutation before releasing engine')
+			}
+			if(trace.some(event=>event.type==='unhandledrejection'))fail('Unhandled rejection')
+			const metrics={firstAuthenticate:at('Authenticate'),forcedAuthenticate:trace.find(event=>event.type==='Authenticate'&&event.forceRefreshToken)?.at,
+				committedAuthenticated:result.frames.find(frame=>frame.authenticated)?.at,firstRows:first?.at,liveRows:live?.at,savedRows:saved?.at,
+				savedLeadOverLive:live?.at-saved?.at,savedLeadOverCommittedAuth:result.frames.find(frame=>frame.authenticated)?.at-saved?.at,
+				sdkAnswer:firstCurrentAnswer?.at,collectionPublication:publication?.at,answerToPublication:publication?.at-firstCurrentAnswer?.at,answerToLiveCommit:live?.at-firstCurrentAnswer?.at,
+				publicationToLiveCommit:live?.at-publication?.at,firstMount:at('rows:commit'),snapshotReadStart:at('IDB:read:start'),snapshotReadEnd:at('IDB:read:end'),
+				beforeScopeConfirmedStart:trace.find(event=>event.type==='beforeScope:start'&&event.confirmed)?.at,beforeScopeConfirmedEnd:trace.find(event=>event.type==='beforeScope:end'&&event.confirmed)?.at,
+				registryPurgeStart:at('registry:purge:start'),registryPurgeEnd:at('registry:purge:end'),registryActivateStart:at('registry:activate:start'),registryActivateEnd:at('registry:activate:end')}
+			for(const key of ['firstAuthenticate','forcedAuthenticate','committedAuthenticated','firstRows','liveRows','sdkAnswer','answerToLiveCommit'])if(!Number.isFinite(metrics[key]))fail('Missing required metric',{key,value:metrics[key]})
+			if(mode==='kit'&&!Number.isFinite(metrics.collectionPublication))fail('Missing collection publication')
+			pair.metrics[mode]=metrics
+			observations.push({round,mode,...result,metrics,subscriptions:{unusedAdds:unused.length,firstBatchPaths:batchPaths},sourceTask:{passed:!!taskCheckpoint?.rows.includes('Current row'),task:firstCurrentAnswer?.task,syncExit,taskCheckpoint},lateCache,lateCachePublications})
+		}
+		pair.kitMinusHooks=Object.fromEntries(['firstAuthenticate','firstRows','liveRows'].map(key=>[key,pair.metrics.kit[key]-pair.metrics.hooks[key]]))
+		pairs.push(pair)
+	}
+	await context.close()
+	const summary=Object.fromEntries(modes.map(mode=>{const cells=observations.filter(item=>item.mode===mode);return[mode,{...Object.fromEntries(Object.keys(cells[0].metrics).map(key=>[key,stats(cells.map(item=>item.metrics[key]))])),savedFirst:cells.filter(item=>item.metrics.savedRows<item.metrics.liveRows).length}]}))
+	const paired=Object.fromEntries(['firstAuthenticate','firstRows','liveRows'].map(key=>[key,{...stats(pairs.map(pair=>pair.kitMinusHooks[key])),positivePairs:pairs.filter(pair=>pair.kitMinusHooks[key]>0).length,positiveFraction:pairs.filter(pair=>pair.kitMinusHooks[key]>0).length/pairs.length}]))
+	const startupBudget={diagnosticOnly:correctness,limitsMs:{firstAuthenticate:5,firstRows:0,liveRows:5},passed:Object.values(paired).every(metric=>metric.n===samples)&&paired.firstAuthenticate.p50<=5&&paired.firstRows.p50<=0&&paired.liveRows.p50<=5}
+	for(const [file,expected]of Object.entries(inputHashes))if(createHash('sha256').update(readFileSync(resolve(file))).digest('hex')!==expected)failures.push({reason:'Input hash changed during browser run',file})
+	const report={schema:'phase18-accord-v1',capturedAt:new Date().toISOString(),harnessSha256:createHash('sha256').update(readFileSync(new URL(import.meta.url))).digest('hex'),source,inputHashes,bundles,browser:browser.version(),correctness,samples,rtt,shape,cleanup,held,holdEngine,summary,paired,startupBudget,failures,observations,pairs,
+		limitations:['Controlled native SDK peer; no live backend, WorkOS verification, or security acceptance inferred. RTT is one scheduled response delay plus half-RTT socket open.',
+			'Paired deltas subtract per-round cold-navigation hooks timestamps from kit timestamps; starting mode rotates. IndexedDB is seeded using an excluded real SDK kit load per pair.',
+			'SOURCE task checks inspect collection.toArray in two nested queueMicrotask callbacks after native socket.onmessage, permitting the boundary safety notification microtask; immediate stack exit is diagnostic only. React layout-effect commits are separate and naturally scheduled. This samples a known boundary microtask chain; arbitrary future microtasks are not globally introspectable. Held gates are correctness-only and released by explicit browser checkpoint.',
+			'Adapter method timing covers the public persistence boundary. No production test seams; internal verification stages are not separately observable. p99 at n30 is maximum.']}
+	if(assertBudget&&!startupBudget.passed)failures.push({reason:'Paired startup exceeds 5ms budget',startupBudget})
+	mkdirSync(dirname(output),{recursive:true});writeFileSync(output,JSON.stringify(report,null,2)+'\n')
+	console.log(JSON.stringify({output,correctness,shape,cleanup,samples,paired,startupBudget,failures},null,2))
+	if(failures.length)process.exitCode=correctness?1:2
+}finally{await browser.close()}

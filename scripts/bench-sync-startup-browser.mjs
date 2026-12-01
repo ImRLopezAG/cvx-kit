@@ -6,6 +6,10 @@ import { readFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { resolve, dirname, relative } from 'node:path'
 import { createRequire } from 'node:module'
 import { chromium } from '@playwright/test'
+if (process.argv.includes('--accord')) {
+	await import('./bench-sync-accord-browser.mjs')
+	process.exit(process.exitCode ?? 0)
+}
 const { build } = createRequire(import.meta.url)('esbuild')
 const arg = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name)+1] : fallback
 const source = resolve(arg('--source','src'))

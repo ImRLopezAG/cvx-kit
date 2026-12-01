@@ -1,6 +1,7 @@
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- Convex callbacks, stored JSON and function-or-args options are parsed at this I/O boundary. */
 import { ScopeRetiredError } from './opened-scopes'
 import {
+	LocalClientError,
 	clientBoundary,
 	ownedQuery,
 	mutationsInFlight,
@@ -116,7 +117,8 @@ type ArgsOption<Q extends Query> =
 		: { args: CallerArgs<Q> | (() => CallerArgs<Q>) }
 export type KitOptions = {
 	client: KitClient
-	scope: string
+	/** null means an unconfirmed viewer: live UI only, no persistence or delivery. Fixed per kit. */
+	scope: string | null
 	/** Undefined uses fail-closed server-error classification; returning false keeps saved rows. */
 	isRefusal?: (error: unknown) => boolean | undefined
 	/** Mutation session refusal override. Undefined defaults to UNAUTHENTICATED. */
@@ -137,6 +139,7 @@ export type KitOptions = {
 		failedMaxEntries?: number
 	}
 }
+type SessionOptions = Omit<KitOptions, 'scope'> & { scope: string; pending: boolean }
 export type KitCollectionOptions<
 	Q extends Query,
 	M extends MutationRefs = {},
@@ -172,6 +175,40 @@ export function kitCollection<
 	M extends MutationRefs = {},
 	P extends QueryRefs = {},
 >(options: KitCollectionOptions<Q, M, P>): KitCollection<Extract<Row<Q>, object>, M, P> {
+	return collectionForSession({ ...options, ...sessionOptions(options) })
+}
+export function createKit(inputOptions: KitOptions) {
+	const options = sessionOptions(inputOptions)
+	return {
+		collection<Q extends Query, M extends MutationRefs = {}, P extends QueryRefs = {}>(
+			input: Omit<KitCollectionOptions<Q, M, P>, keyof KitOptions>,
+		) {
+			// SAFETY: input omits exactly the common options supplied by this kit.
+			return collectionForSession({ ...options, ...input } as KitCollectionOptions<Q, M, P> &
+				SessionOptions)
+		},
+		purge: () => shared(options).purge(),
+		close: () => shared(options, true).close(),
+	}
+}
+function sessionOptions(options: KitOptions): SessionOptions {
+	return options.scope === null
+		? {
+				...options,
+				scope: crypto.randomUUID(),
+				pending: true,
+				adapter: memoryAdapter(),
+				channel: undefined,
+			}
+		: { ...options, scope: options.scope, pending: false }
+}
+function collectionForSession<
+	Q extends Query,
+	M extends MutationRefs = {},
+	P extends QueryRefs = {},
+>(
+	options: KitCollectionOptions<Q, M, P> & SessionOptions,
+): KitCollection<Extract<Row<Q>, object>, M, P> {
 	type R = Extract<Row<Q>, object>
 	const runtime = shared(options),
 		{ scope } = options
@@ -307,7 +344,7 @@ export function kitCollection<
 					},
 				})
 	function saveSnapshot(value: unknown) {
-		if (!canAcknowledge(client)) return
+		if (options.pending || !canAcknowledge(client)) return
 		const bytes = encode(value)
 		if (bytes !== lastSnapshot) evicted = false
 		lastSnapshot = bytes
@@ -790,6 +827,12 @@ export function kitCollection<
 			return [
 				alias,
 				(input: DefaultFunctionArgs = {}) => {
+					if (options.pending)
+						return Promise.reject(
+							new LocalClientError(
+								'The viewer is not confirmed; mutations require a confirmed scope',
+							),
+						)
 					if ((stopped && !refused) || runtime.closed)
 						return Promise.reject(error ?? new Error('Collection is closed'))
 					if (!client.mutation)
@@ -905,19 +948,7 @@ export function kitCollection<
 	runtime.collections.set(options.id, { key: () => key, definition, collection })
 	return collection
 }
-export function createKit(options: KitOptions) {
-	return {
-		collection<Q extends Query, M extends MutationRefs = {}, P extends QueryRefs = {}>(
-			input: Omit<KitCollectionOptions<Q, M, P>, keyof KitOptions>,
-		) {
-			// SAFETY: input omits exactly the common options supplied by this kit.
-			return kitCollection({ ...options, ...input } as KitCollectionOptions<Q, M, P>)
-		},
-		purge: () => shared(options).purge(),
-		close: () => shared(options, true).close(),
-	}
-}
-function shared(options: KitOptions, includeClosed = false) {
+function shared(options: SessionOptions, includeClosed = false) {
 	let adapter = options.adapter ?? defaultAdapters.get(options.client)
 	if (!adapter) {
 		adapter = memoryAdapter()
@@ -936,7 +967,7 @@ function shared(options: KitOptions, includeClosed = false) {
 		throw new Error('Collections sharing a session must use the same serverLedger mode')
 	return current
 }
-function session(options: KitOptions & { adapter: SyncPersistence }) {
+function session(options: SessionOptions & { adapter: SyncPersistence }) {
 	const { adapter, scope } = options
 	const client = clientBoundary(options.client)
 	const journal = optimisticWrites()
@@ -1001,7 +1032,10 @@ function session(options: KitOptions & { adapter: SyncPersistence }) {
 		storage: adapter,
 		serverLedger: options.serverLedger,
 		scope,
-		online: () => platformOnline() && (client.connectionState?.().isWebSocketConnected ?? true),
+		online: () =>
+			!options.pending &&
+			platformOnline() &&
+			(client.connectionState?.().isWebSocketConnected ?? true),
 		execute: (ref, args) => {
 			if (!client.mutation) return Promise.reject(new Error('Convex client has no mutation method'))
 			return client.mutation(ref, args)

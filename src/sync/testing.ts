@@ -34,7 +34,7 @@ export function testKit<
 	results: { [K in keyof Q]: QueryFixture<Q[K]> }
 	mutations?: M
 	handlers?: { [K in keyof M]?: Fixture<M[K]> }
-	scope?: string
+	scope?: string | null
 }) {
 	const queries = new Map<string, Resolver>()
 	const mutations = new Map<string, Resolver>()
@@ -134,7 +134,11 @@ export function testKit<
 			return structuredClone(await fixture(structuredClone(args))) as FunctionReturnType<typeof ref>
 		},
 	}
-	const kit = createKit({ client, adapter, scope: options.scope ?? 'cvx-kit/testing' })
+	const kit = createKit({
+		client,
+		adapter,
+		scope: options.scope === undefined ? 'cvx-kit/testing' : options.scope,
+	})
 	return {
 		...kit,
 		client,

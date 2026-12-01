@@ -90,7 +90,8 @@ test.each(storageKinds)(
 const client = {
 	onUpdate(_ref: unknown, _args: unknown, receive: (value: { _id: string }[]) => void) {
 		queueMicrotask(() => receive([{ _id: 'server' }]))
-		return () => {}
+		const stop = () => {}
+		return Object.assign(stop, { unsubscribe: stop, getCurrentValue: () => [{ _id: 'server' }] })
 	},
 }
 const settles = <T>(promise: Promise<T>) =>

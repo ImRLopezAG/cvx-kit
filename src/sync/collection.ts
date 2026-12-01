@@ -216,7 +216,7 @@ export function createKit(inputOptions: KitOptions) {
 	if (inputOptions.adapter instanceof Promise) void inputOptions.adapter.catch(() => {})
 	const initialScope =
 		inputOptions.scope !== null && freshClient(inputOptions.client) ? inputOptions.scope : null
-	let options = {
+	let options: SessionOptions = {
 		...sessionOptions(inputOptions),
 		waitForEvidence: initialScope !== null,
 		requireEvidence: initialScope === null,
@@ -1332,6 +1332,7 @@ function session(
 			// A lifetime without a bound epoch cannot safely accept retirement messages.
 			void close().catch(() => {})
 		})
+	let verificationError: unknown
 	let evidenceReady = !options.waitForEvidence
 	let closed = false,
 		retired = false,
@@ -1379,7 +1380,9 @@ function session(
 		storage: adapter,
 		serverLedger: options.serverLedger,
 		scope,
+		admissionError: () => verificationError,
 		online: () =>
+			verificationError === undefined &&
 			!options.pending &&
 			evidenceReady &&
 			canAcknowledge(client) &&
@@ -1529,7 +1532,18 @@ function session(
 		async verify() {
 			persistence.start()
 			if (ledger.error()) await retry()
-			await ledger.run('verify', 'load', undefined, () => adapter.pending(scope))
+			await ledger.run('verify', 'load', undefined, async () => {
+				try {
+					await adapter.pending(scope)
+					verificationError = undefined
+				} catch (cause) {
+					if (!persistence.preparationFailed && !(cause instanceof ScopeRetiredError))
+						verificationError = cause
+					throw cause
+				} finally {
+					queue.changed()
+				}
+			})
 			await Promise.all([scopeEpoch, fence.ready, store.flush(), queue.flush()])
 		},
 		close,
@@ -1551,6 +1565,8 @@ function session(
 			}
 		})
 		ledger.recovered(through)
+		verificationError = undefined
+		queue.changed()
 	}
 }
 

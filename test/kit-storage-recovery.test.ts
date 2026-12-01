@@ -56,6 +56,8 @@ test.each(storageKinds)(
 			adapter: fixture.store,
 			scope: 'a',
 			client: {
+				// SAFETY: this fixture executes only storage:write, whose return is null.
+				mutation: (async () => null) as NonNullable<KitClient['mutation']>,
 				onUpdate(_ref, _args, receive) {
 					queueMicrotask(() => receive([{ _id: 'row' }]))
 					const stop = () => {}
@@ -63,7 +65,7 @@ test.each(storageKinds)(
 				},
 			},
 		})
-		const rows = kit.collection({ id: 'rows', query })
+		const rows = kit.collection({ id: 'rows', query, mutations: { write: mutation } })
 		await rows.preload()
 		await rows.utils.flushWrites()
 		const pending = vi
@@ -71,7 +73,13 @@ test.each(storageKinds)(
 			.mockRejectedValue(new PersistenceUnavailableError('unavailable', 'Storage unavailable'))
 		try {
 			await expect(kit.setScope('a')).rejects.toThrow('Storage unavailable')
+			expect(rows.toArray.map((row) => row._id)).toEqual(['row'])
+			expect(rows.utils.getState().status).toBe('live')
+			expect(rows.utils.getWriteState().storageUnavailable).toBe(true)
+			await expect(rows.mutations.write()).rejects.toThrow('Storage unavailable')
 			pending.mockRestore()
+			await rows.utils.retryPersistence()
+			expect(rows.utils.getWriteState().storageUnavailable).toBe(false)
 			await kit.setScope('a')
 			const denied = vi
 				.spyOn(fixture.store, 'pending')

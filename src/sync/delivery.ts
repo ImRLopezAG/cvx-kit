@@ -129,6 +129,7 @@ export function deliveryQueue(config: {
 	storage: SyncPersistence
 	serverLedger?: boolean
 	scope: string
+	admissionError?(): unknown
 	online(): boolean
 	execute(
 		ref: ReturnType<typeof makeFunctionReference<'mutation'>>,
@@ -1089,6 +1090,8 @@ export function deliveryQueue(config: {
 			definitions.delete(key)
 		},
 		enqueue(key: string, name: string, args: DefaultFunctionArgs) {
+			const unavailable = config.admissionError?.()
+			if (unavailable !== undefined) return Promise.reject(unavailable)
 			if (closed || purging) return Promise.reject(new Error('Collection is closed or purging'))
 			const definition = definitions.get(key)
 			if (!definition) return Promise.reject(new Error('Mutation is not registered'))
@@ -1250,22 +1253,25 @@ export function deliveryQueue(config: {
 						...publicWrite(item.entry),
 						status: item.owner === 'saving' ? 'saving' : 'confirming',
 					})
+			const storageError = config.admissionError?.()
+			const failure = error ?? storageError
 			const value = {
 				online: config.online(),
-				storageUnavailable: error instanceof PersistenceUnavailableError,
+				storageUnavailable:
+					storageError !== undefined || error instanceof PersistenceUnavailableError,
 				held: held || cached.held,
 				holdCause: held ? holdCause : cached.held ? cached.holdCause : undefined,
 				pendingCount: rows.size,
 				pending: [...rows.values()],
 				predictionErrors: [...predictionErrors].map(([id, message]) => ({ id, message })),
 				failed: retainedFailures(cached.failed),
-				error,
+				error: failure,
 			}
 			const key = JSON.stringify({ ...value, error: undefined })
-			if (snapshot && snapshotKey === key && snapshotError === error) return snapshot
+			if (snapshot && snapshotKey === key && snapshotError === failure) return snapshot
 			snapshot = value
 			snapshotKey = key
-			snapshotError = error
+			snapshotError = failure
 			return snapshot
 		},
 		subscribe(listener: () => void) {

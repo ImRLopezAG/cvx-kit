@@ -213,7 +213,8 @@ test.each(storageKinds)(
 				.catch(() => {})
 			await new Promise<void>((resolve) => setImmediate(resolve))
 			expect(net.client.mutation).toBe(nativeMutation)
-			expect(rows.toArray.map((row) => row._id)).toEqual(['landed'])
+			// A non-fresh scope publishes only evidence, not an in-flight native overlay.
+			expect(rows.toArray).toEqual([])
 			expect(await fixture.store.outbox!(scope, (state) => state.entries.length)).toBe(1)
 			expect(net.mutations()).toHaveLength(1)
 			expect(await saved()).not.toContain('landed')

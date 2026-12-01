@@ -917,7 +917,7 @@ function collectionForSession<
 	let permit = runtime.fence.acquire(refusal),
 		status: KitState['status'] = options.initialDisplay?.observed ? 'live' : 'loading',
 		error: unknown,
-		hasMore = false
+		hasMore = options.initialDisplay?.pages?.hasMore() ?? false
 	let scopeDetached = false
 	let received = options.initialDisplay?.observed ?? false,
 		stopped = false,
@@ -1219,7 +1219,7 @@ function collectionForSession<
 							// restoration before this client has confirmed its viewer.
 							if (options.requireEvidence && !canAdmit(client)) return
 							const bytes = await runtime.store.read(key)
-							if (!bytes || !valid() || epoch !== refreshEpoch || !permit.allows() || received)
+							if (!bytes || !valid() || epoch !== refreshEpoch || !permit.allows() || (received && 'close' in options.client))
 								return
 							try {
 								const decoded = decode(bytes)

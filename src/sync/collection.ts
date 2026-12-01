@@ -146,7 +146,11 @@ export type KitOptions = {
 		failedMaxEntries?: number
 	}
 }
-type SessionOptions = Omit<KitOptions, 'scope'> & { scope: string; pending: boolean }
+type SessionOptions = Omit<KitOptions, 'scope'> & {
+	scope: string
+	pending: boolean
+	hidePendingRows?: boolean
+}
 export type KitCollectionOptions<
 	Q extends Query,
 	M extends MutationRefs = {},
@@ -188,6 +192,7 @@ export function kitCollection<
 export function createKit(inputOptions: KitOptions) {
 	let options = sessionOptions(inputOptions)
 	let requested = inputOptions.scope
+	let hadScope = requested !== null
 	let switching = false
 	let closed = false
 	let generation = 0
@@ -219,6 +224,7 @@ export function createKit(inputOptions: KitOptions) {
 			if (closed) return Promise.reject(new LocalClientError('The kit is closed'))
 			if (next === requested && !failed) return completion
 			requested = next
+			hadScope ||= next !== null
 			switching = true
 			const epoch = ++generation
 			// Fence admissions and old callbacks before returning to the host's auth switch.
@@ -238,7 +244,7 @@ export function createKit(inputOptions: KitOptions) {
 					await retiring.close()
 				} else await closing
 				if (closed || epoch !== generation) return
-				options = sessionOptions({ ...inputOptions, scope: next })
+				options = { ...sessionOptions({ ...inputOptions, scope: next }), hidePendingRows: hadScope }
 				runtime = shared(options)
 				for (const binding of collections.values()) binding.reopen(options)
 				switching = false
@@ -1371,6 +1377,7 @@ function session(options: SessionOptions & { adapter: SyncPersistence }, onClose
 		enqueue,
 		online: () => platformOnline() && (client.connectionState?.().isWebSocketConnected ?? true),
 		grant(permit: ReturnType<typeof fence.acquire>) {
+			if (options.pending && options.hidePendingRows) return false
 			const needed = fence.has(permit.key) || !fence.loaded || store.needsGrant(permit.key)
 			if (!canAcknowledge(client)) return !needed && permit.allows()
 			if (!permit.grant()) return false

@@ -192,6 +192,9 @@ export function createKit(inputOptions: KitOptions) {
 	let closed = false
 	let generation = 0
 	let completion = Promise.resolve()
+	let failed = false
+	let runtime: ReturnType<typeof session> | undefined
+	const currentSession = () => (runtime ??= shared(options))
 	const collections = new Map<string, { reopen(options: SessionOptions): void; detach(): void }>()
 	const unavailable = () => closed || switching
 	return {
@@ -199,6 +202,7 @@ export function createKit(inputOptions: KitOptions) {
 			input: Omit<KitCollectionOptions<Q, M, P>, keyof KitOptions>,
 		) {
 			if (closed || switching) throw new LocalClientError('The kit is closed or switching scope')
+			currentSession()
 			// Validate repeated declarations through the session's existing id/definition checks.
 			if (collections.has(input.id)) {
 				// SAFETY: common kit options supply the omitted declaration fields.
@@ -213,26 +217,43 @@ export function createKit(inputOptions: KitOptions) {
 		},
 		setScope(next: string | null): Promise<void> {
 			if (closed) return Promise.reject(new LocalClientError('The kit is closed'))
-			if (next === requested) return completion
+			if (next === requested && !failed) return completion
 			requested = next
 			switching = true
 			const epoch = ++generation
 			// Fence admissions and old callbacks before returning to the host's auth switch.
 			for (const binding of collections.values()) binding.detach()
-			const closing = shared(options, true).close()
-			completion = Promise.all([completion, closing]).then(() => {
+			const retiring = currentSession()
+			const closing = retiring.close()
+			void closing.catch(() => {})
+			const previous = completion
+			completion = (async () => {
+				const retry = await previous.then(
+					() => false,
+					() => true,
+				)
+				if (retry) {
+					// Repair only the retiring scope. Its closed queue cannot hand work off.
+					await retiring.retry()
+					await retiring.close()
+				} else await closing
 				if (closed || epoch !== generation) return
 				options = sessionOptions({ ...inputOptions, scope: next })
+				runtime = shared(options)
 				for (const binding of collections.values()) binding.reopen(options)
 				switching = false
+				failed = false
+			})().catch((cause) => {
+				if (epoch === generation) failed = true
+				throw cause
 			})
 			return completion
 		},
-		purge: () => shared(options).purge(),
+		purge: () => currentSession().purge(),
 		async close() {
 			closed = true
 			++generation
-			await shared(options, true).close()
+			await currentSession().close()
 			await completion
 		},
 	}
@@ -1154,7 +1175,7 @@ function collectionForSession<
 	})
 	return collection
 }
-function shared(options: SessionOptions, includeClosed = false) {
+function shared(options: SessionOptions) {
 	let adapter = options.adapter ?? defaultAdapters.get(options.client)
 	if (!adapter) {
 		adapter = memoryAdapter()
@@ -1165,15 +1186,18 @@ function shared(options: SessionOptions, includeClosed = false) {
 	let scopes = clients.get(options.client)
 	if (!scopes) clients.set(options.client, (scopes = new Map()))
 	let current = scopes.get(options.scope)
-	if (!current || (current.closed && !includeClosed)) {
-		current = session({ ...options, adapter })
+	if (!current || current.closed) {
+		const created = session({ ...options, adapter }, () => {
+			if (scopes.get(options.scope) === created) scopes.delete(options.scope)
+		})
+		current = created
 		scopes.set(options.scope, current)
 	}
 	if (current.serverLedger !== !!options.serverLedger)
 		throw new Error('Collections sharing a session must use the same serverLedger mode')
 	return current
 }
-function session(options: SessionOptions & { adapter: SyncPersistence }) {
+function session(options: SessionOptions & { adapter: SyncPersistence }, onClose = () => {}) {
 	const { adapter, scope } = options
 	const client = clientBoundary(options.client)
 	if (!options.pending) warnUnconfirmedScope(options.client)
@@ -1328,6 +1352,7 @@ function session(options: SessionOptions & { adapter: SyncPersistence }) {
 			undefined,
 			retired ? (cause) => cause instanceof ScopeRetiredError : undefined,
 		)
+		onClose()
 	}
 	return {
 		journal,

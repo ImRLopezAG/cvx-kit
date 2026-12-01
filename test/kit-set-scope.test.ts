@@ -331,3 +331,52 @@ for (const failTeardown of [false, true])
 			}
 		},
 	)
+
+for (const retryScope of ['b', 'c'])
+	test.each(storageKinds)(
+		`%s failed scope switch recovers into ${retryScope} without moving old work`,
+		async (kind) => {
+			const fixture = await testStorage(kind)
+			const kit = createKit({
+				scope: 'a',
+				adapter: fixture.store,
+				client: {
+					onUpdate(_query, _args, yes) {
+						queueMicrotask(() => yes([{ _id: 'a' }]))
+						const off = () => {}
+						return Object.assign(off, { unsubscribe: off, getCurrentValue: () => undefined })
+					},
+					connectionState: () => ({ isWebSocketConnected: false }),
+					// SAFETY: only the declared null-returning mutation is used; offline prevents handoff.
+					mutation: async (ref) => null as FunctionReturnType<typeof ref>,
+				},
+			})
+			const rows = kit.collection({ id: 'rows', query, mutations: { write } })
+			await rows.utils.awaitSync()
+			void rows.mutations.write().catch(() => {})
+			await rows.utils.flushWrites()
+			expect(await fixture.store.outbox!('a', (s) => s.entries.length)).toBe(1)
+			const disk = vi
+				.spyOn(fixture.store, 'outbox')
+				.mockRejectedValue(new Error('temporary disk failure'))
+			void rows.mutations.write().catch(() => {})
+			await tick()
+			try {
+				await expect(kit.setScope('b')).rejects.toThrow('temporary disk failure')
+				expect(rows.toArray).toEqual([])
+				await expect(rows.mutations.write()).rejects.toThrow('switching scope')
+				disk.mockRestore()
+				await kit.setScope(retryScope)
+				await rows.utils.awaitSync()
+				expect(rows.toArray.map((row) => row._id)).toEqual(['a'])
+				expect(await fixture.store.outbox!(retryScope, (s) => s.entries.length)).toBe(0)
+				await kit.setScope('a')
+				await rows.utils.awaitSync()
+				expect(await fixture.store.outbox!('a', (s) => s.entries.length)).toBe(1)
+			} finally {
+				disk.mockRestore()
+				await kit.close().catch(() => {})
+				await fixture.cleanup()
+			}
+		},
+	)

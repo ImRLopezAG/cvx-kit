@@ -17,22 +17,70 @@ export interface ScopeCleanupResult {
 
 /** A retired session stays fenced; explicit activation starts a fresh lifetime. */
 export class ScopeRetiredError extends Error {
-	constructor() {
+	constructor(readonly storageReplaced = false) {
 		super('The scope has been retired; activate it before opening a new session')
 		this.name = 'ScopeRetiredError'
 	}
 }
 
-/** Track every opened scope, including viewers whose logout cleanup never ran.
- * Pass adapter to the kit. Only authoritative confirmation permits purgeOtherScopes;
- * a saved scope hint may open provisional reads but must never authorize cleanup.
- * Scope IDs must include the deployment when deployments share a storage backend.
- */
-export function openedScopeRegistry(options: {
-	adapter: SyncPersistence
+type OpenedScopeOptions = {
 	deployment: string
 	channel?: SyncInvalidationChannel
-}) {
+}
+type OpenedScopeRegistry = ReturnType<typeof resolvedScopeRegistry>
+type PromisedScopeRegistry = Omit<OpenedScopeRegistry, 'adapter'> & {
+	adapter: Promise<SyncPersistence>
+}
+
+/** Track every opened scope, including viewers whose logout cleanup never ran.
+ * Pass adapter to the kit. Promised inputs resolve lazily on explicit registry/kit use.
+ * Only authoritative confirmation permits purgeOtherScopes; a saved scope hint may
+ * open provisional reads but must never authorize cleanup. Scope IDs must include
+ * the deployment when deployments share a storage backend.
+ */
+export function openedScopeRegistry<T extends SyncPersistence | PromiseLike<SyncPersistence>>(
+	options: OpenedScopeOptions & { adapter: T },
+): T extends SyncPersistence ? OpenedScopeRegistry : PromisedScopeRegistry
+export function openedScopeRegistry(
+	options: OpenedScopeOptions & { adapter: SyncPersistence },
+): OpenedScopeRegistry
+export function openedScopeRegistry(
+	options: OpenedScopeOptions & { adapter: SyncPersistence | PromiseLike<SyncPersistence> },
+): OpenedScopeRegistry | PromisedScopeRegistry {
+	const input = options.adapter
+	if (!('then' in input)) return resolvedScopeRegistry({ ...options, adapter: input })
+	// Observe native rejections without consuming lazy Promise-compatible adapters.
+	if (input instanceof Promise) void input.catch(() => {})
+	let pending: Promise<OpenedScopeRegistry> | undefined
+	let closed = false
+	const start = () =>
+		(pending ??= Promise.resolve(input).then((raw) => {
+			const registry = resolvedScopeRegistry({ ...options, adapter: raw })
+			if (closed) registry.close()
+			return registry
+		}))
+	let adapter: Promise<SyncPersistence> | undefined
+	const driver = () => (adapter ??= start().then((registry) => registry.adapter))
+	return {
+		adapter: {
+			// oxlint-disable-next-line unicorn/no-thenable -- Preserve declaration-time SSR laziness, matching indexedDbAdapter.
+			then: (resolve, reject) => driver().then(resolve, reject),
+			catch: (reject) => driver().catch(reject),
+			finally: (done) => driver().finally(done),
+			[Symbol.toStringTag]: 'Promise',
+		},
+		register: (scope) => start().then((registry) => registry.register(scope)),
+		activate: (scope) => start().then((registry) => registry.activate(scope)),
+		scopes: () => start().then((registry) => registry.scopes()),
+		purgeOtherScopes: (keep) => start().then((registry) => registry.purgeOtherScopes(keep)),
+		close() {
+			closed = true
+			if (pending) void pending.then((registry) => registry.close()).catch(() => {})
+		},
+	}
+}
+
+function resolvedScopeRegistry(options: OpenedScopeOptions & { adapter: SyncPersistence }) {
 	const { adapter: raw, deployment } = options
 	const registry = raw.scopeRegistry
 	if (!registry || !raw.withScopeEpoch)
@@ -133,6 +181,7 @@ export function openedScopeRegistry(options: {
 						kind: 'retire' as const,
 						origin,
 						epoch: expected + 1,
+						storageReplaced: cause.storageReplaced,
 					}
 					for (const receive of localRetirements) receive(message)
 				}

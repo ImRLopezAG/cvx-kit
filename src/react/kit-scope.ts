@@ -2,11 +2,15 @@ import { useEffect, useRef } from 'react'
 import { useConvexAuth } from 'convex/react'
 
 export type KitScopeProps = {
-	kit: { setScope(scope: string | null): Promise<void>; readonly initialScope?: string | null }
+	kit: {
+		setScope(scope: string | null): Promise<void>
+		readonly initialScope?: string | null
+		subscribeScopeErrors?: (listener: (cause: Error) => void) => () => void
+	}
 	scope: string | null
 	/** Token viewer/organisation identity, excluding query-derived grants. */
 	identity?: string | null
-	/** Report scope-open failures after requesting that the kit enter pending. */
+	/** Report failed opens after requesting pending, and terminal retirement of an opened scope. */
 	onError?: (cause: unknown) => void
 }
 
@@ -27,6 +31,19 @@ const scopes = new WeakMap<KitScopeProps['kit'], ScopeCommit>()
 /** Drive a module-level kit from Convex's confirmed auth context. Renders nothing. */
 export function KitScope({ kit, scope, identity, onError }: KitScopeProps) {
 	const { isLoading, isAuthenticated } = useConvexAuth()
+	const errorHandler = useRef(onError)
+	errorHandler.current = onError
+	const report = (cause: unknown) => {
+		if (errorHandler.current) errorHandler.current(cause)
+		else if (process.env.NODE_ENV !== 'production')
+			console.error(
+				'cvx-kit: KitScope could not open the scope; retry setScope after resolving the cause.',
+				cause,
+			)
+	}
+	const reportError = useRef(report)
+	reportError.current = report
+	useEffect(() => kit.subscribeScopeErrors?.((cause) => reportError.current(cause)), [kit])
 	const committed = useRef<ScopeCommit>({
 		kit,
 		scope,
@@ -86,15 +103,13 @@ export function KitScope({ kit, scope, identity, onError }: KitScopeProps) {
 			// A failed open must not leave the previous or partially opened scope visible.
 			current.target = null
 			void kit.setScope(null).catch(() => {})
-			if (onError) onError(cause)
-			else if (process.env.NODE_ENV !== 'production')
-				console.error('cvx-kit: KitScope could not open the scope; staying pending.', cause)
+			reportError.current(cause)
 		})
 		return () => {
 			active = false
 			clearTimeout(warning)
 		}
-	}, [kit, scope, identity, isLoading, isAuthenticated, onError])
+	}, [kit, scope, identity, isLoading, isAuthenticated])
 	useEffect(
 		() => () => {
 			const current = scopes.get(kit)

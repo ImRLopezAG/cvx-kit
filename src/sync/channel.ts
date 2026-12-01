@@ -6,7 +6,7 @@ export type SyncInvalidation = Readonly<
 	} & (
 		| { kind: 'invalidate' | 'evict'; identity: string | null }
 		/** Retirement targets lifetimes bound before this durable epoch. */
-		| { kind: 'retire'; identity: null; epoch: number }
+		| { kind: 'retire'; identity: null; epoch: number; storageReplaced?: boolean }
 	)
 >
 /** Delivery preserves publication order per origin. Null invalidates the scope. Invalidate identities

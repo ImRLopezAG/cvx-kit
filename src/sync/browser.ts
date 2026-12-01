@@ -347,7 +347,7 @@ async function openIndexedDbAdapter(options: BrowserPersistenceOptions): Promise
 						scope !== bound.scope ||
 						(epoch.result?.epoch ?? 0) !== bound.epoch
 					) {
-						failure = new ScopeRetiredError()
+						failure = new ScopeRetiredError(connectionGeneration !== bound.generation)
 						tx.abort()
 					} else apply()
 				}
@@ -433,7 +433,7 @@ async function openIndexedDbAdapter(options: BrowserPersistenceOptions): Promise
 						scope !== bound.scope ||
 						(state?.epoch ?? 0) !== bound.epoch
 					)
-						throw new ScopeRetiredError()
+						throw new ScopeRetiredError(connectionGeneration !== bound.generation)
 				}
 				const meta: OutboxMeta =
 					(await request(store.get([scope, 'outbox-meta']))) ?? emptyOutboxMeta()
@@ -538,7 +538,7 @@ async function openIndexedDbAdapter(options: BrowserPersistenceOptions): Promise
 				channel,
 				async reopen() {
 					await reopen()
-					if (connectionGeneration !== bound.generation) throw new ScopeRetiredError()
+					if (connectionGeneration !== bound.generation) throw new ScopeRetiredError(true)
 				},
 				durability: driver.durability,
 			}

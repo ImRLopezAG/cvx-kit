@@ -61,15 +61,16 @@ for (const entry of ['src/sync.ts']) {
 	const result = await build({
 		absWorkingDir: root,
 		entryPoints: [entry],
+		outdir: '/tmp/cvx-kit-sync-runtime-graph',
 		bundle: true,
+		splitting: true,
 		write: false,
 		platform: 'browser',
 		format: 'esm',
 		metafile: true,
 	})
-	for (const [input, contribution] of Object.entries(
-		Object.values(result.metafile.outputs)[0].inputs,
-	)) {
+	for (const output of Object.values(result.metafile.outputs))
+	for (const [input, contribution] of Object.entries(output.inputs)) {
 		if (!contribution.bytesInOutput) continue
 		assert.doesNotMatch(
 			input,
@@ -138,4 +139,52 @@ for (const [condition, platform, excluded] of [
 	console.log(
 		`sync/auto ${condition}: isolated platform bundle, ${result.outputFiles[0].contents.length} bytes minified`,
 	)
+}
+
+// Follow only static edges: deferred chunks must not hide an eager engine import.
+for (const [label, entries] of [
+	['source', ['src/sync.ts', 'src/sync/browser.ts', 'src/react/kit-scope.ts']],
+	['packed', ['dist/sync.mjs', 'dist/sync/browser.mjs', 'dist/react/kit-scope.mjs']],
+]) {
+	const stub = await build({
+		absWorkingDir: root,
+		entryPoints: entries,
+		outdir: '/tmp/cvx-kit-static-graph/' + label,
+		bundle: true,
+		splitting: true,
+		write: false,
+		platform: 'browser',
+		format: 'esm',
+		metafile: true,
+		minify: true,
+		define: { 'process.env.NODE_ENV': '"production"' },
+	})
+	const outputs = stub.metafile.outputs
+	function staticGraph(entry) {
+		const seen = new Set()
+		const visit = (path) => {
+			if (seen.has(path)) return
+			seen.add(path)
+			for (const edge of outputs[path].imports)
+				if (edge.kind !== 'dynamic-import' && !edge.external) visit(edge.path)
+		}
+		visit(entry)
+		return [...seen]
+	}
+	for (const [entry, output] of Object.entries(outputs)) {
+		if (!output.entryPoint || !entries.includes(output.entryPoint)) continue
+		const graph = staticGraph(entry)
+		const inputs = graph.flatMap(path => Object.keys(outputs[path].inputs))
+		for (const input of inputs)
+			assert.doesNotMatch(input, /(?:src|dist)\/sync\/(?:collection|delivery|journal|ledger|browser-engine|transactional)\.(?:ts|mjs)/, 'The declaration entry must defer the engine')
+		const browser = /sync\/browser\./.test(output.entryPoint)
+		const scope = /kit-scope\./.test(output.entryPoint)
+		if (browser || scope)
+			for (const input of inputs) assert.doesNotMatch(input, /@tanstack/, 'Adapter and scope entries must exclude TanStack')
+		const bytes = graph.reduce((total, path) => total + outputs[path].bytes, 0)
+		// Measured static closures include peer code: core/fences ~179 KB, React scope ~28 KB, adapter ~3 KB.
+		const budget = browser ? 4000 : scope ? 30000 : 180000
+		assert.ok(bytes <= budget, `Static declaration graph ${bytes} exceeds ${budget} byte budget`)
+		console.log(`${output.entryPoint}: static graph ${bytes}/${budget} bytes, engine excluded${browser || scope ? ', TanStack excluded' : ', real TanStack core retained'}`)
+	}
 }

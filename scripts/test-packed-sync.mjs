@@ -132,3 +132,35 @@ for (const condition of ['browser', 'react-native', 'node', 'default']) {
 	run('node', [handlePath], directory)
 }
 console.log('Packed auto consumers resolved browser, react-native, node and default conditions.')
+
+// The installed ESM package must preserve the engine import boundary after packing.
+const lazyGraph = await build({
+	stdin: {
+		contents: "import {createKit,kitCollection} from 'cvx-kit/sync'; import {indexedDbAdapter} from 'cvx-kit/sync/browser'; console.log(createKit,kitCollection,indexedDbAdapter)",
+		resolveDir: directory,
+	},
+	bundle: true,
+	splitting: true,
+	write: false,
+	metafile: true,
+	minify: true,
+	platform: 'browser',
+	format: 'esm',
+	outdir: join(directory, 'split'),
+})
+const outputs = lazyGraph.metafile.outputs
+const entry = Object.keys(outputs).find(path => outputs[path].entryPoint === '<stdin>')
+assert.ok(entry, 'Packed ESM entry missing')
+const seen = new Set()
+function followStatic(path) {
+	if (seen.has(path)) return
+	seen.add(path)
+	for (const edge of outputs[path].imports)
+		if (!edge.external && edge.kind !== 'dynamic-import') followStatic(edge.path)
+}
+followStatic(entry)
+for (const path of seen)
+	for (const input of Object.keys(outputs[path].inputs))
+		assert.doesNotMatch(input, /sync\/(?:collection|delivery|journal|ledger|browser-engine|transactional)\.mjs/)
+assert.ok(Object.values(outputs).some(output => output.imports.some(edge => edge.kind === 'dynamic-import')), 'Packed ESM must retain dynamic imports')
+console.log('Packed sync ESM static graph excludes the deferred engine and browser implementation.')

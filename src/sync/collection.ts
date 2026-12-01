@@ -135,7 +135,7 @@ export type KitOptions = {
 	/** All declared mutations use the server wrapper; sent writes can then be safely resent. */
 	serverLedger?: boolean
 	/** Await authoritative scope cleanup before storage or scoped publication. */
-	beforeScope?: (scope: string) => void | Promise<void>
+	beforeScope?: (scope: string, state: { confirmed: boolean }) => void | Promise<void>
 	adapter?: SyncPersistence | Promise<SyncPersistence>
 	retention?: Partial<SyncRetention>
 	channel?: SyncInvalidationChannel
@@ -203,10 +203,10 @@ export function createKit(inputOptions: KitOptions) {
 	if (beforeScope)
 		inputOptions = {
 			...inputOptions,
-			beforeScope: (scope) => {
+			beforeScope: (scope, state) => {
 				invokingPreparation = true
 				try {
-					return beforeScope(scope)
+					return beforeScope(scope, state)
 				} finally {
 					invokingPreparation = false
 				}
@@ -1311,7 +1311,12 @@ function session(
 	const persistence = deferredPersistence(
 		options.adapter,
 		options.channel,
-		options.beforeScope ? () => options.beforeScope!(scope) : undefined,
+		options.beforeScope
+			? () =>
+					options.beforeScope!(scope, {
+						confirmed: !options.waitForEvidence && canAcknowledge(client),
+					})
+			: undefined,
 	)
 	const { adapter } = persistence
 	const client = clientBoundary(options.client)

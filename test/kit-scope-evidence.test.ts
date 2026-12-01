@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { expect, test } from 'vite-plus/test'
+import { expect, test, vi } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import { createKit } from '../src/sync'
 import { nativeClient } from './fixture-sync/native-client'
@@ -18,7 +18,13 @@ for (const sdk of ['simple', 'react'] as const) {
 			async (kind) => {
 				const fixture = await testStorage(kind),
 					net = nativeClient(sdk)
-				const kit = createKit({ client: net.client, adapter: fixture.store, scope: 'A' })
+				const prepare = vi.fn()
+				const kit = createKit({
+					client: net.client,
+					adapter: fixture.store,
+					scope: 'A',
+					beforeScope: prepare,
+				})
 				const rows = paginated
 					? kit.collection({ id: 'rows', query: pages, pageSize: 2 })
 					: kit.collection({ id: 'rows', query })
@@ -27,9 +33,11 @@ for (const sdk of ['simple', 'react'] as const) {
 				try {
 					const ready = rows.preload()
 					net.open()
+					await expect.poll(() => net.adds().length).toBeGreaterThan(0)
 					net.transition(net.adds()[0]!.queryId, 'success', value('A'))
 					await ready
 					await rows.utils.awaitSync()
+					expect(prepare).toHaveBeenCalledWith('A', { confirmed: false })
 					if (!paginated)
 						await fixture.store.write(
 							'B',
@@ -61,6 +69,7 @@ for (const sdk of ['simple', 'react'] as const) {
 					await tick()
 					await tick()
 					await kit.setScope('B')
+					expect(prepare).toHaveBeenLastCalledWith('B', { confirmed: false })
 					await tick()
 					await tick()
 					expect(frames.flat()).not.toContain('A')
@@ -81,16 +90,19 @@ for (const sdk of ['simple', 'react'] as const) {
 			},
 		)
 	test(`${sdk} same identity partition opens from the retained result without another query`, async () => {
+		const prepare = vi.fn()
 		const net = nativeClient(sdk),
-			kit = createKit({ client: net.client, scope: 'A' }),
+			kit = createKit({ client: net.client, scope: 'A', beforeScope: prepare }),
 			rows = kit.collection({ id: 'rows', query })
 		try {
 			const ready = rows.preload()
 			net.open()
+			await expect.poll(() => net.adds().length).toBeGreaterThan(0)
 			net.transition(net.adds()[0]!.queryId, 'success', [{ _id: 'same-viewer' }])
 			await ready
 			const adds = net.adds().length
 			await kit.setScope('A:grants2')
+			expect(prepare).toHaveBeenLastCalledWith('A:grants2', { confirmed: true })
 			await rows.utils.awaitSync()
 			expect(rows.toArray.map((row) => row._id)).toEqual(['same-viewer'])
 			expect(net.adds()).toHaveLength(adds)

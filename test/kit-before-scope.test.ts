@@ -34,7 +34,7 @@ test.each(storageKinds)(
 		const loading = rows.preload()
 		try {
 			await tick()
-			expect(prepare).toHaveBeenCalledWith('a')
+			expect(prepare).toHaveBeenCalledWith('a', { confirmed: true })
 			expect(pending).not.toHaveBeenCalled()
 			expect(rows.toArray).toEqual([])
 			release()

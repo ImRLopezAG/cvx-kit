@@ -206,3 +206,37 @@ test('typed Effect failure preserves its error and rolls back both command and l
 	expect(projectedFailure).toBe(typedRefusal)
 	expect(await db.run((ctx) => ctx.db.query('sync_engine').collect())).toEqual([])
 })
+
+// The trusted client partition is not an authenticated-owner claim in the wire envelope.
+const hostScopeProbe = syncEngineMutation(secured, {
+	scope: (ctx) => ({ tenant: ctx.tenant, organizationId: ctx.organizationId }),
+})({
+	args: k.strictObject({ value: k.string() }),
+	returns: k.string(),
+	handler: async (ctx, args) => `${(await ctx.auth.getUserIdentity())!.subject}:${args.value}`,
+})
+test('ledger own-row policy applies an A-associated envelope as the current authenticated B viewer', async () => {
+	const db = convexTest(scopedSchema, {
+		'./_generated/api.ts': async () => ({}),
+		'./fit.ts': async () => ({ hostScopeProbe }),
+	})
+	const ref = makeFunctionReference<
+		'mutation',
+		{ value: string; _sync: { clientId: string; seq: number } },
+		string
+	>('fit:hostScopeProbe')
+	const result = await db.withIdentity({ subject: 'B' }).mutation(ref, {
+		value: 'A-queued-command',
+		_sync: { clientId: 'A-device-outbox', seq: 1 },
+	})
+	const rows = await db.run((ctx) => ctx.db.query('sync_engine').collect())
+	expect(result).toBe('B:A-queued-command')
+	expect(rows.map((row) => row.subject)).toEqual(['B'])
+	console.log(
+		JSON.stringify({
+			probe: 'wrong-initial-host-scope',
+			result,
+			ledgerSubjects: rows.map((row) => row.subject),
+		}),
+	)
+})

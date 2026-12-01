@@ -12,19 +12,24 @@ are this file's matching section.
 
 ## [Unreleased]
 
-### Security (proposed 2.0.0-rc.14)
+## [2.0.0-rc.14]
 
-- With a native Convex client and a viewer-specific string scope, an outstanding anonymous query could succeed while the first token fetch was pending or ultimately returned null. That response could overwrite the scope’s saved snapshot, clear its durable refusal marker and hand queued mutations to the SDK before authenticated confirmation; failed authentication could then send them anonymously even after the host requested sign-out. Native string scopes now default to `auth: true` and require an applied token, matching positive local/remote identity versions and synchronized source evidence before publication, persistence, refusal acknowledgement or mutation handoff. Initial historical preview and local admission remain gated by the one-time initial scope designation. Intentionally anonymous apps must migrate to explicit `auth: false` with a separate anonymous scope partition. Custom transports without native identity versions retain host-owned semantics. The host must still derive the scope and token from the same server session: an A-scope/B-token mismatch cannot be detected by SDK evidence.
+Fixes a security defect present in rc.13 and what one application found on it. All changes are in the experimental sync module.
 
-### Changed (experimental sync)
+### Security
 
-- Mutation replies expose `.stored`, a separate promise for durable admission, so offline screens can show “saved on this device” without waiting for server confirmation.
-- Initial saved-row preview also accepts a native client's first open connection while its first token fetch is still pending, with no applied identity or cached results. Applied identity, current remote outcomes and reconnects exclude it. This tests current blank SDK state rather than lifetime history; a one-time matching initial designation separately gates preview and provisional admission. The host must still derive the initial scope from the same server session that issues the token: a write stored under scope A can be sent as B if the host supplies A with B's token.
+- rc.13 could send a queued write unauthenticated. While the first Convex token was still being fetched, a query the server answered without authentication made the kit treat the session as confirmed. The kit then replaced the scope's saved rows with that answer, cleared a recorded refusal and handed queued writes to Convex; if the token fetch returned nothing, they went out with no identity. A kit with a string scope on a Convex client now treats the session as confirmed only when a token has been applied and the server has confirmed that identity. Until then nothing is saved, no refusal is cleared, `beforeScope` is not called confirmed and no write is sent.
+- Breaking: an app with no authentication must pass `auth: false` to `createKit` or `kitCollection`. Without it, a kit on a client that never authenticates shows saved rows only and sends nothing. `testKit` defaults to `auth: false`. A custom client that is not a Convex SDK client is unaffected: the host owns confirmation there.
+- The scope the app passes is still trusted: take the scope and the Convex token from the same server session.
+
+### Added (experimental sync)
+
+- A mutation's returned promise has `.stored`, a promise that resolves once the write is stored on the device. The promise itself still resolves when the server confirms. Use `.stored` and write state for "saved on this device, not sent yet".
+- Saved rows are also shown early when the kit is created on a client's first connection while its first token fetch is pending, with no identity applied and no query results held. A kit created with `scope: null` treats its first `setScope(scope)` as the initial scope under the same conditions; a failed or replaced first open ends that.
 
 ### Fixed (experimental sync)
 
-- A queued write could stay unsent after confirmation when an identity refresh overlapped confirmed preparation. Usable read evidence now wakes delivery even when the query value and socket state do not change.
-- A blank first socket connection no longer counts as viewer confirmation merely because the SDK has no outstanding requests.
+- A write queued before confirmation could stay unsent after the session was confirmed, until a reload, when a token refresh overlapped the confirmed `beforeScope`.
 
 ## [2.0.0-rc.13]
 

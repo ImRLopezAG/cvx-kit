@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { StrictMode, createElement } from 'react'
+import { Component, StrictMode, createElement, type ReactNode } from 'react'
 import { act } from 'react-dom/test-utils'
 import { createRoot } from 'react-dom/client'
 import { ConvexProviderWithAuth, type ConvexReactClient } from 'convex/react'
@@ -315,3 +315,100 @@ test('KitScope invalidates initial preservation when token identity changes duri
 		await client.close()
 	}
 })
+
+class ScopeFailureBoundary extends Component<
+	{ children: ReactNode; caught: Error[] },
+	{ failed: boolean }
+> {
+	state = { failed: false }
+	static getDerivedStateFromError() {
+		return { failed: true }
+	}
+	componentDidCatch(error: Error) {
+		this.props.caught.push(error)
+	}
+	render() {
+		return this.state.failed ? null : this.props.children
+	}
+}
+
+test.each(['default', 'handler'] as const)(
+	'KitScope %s failure stays pending without throwing and retries on auth confirmation',
+	async (mode) => {
+		const net = nativeClient('react')
+		// SAFETY: this fixture constructs the selected React SDK client.
+		const client = net.client as ConvexReactClient
+		const stop = client.watchQuery(query, {}).onUpdate(() => {})
+		const failure = new Error('scope opening failed')
+		const calls: (string | null)[] = []
+		let fail = true
+		let visible = false
+		let scope = 'a'
+		const kit = {
+			initialScope: 'a',
+			async setScope(scope: string | null) {
+				calls.push(scope)
+				if (scope && fail) throw failure
+				visible = scope !== null
+			},
+		}
+		const caught: Error[] = []
+		const onError = vi.fn()
+		const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+		const fetchAccessToken = async () => 'token-a'
+		const useAuth = () => ({ isLoading: false, isAuthenticated: true, fetchAccessToken })
+		const root = createRoot(document.createElement('div'))
+		net.open()
+		const render = () =>
+			act(async () => {
+				root.render(
+					createElement(ScopeFailureBoundary, {
+						caught,
+						children: createElement(
+							ConvexProviderWithAuth,
+							{ client, useAuth },
+							createElement(KitScope, {
+								kit,
+								scope,
+								identity: 'a',
+								onError: mode === 'handler' ? onError : undefined,
+							}),
+						),
+					}),
+				)
+				await pause()
+			})
+		try {
+			await render()
+			expect(caught).toEqual([])
+			expect(calls.at(-1)).toBeNull()
+			expect(visible).toBe(false)
+			if (mode === 'handler') expect(onError).toHaveBeenCalledWith(failure)
+			else expect(logged).toHaveBeenCalledWith(expect.stringContaining('KitScope'), failure)
+			fail = false
+			await pause()
+			await act(async () => {
+				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'a' }])
+				await pause()
+			})
+			expect(calls.at(-1)).toBe('a')
+			expect(visible).toBe(true)
+			fail = true
+			scope = 'a:denied'
+			await render()
+			expect(caught).toEqual([])
+			expect(calls.at(-1)).toBeNull()
+			expect(visible).toBe(false)
+			fail = false
+			scope = 'a:recovered'
+			await render()
+			expect(calls.at(-1)).toBe(scope)
+			expect(visible).toBe(true)
+		} finally {
+			await act(async () => root.unmount())
+			logged.mockRestore()
+			stop()
+			await client.close()
+		}
+	},
+)

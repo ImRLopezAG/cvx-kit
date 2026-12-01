@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef } from 'react'
 import { useConvexAuth } from 'convex/react'
 
 export type KitScopeProps = {
@@ -6,10 +6,12 @@ export type KitScopeProps = {
 	scope: string | null
 	/** Token viewer/organisation identity, excluding query-derived grants. */
 	identity?: string | null
+	/** Report scope-open failures after the kit has been moved to pending. */
+	onError?: (cause: unknown) => void
 }
 
 /** Drive a module-level kit from Convex's confirmed auth context. Renders nothing. */
-export function KitScope({ kit, scope, identity }: KitScopeProps) {
+export function KitScope({ kit, scope, identity, onError }: KitScopeProps) {
 	const { isLoading, isAuthenticated } = useConvexAuth()
 	const committed = useRef({
 		kit,
@@ -18,7 +20,6 @@ export function KitScope({ kit, scope, identity }: KitScopeProps) {
 		waiting: false,
 		initial: scope !== null && kit.initialScope === scope,
 	})
-	const [failure, setFailure] = useState<{ cause: unknown } | null>(null)
 	useEffect(() => {
 		const previous = committed.current
 		const waiting =
@@ -48,19 +49,23 @@ export function KitScope({ kit, scope, identity }: KitScopeProps) {
 					)
 				: undefined
 		void kit.setScope(initial || (confirmed && !waiting) ? scope : null).catch((cause) => {
-			if (active) setFailure({ cause })
+			if (!active) return
+			// A failed open must not leave the previous or partially opened scope visible.
+			void kit.setScope(null).catch(() => {})
+			if (onError) onError(cause)
+			else if (process.env.NODE_ENV !== 'production')
+				console.error('cvx-kit: KitScope could not open the scope; staying pending.', cause)
 		})
 		return () => {
 			active = false
 			clearTimeout(warning)
 		}
-	}, [kit, scope, identity, isLoading, isAuthenticated])
+	}, [kit, scope, identity, isLoading, isAuthenticated, onError])
 	useEffect(
 		() => () => {
 			void kit.setScope(null).catch(() => {})
 		},
 		[kit],
 	)
-	if (failure) throw failure.cause
 	return null
 }

@@ -158,6 +158,7 @@ type SessionOptions = Omit<KitOptions, 'scope'> & {
 	waitForEvidence?: boolean
 	requireEvidence?: boolean
 	onConfirmed?: () => void
+	onRetired?: (cause: ScopeRetiredError) => void
 	subscriptions?: ReturnType<typeof retainedSubscriptions>
 	preserveRows?: boolean
 }
@@ -192,7 +193,7 @@ const freshReaders = new WeakMap<object, () => Promise<object[]>>()
 const sessions = new WeakMap<object, WeakMap<object, Map<string, ReturnType<typeof session>>>>()
 const detachScope = new WeakMap<object, (preserve?: boolean) => void>()
 const baseKeys = new WeakMap<object, Set<Key>>()
-const pageSessions = new WeakMap<object, { readonly id: number }>()
+const pageSessions = new WeakMap<object, { readonly id: number; readonly pending: boolean }>()
 
 export function kitCollection<
 	Q extends Query,
@@ -250,6 +251,7 @@ export function createKit(inputOptions: KitOptions) {
 		inputOptions.scope !== null && freshClient(inputOptions.client) ? inputOptions.scope : null
 	let requested = inputOptions.scope
 	let hadScope = requested !== null
+	const scopeErrors = new Set<(cause: ScopeRetiredError) => void>()
 	function openOptions(next: string | null, confirming = false): SessionOptions {
 		const fresh = next !== null && freshClient(inputOptions.client)
 		return {
@@ -261,6 +263,10 @@ export function createKit(inputOptions: KitOptions) {
 			beforeScope: confirming || next === null ? undefined : inputOptions.beforeScope,
 			onConfirmed: () => {
 				if (next === requested) void switchScope(next, true).catch(() => {})
+			},
+			onRetired: (cause) => {
+				if (next !== requested || closed || switching) return
+				for (const listener of scopeErrors) listener(cause)
 			},
 		}
 	}
@@ -280,9 +286,9 @@ export function createKit(inputOptions: KitOptions) {
 	>()
 	const unavailable = () => closed || switching
 	function switchScope(next: string | null, confirming = false): Promise<void> {
-		if (invokingPreparation || (preparations.size > 0 && next === requested))
-			return Promise.reject(reentrant())
+		if (invokingPreparation) return Promise.reject(reentrant())
 		if (closed) return Promise.reject(new LocalClientError('The kit is closed'))
+		if (!confirming && next === requested && switching && !failed) return completion
 		if (!confirming && next === requested && !failed && !currentSession().closed)
 			return completion.then(() => (next === null ? undefined : currentSession().verify()))
 		cancelConfirmation()
@@ -384,12 +390,19 @@ export function createKit(inputOptions: KitOptions) {
 			return binding.collection
 		},
 		setScope: (next: string | null) => switchScope(next),
+		subscribeScopeErrors(listener: (cause: ScopeRetiredError) => void) {
+			scopeErrors.add(listener)
+			return () => {
+				scopeErrors.delete(listener)
+			}
+		},
 		purge: () => (preparations.size > 0 ? Promise.reject(reentrant()) : currentSession().purge()),
 		async close() {
 			if (invokingPreparation) throw reentrant()
 			cancelConfirmation()
 			preparations.clear()
 			closed = true
+			scopeErrors.clear()
 			for (const binding of collections.values()) binding.dispose()
 			++generation
 			await currentSession().close()
@@ -423,7 +436,7 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	let current!: KitUtils
 	let detached = false
 	let publication: ReturnType<typeof collection._deferPublication> | undefined
-	const switchingWrites: KitWriteState = {
+	let switchingWrites: KitWriteState = {
 		online: false,
 		storageUnavailable: false,
 		held: false,
@@ -459,7 +472,20 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 				stateListeners.delete(listener)
 			}
 		},
-		getWriteState: () => (detached ? switchingWrites : current.getWriteState()),
+		getWriteState: () => {
+			const state = current.getWriteState()
+			if (!detached) return state
+			if (
+				switchingWrites.storageUnavailable !== state.storageUnavailable ||
+				switchingWrites.error !== state.error
+			)
+				switchingWrites = {
+					...switchingWrites,
+					storageUnavailable: state.storageUnavailable,
+					error: state.error,
+				}
+			return switchingWrites
+		},
 		subscribeWrites(listener) {
 			writeListeners.add(listener)
 			return () => {
@@ -547,15 +573,17 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 		collection,
 		dispose() {
 			subscriptions?.close()
+			offWrites?.()
+			offState?.()
 			if (publication) detachScope.get(collection)?.()
 			publication?.publish()
 			publication = undefined
+			void collection.cleanup({ dependents: true })
 		},
 		detach(preserve = false) {
 			if (preserve) publication ??= collection._deferPublication()
 			subscriptions?.hold()
 			detached = true
-			offWrites?.()
 			detachScope.get(collection)?.(preserve)
 			offState?.()
 			if (!preserve) {
@@ -703,7 +731,10 @@ function collectionForSession<
 		pageSize === undefined
 			? undefined
 			: cursorPages<R>({
-					id: reuse && options.preserveRows ? pageSessions.get(reuse)?.id : undefined,
+					id:
+						reuse && (options.preserveRows || pageSessions.get(reuse)?.pending)
+							? pageSessions.get(reuse)?.id
+							: undefined,
 					size: pageSize,
 					key: keyOf,
 					maxBytes: Math.min(
@@ -949,7 +980,13 @@ function collectionForSession<
 	}
 	// SAFETY: aliases and loadMore are assigned before the collection is exposed.
 	const collection = reuse ?? (createCollection<R, Key, KitUtils>(config) as KitCollection<R, M, P>)
-	if (paginated) pageSessions.set(collection, paginated)
+	if (paginated)
+		pageSessions.set(collection, {
+			get id() {
+				return paginated.id
+			},
+			pending: options.pending,
+		})
 	if (reuse) reuse.config.sync = config.sync
 	function fail(cause: unknown) {
 		if (stopped || runtime.closed) return
@@ -1360,7 +1397,7 @@ function collectionForSession<
 				state.notify()
 			}
 		},
-		stop(cause, queryDenied = false, pending = false) {
+		stop(cause, queryDenied = false, pending = false, keepRows = false) {
 			if (stopped && (!refused || queryDenied)) return
 			refused = queryDenied
 			if (!queryDenied)
@@ -1372,12 +1409,14 @@ function collectionForSession<
 			readOwner.abort()
 			runtime.collections.delete(options.id)
 			error = pending ? undefined : cause
-			status = pending ? 'loading' : runtime.closed ? 'closed' : 'error'
+			status = keepRows ? 'stale' : pending ? 'loading' : runtime.closed ? 'closed' : 'error'
 			stop()
 			// A refusal/purge clears the authoritative collection as well as speculative rows.
 			publish = () => {}
-			if (queryDenied) runtime.journal.reset(collection, clear)
-			else void collection.cleanup({ dependents: true })
+			if (!keepRows) {
+				if (queryDenied || bindUtils) runtime.journal.reset(collection, clear)
+				else void collection.cleanup({ dependents: true })
+			}
 			state.notify()
 		},
 	})
@@ -1464,9 +1503,10 @@ function session(
 		.then((epoch) => {
 			boundEpoch = epoch
 		})
-		.catch(() => {
+		.catch((cause) => {
 			// A lifetime without a bound epoch cannot safely accept retirement messages.
-			void close().catch(() => {})
+			if (cause instanceof ScopeRetiredError) retireSession(cause)
+			else void close().catch(() => {})
 		})
 	let verificationError: Error | undefined
 	let evidenceReady = !options.waitForEvidence
@@ -1480,7 +1520,7 @@ function session(
 		key: string
 		id: string
 		collection: Collection<object, Key>
-		stop(error: unknown, queryDenied?: boolean, pending?: boolean): void
+		stop(error: unknown, queryDenied?: boolean, pending?: boolean, keepRows?: boolean): void
 		evict(): void
 		connection(): void
 		notify(): void
@@ -1554,7 +1594,7 @@ function session(
 			const retire = (epoch: number) => {
 				if (message.epoch <= epoch) return
 				// Fence synchronously once bound; the retiring host owns durable cleanup.
-				void close().catch(() => {})
+				retireSession(new ScopeRetiredError(message.storageReplaced === true))
 			}
 			if (boundEpoch !== undefined) retire(boundEpoch)
 			else void scopeEpoch.then(retire).catch(() => {})
@@ -1593,8 +1633,17 @@ function session(
 	const unconnection = client.subscribeToConnectionState?.(connectionChanged)
 	const unplatform = subscribePlatformOnline(connectionChanged)
 	ledger.subscribe(() => {
+		const cause = ledger.error()
+		if (cause instanceof ScopeRetiredError) retireSession(cause)
 		for (const source of sources) source.notify()
 	})
+	function retireSession(cause: ScopeRetiredError) {
+		if (closed) return
+		verificationError = cause
+		void close(cause).catch(() => {})
+		queue.changed()
+		options.onRetired?.(cause)
+	}
 	async function purge(publish = true) {
 		persistence.start()
 		queue.beginPurge()
@@ -1609,14 +1658,20 @@ function session(
 			acks.clear()
 		})
 	}
-	async function close() {
+	async function close(retirement?: ScopeRetiredError) {
 		if (!closed) {
 			closed = true
 			persistence.cancelUnused()
 			unpeer?.()
 			unconnection?.()
 			unplatform()
-			for (const s of sources) s.stop(new Error('Collection is closed'))
+			for (const s of sources)
+				s.stop(
+					retirement ?? new Error('Collection is closed'),
+					false,
+					false,
+					retirement?.storageReplaced,
+				)
 		}
 		if (persistence.preparationFailed) {
 			// Preparation never crossed the host storage boundary; there is no durability to repair.
@@ -1700,6 +1755,7 @@ function session(
 		close,
 	}
 	async function retry() {
+		if (verificationError instanceof ScopeRetiredError) throw verificationError
 		if (persistence.preparationFailed || persistence.cancelled) return
 		persistence.start()
 		const through = ledger.checkpoint()

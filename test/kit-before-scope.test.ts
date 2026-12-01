@@ -173,21 +173,34 @@ for (const next of [null, 'b', 'close'] as const)
 		}
 	})
 
-test('beforeScope rejects same-scope reentry after await without a completion cycle', async () => {
-	let kit: ReturnType<typeof createKit>
-	kit = createKit({
+test('outside same-scope requests join the pending preparation promise', async () => {
+	let release!: () => void
+	let entered!: () => void
+	const started = new Promise<void>((resolve) => {
+		entered = resolve
+	})
+	const holding = new Promise<void>((resolve) => {
+		release = resolve
+	})
+	const kit = createKit({
 		scope: null,
 		client,
-		beforeScope: async (scope) => {
-			await Promise.resolve()
-			await kit.setScope(scope)
+		beforeScope: () => {
+			entered()
+			return holding
 		},
 	})
+	const opening = kit.setScope('a')
 	try {
-		await expect(settles(kit.setScope('a'))).rejects.toThrow(
-			'beforeScope must not call kit lifecycle methods',
-		)
+		await started
+		const joining = kit.setScope('a')
+		void joining.catch(() => {})
+		expect(joining).toBe(opening)
+		release()
+		await settles(joining)
 	} finally {
+		release()
+		await opening.catch(() => {})
 		await kit.close().catch(() => {})
 	}
 })

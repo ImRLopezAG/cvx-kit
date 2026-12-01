@@ -7,59 +7,62 @@ import { storageKinds, testStorage } from './fixture-sync/stores'
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('initial:rows')
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
 for (const sdk of ['simple', 'react'] as const)
-	for (const target of ['s', 'c'])
-		test.each(storageKinds)(
-			`${sdk} %s retired initial scope opens confirmed ${target}`,
-			async (kind) => {
-				const fixture = await testStorage(kind)
-				const earlier = openedScopeRegistry({ adapter: fixture.store, deployment: 'test' })
-				await earlier.register('s')
-				await earlier.purgeOtherScopes({ keep: 'other' })
-				earlier.close()
-				const registry = openedScopeRegistry({ adapter: fixture.store, deployment: 'test' })
-				const net = nativeClient(sdk)
-				const before = vi.fn(async (scope: string, { confirmed }: { confirmed: boolean }) => {
-					if (confirmed) {
-						await registry.purgeOtherScopes({ keep: scope })
-						await registry.activate(scope)
+	for (const reuseRegistry of [false, true])
+		for (const target of ['s', 'c'])
+			test.each(storageKinds)(
+				`${sdk} %s ${reuseRegistry ? 'same' : 'new'} registry retired initial scope opens confirmed ${target}`,
+				async (kind) => {
+					const fixture = await testStorage(kind)
+					const earlier = openedScopeRegistry({ adapter: fixture.store, deployment: 'test' })
+					await earlier.register('s')
+					await earlier.purgeOtherScopes({ keep: 'other' })
+					if (!reuseRegistry) earlier.close()
+					const registry = reuseRegistry
+						? earlier
+						: openedScopeRegistry({ adapter: fixture.store, deployment: 'test' })
+					const net = nativeClient(sdk)
+					const before = vi.fn(async (scope: string, { confirmed }: { confirmed: boolean }) => {
+						if (confirmed) {
+							await registry.purgeOtherScopes({ keep: scope })
+							await registry.activate(scope)
+						}
+					})
+					const kit = createKit({
+						client: net.client,
+						scope: 's',
+						adapter: registry.adapter,
+						beforeScope: before,
+					})
+					const rows = kit.collection({ id: 'rows', query })
+					try {
+						rows.startSyncImmediate()
+						await tick()
+						await tick()
+						expect(rows.size).toBe(0)
+						net.open()
+						await tick()
+						await tick()
+						net.client.setAuth(
+							async () => 'token',
+							() => {},
+						)
+						await tick()
+						await tick()
+						net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'new' }])
+						await tick()
+						await tick()
+						if (target !== 's') await kit.setScope(target)
+						await expect.poll(() => rows.toArray.map((r) => r._id)).toEqual(['new'])
+						expect(before).toHaveBeenCalledWith(target, { confirmed: true })
+						expect(rows.utils.getState().status).toBe('live')
+					} finally {
+						await kit.close().catch(() => {})
+						await net.client.close()
+						registry.close()
+						await fixture.cleanup()
 					}
-				})
-				const kit = createKit({
-					client: net.client,
-					scope: 's',
-					adapter: registry.adapter,
-					beforeScope: before,
-				})
-				const rows = kit.collection({ id: 'rows', query })
-				try {
-					rows.startSyncImmediate()
-					await tick()
-					await tick()
-					expect(rows.size).toBe(0)
-					net.open()
-					await tick()
-					await tick()
-					net.client.setAuth(
-						async () => 'token',
-						() => {},
-					)
-					await tick()
-					await tick()
-					net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'new' }])
-					await tick()
-					await tick()
-					if (target !== 's') await kit.setScope(target)
-					await expect.poll(() => rows.toArray.map((r) => r._id)).toEqual(['new'])
-					expect(before).toHaveBeenCalledWith(target, { confirmed: true })
-					expect(rows.utils.getState().status).toBe('live')
-				} finally {
-					await kit.close().catch(() => {})
-					await net.client.close()
-					registry.close()
-					await fixture.cleanup()
-				}
-			},
-		)
+				},
+			)
 for (const sdk of ['simple', 'react'] as const)
 	test(`${sdk} fresh preparation repeats confirmed and rejection hides rows`, async () => {
 		const fixture = await testStorage('memory'),

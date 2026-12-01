@@ -37,7 +37,8 @@ for (const sdk of ['simple', 'react'] as const) {
 					net.transition(net.adds()[0]!.queryId, 'success', value('A'))
 					await ready
 					await rows.utils.awaitSync()
-					expect(prepare).toHaveBeenCalledWith('A', { confirmed: false })
+					// Preparation samples the SDK at invocation; A is already confirmed here.
+					expect(prepare).toHaveBeenCalledWith('A', { confirmed: true })
 					if (!paginated)
 						await fixture.store.write(
 							'B',

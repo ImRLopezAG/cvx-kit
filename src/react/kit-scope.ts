@@ -6,7 +6,7 @@ export type KitScopeProps = {
 	scope: string | null
 	/** Token viewer/organisation identity, excluding query-derived grants. */
 	identity?: string | null
-	/** Report scope-open failures after the kit has been moved to pending. */
+	/** Report scope-open failures after requesting that the kit enter pending. */
 	onError?: (cause: unknown) => void
 }
 

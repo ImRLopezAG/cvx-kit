@@ -311,7 +311,13 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				await collection.cleanup({ dependents: true })
 				return
 			}
-			await (close ? targetUtils!.close() : targetUtils!.release())
+			if (close) released = true
+			try {
+				await (close ? targetUtils!.close() : targetUtils!.release())
+			} catch (cause) {
+				if (close) released = false
+				throw cause
+			}
 			if (standalone) earlyEpoch?.stop()
 			released = true
 			bindings.delete(declaration.id)

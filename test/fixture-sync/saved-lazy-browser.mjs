@@ -124,7 +124,7 @@ export function savedLazyBrowser(api, options) {
 	const root=createRoot(document.getElementById('root'))
 	root.render(h(ConvexProviderWithAuth,{client,useAuth},h(Scope),h(Screen)))
 	globalThis.savedProof={trace,frames,errors,unhandled,checkpoint,hydrated:()=>collection.config.sync!==initialSync,peek:()=>({rows:names(),...state(),frame:frames.at(-1)}),
-		answer:(label)=>{allowAnswer=true;answer(true,label)},
+		answer:(label)=>{allowAnswer=true;return answer(true,label)},
 		releaseRead:()=>{mark('read:release');readGate.release()},
 		switchScope:()=>{allowAnswer=false;scope='sessionB';mark('scope:switch',{scope});void kit.setScope(scope).catch(error=>errors.push(String(error)));setSession(scope)},
 		async settle(){await opening;await collection.utils.awaitSync()},

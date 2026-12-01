@@ -199,7 +199,7 @@ export function kitCollection<
 }
 export function createKit(inputOptions: KitOptions) {
 	let invokingPreparation = false
-	let preparing = 0
+	const preparations = new Set<object>()
 	const beforeScope = inputOptions.beforeScope
 	if (beforeScope)
 		inputOptions = {
@@ -207,13 +207,14 @@ export function createKit(inputOptions: KitOptions) {
 			beforeScope: (scope, state) => {
 				invokingPreparation = true
 				try {
-					preparing++
+					const preparation = {}
+					preparations.add(preparation)
 					try {
 						return Promise.resolve(beforeScope(scope, state)).finally(() => {
-							preparing--
+							preparations.delete(preparation)
 						})
 					} catch (cause) {
-						preparing--
+						preparations.delete(preparation)
 						throw cause
 					}
 				} finally {
@@ -267,11 +268,12 @@ export function createKit(inputOptions: KitOptions) {
 			return binding.collection
 		},
 		setScope(next: string | null): Promise<void> {
-			if (invokingPreparation || (preparing > 0 && next === requested))
+			if (invokingPreparation || (preparations.size > 0 && next === requested))
 				return Promise.reject(reentrant())
 			if (closed) return Promise.reject(new LocalClientError('The kit is closed'))
 			if (next === requested && !failed && !currentSession().closed)
 				return completion.then(() => (next === null ? undefined : currentSession().verify()))
+			preparations.clear()
 			requested = next
 			hadScope ||= next !== null
 			switching = true
@@ -311,9 +313,10 @@ export function createKit(inputOptions: KitOptions) {
 			})
 			return completion
 		},
-		purge: () => (preparing > 0 ? Promise.reject(reentrant()) : currentSession().purge()),
+		purge: () => (preparations.size > 0 ? Promise.reject(reentrant()) : currentSession().purge()),
 		async close() {
 			if (invokingPreparation) throw reentrant()
+			preparations.clear()
 			closed = true
 			for (const binding of collections.values()) binding.dispose()
 			++generation

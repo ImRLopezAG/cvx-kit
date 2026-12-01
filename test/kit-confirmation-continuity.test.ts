@@ -1,0 +1,196 @@
+// @vitest-environment node
+import { expect, test } from 'vite-plus/test'
+import { makeFunctionReference } from 'convex/server'
+import { createKit, memoryAdapter, openedScopeRegistry } from '../src/sync'
+import type { DeliveryWrite } from '../src/sync/delivery'
+import { nativeClient } from './fixture-sync/native-client'
+
+const query = makeFunctionReference<'query', {}, { _id: string; name: string }[]>('continuity:rows')
+const mutation = makeFunctionReference<'mutation', { name: string }, null>('continuity:write')
+const key = JSON.stringify([1, 'A', 'collection', 'continuity:rows', 'rows', null, '', '{}', true])
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
+for (const sdk of ['simple', 'react'] as const)
+	for (const prediction of [false, true])
+		for (const registered of [false, true])
+			test(`${sdk} ${registered ? 'registry' : 'plain'} confirmed preparation keeps saved rows${prediction ? ' and queued predictions' : ''} visible`, async () => {
+				const adapter = memoryAdapter(),
+					net = nativeClient(sdk)
+				await adapter.write('A', key, '[{"_id":"one","name":"saved"}]')
+				if (prediction) {
+					const entry: DeliveryWrite = {
+						id: 'queued',
+						name: 'continuity:write',
+						args: '{"name":"predicted"}',
+						fingerprint: 'rows\nwrite\ncontinuity:write',
+						createdAt: 1,
+						collectionId: 'rows',
+						targets: ['rows'],
+						delivery: 'queued',
+					}
+					await adapter.outbox!('A', (state) => state.entries.push(entry))
+				}
+				const registry = registered
+					? openedScopeRegistry({ adapter, deployment: 'test' })
+					: undefined
+				let release!: () => void
+				let preparing = false
+				const gate = new Promise<void>((resolve) => {
+					release = resolve
+				})
+				const kit = createKit({
+					client: net.client,
+					adapter: registry?.adapter ?? adapter,
+					scope: 'A',
+					beforeScope: async (_scope, { confirmed }) => {
+						if (confirmed) {
+							preparing = true
+							await gate
+							await registry?.activate('A')
+						}
+					},
+				})
+				const rows = kit.collection({
+					id: 'rows',
+					query,
+					mutations: {
+						write: {
+							mutation,
+							optimistic: (args, tx) =>
+								tx.update('one', (row) => {
+									row.name = args.name
+								}),
+						},
+					},
+				})
+				const frames: string[][] = [],
+					changes: { type: string; key: unknown }[] = []
+				const off = rows.subscribeChanges((items) => {
+					frames.push(rows.toArray.map((row) => row.name))
+					changes.push(...items.map(({ type, key }) => ({ type, key })))
+				})
+				try {
+					await rows.preload()
+					expect(rows.toArray.map((r) => r.name)).toEqual([prediction ? 'predicted' : 'saved'])
+					frames.length = 0
+					changes.length = 0
+					net.open()
+					await tick()
+					net.client.setAuth(
+						async () => 'token',
+						() => {},
+					)
+					await tick()
+					net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', name: 'live' }])
+					await expect.poll(() => preparing).toBe(true)
+					await new Promise((resolve) => setTimeout(resolve, 200))
+					expect(rows.toArray.map((r) => r.name)).toEqual([prediction ? 'predicted' : 'saved'])
+					expect(rows.utils.getState().status).toBe('historical')
+					expect(net.mutations()).toHaveLength(0)
+					await expect(rows.mutations.write({ name: 'blocked' })).rejects.toThrow('switching')
+					expect(await adapter.read('A', key)).toBe('[{"_id":"one","name":"saved"}]')
+					release()
+					await expect.poll(() => rows.utils.getState().status).toBe('live')
+					expect(frames.every((frame) => frame.length === 1)).toBe(true)
+					expect(changes.some((item) => item.type === 'delete' && item.key === 'one')).toBe(false)
+					expect(rows.toArray[0].name).toBe(prediction ? 'predicted' : 'live')
+					if (prediction) {
+						await expect.poll(() => net.mutations().length).toBe(1)
+						net.rejectMutation()
+						await rows.utils.flushWrites()
+					}
+				} finally {
+					release()
+					off.unsubscribe()
+					await kit.close().catch(() => {})
+					await net.client.close()
+					registry?.close()
+				}
+			})
+
+for (const sdk of ['simple', 'react'] as const)
+	for (const ending of ['rejected', 'refused', 'switched'] as const)
+		test(`${sdk} confirmed preparation clears its preview when ${ending}`, async () => {
+			const adapter = memoryAdapter(),
+				net = nativeClient(sdk)
+			await adapter.write('A', key, '[{"_id":"one","name":"saved"}]')
+			let release!: () => void, reject!: (cause: Error) => void
+			let preparing = false
+			const gate = new Promise<void>((yes, no) => {
+				release = yes
+				reject = no
+			})
+			const kit = createKit({
+				client: net.client,
+				adapter,
+				scope: 'A',
+				beforeScope: async (scope, { confirmed }) => {
+					if (confirmed && scope === 'A') {
+						preparing = true
+						await gate
+					}
+				},
+			})
+			const rows = kit.collection({ id: 'rows', query })
+			try {
+				await rows.preload()
+				net.open()
+				await tick()
+				net.client.setAuth(
+					async () => 'token',
+					() => {},
+				)
+				await tick()
+				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', name: 'live' }])
+				await expect.poll(() => preparing).toBe(true)
+				expect(rows.toArray[0].name).toBe('saved')
+				if (ending === 'rejected') reject(new Error('cleanup refused'))
+				else if (ending === 'refused') net.transition(net.adds().at(-1)!.queryId, 'failure')
+				else await kit.setScope(null)
+				await expect.poll(() => rows.size).toBe(0)
+				expect(rows.utils.getState().status).not.toBe('live')
+			} finally {
+				release()
+				await kit.close().catch(() => {})
+				await net.client.close()
+			}
+		})
+
+for (const sdk of ['simple', 'react'] as const)
+	test(`${sdk} storage failure attaching a confirmed scope hides the kept preview`, async () => {
+		const storage = memoryAdapter(),
+			net = nativeClient(sdk)
+		await storage.write('A', key, '[{"_id":"one","name":"saved"}]')
+		let fail = false
+		const adapter = {
+			...storage,
+			pending: (scope: string) =>
+				fail ? Promise.reject(new Error('disk unavailable')) : storage.pending(scope),
+		}
+		const kit = createKit({
+			client: net.client,
+			adapter,
+			scope: 'A',
+			beforeScope: (_scope, { confirmed }) => {
+				if (confirmed) fail = true
+			},
+		})
+		const rows = kit.collection({ id: 'rows', query })
+		try {
+			await rows.preload()
+			net.open()
+			await tick()
+			net.client.setAuth(
+				async () => 'token',
+				() => {},
+			)
+			await tick()
+			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', name: 'live' }])
+			await expect.poll(() => fail).toBe(true)
+			await expect.poll(() => rows.size).toBe(0)
+			expect(rows.utils.getState().status).not.toBe('live')
+		} finally {
+			fail = false
+			await kit.close().catch(() => {})
+			await net.client.close()
+		}
+	})

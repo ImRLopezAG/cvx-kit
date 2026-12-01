@@ -159,6 +159,7 @@ type SessionOptions = Omit<KitOptions, 'scope'> & {
 	requireEvidence?: boolean
 	onConfirmed?: () => void
 	subscriptions?: ReturnType<typeof retainedSubscriptions>
+	preserveRows?: boolean
 }
 export type KitCollectionOptions<
 	Q extends Query,
@@ -189,7 +190,8 @@ export const memoryAdapter = createMemoryAdapter
 const defaultAdapters = new WeakMap<object, SyncPersistence>()
 const freshReaders = new WeakMap<object, () => Promise<object[]>>()
 const sessions = new WeakMap<object, WeakMap<object, Map<string, ReturnType<typeof session>>>>()
-const detachScope = new WeakMap<object, () => void>()
+const detachScope = new WeakMap<object, (preserve?: boolean) => void>()
+const baseKeys = new WeakMap<object, Set<Key>>()
 
 export function kitCollection<
 	Q extends Query,
@@ -243,11 +245,12 @@ export function createKit(inputOptions: KitOptions) {
 	let generation = 0
 	let completion = Promise.resolve()
 	let failed = false
+	let cancelConfirmation = () => {}
 	let runtime: ReturnType<typeof session> | undefined
 	const currentSession = () => (runtime ??= shared(options))
 	const collections = new Map<
 		string,
-		{ reopen(options: SessionOptions): void; detach(): void; dispose(): void }
+		{ reopen(options: SessionOptions): void; detach(preserve?: boolean): void; dispose(): void }
 	>()
 	const unavailable = () => closed || switching
 	function switchScope(next: string | null, confirming = false): Promise<void> {
@@ -256,33 +259,54 @@ export function createKit(inputOptions: KitOptions) {
 		if (closed) return Promise.reject(new LocalClientError('The kit is closed'))
 		if (!confirming && next === requested && !failed && !currentSession().closed)
 			return completion.then(() => (next === null ? undefined : currentSession().verify()))
+		cancelConfirmation()
 		preparations.clear()
 		requested = next
 		hadScope ||= next !== null
 		switching = true
 		const epoch = ++generation
-		// Fence admissions and old callbacks before returning to the host's auth switch.
-		for (const binding of collections.values()) binding.detach()
 		const retiring = currentSession()
-		const closing = retiring.close()
-		void closing.catch(() => {})
 		const previous = completion
+		const cancelled = deferred<void>()
+		if (confirming) cancelConfirmation = () => cancelled.resolve()
+		const detach = () => {
+			for (const binding of collections.values()) binding.detach(confirming)
+			const closing = retiring.close()
+			void closing.catch(() => {})
+			return closing
+		}
+		// A genuine scope change fences old callbacks before returning to the host.
+		const closing = confirming ? undefined : detach()
 		completion = (async () => {
 			const retry = await previous.then(
 				() => false,
 				() => true,
 			)
+			if (confirming) {
+				if (closed || epoch !== generation) return
+				// Same-scope cleanup keeps its saved projection attached and non-authoritative.
+				await Promise.race([
+					Promise.resolve().then(() => inputOptions.beforeScope?.(next!, { confirmed: true })),
+					cancelled.promise.then(() => {
+						throw new ScopeRetiredError()
+					}),
+				])
+				if (closed || epoch !== generation) return
+				cancelConfirmation = () => {}
+			}
 			if (retry) {
 				// Repair only the retiring scope. Its closed queue cannot hand work off.
 				await retiring.retry()
 				await retiring.close()
-			} else await closing
+			} else await (closing ?? detach())
 			if (closed || epoch !== generation) return
 			options = {
 				...sessionOptions({ ...inputOptions, scope: next }),
+				preserveRows: confirming,
 				hidePendingRows: hadScope,
 				waitForEvidence: false,
 			}
+			if (confirming) options.beforeScope = undefined
 			runtime = shared(options)
 			await runtime.verify()
 			if (closed || epoch !== generation) return
@@ -291,7 +315,13 @@ export function createKit(inputOptions: KitOptions) {
 			failed = false
 		})().catch((cause) => {
 			if (cause instanceof ScopeRetiredError && (closed || epoch !== generation)) return
-			if (epoch === generation) failed = true
+			if (epoch === generation) {
+				failed = true
+				if (confirming) {
+					for (const binding of collections.values()) binding.detach()
+					void retiring.close().catch(() => {})
+				}
+			}
 			throw cause
 		})
 		return completion
@@ -322,6 +352,7 @@ export function createKit(inputOptions: KitOptions) {
 		purge: () => (preparations.size > 0 ? Promise.reject(reentrant()) : currentSession().purge()),
 		async close() {
 			if (invokingPreparation) throw reentrant()
+			cancelConfirmation()
 			preparations.clear()
 			closed = true
 			for (const binding of collections.values()) binding.dispose()
@@ -355,6 +386,7 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 		'close' in initial.client ? retainedSubscriptions(clientBoundary(initial.client)) : undefined
 	let current!: KitUtils
 	let detached = false
+	let publication: ReturnType<typeof collection._deferPublication> | undefined
 	const switchingWrites: KitWriteState = {
 		online: false,
 		storageUnavailable: false,
@@ -369,6 +401,11 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	const stateListeners = new Set<() => void>()
 	const writeListeners = new Set<() => void>()
 	const notifyState = () => {
+		if (publication) {
+			if (current.getState().status === 'loading') return
+			publication.publish()
+			publication = undefined
+		}
 		for (const listener of stateListeners) listener()
 	}
 	const notifyWrites = () => {
@@ -463,13 +500,23 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	install()
 	return {
 		collection,
-		dispose: () => subscriptions?.close(),
-		detach() {
+		dispose() {
+			subscriptions?.close()
+			if (publication) detachScope.get(collection)?.()
+			publication?.publish()
+			publication = undefined
+		},
+		detach(preserve = false) {
+			if (preserve) publication ??= collection._deferPublication()
 			subscriptions?.hold()
 			detached = true
 			offWrites?.()
-			detachScope.get(collection)?.()
+			detachScope.get(collection)?.(preserve)
 			offState?.()
+			if (!preserve) {
+				publication?.publish()
+				publication = undefined
+			}
 			notifyWrites()
 		},
 		reopen(options: SessionOptions) {
@@ -752,6 +799,7 @@ function collectionForSession<
 				let active = true
 				const valid = () => active && !stopped && !runtime.closed
 				clear = () => {
+					baseKeys.delete(collection)
 					params.begin()
 					params.truncate({ markReady: false })
 					params.commit()
@@ -767,8 +815,14 @@ function collectionForSession<
 					}
 					const publication = collection._deferPublication()
 					publications++
-					params.begin({ snapshot: true })
-					for (const row of rows) params.write({ type: 'insert', value: row })
+					const previousKeys = options.preserveRows ? baseKeys.get(collection) : undefined
+					params.begin({ snapshot: previousKeys === undefined })
+					if (previousKeys)
+						for (const key of previousKeys)
+							if (!keys.has(key)) params.write({ type: 'delete', key })
+					for (const row of rows)
+						params.write({ type: previousKeys?.has(keyOf(row)) ? 'update' : 'insert', value: row })
+					baseKeys.set(collection, keys)
 					status = historical ? 'historical' : runtime.online() ? 'live' : 'stale'
 					error = undefined
 					const result = whenSyncAccepted(
@@ -1279,8 +1333,8 @@ function collectionForSession<
 		},
 	})
 	runtime.collections.set(options.id, { key: () => key, definition, collection })
-	detachScope.set(collection, () => {
-		if (stopped && !refused) return
+	detachScope.set(collection, (preserve = false) => {
+		if (stopped && !refused && !scopeDetached) return
 		scopeDetached = true
 		stopped = true
 		// oxlint-disable-next-line anti-slop/no-known-value-widening -- Shared error slot also holds opaque server failures.
@@ -1289,7 +1343,10 @@ function collectionForSession<
 		readOwner.abort()
 		stop()
 		runtime.journal.cancel(collection, new LocalClientError('Collection scope changed'))
-		runtime.journal.reset(collection, clear)
+		if (!preserve) {
+			runtime.journal.reset(collection, clear)
+			baseKeys.delete(collection)
+		}
 		publish = () => {}
 		for (const registration of registrations) runtime.queue.unregister(registration)
 		for (const source of runtime.sources)

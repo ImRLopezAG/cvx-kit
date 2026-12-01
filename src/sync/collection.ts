@@ -1331,6 +1331,7 @@ function session(
 						confirmed: !options.waitForEvidence && canAcknowledge(client),
 					})
 			: undefined,
+		scope,
 	)
 	const { adapter } = persistence
 	const client = clientBoundary(options.client)

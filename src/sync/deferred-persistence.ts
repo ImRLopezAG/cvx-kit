@@ -1,12 +1,13 @@
 import type { SyncPersistence } from './persistence'
 import type { SyncInvalidationChannel } from './channel'
-import { ScopeRetiredError } from './opened-scopes'
+import { ScopeRetiredError, bindScopePersistence } from './opened-scopes'
 
 /** Schedule session recovery at declaration time, but cross the storage boundary only on use. */
 export function deferredPersistence(
 	input: SyncPersistence | Promise<SyncPersistence>,
 	channel?: SyncInvalidationChannel,
 	beforeOpen?: () => void | Promise<void>,
+	scope?: string,
 ) {
 	// Native promises already run independently. Observe failures without consuming lazy thenables.
 	if (input instanceof Promise) void input.catch(() => {})
@@ -96,6 +97,7 @@ export function deferredPersistence(
 				.then((value) => {
 					try {
 						if (cancelled) return
+						value = scope === undefined ? value : bindScopePersistence(value, scope)
 						for (const connect of subscribers) connect(value)
 						subscribers.clear()
 						driver = value

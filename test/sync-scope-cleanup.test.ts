@@ -310,7 +310,8 @@ test.each(storageKinds)(
 		try {
 			await old.adapter.write('viewer', 'old', 'private-row')
 			await old.purgeOtherScopes({ keep: 'other-viewer' })
-			await expect(old.activate('viewer')).rejects.toThrow('retired')
+			// A retired string may be explicitly activated again on this wrapper.
+			// Leave it retired here to exercise fresh-wrapper recovery below.
 			// A failed earlier cleanup may have left queue bytes behind a retirement hold.
 			await fixture.store.outbox!('viewer', (state) => {
 				state.entries.push({

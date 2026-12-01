@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { createLiveQueryCollection } from '@tanstack/db'
 import { expect, test, vi } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import { createKit, openedScopeRegistry, ScopeRetiredError } from '../src/sync'
@@ -34,12 +35,15 @@ for (const sdk of ['simple', 'react'] as const)
 						beforeScope: before,
 					})
 					const rows = kit.collection({ id: 'rows', query })
+					const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
+					const dependent = derived.subscribeChanges(() => {})
 					let stopConfirmation: (() => void) | undefined
 					try {
 						rows.startSyncImmediate()
 						await tick()
 						await tick()
 						expect(rows.size).toBe(0)
+						expect(derived.toArray).toEqual([])
 						if (reuseRegistry) {
 							// This registry already knows the lifetime is retired. Keep it terminal;
 							// host auth confirmation and activation authorize a new lifetime.
@@ -63,10 +67,13 @@ for (const sdk of ['simple', 'react'] as const)
 						await tick()
 						if (reuseRegistry || target !== 's') await kit.setScope(target)
 						await expect.poll(() => rows.toArray.map((r) => r._id)).toEqual(['new'])
+						await expect.poll(() => derived.toArray.map((r) => r._id)).toEqual(['new'])
 						expect(before).toHaveBeenCalledWith(target, { confirmed: true })
 						expect(rows.utils.getState().status).toBe('live')
 					} finally {
 						stopConfirmation?.()
+						dependent.unsubscribe()
+						await derived.cleanup()
 						await kit.close().catch(() => {})
 						await net.client.close()
 						registry.close()

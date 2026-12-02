@@ -2286,6 +2286,7 @@ function session(
 			confirmation = Promise.all([
 				persistence.prepared,
 				scopeEpoch.catch((cause) => {
+					if (cause instanceof ScopeRetiredError) retireSession(cause)
 					if (!dormant()) throw cause
 				}),
 			]).then(() => {

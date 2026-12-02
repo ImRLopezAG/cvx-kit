@@ -2,11 +2,66 @@
 import { createLiveQueryCollection } from '@tanstack/db'
 import { expect, test, vi } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
-import { createKit, openedScopeRegistry } from '../src/sync'
+import { createKit, openedScopeRegistry, ScopeRetiredError } from '../src/sync'
+import { canPublish, clientBoundary } from '../src/sync/client'
 import { nativeClient } from './fixture-sync/native-client'
 import { storageKinds, testStorage } from './fixture-sync/stores'
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('initial:rows')
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
+for (const sdk of ['simple', 'react'] as const)
+	test(`${sdk} epoch retirement after native confirmation still activates the initial scope`, async () => {
+		const fixture = await testStorage('memory'),
+			net = nativeClient(sdk)
+		let rejectEpoch!: (cause: Error) => void
+		const epoch = new Promise<number>((_resolve, reject) => {
+			rejectEpoch = reject
+		})
+		let activated = false
+		const before = vi.fn((_scope: string, { confirmed }: { confirmed: boolean }) => {
+			if (confirmed) activated = true
+		})
+		const kit = createKit({
+			client: net.client,
+			scope: 's',
+			adapter: { ...fixture.store, scopeEpoch: () => (activated ? Promise.resolve(0) : epoch) },
+			beforeScope: before,
+		})
+		const rows = kit.collection({ id: 'rows', query })
+		const subscription = rows.subscribeChanges(() => {})
+		try {
+			rows.startSyncImmediate()
+			await tick()
+			await tick()
+			expect(before).toHaveBeenCalledWith('s', { confirmed: false })
+			net.open()
+			net.client.setAuth(
+				async () => 'e30.eyJpYXQiOjEsImV4cCI6OTk5OTk5OTk5OX0=.signature',
+				() => {},
+			)
+			await tick()
+			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'new' }])
+			// ConvexClient batches subscription callbacks in a timer task.
+			await new Promise((resolve) => setTimeout(resolve, 10))
+			// The server has confirmed identity and rows; storage has not granted this lifetime.
+			expect(canPublish(clientBoundary(net.client))).toBe(true)
+			expect(activated).toBe(false)
+			expect(rows.toArray).toEqual([])
+			expect(rows.utils.getWriteState().canDeliver).toBe(false)
+			rejectEpoch(new ScopeRetiredError())
+			await expect
+				.poll(() => before.mock.calls, { timeout: 1000 })
+				.toContainEqual(['s', { confirmed: true }])
+			await expect.poll(() => rows.toArray.map((row) => row._id)).toEqual(['new'])
+			expect(rows.utils.getState().status).toBe('live')
+			expect(net.mutations()).toHaveLength(0)
+		} finally {
+			subscription.unsubscribe()
+			await kit.close().catch(() => {})
+			await net.client.close()
+			await fixture.cleanup()
+		}
+	})
+
 for (const sdk of ['simple', 'react'] as const)
 	for (const reuseRegistry of [false, true])
 		for (const target of ['s', 'c'])
@@ -121,12 +176,18 @@ for (const sdk of ['simple', 'react'] as const)
 
 for (const sdk of ['simple', 'react'] as const)
 	test(`${sdk} automatically confirmed retired open without activation reports exactly once`, async () => {
-		const fixture = await testStorage('memory'), net = nativeClient(sdk)
+		const fixture = await testStorage('memory'),
+			net = nativeClient(sdk)
 		const registry = openedScopeRegistry({ adapter: fixture.store, deployment: 'automatic' })
 		await registry.register('s')
 		await registry.purgeOtherScopes({ keep: 'other' })
 		const before = vi.fn((_scope: string, _state: { confirmed: boolean }) => {})
-		const kit = createKit({ client: net.client, scope: 's', adapter: registry.adapter, beforeScope: before })
+		const kit = createKit({
+			client: net.client,
+			scope: 's',
+			adapter: registry.adapter,
+			beforeScope: before,
+		})
 		const errors: Error[] = []
 		const off = kit.subscribeScopeErrors((cause) => errors.push(cause))
 		const rows = kit.collection({ id: 'rows', query })
@@ -134,7 +195,10 @@ for (const sdk of ['simple', 'react'] as const)
 			rows.startSyncImmediate()
 			await tick()
 			net.open()
-			net.client.setAuth(async () => 'token', () => {})
+			net.client.setAuth(
+				async () => 'token',
+				() => {},
+			)
 			await tick()
 			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'hidden' }])
 			await expect.poll(() => before.mock.calls).toContainEqual(['s', { confirmed: true }])

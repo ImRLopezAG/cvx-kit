@@ -7,6 +7,19 @@ const scopeBindings = new WeakMap<SyncPersistence, (scope: string) => SyncPersis
 export const bindScopePersistence = (adapter: SyncPersistence, scope: string) =>
 	scopeBindings.get(adapter)?.(scope) ?? adapter
 
+const activeChecks = new WeakMap<SyncPersistence, (scope: string, epoch: number) => Promise<void>>()
+/** Validate the captured registry lifetime durably, independently of opening hooks.
+ * A bound metadata read compares the epoch atomically and also rejects a retired
+ * scope captured after its retirement (whose current epoch still matches). */
+export function checkScopeActive(
+	adapter: SyncPersistence,
+	scope: string,
+	epoch: number | Promise<number>,
+) {
+	const check = activeChecks.get(adapter)
+	return check && Promise.resolve(epoch).then((bound) => check(scope, bound))
+}
+
 const localChannels = new WeakMap<SyncPersistence, SyncInvalidationChannel>()
 
 /** A superseded scope belongs to a newer sign-in; resolve that sign-in before opening. */
@@ -225,7 +238,9 @@ function resolvedScopeRegistry(options: OpenedScopeOptions & { adapter: SyncPers
 				}),
 			scopeEpoch: async (scope) => {
 				await register(scope)
-				return epochs.get(scope)!
+				const epoch = epochs.get(scope)!
+				await checkScopeActive(adapter, scope, epoch)
+				return epoch
 			},
 			read: (scope, ...args) => effect(scope, (value) => value.read(scope, ...args)),
 			write: (scope, ...args) => effect(scope, (value) => value.write(scope, ...args)),
@@ -241,6 +256,18 @@ function resolvedScopeRegistry(options: OpenedScopeOptions & { adapter: SyncPers
 			adapter.outbox = (scope, change, select) =>
 				effect(scope, (value) => value.outbox!(scope, change, select))
 
+		activeChecks.set(adapter, async (scope, epoch) => {
+			const captured = token ?? lifetime(scope)
+			assertActive(scope, captured)
+			try {
+				const pending = await raw.withScopeEpoch!(scope, epoch).pending(scope)
+				if (pending.includes(null)) throw new ScopeRetiredError()
+				assertActive(scope, captured)
+			} catch (cause) {
+				if (cause instanceof ScopeRetiredError && epochs.get(scope) === epoch) retired.add(scope)
+				throw cause
+			}
+		})
 		return adapter
 	}
 	const adapter = makeAdapter()

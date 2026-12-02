@@ -7,6 +7,8 @@ import {
 	LocalClientError,
 	clientBoundary,
 	recheckClient,
+	checkedPublication,
+	publicationCheck,
 	warnUnconfirmedScope,
 	canAdmit,
 	canPublish,
@@ -18,7 +20,7 @@ import { refusalIdentity, queryRefusal } from './refusal'
 import { rejectedDeliveryReply, type DeliveryReply } from './receipt'
 import type { KitWriteState } from './delivery'
 import { mutationArgs } from './mutation-args'
-import { ScopeRetiredError } from './opened-scopes'
+import { ScopeRetiredError, checkScopeActive } from './opened-scopes'
 import { validInvalidation } from './channel'
 import type {
 	KitOptions,
@@ -89,6 +91,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				promise: Promise<number>
 				bound?: number
 				error?: ScopeRetiredError
+				check(): Promise<void> | undefined
 				stop(): void
 		  }
 		| undefined
@@ -108,6 +111,18 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			initialScope = null
 			for (const binding of bindings.values()) binding.retire(cause)
 		}
+		const check = () => {
+			const read = (adapter: Awaited<KitOptions['adapter']>) =>
+				adapter && checkScopeActive(adapter, scope, promise)
+			const pending =
+				input.adapter && 'then' in input.adapter
+					? Promise.resolve(input.adapter).then(read)
+					: read(input.adapter)
+			return pending?.catch((cause) => {
+				if (cause instanceof ScopeRetiredError) retire(cause)
+				throw cause
+			})
+		}
 		let noticed: { epoch: number; replaced: boolean } | undefined
 		const subscribe = (adapter: Awaited<KitOptions['adapter']>) =>
 			(input.channel ?? adapter?.channel)?.subscribe((message) => {
@@ -122,6 +137,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 		earlyEpoch = {
 			scope,
 			promise,
+			check,
 			stop() {
 				stopped = true
 				stop()
@@ -134,6 +150,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				})
 				.catch(() => {})
 		} else stop = subscribe(input.adapter)
+		void check()?.catch(() => {})
 		void promise
 			.then((bound) => {
 				if (closed || epoch !== generation || !earlyEpoch) return
@@ -291,7 +308,12 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			for (const listener of stateListeners) observe(listener)
 		}
 		const pageId = declaration.pageSize === undefined ? undefined : --paginationId
-		const subscriptions = subscriptionBridge(input.client, 'close' in input.client, input.auth)
+		const subscriptions = subscriptionBridge(
+			input.client,
+			'close' in input.client,
+			input.auth,
+			() => (target ? undefined : earlyEpoch?.check()),
+		)
 		const keyOf =
 			declaration.getKey ??
 			((row: Parameters<NonNullable<Declaration['getKey']>>[0]) => {
@@ -525,7 +547,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 					start = run
 					void load()
 						.then(() => {
-							if (run.active && !released && !closed && !retired)
+							if (run.active && !released && !closed)
 								run.producer = collection.config.sync.sync(params)
 						})
 						.catch((cause) => {
@@ -795,6 +817,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 		},
 	}
 	clientBoundary(input.client, input.auth)
+	bindInitialEpoch()
 	if (
 		typeof window !== 'undefined' ||
 		(typeof navigator !== 'undefined' && navigator.product === 'ReactNative')
@@ -806,7 +829,12 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 }
 
 /** Retain the initial SDK watch until the engine installs its observer. No rows are published here. */
-function subscriptionBridge(raw: KitOptions['client'], native: boolean, auth?: boolean) {
+function subscriptionBridge(
+	raw: KitOptions['client'],
+	native: boolean,
+	auth?: boolean,
+	check?: () => Promise<void> | undefined,
+) {
 	let boundary: KitOptions['client'] | undefined
 	const client = () => (boundary ??= clientBoundary(raw, auth))
 	type Entry = {
@@ -850,6 +878,13 @@ function subscriptionBridge(raw: KitOptions['client'], native: boolean, auth?: b
 			if (!native && owned.primed) owned.buffered = { value: cause, error: true }
 			for (const listener of owned.listeners) listener.fail(cause)
 		}
+		checkedPublication(receive, () => {
+			const checks = [
+				check?.(),
+				...[...owned.listeners].map((listener) => publicationCheck(listener.receive)),
+			].filter((value) => value !== undefined)
+			return checks.length ? Promise.all(checks).then(() => {}) : undefined
+		})
 		const activeClient = client()
 		if ('onUpdate' in activeClient) owned.release = activeClient.onUpdate(ref, args, receive, fail)
 		else {

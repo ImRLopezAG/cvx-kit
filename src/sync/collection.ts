@@ -1,7 +1,7 @@
 import { mutationArgs } from './mutation-args'
 import { queryRows } from './query-result'
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- Convex callbacks, stored JSON and function-or-args options are parsed at this I/O boundary. */
-import { ScopeRetiredError } from './opened-scopes'
+import { checkScopeActive, ScopeRetiredError } from './opened-scopes'
 import { deferredPersistence } from './deferred-persistence'
 import {
 	LocalClientError,
@@ -12,6 +12,8 @@ import {
 	canPublish,
 	canAdmit,
 	recheckClient,
+	checkedPublication,
+	publicationCheck,
 	warnUnconfirmedScope,
 	freshClient,
 } from './client'
@@ -898,6 +900,7 @@ function collectionForSession<
 		receive: (result: unknown) => void,
 		failed: (cause: unknown) => void,
 	): (() => void) => {
+		checkedPublication(receive, runtime.checkActive)
 		const attach = () =>
 			(options.subscriptions?.subscribe ?? subscribe.bind(null, client))(ref, args, receive, failed)
 		if (!options.beforeScope || 'close' in options.client) return attach()
@@ -1219,7 +1222,14 @@ function collectionForSession<
 							// restoration before this client has confirmed its viewer.
 							if (options.requireEvidence && !canAdmit(client)) return
 							const bytes = await runtime.store.read(key)
-							if (!bytes || !valid() || epoch !== refreshEpoch || !permit.allows() || (received && 'close' in options.client))
+							await runtime.checkActive()
+							if (
+								!bytes ||
+								!valid() ||
+								epoch !== refreshEpoch ||
+								!permit.allows() ||
+								(received && 'close' in options.client)
+							)
 								return
 							try {
 								const decoded = decode(bytes)
@@ -1862,6 +1872,18 @@ function session(
 		adapter.scopeEpoch?.(scope) ??
 		adapter.scopeRegistry?.epoch(scope) ??
 		Promise.resolve(0)
+	const checkActive = () => {
+		const read = (raw: SyncPersistence) => checkScopeActive(raw, scope, scopeEpoch)
+		const pending =
+			'then' in options.adapter
+				? Promise.resolve(options.adapter).then(read)
+				: read(options.adapter)
+		return pending?.catch((cause) => {
+			if (cause instanceof ScopeRetiredError) retireSession(cause)
+			throw cause
+		})
+	}
+	void checkActive()?.catch(() => {})
 	let boundEpoch: number | undefined
 	void scopeEpoch
 		.then((epoch) => {
@@ -2057,6 +2079,7 @@ function session(
 		onClose()
 	}
 	return {
+		checkActive,
 		retirementError: () => verificationError ?? ledger.error(),
 		start: persistence.start,
 		prepared: persistence.prepared,
@@ -2139,6 +2162,7 @@ function session(
 				}
 			})
 			await Promise.all([scopeEpoch, fence.ready, store.flush(), queue.flush()])
+			await checkActive()
 		},
 		close,
 	}
@@ -2265,9 +2289,17 @@ function retainedSubscriptions(client: KitClient) {
 					client,
 					ref,
 					args,
-					(value) => {
-						for (const observer of listeners) observer.receive(value)
-					},
+					checkedPublication(
+						(value) => {
+							for (const observer of listeners) observer.receive(value)
+						},
+						() => {
+							const checks = [...listeners]
+								.map((observer) => publicationCheck(observer.receive))
+								.filter((value) => value !== undefined)
+							return checks.length ? Promise.all(checks).then(() => {}) : undefined
+						},
+					),
 					(error) => {
 						for (const observer of listeners) observer.fail(error)
 					},

@@ -38,14 +38,15 @@ for (const sdk of ['simple', 'react'] as const)
 					const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
 					const dependent = derived.subscribeChanges(() => {})
 					let stopConfirmation: (() => void) | undefined
+					let opened = false
 					try {
 						rows.startSyncImmediate()
 						await tick()
 						await tick()
 						expect(rows.size).toBe(0)
 						expect(derived.toArray).toEqual([])
-						if (reuseRegistry) {
-							// This registry already knows the lifetime is retired. Keep it terminal;
+						{
+							// The durable check discovers retirement even in a fresh registry. Keep it terminal;
 							// host auth confirmation and activation authorize a new lifetime.
 							await expect(kit.setScope('s')).rejects.toBeInstanceOf(ScopeRetiredError)
 							stopConfirmation =
@@ -54,6 +55,7 @@ for (const sdk of ['simple', 'react'] as const)
 									: net.client.onUpdate(query, {}, () => {})
 						}
 						net.open()
+						opened = true
 						await tick()
 						await tick()
 						net.client.setAuth(
@@ -65,13 +67,14 @@ for (const sdk of ['simple', 'react'] as const)
 						net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'new' }])
 						await tick()
 						await tick()
-						if (reuseRegistry || target !== 's') await kit.setScope(target)
+						await kit.setScope(target)
 						await expect.poll(() => rows.toArray.map((r) => r._id)).toEqual(['new'])
 						await expect.poll(() => derived.toArray.map((r) => r._id)).toEqual(['new'])
 						await expect.poll(() => before.mock.calls).toContainEqual([target, { confirmed: true }])
 						await kit.setScope(target)
 						expect(rows.utils.getState().status).toBe('live')
 					} finally {
+						if (!opened) net.open()
 						stopConfirmation?.()
 						dependent.unsubscribe()
 						await derived.cleanup()

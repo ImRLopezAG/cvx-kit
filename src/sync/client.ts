@@ -24,6 +24,17 @@ export function ownedQuery(
 		return value
 	})
 }
+const publicationChecks = new WeakMap<Function, () => Promise<void> | undefined>()
+/** Keep the durable lifetime check inside the native callback's evidence context. */
+export function checkedPublication<T extends (value: never) => void>(
+	receive: T,
+	check: () => Promise<void> | undefined,
+): T {
+	publicationChecks.set(receive, check)
+	return receive
+}
+export const publicationCheck = (receive: Function) => publicationChecks.get(receive)?.()
+
 const boundaries = new WeakMap<KitClient, Map<boolean, KitClient>>()
 const boundaryClients = new WeakSet<KitClient>()
 const clientRechecks = new WeakMap<KitClient, () => void>()
@@ -197,7 +208,8 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 				return subscription(() => {})
 			}
 			let active = true,
-				pending = false
+				pending = false,
+				revision = 0
 			let release = () => {},
 				current: (() => Value | undefined) | undefined
 			const stop = subscription(() => {
@@ -233,7 +245,22 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 				if (!active || closed || !current) return
 				try {
 					const value = current()
-					if (value !== undefined) publish(() => receive(value))
+					if (value === undefined) return
+					const check = publicationCheck(receive)
+					if (!check) publish(() => receive(value))
+					else {
+						const captured = revision
+						void check
+							.then(() => {
+								if (!active || closed || captured !== revision) return
+								// Read again after storage; never replay a buffered old SDK value.
+								const latest = current!()
+								if (latest !== undefined) publish(() => receive(latest))
+							})
+							.catch((error) => {
+								if (active && !closed && captured === revision) fail?.(error)
+							})
+					}
 				} catch (error) {
 					// A cached refusal belongs to the last confirmed identity. Wait for
 					// this subscription's evidence before denying a newly opened scope.
@@ -242,6 +269,7 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 				}
 			}
 			function schedule() {
+				++revision
 				if (!active || closed || pending) return
 				pending = true
 				// Native optimistic callbacks precede mutation registration. Read the current

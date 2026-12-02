@@ -1,0 +1,83 @@
+// @vitest-environment node
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { resolve } from 'node:path'
+import { expect, test } from 'vite-plus/test'
+
+for (const sdk of ['simple', 'react'] as const)
+	for (const retired of ['initial', 'peer'] as const)
+		for (const engine of ['held', 'loaded'] as const)
+			test(`${sdk}: ${retired} retirement fences ${engine} engine publication`, () => {
+				const directory = mkdtempSync(resolve(tmpdir(), 'sync-active-lifetime-'))
+				try {
+					const source = readFileSync(resolve('src/sync/lazy.ts'), 'utf8')
+						.replace(
+							"loading = import('./collection')",
+							"loading = globalThis.engineGate.then(() => import('./collection'))",
+						)
+						.replace(
+							/(['"])(\.\/[^'"]+)\1/g,
+							(_match, quote, name) => quote + resolve('src/sync', name) + quote,
+						)
+						.replace(
+							/from '(@tanstack\/db|convex\/server|convex\/values)'/g,
+							(_match, name) => `from '${import.meta.resolve(name)}'`,
+						)
+					writeFileSync(resolve(directory, 'lazy.ts'), source)
+					writeFileSync(
+						resolve(directory, 'probe.ts'),
+						`
+import assert from 'node:assert/strict'
+import { createKit } from './lazy.ts'
+import { memoryAdapter, openedScopeRegistry } from ${JSON.stringify(resolve('src/sync.ts'))}
+import { nativeClient } from ${JSON.stringify(resolve('test/fixture-sync/native-client.ts'))}
+const tick = () => new Promise(resolve => setTimeout(resolve, 20))
+let load, prepare
+// The held loader affects engine execution, never query subscription startup.
+globalThis.engineGate = new Promise(resolve => { load = resolve })
+const preparation = new Promise(resolve => { prepare = resolve })
+const net = nativeClient(${JSON.stringify(sdk)}), raw = memoryAdapter()
+const queued = []
+const channel = { subscribe() { return () => {} }, publish(message) { queued.push(message) } }
+const registry = openedScopeRegistry({ adapter: raw, deployment: 'active-test', channel })
+await registry.activate('A')
+if (${JSON.stringify(retired)} === 'initial') await registry.purgeOtherScopes({ keep: 'B' })
+const kit = createKit({ client: net.client, adapter: registry.adapter, scope: 'A',
+ beforeScope: () => preparation })
+const rows = kit.collection({ id: 'rows', query: 'active:rows' })
+const frames = []
+const off = rows.subscribeChanges(() => frames.push(rows.toArray.map(row => row._id)))
+void rows.preload().catch(() => {})
+net.open()
+if (${JSON.stringify(engine)} === 'loaded') { load(); await tick() }
+net.client.setAuth(async () => 'token', () => {})
+await tick()
+if (${JSON.stringify(retired)} === 'peer') {
+ const peer = openedScopeRegistry({ adapter: raw, deployment: 'active-test', channel })
+ await peer.purgeOtherScopes({ keep: 'B' }); peer.close()
+ assert.ok(queued.length > 0, 'retirement notification is queued')
+}
+if (${JSON.stringify(retired)} === 'peer' || ${JSON.stringify(engine)} === 'held')
+ assert.ok(net.adds().length > 0, 'query registers independently of preparation')
+if (net.adds().length) net.transition(net.adds().at(-1).queryId, 'success', [{ _id: 'retired-A' }])
+await tick(); await tick()
+assert.deepEqual(rows.toArray, [], 'durably retired scope must never publish')
+assert.notEqual(rows.utils.getState().status, 'live')
+assert.ok(frames.every(frame => frame.length === 0), 'no transient retired publication')
+prepare(); load(); await tick(); await tick()
+assert.deepEqual(rows.toArray, [], 'hydration must retain the closed lifetime')
+off.unsubscribe(); await kit.close().catch(() => {}); await net.client.close(); registry.close()
+console.log('passed')
+`,
+					)
+					expect(
+						execFileSync('bun', ['--no-env-file', resolve(directory, 'probe.ts')], {
+							encoding: 'utf8',
+							timeout: 15000,
+						}).trim(),
+					).toBe('passed')
+				} finally {
+					rmSync(directory, { recursive: true, force: true })
+				}
+			})

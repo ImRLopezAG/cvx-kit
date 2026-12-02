@@ -502,7 +502,15 @@ try {
    try {
     const result=await page.evaluate(async()=>{
      const f=providerRecovery
-     try{await f.live();await f.write();return f.dependent.has('live')&&f.errors.length===0}
+     try {
+      await f.live();await f.write()
+      // Durable lifetime validation must report the initially retired scope.
+      // The confirmed hook activates a new lifetime; its dependent must recover.
+      const expectedRetirement='The scope has been retired; activate it before opening a new session'
+      return f.dependent.has('live')&&f.errors.length>0&&f.errors.every(error=>error===expectedRetirement)&&
+       f.preparations.some(preparation=>preparation.scope==='A'&&preparation.confirmed) ? true :
+       {dependent:f.dependent.toArray,rows:f.rows.toArray,state:f.rows.utils.getState(),errors:f.errors,preparations:f.preparations}
+     }
      catch(e){return {error:e.message,errors:f.errors}}
     })
     if(result!==true)return {serverLedger,...result}

@@ -391,10 +391,12 @@ try {
 					[peer, page, 'from-two'],
 				]) {
 					await writer.evaluate((value) => sameViewer.write(value), value)
-					await observer.waitForFunction(
-						(value) => sameViewer.frames.at(-1)?.value === value,
-						value,
-					)
+					// Mutation completion does not await either tab's durable publication check.
+					await Promise.all([writer, observer].map(tab => tab.waitForFunction(
+						(value) => sameViewer.rows.toArray[0]?.name === value &&
+							sameViewer.frames.at(-1)?.value === value,
+						value, { timeout: 2500 },
+					)))
 					for (const tab of [page, peer]) {
 						const snapshot = await tab.evaluate(() => sameViewer.snapshot())
 						if (

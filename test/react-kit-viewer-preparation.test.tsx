@@ -37,6 +37,8 @@ for (const sdk of ['simple', 'react'] as const)
 			await tick()
 			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'a' }])
 			await expect.poll(() => rows.utils.getState().status).toBe('live')
+			// Display may precede the simple SDK's batched confirmed-preparation callback.
+			await expect.poll(() => calls.at(-1)).toEqual(['A', true])
 			await act(async () => {
 				root.render(createElement(KitScope, { kit, scope: 'A', identity: 'viewer', key: 'first' }))
 				await tick()

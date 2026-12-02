@@ -4,7 +4,9 @@ export async function accordBrowser(api, options) {
 	const {React, createRoot, ConvexReactClient, ConvexProviderWithAuth, useConvexAuth,
 		useQuery, usePaginatedQuery, makeFunctionReference, useLiveQuery, createKit,
 		openedScopeRegistry, indexedDbAdapter, KitScope} = api
-	const {mode, rtt, name, shape, cleanup, seed, held} = options
+	const {mode, rtt, name, shape, cleanup, seed} = options
+	const held = !seed && (options.held || options.holdEngine)
+	const privacyHeld = held && mode === 'kit'
 	const trace = globalThis.startupTrace
 	const mark = (type, detail = {}) => {trace.push({at:performance.now(),type,...detail})}
 	const pause = ms => new Promise(resolve => setTimeout(resolve,ms))
@@ -15,15 +17,20 @@ export async function accordBrowser(api, options) {
 	const active = new Map(), issued = new Map(), frames = [], errors = [], publications = []
 	let socket, scheduled=false, querySet=0, identity=0, tick=0, task=0, sourceTask=null, collection, kit, raw, device, opening
 	let version={querySet:0,identity:0,ts:'AAAAAAAAAAA='}
+	let releaseEpoch
+	const epochGate = new Promise(resolve => {releaseEpoch=resolve})
+	let answeredCurrent = false, pendingAnswer = false, publicationReleased = false
 	let releaseRead
 	const readGate = new Promise(resolve => {releaseRead=resolve})
 	let releaseConfirmed
 	const confirmedGate = new Promise(resolve => { releaseConfirmed=resolve })
 	const probe = () => collection ? collection.toArray.map(row=>row.name) : []
-	const snapshot = type => mark(type,{rows:probe(),status:collection?.utils.getState().status,task:sourceTask})
-	globalThis.accordCheckpoint = () => {snapshot('heldCheckpoint');releaseRead();releaseConfirmed();globalThis.accordReleaseEngine=true}
+	const snapshot = type => mark(type,{rows:probe(),status:collection?.utils.getState().status,canDeliver:collection?.utils.getWriteState().canDeliver,task:sourceTask})
+	globalThis.accordCheckpoint = () => {snapshot('heldCheckpoint');releaseEpoch();releaseRead();globalThis.accordReleaseEngine=true;mark('privacyGate:release')}
+	globalThis.accordFinishCheckpoint = () => {snapshot('publicationCheckpoint');publicationReleased=true;releaseConfirmed();if(pendingAnswer)answer()}
 	function answer() {
 		if (socket.readyState===3) return
+		if(privacyHeld && answeredCurrent && !publicationReleased){pendingAnswer=true;mark('SDK:answer:held');return}
 		const next={querySet,identity,ts:btoa(String.fromCharCode(++tick&255,0,0,0,0,0,0,0))}
 		const modifications=[...active].map(([queryId,m])=>({type:'QueryUpdated',queryId,logLines:[],journal:null,
 			value:m.udfPath==='tasks:viewer'?{userId:'viewerA',permissions:['read'],departments:[]}:m.udfPath==='tasks:sentinel'?{ok:true}:m.udfPath==='sales:getSetup'?rows[0]:m.udfPath==='finance:listAccounts'?rows:{page:rows,isDone:true,continueCursor:'done'}}))
@@ -41,6 +48,7 @@ export async function accordBrowser(api, options) {
 		}))
 		version=next
 		globalThis.accordAnswered=true
+		if(identity>=2 && [...active.values()].some(m=>m.udfPath===path)){answeredCurrent=true;globalThis.accordCurrentReady=true}
 	}
 	class Socket {
 		readyState=0
@@ -69,6 +77,7 @@ export async function accordBrowser(api, options) {
 	if(createKit){
 		const instrument=driver=>new Proxy(driver,{get(target,key){
 			const value=target[key]
+			if(key==='scopeRegistry'&&value)return instrument(value)
 			// oxlint-disable-next-line anti-slop/no-runtime-typeof -- Instrument methods of the known persistence contract.
 			if(typeof value!=='function')return value
 			return(...args)=>{
@@ -76,6 +85,7 @@ export async function accordBrowser(api, options) {
 				const result=value.apply(target,args)
 				if(key==='withScopeEpoch')return instrument(result)
 				if(result?.then)return result.then(async value=>{
+					if((key==='scopeEpoch'||key==='epoch')&&privacyHeld){mark('privacyEpoch:held');globalThis.accordEpochHeld=true;await epochGate;mark('privacyEpoch:passed')}
 					if(key==='read'&&held&&!seed){mark('IDB:read:held');await readGate}
 					mark('IDB:'+String(key)+':end');return value
 				})

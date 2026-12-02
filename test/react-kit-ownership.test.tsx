@@ -41,12 +41,16 @@ function fixture(
 	const calls = vi.spyOn(kit, 'setScope')
 	const root = createRoot(document.createElement('div'))
 	let fetchAccessToken = async () => 'token-A'
-	const useAuth = () => ({ isLoading: false, isAuthenticated: true, fetchAccessToken })
+	let loading = false
+	const useAuth = () => ({ isLoading: loading, isAuthenticated: !loading, fetchAccessToken })
 	return {
 		net,
 		kit,
 		rows,
 		calls,
+		loading() {
+			loading = true
+		},
 		rotate() {
 			fetchAccessToken = async () => 'token-B'
 		},
@@ -82,6 +86,57 @@ function fixture(
 const a = (key: string): Driver => ({ key, scope: 'A', identity: 'viewer-A' })
 
 for (const sdk of ['simple', 'react'] as const) {
+	test(`${sdk} failed opening can reopen after the final owner unmounts`, async () => {
+		let fail = true
+		const f = fixture(sdk, false, async () => {
+			if (fail) throw new Error('opening rejected')
+		})
+		const onError = vi.fn()
+		try {
+			await f.render([{ ...a('owner'), onError }])
+			f.net.open()
+			await f.answer()
+			await expect.poll(() => onError.mock.calls.length).toBe(1)
+			await f.render([])
+			fail = false
+			f.calls.mockClear()
+			await f.render([{ ...a('replacement'), onError }])
+			expect(f.calls.mock.calls.map(([scope]) => scope)).toContain('A')
+			await f.answer('recovered')
+			await expect.poll(() => f.rows.toArray.map((row) => row._id)).toEqual(['recovered'])
+			expect(onError).toHaveBeenCalledTimes(1)
+		} finally {
+			await f.close()
+		}
+	})
+	test(`${sdk} failed opening followed by explicit retry still suspends on provider loading`, async () => {
+		let fail = true
+		const f = fixture(sdk, false, async () => {
+			if (fail) throw new Error('opening rejected')
+		})
+		const onError = vi.fn()
+		try {
+			await f.render([{ ...a('owner'), onError }])
+			f.net.open()
+			await f.answer()
+			await expect.poll(() => onError.mock.calls.length).toBe(1)
+			fail = false
+			await act(async () => {
+				await f.kit.setScope('A')
+			})
+			await f.answer('recovered')
+			await expect.poll(() => f.rows.toArray.map((row) => row._id)).toEqual(['recovered'])
+			f.calls.mockClear()
+			f.loading()
+			await f.render([{ ...a('owner'), onError }])
+			expect(f.calls.mock.calls.map(([scope]) => scope)).toContain(null)
+			expect(f.rows.toArray).toEqual([])
+			expect(f.rows.utils.getWriteState().canDeliver).toBe(false)
+			expect(onError).toHaveBeenCalledTimes(1)
+		} finally {
+			await f.close()
+		}
+	})
 	for (const strict of [false, true])
 		for (const removed of ['first', 'last'])
 			test(`${sdk} matching owners retain one open after removing ${removed}, strict ${strict}`, async () => {

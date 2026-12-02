@@ -35,6 +35,7 @@ type ScopeCommit = {
 	operation?: Promise<void>
 	pending?: object
 	conflict?: Error
+	failed?: boolean
 	warning?: ReturnType<typeof setTimeout>
 }
 
@@ -50,7 +51,9 @@ export function KitScope({ kit, scope, identity, onError }: KitScopeProps) {
 	}, [onError])
 	useEffect(() => {
 		const off = kit.subscribeScopeErrors?.((cause) => {
-			const operation = scopes.get(kit)?.operation
+			const current = scopes.get(kit)
+			if (current) current.failed = true
+			const operation = current?.operation
 			if (operation) owner.current.reportedOpening = { operation, cause }
 			reportScopeError(errorHandler.current, cause)
 		})
@@ -91,6 +94,7 @@ export function KitScope({ kit, scope, identity, onError }: KitScopeProps) {
 				}
 				clearTimeout(current.warning)
 				current.conflict = undefined
+				current.failed = false
 				current.initial = current.scope !== null && kit.initialScope === current.scope
 				requestScope(kit, current, null, true)
 			})
@@ -129,6 +133,7 @@ function reconcileScope(kit: KitScopeProps['kit'], current: ScopeCommit) {
 	}
 	current.conflict = undefined
 	const { scope, identity } = first
+	if (current.scope !== scope || current.identity !== identity) current.failed = false
 	const confirmed = owners.every((owner) => !owner.isLoading && owner.isAuthenticated)
 	// Owners receive the same provider update in separate effects. Keep the initial
 	// preview until every matching owner has observed confirmation.
@@ -145,6 +150,11 @@ function reconcileScope(kit: KitScopeProps['kit'], current: ScopeCommit) {
 	current.identity = identity
 	current.waiting = waiting && confirmed
 	current.initial = initial
+	// An automatic opening failure can precede the provider's confirmation effect.
+	// That effect observes the failure; it must not silently start another opening.
+	const target = initial || (confirmed && !waiting) ? scope : null
+	if (current.failed && target !== null) return
+	if (target === null) current.failed = false
 	if (process.env.NODE_ENV !== 'production' && waiting && confirmed) {
 		current.warning = setTimeout(
 			() =>
@@ -154,7 +164,7 @@ function reconcileScope(kit: KitScopeProps['kit'], current: ScopeCommit) {
 			3000,
 		)
 	}
-	requestScope(kit, current, initial || (confirmed && !waiting) ? scope : null, false, confirmed)
+	requestScope(kit, current, target, false, confirmed)
 }
 
 function requestScope(
@@ -172,6 +182,7 @@ function requestScope(
 	current.operation = operation
 	void operation.catch((cause) => {
 		if (current.operation !== operation || !current.owners.size) return
+		current.failed = true
 		// A failed shared open must not leave the previous or partial scope visible.
 		current.target = null
 		current.operation = undefined

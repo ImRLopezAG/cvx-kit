@@ -21,6 +21,113 @@ const microtasks = async () => {
 
 for (const sdk of ['simple', 'react'] as const) {
 	for (const resultKind of ['array', 'object', 'page'] as const)
+		for (const empty of [false, true])
+			test(`${sdk} ${resultKind} empty=${empty} confirmation cannot restore saved rows over a live answer`, async () => {
+				const net = nativeClient(sdk),
+					adapter = memoryAdapter()
+				const name =
+					resultKind === 'page'
+						? 'preparation:pages'
+						: resultKind === 'object'
+							? 'preparation:object'
+							: 'preparation:list'
+				const saved = [{ _id: 'saved', text: 'saved' }]
+				await adapter.write(
+					'A',
+					JSON.stringify([
+						1,
+						'A',
+						'collection',
+						name,
+						'rows',
+						resultKind === 'page' ? 2 : null,
+						'',
+						'{}',
+						true,
+					]),
+					JSON.stringify(
+						resultKind === 'page'
+							? {
+									version: 2,
+									pages: [{ cursor: null, rows: saved, continueCursor: '', isDone: true }],
+								}
+							: saved,
+					),
+				)
+				let release!: () => void,
+					activate!: () => void,
+					refreshing = false
+				const refresh = new Promise<string>((resolve) => {
+					release = () => resolve('token-refreshed')
+				})
+				const preparation = new Promise<void>((resolve) => {
+					activate = resolve
+				})
+				const kit = createKit({
+					client: net.client,
+					adapter,
+					scope: 'A',
+					beforeScope: (_scope, { confirmed }) => (confirmed ? preparation : undefined),
+				})
+				const rows =
+					resultKind === 'page'
+						? kit.collection({ id: 'rows', query: pages, pageSize: 2 })
+						: resultKind === 'object'
+							? kit.collection({ id: 'rows', query: object })
+							: kit.collection({ id: 'rows', query: list })
+				const frames: string[][] = []
+				const off = rows.subscribeChanges(() => frames.push(rows.toArray.map((row) => row._id)))
+				try {
+					void rows.preload().catch(() => {})
+					await expect.poll(() => rows.utils.getState().status).toBe('historical')
+					net.open()
+					net.client.setAuth(
+						async ({ forceRefreshToken }) => {
+							if (forceRefreshToken) {
+								refreshing = true
+								return refresh
+							}
+							return 'token'
+						},
+						() => {},
+					)
+					await tick()
+					const value = { _id: 'current', text: 'current' }
+					const expected = empty ? [] : ['current']
+					net.transition(
+						net.adds().at(-1)!.queryId,
+						'success',
+						resultKind === 'page'
+							? { page: empty ? [] : [value], continueCursor: '', isDone: true }
+							: resultKind === 'object'
+								? empty
+									? null
+									: value
+								: empty
+									? []
+									: [value],
+					)
+					await microtasks()
+					expect(rows.toArray.map((row) => row._id)).toEqual(expected)
+					expect(refreshing).toBe(true)
+					frames.length = 0
+					release()
+					await tick()
+					activate()
+					await kit.setScope('A')
+					await tick()
+					expect(rows.toArray.map((row) => row._id)).toEqual(expected)
+					expect(frames.every((frame) => !frame.includes('saved'))).toBe(true)
+					expect(rows.utils.getState().status).toBe('live')
+				} finally {
+					release()
+					activate()
+					off.unsubscribe()
+					await kit.close().catch(() => {})
+					await net.client.close()
+				}
+			})
+	for (const resultKind of ['array', 'object', 'page'] as const)
 		for (const order of ['saved-first', 'live-first', 'anonymous-first'] as const)
 			test(`${sdk} ${resultKind} ${order} display does not wait for prediction storage`, async () => {
 				const net = nativeClient(sdk),

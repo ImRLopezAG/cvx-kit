@@ -936,12 +936,18 @@ function collectionForSession<
 		}
 	}
 	const registrations: string[] = []
+	const preserved =
+		options.preserveRows && reuse && baseKeys.has(reuse) ? reuse.utils.getState() : undefined
+	const observed =
+		options.initialDisplay?.observed ||
+		preserved?.status === 'live' ||
+		preserved?.status === 'stale'
 	let permit = runtime.fence.acquire(refusal),
-		status: KitState['status'] = options.initialDisplay?.observed ? 'live' : 'loading',
+		status: KitState['status'] = observed ? (preserved?.status ?? 'live') : 'loading',
 		error: unknown,
-		hasMore = options.initialDisplay?.pages?.hasMore() ?? false
+		hasMore = options.initialDisplay?.pages?.hasMore() ?? preserved?.hasMore ?? false
 	let scopeDetached = false
-	let received = options.initialDisplay?.observed ?? false,
+	let received = !!observed,
 		stopped = false,
 		refused = false,
 		evicted = false,

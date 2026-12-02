@@ -50,7 +50,7 @@ export async function accordBrowser(api, options) {
 		}))
 		version=next
 		globalThis.accordAnswered=true
-		if(identity>=2 && [...active.values()].some(m=>m.udfPath===path)){answeredCurrent=true;globalThis.accordCurrentReady=true}
+		if(identity>=(options.warmViewer?3:2) && [...active.values()].some(m=>m.udfPath===path)){answeredCurrent=true;globalThis.accordCurrentReady=true}
 	}
 	class Socket {
 		readyState=0
@@ -76,6 +76,12 @@ export async function accordBrowser(api, options) {
 		return watch
 	}
 	mark('clientEnd')
+	if(options.warmViewer){
+		client.setAuth(async()=>`e30.${btoa(JSON.stringify({iat:Math.floor(Date.now()/1000),exp:Math.floor(Date.now()/1000)+3600}))}.signature`,()=>{})
+		const watch=client.watchQuery(viewerRef,{})
+		await new Promise(resolve=>{const off=watch.onUpdate(()=>{if(watch.localQueryResult()){off();resolve()}})})
+		mark('warmViewer:confirmed')
+	}
 	if(createKit){
 		const instrument=driver=>new Proxy(driver,{get(target,key){
 			const value=target[key]

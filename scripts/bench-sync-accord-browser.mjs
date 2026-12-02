@@ -33,8 +33,10 @@ const registry = registrySetting === 'on'
 const scopeEpochChecksActive = readFileSync(resolve(source,'sync/opened-scopes.ts'),'utf8').includes('await checkScopeActive(adapter, scope, epoch)')
 const held = process.argv.includes('--hold-confirmed')
 const holdEngine = process.argv.includes('--hold-engine')
+const warmViewer = process.argv.includes('--warm-viewer')
 if (!['single','array','paginated'].includes(shape)) throw Error('Unknown shape')
 if ((held || holdEngine) && !correctness) throw Error('Held gates are correctness-only')
+if (warmViewer && !correctness) throw Error('Warm-viewer reproduction is correctness-only')
 for (const mode of modes) {
 	const kitImports = mode === 'kit'
 	const contents = `import React from 'react';import {createRoot} from 'react-dom/client';
@@ -109,7 +111,7 @@ try {
 		return route.fulfill({contentType:'text/html',body:`<!doctype html><div id="root"></div><script>globalThis.startupTrace=[];globalThis.startupOptions=${JSON.stringify(options)};startupTrace.push({type:'scriptRequestStart',at:performance.now()});addEventListener('unhandledrejection',e=>startupTrace.push({type:'unhandledrejection',message:String(e.reason),at:performance.now()}));</script><script type="module" src="/${options.mode}/${bundles[options.mode].entry}"></script>`})
 	})
 	const run=async(mode,name,seed=false)=>{
-		options={mode,rtt,name,shape,cleanup,registry,seed,held,holdEngine,notesRender}
+		options={mode,rtt,name,shape,cleanup,registry,seed,held,holdEngine,notesRender,warmViewer}
 		const page=await context.newPage(), pageErrors=[]
 		page.on('pageerror',error=>pageErrors.push(error.message))
 		try{
@@ -148,7 +150,7 @@ try {
 			const firstBatch=trace.find(event=>event.type==='ModifyQuerySet'&&event.mods?.some(mod=>mod.type==='Add'))
 			const batchPaths=firstBatch?.mods.filter(mod=>mod.type==='Add').map(mod=>mod.path)??[]
 			const requiredFirst=notesRender==='query-parent'?['records:current','tasks:viewer']:[result.path,'tasks:viewer','tasks:sentinel']
-			if(!requiredFirst.every(path=>batchPaths.includes(path)))fail('Ready queries must join FIRST same SDK batch',{batchPaths,requiredFirst})
+			if(!warmViewer&&!requiredFirst.every(path=>batchPaths.includes(path)))fail('Ready queries must join FIRST same SDK batch',{batchPaths,requiredFirst})
 			if(notesRender!=='off'){
 				const notesAdd=mods.find(mod=>mod.type==='Add'&&mod.path==='notes:list')
 				if(notesAdd?.args?.[0]?.recordId!=='recordA')fail('Notes must use parent record arg',{notesAdd})

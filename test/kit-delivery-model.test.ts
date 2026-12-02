@@ -12,6 +12,9 @@ import {
 } from '../src/sync/opened-scopes'
 import { storageKinds, testStorage } from './fixture-sync/stores'
 import { nativeClient } from './fixture-sync/native-client'
+import { createMemoryInvalidationChannel } from '../src/sync/channel'
+import { recheckClient } from '../src/sync/client'
+import { refusalIdentity } from '../src/sync/refusal'
 function deferred<T>() {
 	let resolve!: (v: T) => void, reject!: (e: Error) => void
 	const promise = new Promise<T>((yes, no) => {
@@ -1499,3 +1502,102 @@ for (const kind of storageKinds)
 			console.log(JSON.stringify({ kind, heldIdentityReplacement: { completed } }))
 		}
 	}, 30000)
+
+for (const sdk of ['simple', 'react'] as const)
+	for (const kind of storageKinds)
+		test(`${sdk}/${kind}: seeded refusal reopen model never publishes or saves without newer server evidence`, async () => {
+			const storage = await testStorage(kind)
+			try {
+				for (let seed = 1; seed <= 4; seed++) {
+					const net = nativeClient(sdk),
+						scope = `refusal-model-${seed}`
+					const channel = createMemoryInvalidationChannel()
+					const query = makeFunctionReference<'query', {}, { _id: string }[]>('model:refused-rows')
+					const marker = refusalIdentity(scope, 'model:refused-rows', {})
+					const off =
+						'onUpdate' in net.client
+							? net.client.onUpdate(
+									query,
+									{},
+									() => {},
+									() => {},
+								)
+							: net.client.watchQuery(query, {}).onUpdate(() => {})
+					let kit = createKit({
+						auth: false,
+						client: net.client,
+						scope,
+						adapter: storage.store,
+						channel,
+					})
+					let rows = kit.collection({ id: 'rows', query })
+					let server = 0,
+						deniedAt = -1
+					const choose = random(seed)
+					try {
+						const ready = rows.preload()
+						net.open()
+						const id = net.adds()[0]!.queryId
+						net.transition(id, 'success', [{ _id: 'private' }])
+						await ready
+						await rows.utils.awaitSync()
+						for (let step = 0; step < 16; step++) {
+							const event = step === 0 ? 0 : step === 1 ? 3 : step === 2 ? 5 : choose(7)
+							if (event === 0) {
+								deniedAt = server
+								channel.publish({
+									scope,
+									origin: 'model-peer',
+									kind: 'invalidate',
+									identity: marker,
+								})
+							} else if (event === 1) {
+								await kit.setScope(null)
+								await kit.setScope(scope)
+							} else if (event === 2) {
+								await kit.close()
+								kit = createKit({
+									auth: false,
+									client: net.client,
+									scope,
+									adapter: storage.store,
+									channel,
+								})
+								rows = kit.collection({ id: 'rows', query })
+								void rows.preload().catch(() => {})
+							} else if (event === 3) {
+								server++
+								net.transition(id, 'success', [{ _id: 'private' }])
+								await expect.poll(() => rows.toArray.length).toBe(1)
+								await rows.utils.awaitSync()
+							} else if (event === 5) {
+								await kit.setScope(null)
+								deniedAt = server
+								await storage.store.mark(scope, marker)
+								await kit.setScope(scope)
+							} else if (event === 6) {
+								await kit.setScope(null)
+								server++
+								net.transition(id, 'success', [{ _id: 'private' }])
+								await new Promise((resolve) => setTimeout(resolve, 20))
+								deniedAt = server
+								await storage.store.mark(scope, marker)
+								await kit.setScope(scope)
+							} else recheckClient(net.client)
+							await new Promise((resolve) => setTimeout(resolve, 20))
+							if (deniedAt === server) {
+								expect(rows.toArray, `seed=${seed} step=${step} event=${event}`).toEqual([])
+								expect(await storage.store.entries(scope)).toEqual([])
+								expect(await storage.store.pending(scope)).toContain(marker)
+							}
+						}
+					} finally {
+						await kit.close()
+						off()
+						await net.client.close()
+					}
+				}
+			} finally {
+				await storage.cleanup()
+			}
+		})

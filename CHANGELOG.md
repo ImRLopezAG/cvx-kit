@@ -14,7 +14,11 @@ are this file's matching section.
 
 ## [2.0.0-rc.19]
 
-Fixes what one application found on rc.17. All changes are in the experimental sync module.
+Fixes what one application found on rc.17 and a privacy defect present in every earlier release candidate. All changes are in the experimental sync module.
+
+### Security
+
+- Rows the server had refused could be shown and saved again. It needed the Convex client to still hold the answer it had cached before the refusal, for example because another subscriber kept the same query open, and the kit's scope to be opened again without a page reload (`setScope(null)` then the same scope, or a new kit on the same client). The cached rows then came back as `live`, the recorded refusal was deleted and the rows were saved. A refusal now lasts until the server answers that query successfully after the refusal. It survives reopening the scope, a new kit on the same client and a reload; an answer that was already in the client's cache does not end it.
 
 ### Fixed (experimental sync)
 

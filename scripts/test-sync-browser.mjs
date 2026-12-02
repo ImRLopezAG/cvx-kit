@@ -390,7 +390,20 @@ try {
 					[page, peer, 'from-one'],
 					[peer, page, 'from-two'],
 				]) {
-					await writer.evaluate((value) => sameViewer.write(value), value)
+					const outcome = await writer.evaluate(async (value) => {
+						const reply = sameViewer.write(value)
+						await reply.stored
+						try {
+							await reply
+							return 'resolved'
+						} catch (error) {
+							return error.message
+						}
+					}, value)
+					assert([
+						'resolved',
+						'Write retired without a local native result (peer acknowledgement, discard or purge)',
+					].includes(outcome), 'preserve the documented local-result/peer-acknowledgement outcome')
 					// Mutation completion does not await either tab's durable publication check.
 					await Promise.all([writer, observer].map(tab => tab.waitForFunction(
 						(value) => sameViewer.rows.toArray[0]?.name === value &&
@@ -406,13 +419,21 @@ try {
 						)
 							return { stage: 'write', value, snapshot }
 					}
+					const sent = await Promise.all([page, peer].map(tab => tab.evaluate(
+						value => sameViewer.messages.filter(message => message.type === 'Mutation' && message.args[0].name === value).length,
+						value,
+					)))
+					assert.equal(sent.reduce((total, count) => total + count, 0), 1, 'one native handoff across both tabs')
+					assert.equal(await writer.evaluate(async () => (await sameViewer.raw).outbox('A', state => state.entries.length)), 0, 'acknowledged command leaves no durable record')
 				}
 				// Use the registry's actual cross-tab channel, with no local lifecycle call on tab 1.
 				await peer.evaluate(() => sameViewer.registry.purgeOtherScopes({ keep: 'B' }))
 				await page.waitForFunction(
 					() =>
-						sameViewer.rows.utils.getState().status === 'closed' &&
-						sameViewer.errors.some((x) => /retir|purg/i.test(x)),
+						['closed', 'loading'].includes(sameViewer.rows.utils.getState().status) &&
+						sameViewer.errors.some((x) => /retir|purg/i.test(x)) &&
+						sameViewer.rows.toArray.length === 0 && sameViewer.frames.at(-1)?.count === 0 &&
+						!sameViewer.rows.utils.getWriteState().canDeliver,
 				)
 				const retired = await page.evaluate(() => sameViewer.snapshot())
 				return retired.rows.length === 0 && retired.frames.at(-1)?.count === 0

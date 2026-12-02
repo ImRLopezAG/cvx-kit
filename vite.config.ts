@@ -53,6 +53,8 @@ export default defineConfig({
 						{
 							entryPoints: [
 								'src/index.ts',
+								'src/zod-core.ts',
+								'src/zod-classic-core.ts',
 								'src/sync/browser.ts',
 								'src/sync/auto-browser.ts',
 								'src/sync/auto-node.ts',

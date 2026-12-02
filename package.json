@@ -130,6 +130,18 @@
 			"types": "./dist/zod.d.mts",
 			"import": "./dist/zod.mjs"
 		},
+		"./zod/core": {
+			"types": "./dist/zod-core.d.mts",
+			"import": "./dist/zod-core.mjs"
+		},
+		"./zod/classic/core": {
+			"types": "./dist/zod-classic-core.d.mts",
+			"import": "./dist/zod-classic-core.mjs"
+		},
+		"./zod/install": {
+			"types": "./dist/zod-install.d.mts",
+			"import": "./dist/zod-install.mjs"
+		},
 		"./test": "./src/test.ts",
 		"./components/foundation": {
 			"types": "./dist/components/foundation/client.d.mts",

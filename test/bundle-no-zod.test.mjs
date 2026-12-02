@@ -28,7 +28,12 @@ const runtimeTargets = (entry) =>
 const coreEntries = [
 	...new Set(
 		Object.entries(manifest.exports)
-			.filter(([path]) => !['./package.json', './zod', './zod/classic', './test'].includes(path))
+			.filter(
+				([path]) =>
+					!['./package.json', './test'].includes(path) &&
+					path !== './zod' &&
+					!path.startsWith('./zod/'),
+			)
 			.flatMap(([, target]) => runtimeTargets(target))
 			.map((target) => target.replace(/^\.\/dist\//, 'src/').replace(/\.(mjs|js)$/, '.ts')),
 	),
@@ -194,15 +199,19 @@ describe('v1 removal', () => {
 	const zodImport =
 		/(?:from|import)\s*\(?\s*['"](?:zod(?:\/[^'"]*)?|convex-helpers\/server\/zod4)['"]/
 
-	it('limits Zod imports to the two opt-in entries', () => {
+	it('limits Zod imports to the opt-in interop modules', () => {
 		const importing = sourceFiles().filter((file) =>
 			zodImport.test(readFileSync(join(checkout, file), 'utf8')),
 		)
-		expect(importing.sort()).toEqual(['src/zod-classic.ts', 'src/zod.ts'])
-		const mini = readFileSync(join(checkout, 'src/zod.ts'), 'utf8')
+		expect(importing.sort()).toEqual([
+			'src/zod-classic-convert.ts',
+			'src/zod-convert.ts',
+			'src/zod-registry.ts',
+		])
+		const mini = readFileSync(join(checkout, 'src/zod-convert.ts'), 'utf8')
 		expect(mini).toMatch(/import type \* as classic from 'zod'/)
 		expect(mini).not.toMatch(/import (?!type)[^\n]+ from 'zod'/)
-		const classic = readFileSync(join(checkout, 'src/zod-classic.ts'), 'utf8')
+		const classic = readFileSync(join(checkout, 'src/zod-classic-convert.ts'), 'utf8')
 		expect(classic).toMatch(/import \{[^}]+\} from 'zod'/s)
 		expect(classic).not.toMatch(/import (?:\*|[\w]+[, ])[^\n]*from 'zod'/)
 		expect(classic).not.toContain('zod/mini')

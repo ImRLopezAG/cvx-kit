@@ -118,7 +118,7 @@ for (const sdk of ['simple', 'react'] as const)
 
 for (const sdk of ['simple', 'react'] as const)
 	for (const ending of ['rejected', 'refused', 'switched'] as const)
-		test(`${sdk} confirmed preparation ${ending === 'rejected' ? 'retains current native rows on storage failure' : `clears current rows when ${ending}`}`, async () => {
+		test(`${sdk} confirmed preparation clears current rows when ${ending}`, async () => {
 			const adapter = memoryAdapter(),
 				net = nativeClient(sdk)
 			await adapter.write('A', key, '[{"_id":"one","name":"saved"}]')
@@ -161,8 +161,9 @@ for (const sdk of ['simple', 'react'] as const)
 				else await kit.setScope(null)
 				if (ending === 'rejected') {
 					await tick()
-					expect(rows.toArray.map((row) => row.name)).toEqual(['live'])
-					expect(derived.toArray.map((row) => row.name)).toEqual(['live'])
+					expect(rows.toArray).toEqual([])
+					expect(derived.toArray).toEqual([])
+					expect(rows.utils.getState().status).not.toBe('live')
 					expect(net.mutations()).toHaveLength(0)
 					expect(rows.utils.getWriteState().canDeliver).toBe(false)
 				} else {

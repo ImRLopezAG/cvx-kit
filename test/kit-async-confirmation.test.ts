@@ -92,6 +92,8 @@ for (const sdk of ['simple', 'react'] as const)
 			},
 		})
 		const rows = kit.collection({ id: 'rows', query })
+		const errors: Error[] = []
+		kit.subscribeScopeErrors((cause) => errors.push(cause))
 		try {
 			await rows.preload()
 			net.open()
@@ -107,7 +109,9 @@ for (const sdk of ['simple', 'react'] as const)
 			void pending.catch(() => {})
 			reject(new Error('cleanup failed'))
 			await expect(pending).rejects.toThrow('cleanup failed')
-			expect(rows.toArray.map((row) => row._id)).toEqual(['live'])
+			expect(errors.map((cause) => cause.message)).toEqual(['cleanup failed'])
+			expect(rows.toArray).toEqual([])
+			expect(rows.utils.getState().status).not.toBe('live')
 			expect(rows.utils.getWriteState().canDeliver).toBe(false)
 			fail = false
 			await kit.setScope('A')

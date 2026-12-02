@@ -187,7 +187,7 @@ type SessionOptions = Omit<KitOptions, 'scope'> & {
 	waitForEvidence?: boolean
 	requireEvidence?: boolean
 	onConfirmed?: () => void
-	onRetired?: (cause: ScopeRetiredError) => void
+	onRetired?: (cause: Error) => void
 	subscriptions?: ReturnType<typeof retainedSubscriptions>
 	initialPageId?: number
 	initialScopeEpoch?: Promise<number>
@@ -327,7 +327,7 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 	let requested = inputOptions.scope
 	let hadScope = hydration?.hadScope ?? requested !== null
 	let purged = false
-	const scopeErrors = new Set<(cause: ScopeRetiredError) => void>()
+	const scopeErrors = new Set<(cause: Error) => void>()
 	function openOptions(next: string | null, confirming = false): SessionOptions {
 		const fresh =
 			next !== null &&
@@ -411,6 +411,7 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 		}
 		// A genuine scope change fences old callbacks before returning to the host.
 		const closing = confirming ? undefined : detach()
+		let hookRejected = false
 		completion = (async () => {
 			const retry = await previous.then(
 				() => false,
@@ -420,7 +421,12 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 				if (closed || epoch !== generation) return
 				// Same-scope cleanup keeps its saved projection attached and non-authoritative.
 				await Promise.race([
-					Promise.resolve().then(() => inputOptions.beforeScope?.(next!, { confirmed: true })),
+					Promise.resolve()
+						.then(() => inputOptions.beforeScope?.(next!, { confirmed: true }))
+						.catch((cause) => {
+							hookRejected = true
+							throw cause
+						}),
 					cancelled.promise.then(() => {
 						throw new ScopeRetiredError()
 					}),
@@ -454,11 +460,14 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 				initialScope = null
 				if (
 					confirming &&
-					(!('close' in inputOptions.client) || cause instanceof ScopeRetiredError)
+					(hookRejected || !('close' in inputOptions.client) || cause instanceof ScopeRetiredError)
 				) {
 					for (const binding of collections.values()) binding.detach()
 					void retiring.close().catch(() => {})
 				}
+				if (hookRejected)
+					for (const listener of scopeErrors)
+						listener(cause instanceof Error ? cause : new Error(String(cause)))
 			}
 			throw cause
 		})
@@ -538,7 +547,7 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 			return binding.collection
 		},
 		setScope: (next: string | null) => switchScope(next),
-		subscribeScopeErrors(listener: (cause: ScopeRetiredError) => void) {
+		subscribeScopeErrors(listener: (cause: Error) => void) {
 			scopeErrors.add(listener)
 			return () => {
 				scopeErrors.delete(listener)
@@ -1860,7 +1869,12 @@ function session(
 			queue.changed()
 			recheckClient(client)
 		})
-		.catch(() => {})
+		.catch((cause) => {
+			if (!persistence.preparationFailed || closed) return
+			for (const source of sources) source.stop(cause)
+			options.onRetired?.(cause instanceof Error ? cause : new Error(String(cause)))
+			void close().catch(() => {})
+		})
 	if (!options.pending) warnUnconfirmedScope(options.client)
 	const journal = optimisticWrites()
 	const ledger = durabilityLedger(),

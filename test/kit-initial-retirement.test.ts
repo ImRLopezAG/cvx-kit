@@ -86,7 +86,7 @@ for (const sdk of ['simple', 'react'] as const)
 				},
 			)
 for (const sdk of ['simple', 'react'] as const)
-	test(`${sdk} fresh preparation repeats confirmed and rejection retains current native rows`, async () => {
+	test(`${sdk} fresh preparation repeats confirmed and rejection clears current native rows`, async () => {
 		const fixture = await testStorage('memory'),
 			net = nativeClient(sdk)
 		const before = vi.fn((_scope: string, { confirmed }: { confirmed: boolean }) => {
@@ -115,8 +115,8 @@ for (const sdk of ['simple', 'react'] as const)
 			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'server' }])
 			await expect.poll(() => before.mock.calls.length).toBe(2)
 			expect(before).toHaveBeenLastCalledWith('s', { confirmed: true })
-			expect(rows.toArray.map((row) => row._id)).toEqual(['server'])
-			expect(rows.utils.getState().status).toBe('live')
+			expect(rows.toArray).toEqual([])
+			expect(rows.utils.getState().status).not.toBe('live')
 			expect(rows.utils.getWriteState().canDeliver).toBe(false)
 			expect(net.mutations()).toHaveLength(0)
 		} finally {

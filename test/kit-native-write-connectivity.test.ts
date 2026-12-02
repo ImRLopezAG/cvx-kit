@@ -34,12 +34,19 @@ for (const sdk of ['simple', 'react'] as const) {
 			expect(rows.utils.getWriteState().online).toBe(true)
 			expect(rows.utils.getWriteState()).toMatchObject({ canDeliver: true, pauseReason: 'none' })
 			expect(rows.utils.getWriteState().pending.map((entry) => entry.status)).toEqual(['sent'])
-			// The first native request remains pending without suppressing handoff authority.
+			// Authority stays available while the first native call owns this target's order.
+			const second = rows.mutations.write({})
+			await second.stored
 			await tick()
 			expect(net.mutations()).toHaveLength(1)
+			expect(rows.utils.getWriteState()).toMatchObject({ canDeliver: true, pendingCount: 2 })
 			net.resolveMutation()
 			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one' }])
 			await reply
+			await expect.poll(() => net.mutations().length).toBe(2)
+			net.resolveMutation()
+			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one' }])
+			await second
 			await expect.poll(() => rows.utils.getWriteState().pendingCount).toBe(0)
 			expect(frames.length).toBeGreaterThan(0)
 			expect(frames.every(Boolean)).toBe(true)

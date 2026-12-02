@@ -128,6 +128,10 @@ for (const sdk of ['simple', 'react'] as const) {
 				expect(await fixture.store.read('a', savedKey('a'))).toBe('[{"_id":"a"}]')
 				net.disconnect()
 				const queued = originalWrite()
+				let queuedError: unknown
+				void queued.catch((error) => {
+					queuedError = error
+				})
 				let settled = false
 				void queued.then(
 					() => {
@@ -180,8 +184,14 @@ for (const sdk of ['simple', 'react'] as const) {
 				await kit.setScope('a')
 				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'a' }])
 				await rows.utils.awaitSync()
+				await expect.poll(() => queuedError).toMatchObject({ code: 'VIEWER_UNCONFIRMED' })
+				expect(net.mutations()).toHaveLength(0)
+				await expect.poll(() => fixture.store.outbox!('a', (state) => state.entries.length)).toBe(0)
+				const current = originalWrite()
+				void current.catch(() => {})
 				await expect.poll(() => net.mutations().length).toBe(1)
 				net.rejectMutation()
+				await expect(current).rejects.toThrow('rejected')
 				await rows.utils.flushWrites()
 				expect(kit.collection({ id: 'rows', query, mutations: { write } })).toBe(rows)
 				expect(frames).toContainEqual(['b'])

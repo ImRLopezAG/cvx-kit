@@ -1,7 +1,10 @@
 // @vitest-environment node
 import { ConvexError } from 'convex/values'
 import { expect, test, vi } from 'vite-plus/test'
-import { makeFunctionReference } from 'convex/server'
+import {
+	makeFunctionReference,
+	type DefaultFunctionArgs,
+} from 'convex/server'
 import { createKit } from '../src/sync'
 import { deliveryQueue, type DeliveryWrite } from '../src/sync/delivery'
 import type { SyncPersistence } from '../src/sync'
@@ -970,19 +973,25 @@ for (const kind of storageKinds)
 					effects = 0,
 					settlements = 0
 				let outcome: { value: string } | { code?: string; error: string } | undefined
-				const execute = vi.spyOn(net.client, 'mutation').mockImplementation(() => {
-					expect(confirmed, `${kind} seed${seed}: no handoff before confirmation`).toBe(true)
-					expect(prepared, `${kind} seed${seed}: no handoff before preparation`).toBe(true)
-					expect(verified, `${kind} seed${seed}: no handoff before authority verification`).toBe(
-						true,
-					)
-					expect(
-						rows.utils.getWriteState().canDeliver,
-						`${kind} seed${seed}: handoff requires canDeliver`,
-					).toBe(true)
-					calls++
-					return native.promise
-				})
+				const execute = vi
+					.spyOn(net.client, 'mutation')
+					.mockImplementation((_ref: Parameters<typeof net.client.mutation>[0], args: DefaultFunctionArgs) => {
+						expect(confirmed, `${kind} seed${seed}: no handoff before confirmation`).toBe(true)
+						if (seed % 8 === 0)
+							expect(args, `seed${seed}: replacement only sends a new command`).toMatchObject({
+								marker: `current:${seed}`,
+							})
+						expect(prepared, `${kind} seed${seed}: no handoff before preparation`).toBe(true)
+						expect(verified, `${kind} seed${seed}: no handoff before authority verification`).toBe(
+							true,
+						)
+						expect(
+							rows.utils.getWriteState().canDeliver,
+							`${kind} seed${seed}: handoff requires canDeliver`,
+						).toBe(true)
+						calls++
+						return native.promise
+					})
 				const kit = createKit({
 					client: net.client,
 					adapter: {
@@ -1159,12 +1168,22 @@ for (const kind of storageKinds)
 						})
 						// Quiescent invariant: queued + online + current evidence + completed
 						// preparation + no hold must reach handoff without another host command.
+						let current: Promise<string> | undefined
+						if (refreshIdentity) {
+							await expect.poll(() => settlements).toBe(1)
+							expect(outcome).toMatchObject({ code: 'VIEWER_UNCONFIRMED' })
+							expect(calls, `seed${seed}: no original handoff under replacement`).toBe(0)
+							expect(await storage.store.outbox!(scope, (state) => state.entries.length)).toBe(0)
+							current = rows.mutations.write({ marker: `current:${seed}` })
+							void current.catch(() => {})
+						}
 						await expect.poll(() => calls).toBe(1)
 						coverage.quiescent++
 						effects++
 						native.resolve(`result:${seed}`)
 						await expect.poll(() => settlements).toBe(1)
-						expect(outcome).toEqual({ value: `result:${seed}` })
+						if (current) await expect(current).resolves.toBe(`result:${seed}`)
+						else expect(outcome).toEqual({ value: `result:${seed}` })
 						await rows.utils.flushWrites()
 						expect(await storage.store.outbox!(scope, (state) => state.entries.length)).toBe(0)
 					}
@@ -1336,3 +1355,148 @@ for (const kind of storageKinds)
 			await storage.cleanup()
 		}
 	}, 15000)
+
+// Commands held by ENGINE keep the identity applied at issue, even when the
+// host confirms the replacement token under the same scope name.
+type HeldAdmissionOutcome = (Error & { code?: string }) | 'unexpected success' | 'unexpected stored'
+for (const kind of storageKinds)
+	test(`${kind}: seeded identity replacement while held ENGINE model`, async () => {
+		const storage = await testStorage(kind)
+		const query = makeFunctionReference<'query', {}, { _id: string }[]>('held-model:rows')
+		const write = makeFunctionReference<'mutation', { marker: string }, string>('held-model:write')
+		let completed = 0
+		try {
+			for (let seed = 0; seed < 16; seed++) {
+				const choose = random(seed + 71),
+					sdk = seed % 2 ? 'react' : 'simple',
+					scope = `held-identity-${seed}`,
+					net = nativeClient(sdk),
+					gate = deferred<void>(),
+					native = deferred<string>()
+				let preparing = false,
+					prepared = false,
+					calls = 0,
+					settlements = 0,
+					storedSettlements = 0,
+					outcome: HeldAdmissionOutcome | undefined,
+					storedOutcome: HeldAdmissionOutcome | undefined
+				const execute = vi
+					.spyOn(net.client, 'mutation')
+					.mockImplementation((_ref: Parameters<typeof net.client.mutation>[0], args: DefaultFunctionArgs) => {
+						expect(
+							args,
+							`${kind} seed${seed}: no held command handoff under replacement`,
+						).toMatchObject({ marker: `current:${seed}` })
+						expect(prepared, `seed${seed}: preparation before handoff`).toBe(true)
+						expect(rows.utils.getWriteState().canDeliver).toBe(true)
+						calls++
+						return native.promise
+					})
+				const kit = createKit({
+					client: net.client,
+					adapter: storage.store,
+					scope,
+					serverLedger: Math.floor(seed / 2) % 2 === 1,
+					beforeScope: async (_, state) => {
+						if (!state.confirmed) return
+						preparing = true
+						await gate.promise
+						prepared = true
+					},
+				})
+				const key = JSON.stringify([
+					1,
+					scope,
+					'collection',
+					'held-model:rows',
+					'rows',
+					null,
+					'',
+					'{}',
+					true,
+				])
+				await storage.store.write(scope, key, '[{"_id":"saved"}]')
+				const rows = kit.collection({ id: 'rows', query, mutations: { write } })
+				try {
+					await rows.preload()
+					net.open()
+					net.client.setAuth(
+						async () => `A:${seed}`,
+						() => {},
+					)
+					await pump()
+					net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one' }])
+					await expect.poll(() => preparing).toBe(true)
+					const held = rows.mutations.write({ marker: `held:${seed}` })
+					void held.then(
+						() => {
+							settlements++
+							outcome = 'unexpected success'
+						},
+						(error: Error & { code?: string }) => {
+							settlements++
+							outcome = error
+						},
+					)
+					void held.stored.then(
+						() => {
+							storedSettlements++
+							storedOutcome = 'unexpected stored'
+						},
+						(error: Error & { code?: string }) => {
+							storedSettlements++
+							storedOutcome = error
+						},
+					)
+					for (let n = 0; n < 1 + choose(8); n++) await pump()
+					expect(settlements).toBe(0)
+					expect(storedSettlements).toBe(0)
+					net.client.setAuth(
+						async () => `B:${seed}`,
+						() => {},
+					)
+					for (let n = 0; n < 1 + choose(8); n++) await pump()
+					net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'replacement' }])
+					if (Math.floor(seed / 4) % 2) {
+						net.client.setAuth(
+							async () => `A:${seed}`,
+							() => {},
+						)
+						for (let n = 0; n < 1 + choose(8); n++) await pump()
+						net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'returned' }])
+					}
+					expect(calls).toBe(0)
+					expect(settlements).toBe(0)
+					expect(storedSettlements).toBe(0)
+					expect(await storage.store.outbox!(scope, (state) => state.entries.length)).toBe(0)
+					gate.resolve()
+					await expect.poll(() => [settlements, storedSettlements]).toEqual([1, 1])
+					expect(outcome).toMatchObject({ code: 'VIEWER_UNCONFIRMED' })
+					expect(storedOutcome).toMatchObject({ code: 'VIEWER_UNCONFIRMED' })
+					expect(calls).toBe(0)
+					expect(await storage.store.outbox!(scope, (state) => state.entries.length)).toBe(0)
+					await expect.poll(() => rows.utils.getWriteState().canDeliver).toBe(true)
+					const current = rows.mutations.write({ marker: `current:${seed}` })
+					void current.catch(() => {})
+					await expect.poll(() => calls).toBe(1)
+					native.resolve(`result:${seed}`)
+					await expect(current).resolves.toBe(`result:${seed}`)
+					await rows.utils.flushWrites()
+					for (let n = 0; n < 1 + choose(8); n++) await pump()
+					expect([settlements, storedSettlements, calls]).toEqual([1, 1, 1])
+					expect(await storage.store.outbox!(scope, (state) => state.entries.length)).toBe(0)
+					completed++
+				} finally {
+					gate.resolve()
+					native.resolve(`result:${seed}`)
+					await kit.close().catch(() => {})
+					await net.client.close()
+					execute.mockRestore()
+				}
+			}
+			expect(completed).toBe(16)
+		} finally {
+			await storage.cleanup()
+			console.log(JSON.stringify({ kind, heldIdentityReplacement: { completed } }))
+		}
+	}, 30000)

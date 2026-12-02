@@ -8,26 +8,27 @@ import { expect, test } from 'vite-plus/test'
 for (const sdk of ['simple', 'react'] as const)
 	for (const retired of ['initial', 'peer-before-open', 'peer-after-open'] as const)
 		for (const engine of ['held', 'loaded'] as const)
-			test(`${sdk}: ${retired} retirement fences ${engine} engine publication`, () => {
-				const directory = mkdtempSync(resolve(tmpdir(), 'sync-active-lifetime-'))
-				try {
-					const source = readFileSync(resolve('src/sync/lazy.ts'), 'utf8')
-						.replace(
-							"loading = import('./collection')",
-							"loading = globalThis.engineGate.then(() => import('./collection'))",
-						)
-						.replace(
-							/(['"])(\.\/[^'"]+)\1/g,
-							(_match, quote, name) => quote + resolve('src/sync', name) + quote,
-						)
-						.replace(
-							/from '(@tanstack\/db|convex\/server|convex\/values)'/g,
-							(_match, name) => `from '${import.meta.resolve(name)}'`,
-						)
-					writeFileSync(resolve(directory, 'lazy.ts'), source)
-					writeFileSync(
-						resolve(directory, 'probe.ts'),
-						`
+			for (const override of [false, true])
+				test(`${sdk}: ${retired} retirement fences ${engine} engine publication (host channel ${override})`, () => {
+					const directory = mkdtempSync(resolve(tmpdir(), 'sync-active-lifetime-'))
+					try {
+						const source = readFileSync(resolve('src/sync/lazy.ts'), 'utf8')
+							.replace(
+								"loading = import('./collection')",
+								"loading = globalThis.engineGate.then(() => import('./collection'))",
+							)
+							.replace(
+								/(['"])(\.\/[^'"]+)\1/g,
+								(_match, quote, name) => quote + resolve('src/sync', name) + quote,
+							)
+							.replace(
+								/from '(@tanstack\/db|convex\/server|convex\/values)'/g,
+								(_match, name) => `from '${import.meta.resolve(name)}'`,
+							)
+						writeFileSync(resolve(directory, 'lazy.ts'), source)
+						writeFileSync(
+							resolve(directory, 'probe.ts'),
+							`
 import assert from 'node:assert/strict'
 import { createKit } from './lazy.ts'
 import { memoryAdapter, openedScopeRegistry } from ${JSON.stringify(resolve('src/sync.ts'))}
@@ -47,7 +48,8 @@ if (${JSON.stringify(retired)} === 'peer-before-open') {
  const peer = openedScopeRegistry({ adapter: raw, deployment: 'active-test', channel })
  await peer.purgeOtherScopes({ keep: 'B' }); peer.close()
 }
-const kit = createKit({ client: net.client, adapter: registry.adapter, scope: 'A',
+const hostChannel = { subscribe() { return () => {} }, publish() {} }
+const kit = createKit({ client: net.client, adapter: registry.adapter, scope: 'A', channel: ${JSON.stringify(override)} ? hostChannel : undefined,
  beforeScope: () => preparation })
 const rows = kit.collection({ id: 'rows', query: 'active:rows' })
 const frames = []
@@ -81,14 +83,14 @@ assert.deepEqual(rows.toArray, [], 'hydration must retain the closed lifetime')
 off.unsubscribe(); await kit.close().catch(() => {}); await net.client.close(); registry.close()
 console.log('passed')
 `,
-					)
-					expect(
-						execFileSync('bun', ['--no-env-file', resolve(directory, 'probe.ts')], {
-							encoding: 'utf8',
-							timeout: 15000,
-						}).trim(),
-					).toBe('passed')
-				} finally {
-					rmSync(directory, { recursive: true, force: true })
-				}
-			})
+						)
+						expect(
+							execFileSync('bun', ['--no-env-file', resolve(directory, 'probe.ts')], {
+								encoding: 'utf8',
+								timeout: 15000,
+							}).trim(),
+						).toBe('passed')
+					} finally {
+						rmSync(directory, { recursive: true, force: true })
+					}
+				})

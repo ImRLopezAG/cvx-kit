@@ -119,14 +119,24 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			})
 
 		let noticed: { epoch: number; replaced: boolean } | undefined
-		const subscribe = (adapter: Awaited<KitOptions['adapter']>) =>
-			(input.channel ?? adapter?.channel)?.subscribe((message) => {
+		const subscribe = (adapter: Awaited<KitOptions['adapter']>) => {
+			const receive: Parameters<NonNullable<KitOptions['channel']>['subscribe']>[0] = (message) => {
 				if (!validInvalidation(message, scope) || message.kind !== 'retire') return
 				if (!noticed || message.epoch > noticed.epoch)
 					noticed = { epoch: message.epoch, replaced: message.storageReplaced === true }
 				if (earlyEpoch?.bound !== undefined && message.epoch > earlyEpoch.bound)
 					retire(new ScopeRetiredError(message.storageReplaced === true))
-			}) ?? (() => {})
+			}
+			const primary = (input.channel ?? adapter?.channel)?.subscribe(receive)
+			const retirement =
+				input.channel && input.channel !== adapter?.channel
+					? adapter?.channel?.subscribe(receive)
+					: undefined
+			return () => {
+				primary?.()
+				retirement?.()
+			}
+		}
 		let stop = () => {}
 		let stopped = false
 		earlyEpoch = {

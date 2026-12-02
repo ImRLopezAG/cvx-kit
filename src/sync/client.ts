@@ -290,7 +290,13 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 					const result = base?.remoteQuerySet
 						.remoteQueryResults()
 						.get(base.state.queryId(getFunctionName(ref), args)!)
-					if (current && result?.success && result.value === current() && eligible(ref, args)) {
+					if (
+						publicationChecks.has(receive) &&
+						current &&
+						result?.success &&
+						result.value === current() &&
+						eligible(ref, args)
+					) {
 						++revision
 						notify()
 						return

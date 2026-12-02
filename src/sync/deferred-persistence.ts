@@ -98,8 +98,9 @@ export function deferredPersistence(
 		start() {
 			if (started || cancelled) return
 			started = true
+			const opening = Promise.resolve(input)
 			// Retirement observation must not wait for confirmed opening hooks.
-			void Promise.resolve(input)
+			void opening
 				.then((value) => {
 					if (cancelled) return
 					channelDriver = value
@@ -119,7 +120,7 @@ export function deferredPersistence(
 				})
 				.then(() => {
 					if (cancelled) throw new ScopeRetiredError()
-					return input
+					return opening
 				})
 				.then((value) => {
 					try {

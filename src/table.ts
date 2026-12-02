@@ -24,6 +24,7 @@ import {
 	type KString,
 	type KType,
 } from './k'
+import { memoize } from './modules/contracts/lazy'
 import { initializeTableRelations } from './table-relations'
 import { copyFill } from './k/fills'
 import { tupleMembers } from './k/compile'
@@ -296,7 +297,7 @@ export function tenantTable<
 	assertOwnedFields(fields, ['tenant', ...OWNED_RESERVED])
 	return tableBoundary(
 		tableName,
-		{ ...fields, ...tenantFields },
+		{ ...fields, ...tenantFields() },
 		{ ...options, serverFields: [...(options.serverFields ?? []), 'tenant'] },
 	)
 }
@@ -533,15 +534,16 @@ const RESERVED_DTO_FIELDS: ReadonlySet<string> = new Set([
 ])
 
 /** Immutable records, so every table shares the same three timestamp field schemas. */
-const optionalTimestamp = k.number().optional()
+const timestampFields = /*#__PURE__*/ memoize((): KTimestampFields => {
+	const optionalTimestamp = k.number().optional()
+	return {
+		createdAt: optionalTimestamp,
+		updatedAt: optionalTimestamp,
+		archivedAt: optionalTimestamp,
+	}
+})
 
-const timestampFields: KTimestampFields = {
-	createdAt: optionalTimestamp,
-	updatedAt: optionalTimestamp,
-	archivedAt: optionalTimestamp,
-}
-
-const tenantFields: KTenantFields = { tenant: k.string().min(1) }
+const tenantFields = /*#__PURE__*/ memoize((): KTenantFields => ({ tenant: k.string().min(1) }))
 
 const noExtension: KFields = {}
 
@@ -588,7 +590,7 @@ class TableRecord {
 		this.#writeKeys = Object.keys(columns).filter((key) => !omitted.has(key))
 		this.#commandKeys = [...(options.commandFields ?? [])]
 		this.#publicKeys = [...(options.publicFields ?? [])]
-		Object.defineProperties(this, tableAccessors)
+		Object.defineProperties(this, tableAccessors())
 	}
 
 	get table(): TableDefinition {
@@ -704,7 +706,7 @@ class LegacyVariantRecord {
 		this.tableName = tableName
 		this.storage = storage
 		this.insertSchema = storage
-		Object.defineProperties(this, legacyAccessors)
+		Object.defineProperties(this, legacyAccessors())
 	}
 
 	get table(): TableDefinition {
@@ -830,7 +832,7 @@ class VariantBoundaryRecord {
 				throw new Error(`Missing variant configuration "${tag}"`)
 			const config = options.variants[tag]
 			assertOwnedFields(fields, timestamps === false ? ['_id', '_creationTime'] : OWNED_RESERVED)
-			const columns: KFields = timestamps === true ? { ...fields, ...timestampFields } : fields
+			const columns: KFields = timestamps === true ? { ...fields, ...timestampFields() } : fields
 			const server = config.serverFields ?? []
 			const command = config.commandFields ?? []
 			const publicKeys = config.publicFields ?? []
@@ -851,7 +853,7 @@ class VariantBoundaryRecord {
 			if (!branches.has(tag)) throw new Error(`Unknown variant configuration "${tag}"`)
 		}
 		this.#branches = branches
-		Object.defineProperties(this, variantAccessors)
+		Object.defineProperties(this, variantAccessors())
 	}
 
 	get table(): TableDefinition {
@@ -958,13 +960,13 @@ function ownAccessors(
 	return descriptors
 }
 
-const tableAccessors = ownAccessors(TableRecord.prototype, lazyMembers)
-const legacyAccessors = ownAccessors(LegacyVariantRecord.prototype, ['table'])
-const variantAccessors = ownAccessors(VariantBoundaryRecord.prototype, lazyMembers)
+const tableAccessors = /*#__PURE__*/ memoize(() => ownAccessors(TableRecord.prototype, lazyMembers))
+const legacyAccessors = /*#__PURE__*/ memoize(() => ownAccessors(LegacyVariantRecord.prototype, ['table']))
+const variantAccessors = /*#__PURE__*/ memoize(() => ownAccessors(VariantBoundaryRecord.prototype, lazyMembers))
 
 function tableBoundary<B>(tableName: string, columns: KFields, options: RuntimeTableOptions): B {
 	assertNoTransforms(tableName, columns)
-	const stored: KFields = { ...columns, ...timestampFields }
+	const stored: KFields = { ...columns, ...timestampFields() }
 	assertFieldLists(
 		stored,
 		options.serverFields ?? [],

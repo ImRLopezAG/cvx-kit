@@ -13,6 +13,8 @@ import { scopePublicationCheck, ScopeRetiredError } from './opened-scopes'
 import { deferredPersistence } from './deferred-persistence'
 import {
 	LocalClientError,
+	stateError,
+	queryEvidence,
 	clientBoundary,
 	ownedQuery,
 	mutationsInFlight,
@@ -1096,15 +1098,59 @@ function collectionForSession<
 		// SAFETY: a session id binds its first declaration; repeated callers share that collection.
 		return existing.collection as KitCollection<R, M, P>
 	}
+	type RefusalReceipt = { evidence: object | undefined; denied: boolean }
+	const refusedSubscriptions = new Map<DefaultFunctionArgs, RefusalReceipt>()
+	const admitResult = (args: DefaultFunctionArgs) => {
+		if (!refused) return true
+		const receipt = [...refusedSubscriptions].find(([input]) => encode(input) === encode(args))?.[1]
+		if (!receipt) return false
+		if (receipt.denied) {
+			if (
+				!canAcknowledge(client) ||
+				(receipt.evidence !== undefined &&
+					receipt.evidence === queryEvidence(client, options.query, args))
+			)
+				return false
+			permit = runtime.fence.acquire(refusal)
+			receipt.denied = false
+		}
+		return true
+	}
 	const scopedSubscribe = (
 		ref: Query,
 		args: DefaultFunctionArgs,
 		receive: (result: unknown) => void,
 		failed: (cause: unknown) => void,
 	): (() => void) => {
-		checkedPublication(receive, runtime.checkActive)
-		const attach = () =>
-			(options.subscriptions?.subscribe ?? subscribe.bind(null, client))(ref, args, receive, failed)
+		const receipt: RefusalReceipt = {
+			evidence: undefined,
+			denied: false,
+		}
+		refusedSubscriptions.set(args, receipt)
+		const accept = (result: unknown) => {
+			if (admitResult(args)) receive(result)
+		}
+		checkedPublication(accept, runtime.checkActive)
+		const attach = () => {
+			const off = (options.subscriptions?.subscribe ?? subscribe.bind(null, client))(
+				ref,
+				args,
+				accept,
+				(cause) => {
+					// Rechecks may replay the same refusal; a new server refusal fences every range again.
+					if (
+						!receipt.denied ||
+						receipt.evidence === undefined ||
+						receipt.evidence !== queryEvidence(client, ref, args)
+					)
+						failed(cause)
+				},
+			)
+			return () => {
+				refusedSubscriptions.delete(args)
+				off()
+			}
+		}
 		if (!options.beforeScope || 'close' in options.client) return attach()
 		let active = true
 		let off = () => {}
@@ -1126,7 +1172,13 @@ function collectionForSession<
 		preserved?.status === 'live' ||
 		preserved?.status === 'stale'
 	let permit = runtime.fence.acquire(refusal),
-		status: KitState['status'] = observed ? (preserved?.status ?? 'live') : 'loading',
+		// Saved display continuity does not grant native query receipt authority.
+		status: KitState['status'] =
+			preserved?.status === 'historical'
+				? 'historical'
+				: observed
+					? (preserved?.status ?? 'live')
+					: 'loading',
 		error: unknown,
 		hasMore = options.initialDisplay?.pages?.hasMore() ?? preserved?.hasMore ?? false
 	let scopeDetached = false
@@ -1393,6 +1445,7 @@ function collectionForSession<
 						params.write({ type: previousKeys?.has(keyOf(row)) ? 'update' : 'insert', value: row })
 					baseKeys.set(collection, keys)
 					error = undefined
+					refused = false
 					const result = whenSyncAccepted(
 						runtime.journal.publish(collection, () => params.commit()),
 					)
@@ -1507,7 +1560,7 @@ function collectionForSession<
 		if (stopped || runtime.closed) return
 		if (options.isRefusal?.(cause) ?? queryRefusal(cause)) runtime.deny(refusal, cause)
 		else {
-			error = cause
+			error = stateError(cause)
 			status = 'stale'
 			first.reject(cause)
 			state.notify()
@@ -1534,6 +1587,7 @@ function collectionForSession<
 		pages.push(page)
 		let active = true
 		page.accept = (result: unknown) => {
+			if (!admitResult(input)) return
 			if (!active || stopped || runtime.closed || result === undefined || !runtime.display(permit))
 				return
 			try {
@@ -1620,9 +1674,13 @@ function collectionForSession<
 
 		if (paginated && client.query) {
 			try {
-				await paginated.refresh((input) =>
-					ownedQuery(client, options.query, { ...initialArgs, ...input }, signal),
-				)
+				await paginated.refresh(async (input) => {
+					const args = { ...initialArgs, ...input }
+					const result = await ownedQuery(client, options.query, args, signal)
+					if (!admitResult(args))
+						throw new LocalClientError('Query has no fresh answer after refusal')
+					return result
+				})
 			} catch (cause) {
 				if (!signal.aborted) fail(cause)
 				throw cause
@@ -1633,9 +1691,12 @@ function collectionForSession<
 		if (client.query && pages.length) {
 			try {
 				await Promise.all(
-					pages.map(async (page) =>
-						page.accept(await ownedQuery(client, options.query, page.args, signal)),
-					),
+					pages.map(async (page) => {
+						const result = await ownedQuery(client, options.query, page.args, signal)
+						if (!admitResult(page.args))
+							throw new LocalClientError('Query has no fresh answer after refusal')
+						page.accept(result)
+					}),
 				)
 			} catch (cause) {
 				if (!signal.aborted) fail(cause)
@@ -2009,15 +2070,24 @@ function collectionForSession<
 					collection,
 					cause instanceof Error ? cause : new Error(String(cause)),
 				)
-			stopped = true
+			if (queryDenied) {
+				for (const [args, receipt] of refusedSubscriptions) {
+					receipt.evidence = queryEvidence(client, options.query, args)
+					receipt.denied = true
+				}
+				paginated?.invalidate()
+				for (const page of pages) page.rows = []
+				first.reject(cause)
+				first = deferred<void>()
+			} else stopped = true
 			readOwner.abort()
 			queryOwner.abort()
-			runtime.collections.delete(options.id)
-			error = pending ? undefined : cause
+			if (!queryDenied) runtime.collections.delete(options.id)
+			error = pending ? undefined : stateError(cause)
 			status = keepRows ? 'stale' : pending ? 'loading' : runtime.closed ? 'closed' : 'error'
-			stop()
+			if (!queryDenied) stop()
 			// A refusal/purge clears the authoritative collection as well as speculative rows.
-			publish = () => {}
+			if (!queryDenied) publish = () => {}
 			if (!keepRows) {
 				if (queryDenied || bindUtils) runtime.journal.reset(collection, clear)
 				else void collection.cleanup({ dependents: true })

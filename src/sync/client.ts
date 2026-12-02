@@ -16,6 +16,69 @@ export class LocalClientError extends Error {
 		this.name = 'LocalClientError'
 	}
 }
+/** Normalize opaque failures once at the boundary while preserving typed lifecycle errors. */
+export function stateError(cause: unknown): Error & { code: string } {
+	const details = cause !== null && typeof cause === 'object' ? cause : undefined
+	const message =
+		details && 'message' in details && typeof details.message === 'string' && details.message.trim()
+			? details.message
+			: typeof cause === 'string' && cause.trim()
+				? cause
+				: 'Query failed without an error message'
+	const data =
+		details && 'data' in details && details.data !== null && typeof details.data === 'object'
+			? details.data
+			: undefined
+	const code =
+		details && 'code' in details && typeof details.code === 'string' && details.code.trim()
+			? details.code
+			: data && 'code' in data && typeof data.code === 'string' && data.code.trim()
+				? data.code
+				: 'QUERY_FAILED'
+	if (
+		cause instanceof Error &&
+		cause.message.trim() &&
+		details &&
+		'code' in details &&
+		typeof details.code === 'string' &&
+		details.code.trim() &&
+		(!Object.isExtensible(cause) ||
+			Object.getOwnPropertyDescriptor(cause, 'message')?.configurable === false ||
+			Object.getOwnPropertyDescriptor(cause, 'code')?.configurable === false)
+	) {
+		// SAFETY: an immutable typed error already exposes both required fields.
+		return cause as Error & { code: string }
+	}
+	const reusable =
+		cause instanceof Error &&
+		Object.isExtensible(cause) &&
+		Object.getOwnPropertyDescriptor(cause, 'message')?.configurable !== false &&
+		Object.getOwnPropertyDescriptor(cause, 'code')?.configurable !== false
+	const error = reusable ? cause : new Error(message, { cause })
+	if (!reusable && cause instanceof Error) error.name = cause.name
+	if (!reusable && details && 'data' in details)
+		Object.defineProperty(error, 'data', { value: details.data, enumerable: true })
+	Object.defineProperty(error, 'message', {
+		value: error.message.trim() ? error.message : message,
+		enumerable: true,
+		configurable: true,
+		writable: true,
+	})
+	if (!('code' in error) || typeof error.code !== 'string' || !error.code.trim())
+		Object.defineProperty(error, 'code', { value: code, enumerable: true, configurable: true })
+	// SAFETY: the boundary installs both readable fields above.
+	return error as Error & { code: string }
+}
+const queryEvidenceReaders = new WeakMap<
+	KitClient,
+	(ref: FunctionReference<'query'>, args: DefaultFunctionArgs) => object | undefined
+>()
+/** Native result identity changes only when the server replaces this query's answer. */
+export const queryEvidence = (
+	client: KitClient,
+	ref: FunctionReference<'query'>,
+	args: DefaultFunctionArgs,
+) => queryEvidenceReaders.get(client)?.(ref, args)
 type Read = (
 	ref: FunctionReference<'query'>,
 	args: DefaultFunctionArgs,
@@ -325,8 +388,7 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 				} catch (error) {
 					// A cached refusal belongs to the last confirmed identity. Wait for
 					// this subscription's evidence before denying a newly opened scope.
-					if (eligible(ref, args, false))
-						publish(() => fail?.(error instanceof Error ? error : new Error(String(error))))
+					if (eligible(ref, args, false)) publish(() => fail?.(stateError(error)))
 				}
 			}
 			function schedule() {
@@ -369,10 +431,7 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 						ref,
 						args,
 						(value) => (native ? answer() : publish(() => receive(value))),
-						(error) =>
-							native
-								? schedule()
-								: publish(() => fail?.(error instanceof Error ? error : new Error(String(error)))),
+						(error) => (native ? schedule() : publish(() => fail?.(stateError(error)))),
 					)
 					release = watch
 					if (native) {
@@ -463,6 +522,16 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 		reads.set(boundary, read)
 	}
 	if (client.mutation) boundary.mutation = client.mutation.bind(client)
+	if (native) {
+		const evidence = (ref: FunctionReference<'query'>, args: DefaultFunctionArgs) => {
+			const base = nativeSync(client)
+			return base?.remoteQuerySet
+				.remoteQueryResults()
+				.get(base.state.queryId(getFunctionName(ref), args)!)
+		}
+		queryEvidenceReaders.set(client, evidence)
+		queryEvidenceReaders.set(boundary, evidence)
+	}
 	const canDisplay = () => notifyingVisible && eligible(undefined, {}, false)
 	if (auth) publications.set(client, canDisplay)
 	publications.set(boundary, canDisplay)

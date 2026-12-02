@@ -11,6 +11,7 @@ import { convexToJson, jsonToConvex, type Value } from 'convex/values'
 import {
 	freshClient,
 	LocalClientError,
+	stateError,
 	clientBoundary,
 	recheckClient,
 	checkedPublication,
@@ -386,7 +387,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			if (input.isRefusal?.(cause) ?? queryRefusal(cause)) {
 				clearDisplay()
 			}
-			state = { status: 'error', error: cause, hasMore: false }
+			state = { status: 'error', error: stateError(cause), hasMore: false }
 			notify()
 		}
 		const prime = () => {
@@ -724,11 +725,11 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				clearDisplay()
 				stopDisplay?.()
 				subscriptions.close()
-				state = { status: 'closed', error: cause, hasMore: false }
+				state = { status: 'closed', error: stateError(cause), hasMore: false }
 				notify()
 			},
 			fail(cause: unknown) {
-				state = { status: 'error', error: cause, hasMore: false }
+				state = { status: 'error', error: stateError(cause), hasMore: false }
 				notify()
 			},
 			dispose() {

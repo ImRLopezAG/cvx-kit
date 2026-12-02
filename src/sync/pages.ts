@@ -50,6 +50,7 @@ export function cursorPages<R extends object>(config: {
 		wanted = 1,
 		stopped = false,
 		restoring = false,
+		invalidated = false,
 		hydrating = false,
 		restoredMore = false,
 		loading: ReturnType<typeof pending> | undefined
@@ -91,7 +92,7 @@ export function cursorPages<R extends object>(config: {
 		if (stopped || hydrating) return
 		// A restored range remains historical until every saved interval has a
 		// fresh answer. Do not replace it with a fresh prefix while peers load.
-		if (restoring) {
+		if (restoring || invalidated) {
 			if (
 				pages.some(
 					(page) => !page.result || page.split || page.result.pageStatus === 'SplitRequired',
@@ -99,6 +100,7 @@ export function cursorPages<R extends object>(config: {
 			)
 				return
 			restoring = false
+			invalidated = false
 		}
 		const visible: Page<R>[] = []
 		for (const p of pages) {
@@ -274,6 +276,7 @@ export function cursorPages<R extends object>(config: {
 		pages = []
 		wanted = 1
 		restoring = false
+		invalidated = false
 		restoredMore = false
 		config.reset?.()
 		id = ++paginationId
@@ -298,12 +301,21 @@ export function cursorPages<R extends object>(config: {
 		},
 		stop() {
 			stopped = true
+			invalidated = false
 			waiting = []
 			unconfirmed.clear()
 			for (const page of pages) stopPage(page)
 			pages = []
 			loading?.reject(new Error('Collection subscription stopped'))
 			loading = undefined
+		},
+		invalidate() {
+			invalidated = true
+			const clear = (page: Page<R>) => {
+				page.result = undefined
+				if (page.split) for (const child of page.split) clear(child)
+			}
+			for (const page of pages) clear(page)
 		},
 		loadMore() {
 			if (loading) return loading.promise
@@ -381,7 +393,7 @@ export function cursorPages<R extends object>(config: {
 		async refresh(fetch: (args: DefaultFunctionArgs) => Promise<Value>) {
 			// The admitted restore already obtains fresh answers for every interval.
 			// Share that work rather than opening a second, unbounded query set.
-			if (restoring) {
+			if (restoring && !invalidated) {
 				loading ??= pending()
 				return loading.promise
 			}

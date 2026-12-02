@@ -1,0 +1,180 @@
+// @vitest-environment node
+import { expect, test } from 'vite-plus/test'
+import { makeFunctionReference } from 'convex/server'
+import { createKit, memoryAdapter } from '../src/sync'
+import { createMemoryInvalidationChannel } from '../src/sync/channel'
+import { recheckClient } from '../src/sync/client'
+import { refusalIdentity } from '../src/sync/refusal'
+import { nativeClient } from './fixture-sync/native-client'
+
+type Row = { _id: string; text: string }
+const query = makeFunctionReference<'query', {}, Row[]>('fencing:rows')
+const other = makeFunctionReference<'query', {}, Row[]>('fencing:other')
+const pages = makeFunctionReference<
+	'query',
+	{ paginationOpts: { cursor: string | null; numItems: number } },
+	{ page: Row[]; continueCursor: string; isDone: boolean }
+>('fencing:pages')
+const mutation = makeFunctionReference<'mutation', {}, null>('fencing:write')
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
+const page = (text: string, last: boolean) => ({
+	page: [{ _id: last ? 'second' : 'first', text }],
+	continueCursor: last ? 'done' : 'middle',
+	isDone: last,
+})
+
+// These anonymous sessions exercise real SDK caches and callbacks, with only the wire controlled.
+for (const sdk of ['simple', 'react'] as const) {
+	test(`${sdk}: peer refusal fences cached success through rechecks and connection callbacks`, async () => {
+		const net = nativeClient(sdk),
+			adapter = memoryAdapter(),
+			channel = createMemoryInvalidationChannel(),
+			scope = 'cached-refusal'
+		const kit = createKit({ auth: false, client: net.client, adapter, channel, scope })
+		const rows = kit.collection({ id: 'rows', query })
+		const unrelated = kit.collection({ id: 'other', query: other })
+		const identity = refusalIdentity(scope, 'fencing:rows', {})
+		try {
+			const ready = rows.preload(),
+				otherReady = unrelated.preload()
+			net.open()
+			const [id, otherId] = net.adds().map((add) => add.queryId)
+			net.transition(id!, 'success', [{ _id: 'old', text: 'private-cached' }])
+			net.transition(otherId!, 'success', [])
+			await Promise.all([ready, otherReady])
+			await rows.utils.awaitSync()
+			expect(rows.toArray.map((row) => row.text)).toEqual(['private-cached'])
+
+			channel.publish({ scope, origin: 'refusing-peer', kind: 'invalidate', identity })
+			expect(rows.toArray).toEqual([])
+			recheckClient(net.client)
+			await tick()
+			expect(rows.toArray).toEqual([])
+			net.transition(otherId!, 'success', [{ _id: 'other', text: 'unrelated' }])
+			await tick()
+			expect(rows.toArray).toEqual([])
+			expect(await adapter.pending(scope)).toContain(identity)
+			// Equal rows from a genuinely new answer must recover on the same connection too.
+			net.transition(id!, 'success', [{ _id: 'old', text: 'private-cached' }])
+			await expect.poll(() => rows.toArray.map((row) => row.text)).toEqual(['private-cached'])
+			await rows.utils.awaitSync()
+			expect(await adapter.pending(scope)).not.toContain(identity)
+			channel.publish({ scope, origin: 'refusing-peer', kind: 'invalidate', identity })
+			expect(rows.toArray).toEqual([])
+			net.disconnect()
+			await tick()
+			expect(rows.toArray).toEqual([])
+			await net.reconnect()
+			// Reconnect re-registers both queries; complete the unrelated query first.
+			net.transition(otherId!, 'success', [{ _id: 'other', text: 'reconnected' }])
+			await tick()
+			expect(rows.toArray).toEqual([])
+			expect(await adapter.pending(scope)).toContain(identity)
+
+			// A new same-query answer may contain the same rows; evidence must distinguish it.
+			net.transition(id!, 'success', [{ _id: 'old', text: 'private-cached' }])
+			await expect.poll(() => rows.toArray.map((row) => row.text)).toEqual(['private-cached'])
+			await rows.utils.awaitSync()
+			expect(await adapter.pending(scope)).not.toContain(identity)
+		} finally {
+			await kit.close()
+			await net.client.close()
+		}
+	})
+
+	test(`${sdk}: multi-page refusal requires fresh answers for every range`, async () => {
+		const net = nativeClient(sdk),
+			adapter = memoryAdapter()
+		const kit = createKit({ auth: false, client: net.client, adapter, scope: 'page-refusal' })
+		const rows = kit.collection({ id: 'rows', query: pages, pageSize: 1 })
+		try {
+			const ready = rows.preload()
+			net.open()
+			net.transition(net.adds()[0]!.queryId, 'success', page('old-first', false))
+			await ready
+			const loaded = rows.loadMore()
+			await expect.poll(() => net.adds().length).toBe(3)
+			const first = net.adds().findLast((add) => add.args[0]?.paginationOpts?.cursor === null)!
+			const second = net.adds().find((add) => add.args[0]?.paginationOpts?.cursor === 'middle')!
+			net.transition(first.queryId, 'success', page('old-first', false))
+			net.transition(second.queryId, 'success', page('old-second', true))
+			await loaded
+			await rows.utils.awaitSync()
+			expect(rows.toArray.map((row) => row.text)).toEqual(['old-first', 'old-second'])
+
+			net.transition(first.queryId, 'failure')
+			await expect.poll(() => rows.toArray).toEqual([])
+			net.transition(first.queryId, 'success', page('fresh-first', false))
+			await tick()
+			recheckClient(net.client)
+			await tick()
+			expect(rows.toArray).toEqual([])
+			// A later refusal invalidates even a range refreshed after the first refusal.
+			net.transition(second.queryId, 'failure')
+			await tick()
+			net.transition(second.queryId, 'success', page('fresh-second', true))
+			await tick()
+			expect.soft(rows.toArray).toEqual([])
+			net.transition(first.queryId, 'success', page('newest-first', false))
+			await expect
+				.poll(() => rows.toArray.map((row) => row.text))
+				.toEqual(['newest-first', 'fresh-second'])
+			await rows.utils.awaitSync()
+		} finally {
+			await kit.close()
+			await net.client.close()
+		}
+	})
+
+	test(`${sdk}: optimistic callbacks cannot recover a refusal while a native mutation is outstanding`, async () => {
+		const net = nativeClient(sdk),
+			adapter = memoryAdapter(),
+			channel = createMemoryInvalidationChannel(),
+			scope = 'overlay-refusal'
+		const kit = createKit({ auth: false, client: net.client, adapter, channel, scope })
+		const rows = kit.collection({ id: 'rows', query })
+		const identity = refusalIdentity(scope, 'fencing:rows', {})
+		try {
+			const ready = rows.preload()
+			net.open()
+			const id = net.adds()[0]!.queryId
+			net.transition(id, 'success', [{ _id: 'row', text: 'private-cached' }])
+			await ready
+			await rows.utils.awaitSync()
+			channel.publish({ scope, origin: 'refusing-peer', kind: 'invalidate', identity })
+			expect(rows.toArray).toEqual([])
+			void net.client
+				.mutation(
+					mutation,
+					{},
+					{
+						optimisticUpdate(store) {
+							store.setQuery(query, {}, [{ _id: 'row', text: 'local-overlay' }])
+						},
+					},
+				)
+				.catch(() => {})
+			await expect.poll(() => net.mutations().length).toBe(1)
+			await tick()
+			expect(net.client.connectionState().hasInflightRequests).toBe(true)
+			expect(rows.toArray).toEqual([])
+			recheckClient(net.client)
+			await tick()
+			expect(rows.toArray).toEqual([])
+			expect(await adapter.pending(scope)).toContain(identity)
+
+			// Even a fresh base must not authorize publication of the still-active overlay.
+			net.transition(id, 'success', [{ _id: 'row', text: 'fresh-server' }])
+			await tick()
+			expect(rows.toArray).toEqual([])
+			expect(await adapter.pending(scope)).toContain(identity)
+			net.rejectMutation()
+			await expect.poll(() => rows.toArray.map((row) => row.text)).toEqual(['fresh-server'])
+			await rows.utils.awaitSync()
+			expect(await adapter.pending(scope)).not.toContain(identity)
+		} finally {
+			await kit.close()
+			await net.client.close()
+		}
+	})
+}

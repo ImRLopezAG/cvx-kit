@@ -12,12 +12,17 @@ are this file's matching section.
 
 ## [Unreleased]
 
-### Fixed
+## [2.0.0-rc.19]
 
-- Warm sync reloads keep `historical` status while saved rows remain visible during same-scope confirmation. Screens that show a skeleton for `loading` no longer blink when confirmed preparation reopens the collection.
-- Paginated sync collections retain their saved page intervals across same-scope confirmation, including ranges still receiving fresh answers. Changing query arguments starts a new range.
-- Sync queries recover from a refusal during a slow token refresh when a fresh, confirmed server answer succeeds. Refused rows still disappear immediately; cached answers and optimistic updates cannot restore them.
-- Sync collection errors expose a readable message and code, including errors thrown as objects, strings or `undefined`. Convex error codes are retained.
+Fixes what one application found on rc.17. All changes are in the experimental sync module.
+
+### Fixed (experimental sync)
+
+- On some warm reloads a collection's status went from `historical` back to `loading` for 35 to 55 ms while its saved rows were still there, so a screen that draws a skeleton for `loading` blinked. Once rows are showing, status stays `historical` until it becomes `live`.
+- A paginated collection keeps all its saved pages while its scope finishes opening. It could fall back to the first page.
+- A query the server refused while a token was being refreshed stayed in `error` until a reload. The kit now keeps the subscription, and the collection recovers when the server answers that query successfully for the confirmed viewer. Refused rows are still removed at once, from memory and from the device, and only a new answer from the server brings rows back.
+- `awaitSync()` rejects while a query is refused. It could wait without end.
+- An error in a collection's state always has a `message` and a `code`.
 
 ## [2.0.0-rc.18]
 

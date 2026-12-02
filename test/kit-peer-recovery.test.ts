@@ -12,8 +12,13 @@ const pageQuery = makeFunctionReference<
 >('peer:rows')
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('peer:rows')
 for (const sdk of ['simple', 'react'] as const)
-	for (const resultKind of ['array', 'object', 'page'] as const) {
-		test(`${sdk} ${resultKind}: peer recovery requests an own answer even with a native cache keeper`, async () => {
+	for (const { resultKind, shared } of [
+		{ resultKind: 'array', shared: false },
+		{ resultKind: 'object', shared: false },
+		{ resultKind: 'page', shared: false },
+		{ resultKind: 'array', shared: true },
+	] as const) {
+		test(`${sdk} ${resultKind} shared=${shared}: peer recovery requests an own answer even with a native cache keeper`, async () => {
 			const first = nativeClient(sdk),
 				second = nativeClient(sdk)
 			const channel = createMemoryInvalidationChannel()
@@ -23,8 +28,14 @@ for (const sdk of ['simple', 'react'] as const)
 					: resultKind === 'object'
 						? { _id: id }
 						: [{ _id: id }]
+			const sharedAdapter = memoryAdapter()
 			const kits = [first, second].map((net) =>
-				createKit({ client: net.client, adapter: memoryAdapter(), channel, scope: 'A' }),
+				createKit({
+					client: net.client,
+					adapter: shared ? sharedAdapter : memoryAdapter(),
+					channel,
+					scope: 'A',
+				}),
 			)
 			const rows = kits.map((kit) =>
 				resultKind === 'page'

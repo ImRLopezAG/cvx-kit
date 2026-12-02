@@ -23,7 +23,12 @@ export async function peerRecoveryBrowser({ sdk, name, resultKind }) {
 	const input = net.adds()[0].args[0]
 	const keep =
 		'onUpdate' in net.client
-			? net.client.onUpdate(query, input, () => {})
+			? net.client.onUpdate(
+					query,
+					input,
+					() => {},
+					() => {},
+				)
 			: net.client.watchQuery(query, input).onUpdate(() => {})
 	net.transition(net.adds()[0].queryId, 'success', value('private'))
 	await ready

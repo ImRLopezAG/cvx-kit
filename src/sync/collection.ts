@@ -2607,13 +2607,10 @@ function session(
 					allows: permit.allows,
 					async complete() {
 						await acknowledge()
-						if (
-							ack.recovery &&
-							acks.get(permit.key) === ack &&
-							ack.allows() &&
-							!closed &&
-							!store.needsGrant(permit.key)
-						) {
+						if (ack.recovery && acks.get(permit.key) === ack && ack.allows() && !closed) {
+							// A peer may own a newer durable marker for this same refusal.
+							// Request its own answer even when our conditional acknowledgement
+							// preserves that marker; the notification never grants access.
 							ack.recovery = false
 							broadcast(permit.key, 'recover')
 						}

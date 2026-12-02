@@ -182,7 +182,7 @@ function requestScope(
 	current.operation = operation
 	void operation.catch((cause) => {
 		if (current.operation !== operation || !current.owners.size) return
-		current.failed = true
+		current.failed ||= confirmed
 		// A failed shared open must not leave the previous or partial scope visible.
 		current.target = null
 		current.operation = undefined

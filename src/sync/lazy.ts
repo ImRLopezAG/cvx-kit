@@ -604,6 +604,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				(...args: never[]) => {
 					if (retired) return rejectedDeliveryReply(state.error)
 					if (released || closed) return rejectedDeliveryReply(unavailable())
+					if (target) return mutations[alias]!(...args)
 					if (requested === null)
 						return rejectedDeliveryReply(
 							new LocalClientError(
@@ -611,7 +612,6 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 								'VIEWER_UNCONFIRMED',
 							),
 						)
-					if (target) return mutations[alias]!(...args)
 					if (
 						!canAdmit(clientBoundary(input.client, input.auth)) &&
 						!(requested === initialScope && freshClient(input.client))

@@ -12,6 +12,22 @@ are this file's matching section.
 
 ## [Unreleased]
 
+## [2.0.0-rc.17]
+
+Fixes a lost write in rc.16 and what two applications found on it. All changes are in the experimental sync module.
+
+### Fixed (experimental sync)
+
+- rc.16 threw away a queued write when the user signed out and back in, or another user signed in and the first returned, without a page reload. The write had been stored on the device; its promise rejected with `VIEWER_UNCONFIRMED` and the server never received it. A stored write now belongs to its scope: a change of sign-in never removes it, and it is sent once when that scope is open again with a confirmed viewer. Only a write that is still held in memory, issued while the scope was opening, is rejected when the identity is replaced before it is stored.
+- With a kit created with `scope: null` and opened at first render, rows stayed hidden while a confirmed `beforeScope` was running. Rows of a scope that is not purged show during that time, as in rc.15.
+- A purged scope that opens again no longer reports `live` with no rows for a moment.
+- With the registry, after the browser database is replaced under the page `KitScope` keeps the rows readable and `storageUnavailable` true until the app retries. rc.16 could clear them.
+
+### Changed (experimental sync)
+
+- `pauseReason` is `confirming` until the first connection attempt has finished, not `offline`, so an offline notice does not flash on every page load. It is `storage` when storage is unusable and `preparing` while a confirmed `beforeScope` runs.
+- `pendingCount` and `pending` do not include a write that is still held in memory while a scope opens. Track the returned promise's `.stored` for that write.
+
 ## [2.0.0-rc.16]
 
 Fixes the regressions two applications found on rc.15. All changes are in the experimental sync module.

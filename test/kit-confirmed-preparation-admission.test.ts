@@ -216,3 +216,117 @@ for (const sdk of ['simple', 'react'] as const)
 				await net.client.close()
 			}
 		})
+
+for (const sdk of ['simple', 'react'] as const)
+	for (const scenario of ['insert-key', 'invalid-args', 'unconfirmed-identity'] as const)
+		test(`${sdk}: preparation ${scenario} retains identity and observes hook failure`, async () => {
+			const net = nativeClient(sdk),
+				adapter = memoryAdapter()
+			const key = JSON.stringify([
+				1,
+				'A',
+				'collection',
+				'preparing:rows',
+				'rows',
+				null,
+				'',
+				'{}',
+				true,
+			])
+			await adapter.write('A', key, '[{"_id":"one","name":"saved"}]')
+			let release!: () => void,
+				reject!: (error: Error) => void,
+				preparing = false
+			const gate = new Promise<void>((yes, no) => {
+				release = yes
+				reject = no
+			})
+			const unhandled: Error[] = []
+			const recordUnhandled = (error: Error) => {
+				unhandled.push(error)
+			}
+			process.on('unhandledRejection', recordUnhandled)
+			const localIds: string[] = []
+			const kit = createKit({
+				client: net.client,
+				adapter,
+				scope: 'A',
+				beforeScope: async (_, state) => {
+					if (state.confirmed) {
+						preparing = true
+						await gate
+					}
+				},
+			})
+			const rows = kit.collection({
+				id: 'rows',
+				query,
+				mutations: {
+					insert: {
+						mutation,
+						optimistic: (args, tx) => {
+							const id = tx.localId()
+							localIds.push(id)
+							tx.insert({ _id: id, name: args.name })
+						},
+					},
+				},
+			})
+			try {
+				await rows.preload()
+				net.open()
+				net.client.setAuth(
+					async () => 'A',
+					() => {},
+				)
+				await tick()
+				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', name: 'server' }])
+				await expect.poll(() => preparing).toBe(true)
+				if (scenario === 'unconfirmed-identity') {
+					net.client.setAuth(
+						async () => 'B',
+						() => {},
+					)
+					await tick()
+				}
+				// Deliberately cross the serializer boundary with an unsupported Convex value.
+				const input =
+					scenario === 'invalid-args'
+						? { name: 'invalid', unsupported: () => {} }
+						: { name: 'inserted' }
+				const reply = rows.mutations.insert(input)
+				const caller = observe(reply),
+					stored = observe(reply.stored)
+				if (scenario === 'insert-key') {
+					const preview = rows.toArray.find((row) => row.name === 'inserted')!
+					expect(preview).toBeDefined()
+					const rendererKey = rows.utils.getRowKey(preview)
+					expect(stored.status).toBe('pending')
+					release()
+					await kit.setScope('A')
+					await reply.stored
+					await expect.poll(() => rows.toArray.some((row) => row.name === 'inserted')).toBe(true)
+					const queued = rows.toArray.find((row) => row.name === 'inserted')!
+					expect(queued._id).toBe(preview._id)
+					expect(rows.utils.getRowKey(queued)).toBe(rendererKey)
+					expect(new Set(localIds).size).toBe(1)
+					expect(await adapter.outbox!('A', (state) => state.entries[0]?.clientKey)).toBe(
+						preview._id,
+					)
+					expect(caller.status).toBe('pending')
+				} else {
+					await expect.poll(() => caller.status).toBe('rejected')
+					expect(stored.status).toBe('rejected')
+					reject(new Error('held hook failure after handled refusal'))
+					for (let n = 0; n < 4; n++) await tick()
+					expect(unhandled).toEqual([])
+					expect(await adapter.outbox!('A', (state) => state.entries.length)).toBe(0)
+					expect(net.mutations()).toHaveLength(0)
+				}
+			} finally {
+				release()
+				await kit.close().catch(() => {})
+				await net.client.close()
+				process.off('unhandledRejection', recordUnhandled)
+			}
+		})

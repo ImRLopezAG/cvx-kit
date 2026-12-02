@@ -251,7 +251,11 @@ const detachScope = new WeakMap<object, (preserve?: boolean) => void>()
 // Preparation previews never enter the outgoing lifetime's durable queue.
 const preparationPreviews = new WeakMap<
 	object,
-	Map<string, (input: DefaultFunctionArgs) => () => void>
+	Map<string, (input: DefaultFunctionArgs) => { clientKey: string; stop(): void }>
+>()
+const preparedAdmissions = new WeakMap<
+	Function,
+	(input: DefaultFunctionArgs, clientKey?: string) => DeliveryReply<unknown>
 >()
 const baseKeys = new WeakMap<object, Set<Key>>()
 // Retain the installed declaration through detach; argument thunks may already have changed.
@@ -867,6 +871,8 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 				(...args: Parameters<Functions<F>[string]>) => {
 					if (mutation && unavailable()) {
 						const preparing = confirmation()
+						// Early identity/serialization refusals still own this derived rejection.
+						void preparing?.catch(() => {})
 						if (!preparing)
 							return rejectedDeliveryReply(
 								new LocalClientError(
@@ -889,14 +895,14 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 						} catch (cause) {
 							return rejectedDeliveryReply(cause)
 						}
-						const stopPreview = preparationPreviews.get(collection)?.get(alias)?.(input)
+						const preview = preparationPreviews.get(collection)?.get(alias)?.(input)
 						const stored = deferred<void>()
 						const prepared = preparing.catch((cause) => {
 							throw scopePreparationError(cause)
 						})
 						const reply = prepared
 							.then(() => {
-								stopPreview?.()
+								preview?.stop()
 								if (unavailable() || disposed)
 									throw new LocalClientError(
 										'The kit is closed or switching scope',
@@ -908,14 +914,12 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 										'VIEWER_UNCONFIRMED',
 									)
 								// SAFETY: this is the same alias's validated argument object, now owned by the replacement session.
-								const actual = read()[alias](
-									...([input] as Parameters<Functions<F>[string]>),
-								) as DeliveryReply<unknown>
+								const actual = preparedAdmissions.get(read()[alias])!(input, preview?.clientKey)
 								void actual.stored.then(stored.resolve, stored.reject)
 								return actual
 							})
 							.catch((cause) => {
-								stopPreview?.()
+								preview?.stop()
 								stored.reject(cause)
 								throw cause
 							})
@@ -1682,7 +1686,7 @@ function collectionForSession<
 		await refresh()
 		return pages.flatMap((page) => page.rows)
 	})
-	const previews = new Map<string, (input: DefaultFunctionArgs) => () => void>()
+	const previews = new Map<string, (input: DefaultFunctionArgs) => { clientKey: string; stop(): void }>()
 	preparationPreviews.set(collection, previews)
 	// SAFETY: each mapped alias invokes its supplied mutation ref with its inferred args.
 	collection.mutations = Object.fromEntries(
@@ -1704,7 +1708,10 @@ function collectionForSession<
 					onPredictionError: () => {},
 				})
 				void preview.catch(() => {})
-				return () => answer.reject(new LocalClientError('Preparation preview replaced'))
+				return {
+					clientKey: localId,
+					stop: () => answer.reject(new LocalClientError('Preparation preview replaced')),
+				}
 			})
 			runtime.queue.register(registration, {
 				targets,
@@ -1792,31 +1799,32 @@ function collectionForSession<
 						runtime.rowKeys.set(String(key), entry.clientKey)
 				},
 			})
-			return [
-				alias,
-				(input: DefaultFunctionArgs = {}) => {
-					if (
-						options.pending ||
-						(runtime.awaitingEvidence && (!options.waitForEvidence || !freshClient(options.client)))
+			const admit = (input: DefaultFunctionArgs, clientKey?: string) => {
+				if (
+					options.pending ||
+					(runtime.awaitingEvidence && (!options.waitForEvidence || !freshClient(options.client)))
+				)
+					return rejectedDeliveryReply(
+						new LocalClientError(
+							'The viewer is not confirmed; mutations require a confirmed scope',
+							'VIEWER_UNCONFIRMED',
+						),
 					)
-						return rejectedDeliveryReply(
-							new LocalClientError(
-								'The viewer is not confirmed; mutations require a confirmed scope',
-								'VIEWER_UNCONFIRMED',
-							),
-						)
-					if ((stopped && !refused) || runtime.closed)
-						return rejectedDeliveryReply(error ?? new Error('Collection is closed'))
-					if (!client.mutation)
-						return rejectedDeliveryReply(new Error('This Convex client has no mutation method'))
-					runtime.start()
-					return runtime.queue.enqueue(
-						registration,
-						getFunctionName(config.mutation),
-						mutationArgs(input),
-					)
-				},
-			]
+				if ((stopped && !refused) || runtime.closed)
+					return rejectedDeliveryReply(error ?? new Error('Collection is closed'))
+				if (!client.mutation)
+					return rejectedDeliveryReply(new Error('This Convex client has no mutation method'))
+				runtime.start()
+				return runtime.queue.enqueue(
+					registration,
+					getFunctionName(config.mutation),
+					mutationArgs(input),
+					clientKey,
+				)
+			}
+			const mutate = (input: DefaultFunctionArgs = {}) => admit(input)
+			preparedAdmissions.set(mutate, admit)
+			return [alias, mutate]
 		}),
 	) as Functions<M>
 	async function predictionLanded(

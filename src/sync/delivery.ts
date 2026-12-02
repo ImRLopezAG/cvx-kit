@@ -1386,7 +1386,7 @@ export function deliveryQueue(config: {
 		unregister(key: string) {
 			definitions.delete(key)
 		},
-		enqueue(key: string, name: string, args: DefaultFunctionArgs) {
+		enqueue(key: string, name: string, args: DefaultFunctionArgs, clientKey?: string) {
 			const unavailable = config.admissionError?.()
 			if (unavailable !== undefined) return rejectedDeliveryReply(unavailable)
 			if (closed || purging)
@@ -1404,7 +1404,7 @@ export function deliveryQueue(config: {
 				targets: [...definition.targets],
 				delivery: 'queued',
 				createdAt: Date.now(),
-				clientKey: 'sync:local:' + id,
+				clientKey: clientKey ?? 'sync:local:' + id,
 			}
 			const current = token(id),
 				admittedIn = admissionGeneration

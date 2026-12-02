@@ -12,16 +12,25 @@ are this file's matching section.
 
 ## [Unreleased]
 
-### Experimental sync (proposed rc.15)
+## [2.0.0-rc.15]
 
-- Strip reserved TanStack `$` row metadata from copied mutation inputs before prediction, storage and send. Caller values remain unchanged.
-- `online` reports transport connectivity. `canDeliver` reports whether current identity, source evidence and activation permit sending. Same-viewer token refresh does not make an open transport offline.
-- Lazy-load the sync engine and open IndexedDB in parallel with connection and authentication. Consumed queries register when their consumers mount, including paginated queries; unused declarations stay idle.
-- `live` means current-viewer server rows are showing and can precede `canDeliver`. `await kit.setScope(scope)` is the barrier for the requested activation; an initial provisional open does not wait for future authentication. Once the viewer is confirmed, await the current scope request before flushing. `flushWrites()` during confirmation still rejects.
-- Keep saved rows from replacing a current answer, including empty results and confirmation during token refresh, and preserve page cursor state when the engine takes ownership. Refusal, retirement and viewer checks still fence display and writes.
-- Read durable ACTIVE-lifetime authority once per session open before registry-backed collections publish server rows or restore saved previews. The shell and engine share the result, and ready server answers publish in their SDK callback. Retirement committed before the open read prevents display; retirement after it clears rows when its channel notice arrives. Every durable effect remains transactionally epoch-fenced. Query subscriptions still start early.
-- Clear displayed rows when the confirmed host `beforeScope` hook rejects, report the error through `KitScope onError`, and allow a retry through `kit.setScope(scope)`. An internal storage failure after a successful hook can retain authorized rows; it is not treated as a server refusal.
-- In measured Accord startup with the scope registry enabled, first Authenticate was 27–30 ms behind plain hooks at RTT 0; live rows were about 31 ms behind at RTT 0, 20 ms at RTT 20, 8 ms at RTT 50 and 7 ms at RTT 80. Saved rows appeared about 40 ms ahead at RTT 50 and 85 ms ahead at RTT 80, but did not beat hooks at RTT 20. Open-time checking removes the per-answer extra round trip. Some live-row medians remain 0.1–2.0 ms slower than the earlier epoch-only revision; the former roughly 5 ms claim does not describe this configuration.
+Fixes what a run inside a real application and an interleaved timing run found on rc.14. All changes are in the experimental sync module.
+
+### Changed (experimental sync)
+
+- The sync engine and the IndexedDB adapter load in the background, started by `createKit` and `indexedDbAdapter()` alongside the connection. `kit.collection()` still returns a real TanStack DB collection at once.
+- A collection's Convex query is sent when something first reads or subscribes to it, in the same batch as plain hooks, paginated queries included. A declared collection nothing reads does not subscribe, and one with no subscribers is released after five minutes. rc.14 subscribed every declared collection when the scope opened and sent paginated queries late.
+- `live` means the current viewer's rows from the server are showing. Rows no longer wait for `beforeScope` to finish or for storage to be ready. Whether writes can be sent is `canDeliver` in write state; `await kit.setScope(scope)` resolves when the scope is fully open. `flushWrites()` still rejects while the scope is being confirmed.
+- Write state: `online` now only says whether the connection is up. It no longer turns false during a token refresh for the same viewer or while a write is being sent. `canDeliver` is new.
+- With the registry, the kit reads once, when a scope opens, whether that scope has been purged; a purged scope shows no rows. A purge by another tab after that reaches this tab by the cross-tab message: until it arrives new rows of the same viewer can still appear, as rows already on screen always could. Nothing is saved or sent for a purged scope.
+- Measured against plain hooks in a production bundle (Chromium, registry on): with a backend that answers at once the kit authenticates and shows rows about 30 ms later, because TanStack DB and the collection shell load with the page. At a 20 ms round trip saved rows appear about 9 ms after hooks' rows and live rows about 20 ms after. At 50 ms and 80 ms saved rows appear 40 ms and 85 ms sooner than hooks' rows, and live rows about 8 ms later.
+
+### Fixed (experimental sync)
+
+- A row read from a collection can be passed as mutation arguments. Fields TanStack DB adds, such as `$collectionId`, are removed from the arguments; rc.14 sent them and Convex rejected the call.
+- Saved rows are no longer shown after rows from the server have arrived.
+- `hasMore` no longer changes briefly while a paginated collection opens.
+- `KitScope` calls `onError` once when `beforeScope` rejects.
 
 ## [2.0.0-rc.14]
 

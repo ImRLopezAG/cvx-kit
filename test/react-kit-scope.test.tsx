@@ -176,6 +176,11 @@ test.each(storageKinds)(
 			expect(await fixture.store.read('b', key('b'))).toBeUndefined()
 			expect(await fixture.store.pending('b')).toContain(refusalIdentity('b', 'gate:rows', {}))
 			await answer('b')
+			// The confirming answer predates opening the durably refused scope.
+			await expect.poll(() => calls.mock.calls.some(([s]) => s === 'b')).toBe(true)
+			await calls.mock.results[calls.mock.calls.findIndex(([s]) => s === 'b')]!.value
+			await expect(rows.utils.awaitSync()).rejects.toThrow()
+			await answer('b')
 			await expect.poll(() => fixture.store.read('b', key('b'))).toBe('[{"_id":"b"}]')
 			// A different organisation with the same token fetcher has no confirmation cycle.
 			scope = 'b:org2'

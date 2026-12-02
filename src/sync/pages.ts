@@ -59,6 +59,7 @@ export function cursorPages<R extends object>(config: {
 	let waiting: Page<R>[] = [],
 		admitting = false
 	let restoredSnapshot: SavedPages<R> | undefined
+	let rebind = false
 	const unconfirmed = new Set<Page<R>>()
 	const input = (page: Page<R>): DefaultFunctionArgs => {
 		const paginationOpts: DefaultFunctionArgs = { numItems: config.size, cursor: page.cursor, id }
@@ -300,9 +301,22 @@ export function cursorPages<R extends object>(config: {
 		},
 		configure(next: typeof config) {
 			config = next
+			rebind = true
 		},
 		start() {
 			stopped = false
+			if (rebind) {
+				rebind = false
+				invalidated = true
+				// Adoption changes admission authority, including callbacks already installed.
+				for (const page of pages) {
+					stopPage(page)
+					page.split = undefined
+					page.active = true
+					page.result = undefined
+				}
+				for (const page of pages) subscribe(page)
+			}
 			if (!pages.length) {
 				const first = make(null)
 				pages.push(first)

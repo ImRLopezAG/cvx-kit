@@ -1,7 +1,7 @@
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- The client boundary preserves SDK lifecycle provenance independently of server error text. */
 import type { KitClient } from './collection'
 import { getFunctionName, type FunctionReference, type DefaultFunctionArgs } from 'convex/server'
-import type { Value } from 'convex/values'
+import { convexToJson, type Value } from 'convex/values'
 
 /** Created only at the local SDK boundary, never inferred from a server's message. */
 export class LocalClientError extends Error {
@@ -79,6 +79,41 @@ export const queryEvidence = (
 	ref: FunctionReference<'query'>,
 	args: DefaultFunctionArgs,
 ) => queryEvidenceReaders.get(client)?.(ref, args)
+// A refusal outlives every kit/collection using the same SDK client.
+const deniedQueryReceipts = new WeakMap<
+	KitClient,
+	Map<
+		string,
+		Map<
+			string,
+			{ ref: FunctionReference<'query'>; args: DefaultFunctionArgs; evidence: object | undefined }
+		>
+	>
+>()
+export const deniedQueryReceipt = (
+	client: KitClient,
+	identity: string,
+	args: DefaultFunctionArgs,
+) => deniedQueryReceipts.get(client)?.get(identity)?.get(receiptArgs(args))
+export function denyQueryReceipt(
+	client: KitClient,
+	identity: string,
+	ref: FunctionReference<'query'>,
+	args: DefaultFunctionArgs,
+) {
+	const scopes = deniedQueryReceipts.get(client)!
+	let queries = scopes.get(identity)
+	if (!queries) scopes.set(identity, (queries = new Map()))
+	queries.set(receiptArgs(args), { ref, args, evidence: queryEvidence(client, ref, args) })
+}
+/** A new refusal replaces prior receipts even while their collections are released. */
+export function denyClientQueryReceipts(client: KitClient, identity: string) {
+	for (const receipt of deniedQueryReceipts.get(client)?.get(identity)?.values() ?? [])
+		receipt.evidence = queryEvidence(client, receipt.ref, receipt.args)
+}
+export function clearDeniedQueryReceipts(client: KitClient, identity: string) {
+	deniedQueryReceipts.get(client)?.delete(identity)
+}
 type Read = (
 	ref: FunctionReference<'query'>,
 	args: DefaultFunctionArgs,
@@ -319,6 +354,8 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 			return close.apply(this, args)
 		}
 	}
+	const denied = deniedQueryReceipts.get(client) ?? new Map()
+	deniedQueryReceipts.set(client, denied)
 	const boundary: KitClient = {
 		onUpdate(ref, args, receive, fail) {
 			if (closed) {
@@ -521,6 +558,7 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 		reads.set(client, read)
 		reads.set(boundary, read)
 	}
+	deniedQueryReceipts.set(boundary, denied)
 	if (client.mutation) boundary.mutation = client.mutation.bind(client)
 	if (native) {
 		const evidence = (ref: FunctionReference<'query'>, args: DefaultFunctionArgs) => {
@@ -596,4 +634,9 @@ function subscription(release: () => void) {
 		}
 	}
 	return Object.assign(once, { unsubscribe: once, getCurrentValue: () => undefined })
+}
+
+function receiptArgs(args: DefaultFunctionArgs) {
+	// SAFETY: query arguments are Convex records, validated by the SDK serializer.
+	return JSON.stringify(convexToJson(args as Value))
 }

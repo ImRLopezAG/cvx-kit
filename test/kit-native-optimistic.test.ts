@@ -362,6 +362,10 @@ test.each(storageKinds)('%s native overlay cannot acknowledge a saved refusal', 
 		expect(await fixture.store.pending(scope)).toContain(identity)
 		expect(rows.toArray).toEqual([])
 		net.rejectMutation()
+		await expect(rows.utils.awaitSync()).rejects.toThrow()
+		expect(rows.toArray).toEqual([])
+		expect(await fixture.store.pending(scope)).toContain(identity)
+		net.transition(net.adds()[0]!.queryId, 'success', [])
 		await rows.utils.awaitSync()
 		expect(await fixture.store.pending(scope)).not.toContain(identity)
 	} finally {

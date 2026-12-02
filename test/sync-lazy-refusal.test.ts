@@ -1,0 +1,111 @@
+// @vitest-environment node
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { resolve } from 'node:path'
+import { expect, test } from 'vite-plus/test'
+
+for (const sdk of ['simple', 'react'] as const)
+	for (const scenario of ['pending-markers', 'adopted-pages', 'adopted-split'] as const) {
+		test(`${sdk}: lazy refusal survives ${scenario}`, () => {
+			const directory = mkdtempSync(resolve(tmpdir(), 'sync-lazy-display-'))
+			try {
+				// Hold the real engine continuation without exposing a production loader hook.
+				const source = readFileSync(resolve('src/sync/lazy.ts'), 'utf8')
+					.replace(
+						"loading = import('./collection')",
+						"loading = globalThis.engineGate.then(() => import('./collection'))",
+					)
+					.replace(
+						/(['"])(\.\/[^'"]+)\1/g,
+						(_match, quote, name) => quote + resolve('src/sync', name) + quote,
+					)
+					.replace(
+						/from '(@tanstack\/db|convex\/server|convex\/values)'/g,
+						(_match, name) => `from '${import.meta.resolve(name)}'`,
+					)
+				writeFileSync(resolve(directory, 'lazy.ts'), source)
+				writeFileSync(
+					resolve(directory, 'probe.ts'),
+					`
+import assert from 'node:assert/strict'
+import { createKit } from './lazy.ts'
+import { memoryAdapter } from ${JSON.stringify(resolve('src/sync/persistence.ts'))}
+import { nativeClient } from ${JSON.stringify(resolve('test/fixture-sync/native-client.ts'))}
+import { makeFunctionReference } from ${JSON.stringify(import.meta.resolve('convex/server'))}
+import { createMemoryInvalidationChannel } from ${JSON.stringify(resolve('src/sync/channel.ts'))}
+import { recheckClient } from ${JSON.stringify(resolve('src/sync/client.ts'))}
+import { refusalIdentity } from ${JSON.stringify(resolve('src/sync/refusal.ts'))}
+await import(${JSON.stringify(resolve('src/sync/collection.ts'))})
+const tick = () => new Promise(resolve => setTimeout(resolve, 20))
+let load
+globalThis.engineGate = new Promise(resolve => { load = resolve })
+const net = nativeClient(${JSON.stringify(sdk)})
+const scenario = ${JSON.stringify(scenario)}
+const storage = memoryAdapter(), channel = createMemoryInvalidationChannel()
+let releaseMarkers
+const markerGate = new Promise(resolve => { releaseMarkers = resolve })
+const adapter = scenario === 'pending-markers'
+ ? {...storage, async pending(scope) { const markers = await storage.pending(scope); await markerGate; return markers }}
+ : storage
+const kit = createKit({ client:net.client, adapter, channel, scope:'A', auth:false })
+const query = makeFunctionReference('rows:page')
+const rows = kit.collection({ id:'rows', query, pageSize:2 })
+const observer = rows.subscribeChanges(() => {})
+net.open()
+const first = net.adds()[0].queryId
+const value = {page:[{_id:'private'}],continueCursor:'next',isDone:false}
+net.transition(first, 'success', value)
+await tick()
+const identity = refusalIdentity('A','rows:page',{})
+if (scenario === 'adopted-split') {
+ net.transition(first, 'success', {...value, page:[], splitCursor:'middle',pageStatus:'SplitRequired'})
+ await tick()
+ const children = net.adds().slice(-2)
+ assert.equal(children.length,2)
+ net.transition(children[0].queryId,'success',{page:[{_id:'left'}],continueCursor:'middle',isDone:false})
+ await tick()
+ load()
+ for(let i=0;i<10;i++) await tick()
+ for(const [i,child] of children.entries()) net.transition(child.queryId,'success',{page:[{_id:i?'right':'left'}],continueCursor:i?'next':'middle',isDone:i===1})
+ for(let i=0;i<10;i++) await tick()
+ assert.deepEqual(rows.toArray.map(row=>row._id),['left','right'],'pending split resumes after adoption')
+ observer.unsubscribe();await kit.close();await net.client.close()
+ console.log('passed')
+ process.exit(0)
+}
+if (scenario === 'adopted-pages') {
+ assert.deepEqual(rows.toArray.map(row => row._id), ['private'])
+ const shell = rows.config.sync
+ load()
+ for(let i=0;i<15 && rows.config.sync === shell;i++) await tick()
+ assert.notEqual(rows.config.sync, shell)
+ await rows.utils.awaitSync()
+ assert.deepEqual(rows.toArray.map(row => row._id), ['private'])
+}
+channel.publish({scope:'A',origin:'peer',kind:'invalidate',identity})
+assert.deepEqual(rows.toArray, [])
+releaseMarkers()
+for(let i=0;i<5;i++) { recheckClient(net.client); await tick() }
+assert.deepEqual(rows.toArray, [], 'cached replay after refusal cannot publish')
+assert.deepEqual(await storage.entries('A'), [])
+net.transition(first, 'success', value)
+for(let i=0;i<10 && !rows.toArray.length;i++) await tick()
+assert.deepEqual(rows.toArray.map(row=>row._id), ['private'], 'fresh equal-data answer recovers')
+load()
+for(let i=0;i<10;i++) await tick()
+await rows.utils.awaitSync()
+observer.unsubscribe();await kit.close();await net.client.close()
+console.log('passed')
+`,
+				)
+				const output = execFileSync('bun', ['--no-env-file', resolve(directory, 'probe.ts')], {
+					encoding: 'utf8',
+					timeout: 15000,
+				})
+				expect(output.trim()).toBe('passed')
+			} finally {
+				rmSync(directory, { recursive: true, force: true })
+			}
+		})
+	}

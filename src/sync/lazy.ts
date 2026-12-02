@@ -20,6 +20,10 @@ import {
 	canAdmit,
 	canPublish,
 	canAcknowledge,
+	queryEvidence,
+	deniedQueryReceipt,
+	denyQueryReceipt,
+	denyClientQueryReceipts,
 } from './client'
 import { cursorPages } from './pages'
 import { queryRows } from './query-result'
@@ -99,6 +103,8 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 		| {
 				scope: string
 				promise: Promise<number>
+				refusals: Set<string>
+				refusalsLoaded: boolean
 				bound?: number
 				error?: ScopeRetiredError
 				check(): Promise<void> | undefined
@@ -156,6 +162,8 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 		earlyEpoch = {
 			scope,
 			promise,
+			refusals: new Set(),
+			refusalsLoaded: !('close' in input.client),
 			check,
 			stop() {
 				stopped = true
@@ -169,6 +177,16 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				})
 				.catch(() => {})
 		} else stop = subscribe(input.adapter)
+		if ('close' in input.client)
+			void Promise.resolve(input.adapter)
+				.then((adapter) => adapter?.pending(scope) ?? [])
+				.then((markers) => {
+					if (closed || epoch !== generation || !earlyEpoch) return
+					for (const key of markers) if (key !== null) earlyEpoch.refusals.add(key)
+					earlyEpoch.refusalsLoaded = true
+					recheckClient(clientBoundary(input.client, input.auth))
+				})
+				.catch(() => {})
 		void check()?.catch(() => {})
 		void promise
 			.then((bound) => {
@@ -333,6 +351,10 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			'close' in input.client,
 			input.auth,
 			() => (target ? undefined : earlyEpoch?.check()),
+			(identity) =>
+				earlyEpoch?.scope === requested && earlyEpoch.refusalsLoaded
+					? earlyEpoch.refusals.has(identity)
+					: undefined,
 		)
 		const keyOf =
 			declaration.getKey ??
@@ -341,6 +363,55 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 					return row._id
 				throw new Error('kitCollection requires getKey for rows without _id')
 			})
+		const displayReceipts = new Map<
+			string,
+			{ args: DefaultFunctionArgs; evidence: object | undefined }
+		>()
+		const displayIdentity = () =>
+			requested === null
+				? undefined
+				: refusalIdentity(requested, getFunctionName(declaration.query), initialArgs)
+		const captureDisplayReceipt = (args: DefaultFunctionArgs) => {
+			const client = clientBoundary(input.client, input.auth)
+			// SAFETY: native query arguments are Convex records validated by the serializer.
+			displayReceipts.set(JSON.stringify(convexToJson(args as Value)), {
+				args,
+				evidence: queryEvidence(client, declaration.query, args),
+			})
+		}
+		const displayResultEligible = (args: DefaultFunctionArgs) => {
+			const identity = displayIdentity()
+			if (!identity || !earlyEpoch?.refusals?.has(identity)) return true
+			// SAFETY: native query arguments are Convex records validated by the serializer.
+			const receipt = displayReceipts.get(JSON.stringify(convexToJson(args as Value)))
+			return (
+				!!receipt &&
+				deniedQueryReceipt(clientBoundary(input.client, input.auth), identity, args)?.evidence !==
+					queryEvidence(clientBoundary(input.client, input.auth), declaration.query, args) &&
+				receipt.evidence !==
+					queryEvidence(clientBoundary(input.client, input.auth), declaration.query, args)
+			)
+		}
+		const denyDisplayReceipts = () => {
+			const identity = displayIdentity()
+			if (!identity) return
+			denyClientQueryReceipts(clientBoundary(input.client, input.auth), identity)
+			earlyEpoch?.refusals?.add(identity)
+			displayPages?.invalidate()
+			for (const receipt of displayReceipts.values()) {
+				denyQueryReceipt(
+					clientBoundary(input.client, input.auth),
+					identity,
+					declaration.query,
+					receipt.args,
+				)
+				receipt.evidence = queryEvidence(
+					clientBoundary(input.client, input.auth),
+					declaration.query,
+					receipt.args,
+				)
+			}
+		}
 		const displayEligible = () =>
 			!target &&
 			!released &&
@@ -352,6 +423,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			!(requested === null && hadScope) &&
 			(requested === null || (earlyEpoch?.scope === requested && earlyEpoch.bound !== undefined)) &&
 			!earlyEpoch?.error &&
+			(requested === null || earlyEpoch?.refusalsLoaded === true) &&
 			canPublish(clientBoundary(input.client, input.auth))
 		const clearDisplay = () => {
 			if (start?.active && displayKeys.size) {
@@ -385,6 +457,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 		const failDisplay = (cause: unknown) => {
 			if (!displayEligible()) return
 			if (input.isRefusal?.(cause) ?? queryRefusal(cause)) {
+				denyDisplayReceipts()
 				clearDisplay()
 			}
 			state = { status: 'error', error: stateError(cause), hasMore: false }
@@ -405,6 +478,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 								...args,
 								paginationOpts: { cursor: null, numItems: declaration.pageSize!, id: pageId },
 							}
+				captureDisplayReceipt(scopedArgs)
 				subscriptions.prime(declaration.query, scopedArgs)
 				if ('close' in input.client && !stopDisplay) {
 					displayGeneration = generation
@@ -414,7 +488,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 							declaration.query,
 							scopedArgs,
 							(value) => {
-								if (!displayEligible()) return
+								if (!displayEligible() || !displayResultEligible(scopedArgs)) return
 								try {
 									publishDisplay(queryRows(value))
 								} catch (cause) {
@@ -432,15 +506,19 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 								input.retention?.maxEntryBytes ?? 1024 * 1024,
 								input.retention?.maxBytes ?? 16 * 1024 * 1024,
 							),
-							subscribe: (args, receive, failed) =>
-								subscriptions.subscribe(
+							subscribe: (args, receive, failed) => {
+								const fullArgs = { ...initialArgs, ...args }
+								captureDisplayReceipt(fullArgs)
+								return subscriptions.subscribe(
 									declaration.query,
 									{ ...initialArgs, ...args },
 									(value) => {
-										if (target || displayEligible()) receive(value)
+										if (target || (displayEligible() && displayResultEligible(fullArgs)))
+											receive(value)
 									},
 									failed,
-								),
+								)
+							},
 							publish: (rows, _saved, more) => publishDisplay(rows, more),
 							fail: failDisplay,
 						})
@@ -456,6 +534,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 								message.identity ===
 									refusalIdentity(requested, getFunctionName(declaration.query), initialArgs))
 						) {
+							denyDisplayReceipts()
 							clearDisplay()
 						}
 					})
@@ -915,10 +994,14 @@ function subscriptionBridge(
 	native: boolean,
 	auth?: boolean,
 	check?: () => Promise<void> | undefined,
+	refusalState?: (identity: string) => boolean | undefined,
 ) {
 	let boundary: KitOptions['client'] | undefined
 	const client = () => (boundary ??= clientBoundary(raw, auth))
 	type Entry = {
+		evidence: object | undefined
+		ref: Query
+		args: DefaultFunctionArgs
 		release(): void
 		listeners: Set<{ receive(value: unknown): void; fail(cause: unknown): void }>
 		buffered?: { value: unknown; error: boolean }
@@ -948,7 +1031,14 @@ function subscriptionBridge(
 			if (listener) entry.listeners.add(listener)
 			return entry
 		}
-		entry = { release: () => {}, listeners: new Set(listener ? [listener] : []), primed }
+		entry = {
+			release: () => {},
+			listeners: new Set(listener ? [listener] : []),
+			primed,
+			ref,
+			args,
+			evidence: queryEvidence(client(), ref, args),
+		}
 		entries.set(id, entry)
 		const owned = entry
 		const receive = (value: unknown) => {
@@ -984,6 +1074,14 @@ function subscriptionBridge(
 		return owned
 	}
 	return {
+		refusalState: (identity: string) => refusalState?.(identity),
+		resetReceipts() {
+			for (const entry of entries.values())
+				entry.evidence = queryEvidence(client(), entry.ref, entry.args)
+		},
+		receipt(ref: Query, args: DefaultFunctionArgs): { evidence: object | undefined } | undefined {
+			return entries.get(key(ref, args))
+		},
 		prime(ref: Query, args: DefaultFunctionArgs) {
 			acquire(ref, args, true)
 		},

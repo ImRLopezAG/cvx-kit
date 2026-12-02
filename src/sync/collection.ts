@@ -15,6 +15,10 @@ import {
 	LocalClientError,
 	stateError,
 	queryEvidence,
+	deniedQueryReceipt,
+	denyQueryReceipt,
+	denyClientQueryReceipts,
+	clearDeniedQueryReceipts,
 	clientBoundary,
 	ownedQuery,
 	mutationsInFlight,
@@ -1029,6 +1033,7 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 			notifyWrites()
 		},
 		reopen(options: SessionOptions) {
+			if (!options.preserveRows) subscriptions?.resetReceipts()
 			build(options, collection)
 			mutations = collection.mutations
 			queries = collection.queries
@@ -1102,14 +1107,19 @@ function collectionForSession<
 	type RefusalReceipt = { evidence: object | undefined; denied: boolean }
 	const refusedSubscriptions = new Map<DefaultFunctionArgs, RefusalReceipt>()
 	const admitResult = (args: DefaultFunctionArgs) => {
-		if (!refused) return true
+		const earlyRefusal = options.subscriptions?.refusalState(refusal)
+		if (!runtime.fence.loaded && earlyRefusal === undefined && 'close' in options.client)
+			return false
+		if (!refused && !runtime.fence.has(refusal) && earlyRefusal !== true) return true
 		const receipt = [...refusedSubscriptions].find(([input]) => encode(input) === encode(args))?.[1]
 		if (!receipt) return false
-		if (receipt.denied) {
+		if (receipt.denied || runtime.fence.has(refusal) || earlyRefusal === true) {
 			if (
 				!canAcknowledge(client) ||
-				(receipt.evidence !== undefined &&
-					receipt.evidence === queryEvidence(client, options.query, args))
+				('close' in options.client &&
+					(receipt.evidence === queryEvidence(client, options.query, args) ||
+						deniedQueryReceipt(client, refusal, args)?.evidence ===
+							queryEvidence(client, options.query, args)))
 			)
 				return false
 			permit = runtime.fence.acquire(refusal)
@@ -1123,9 +1133,14 @@ function collectionForSession<
 		receive: (result: unknown) => void,
 		failed: (cause: unknown) => void,
 	): (() => void) => {
+		const denied = deniedQueryReceipt(client, refusal, args)
 		const receipt: RefusalReceipt = {
-			evidence: undefined,
-			denied: false,
+			evidence: (
+				options.subscriptions?.receipt(ref, args) ?? {
+					evidence: queryEvidence(client, ref, args),
+				}
+			).evidence,
+			denied: denied !== undefined,
 		}
 		refusedSubscriptions.set(args, receipt)
 		const accept = (result: unknown) => {
@@ -1320,7 +1335,9 @@ function collectionForSession<
 		async awaitSync() {
 			collection.startSyncImmediate()
 			// Refusal keeps the subscription alive, but callers still reject until fresh success.
-			if (refused) throw error
+			await runtime.fence.ready
+			if (refused || runtime.fence.has(refusal))
+				throw error ?? stateError('Access refused; waiting for a fresh server answer')
 			await first.promise
 			if (stopped || refused) throw error ?? new Error('Collection is closed')
 			await accepted
@@ -1685,6 +1702,7 @@ function collectionForSession<
 				await paginated.refresh(async (input) => {
 					const args = { ...initialArgs, ...input }
 					const result = await ownedQuery(client, options.query, args, signal)
+					await runtime.fence.ready
 					if (!admitResult(args))
 						throw new LocalClientError('Query has no fresh answer after refusal')
 					return result
@@ -1701,6 +1719,7 @@ function collectionForSession<
 				await Promise.all(
 					pages.map(async (page) => {
 						const result = await ownedQuery(client, options.query, page.args, signal)
+						await runtime.fence.ready
 						if (!admitResult(page.args))
 							throw new LocalClientError('Query has no fresh answer after refusal')
 						page.accept(result)
@@ -2082,6 +2101,7 @@ function collectionForSession<
 				for (const [args, receipt] of refusedSubscriptions) {
 					receipt.evidence = queryEvidence(client, options.query, args)
 					receipt.denied = true
+					denyQueryReceipt(client, refusal, options.query, args)
 				}
 				paginated?.invalidate()
 				for (const page of pages) page.rows = []
@@ -2326,6 +2346,7 @@ function session(
 	})
 
 	function deny(identity: string, error: unknown, publish = true) {
+		denyClientQueryReceipts(client, identity)
 		fence.deny(identity)
 		const marking = ledger.run('mark:' + identity, 'invalidation', undefined, () =>
 			store.mark([identity], false),
@@ -2511,6 +2532,7 @@ function session(
 			const needed = fence.has(permit.key) || !fence.loaded || store.needsGrant(permit.key)
 			if (!canAcknowledge(client)) return !needed && permit.allows()
 			if (!permit.grant()) return false
+			clearDeniedQueryReceipts(client, permit.key)
 			if (needed) {
 				const ack = { allows: permit.allows, complete: store.grantAcknowledgement(permit.key) }
 				acks.set(permit.key, ack)
@@ -2638,6 +2660,9 @@ function retainedSubscriptions(client: KitClient) {
 		string,
 		{
 			stop(): void
+			evidence: object | undefined
+			ref: Query
+			args: DefaultFunctionArgs
 			listeners: Set<{
 				receive(result: unknown): void
 				fail(error: unknown): void
@@ -2652,6 +2677,14 @@ function retainedSubscriptions(client: KitClient) {
 			}
 	}
 	return {
+		refusalState: (_identity: string): boolean | undefined => undefined,
+		resetReceipts() {
+			for (const entry of entries.values())
+				entry.evidence = queryEvidence(client, entry.ref, entry.args)
+		},
+		receipt(ref: Query, args: DefaultFunctionArgs): { evidence: object | undefined } | undefined {
+			return entries.get(getFunctionName(ref) + '\n' + encode(args))
+		},
 		hold() {
 			holding = true
 		},
@@ -2675,7 +2708,7 @@ function retainedSubscriptions(client: KitClient) {
 			const listener = { receive, fail }
 			if (!entry) {
 				const listeners = new Set([listener])
-				entry = { listeners, stop: () => {} }
+				entry = { listeners, stop: () => {}, evidence: queryEvidence(client, ref, args), ref, args }
 				entries.set(key, entry)
 				entry.stop = subscribe(
 					client,

@@ -6,6 +6,7 @@ import { createMemoryInvalidationChannel } from '../src/sync/channel'
 import { recheckClient } from '../src/sync/client'
 import { refusalIdentity } from '../src/sync/refusal'
 import { nativeClient } from './fixture-sync/native-client'
+import { storageKinds, testStorage } from './fixture-sync/stores'
 
 type Row = { _id: string; text: string }
 const query = makeFunctionReference<'query', {}, Row[]>('fencing:rows')
@@ -178,3 +179,149 @@ for (const sdk of ['simple', 'react'] as const) {
 		}
 	})
 }
+
+// Reopening must not turn a native cache replay into a post-refusal server receipt.
+for (const sdk of ['simple', 'react'] as const)
+	for (const kind of storageKinds)
+		for (const path of ['scope', 'replacement', 'paginated'] as const)
+			test(`${sdk}/${kind}: ${path} keeps a durable refusal across native cache replay`, async () => {
+				const storage = await testStorage(kind),
+					net = nativeClient(sdk)
+				const scope = 'reopen-refusal',
+					channel = createMemoryInvalidationChannel()
+				const identity = refusalIdentity(
+					scope,
+					path === 'paginated' ? 'fencing:pages' : 'fencing:rows',
+					{},
+				)
+				const value =
+					path === 'paginated'
+						? page('private-cached', true)
+						: [{ _id: 'first', text: 'private-cached' }]
+				const ref = makeFunctionReference<
+					'query',
+					{ paginationOpts?: { cursor: string | null; numItems: number } },
+					Row[] | { page: Row[]; continueCursor: string; isDone: boolean }
+				>(path === 'paginated' ? 'fencing:pages' : 'fencing:rows')
+				const input =
+					path === 'paginated' ? { paginationOpts: { cursor: null, numItems: 1, id: 991 } } : {}
+				// A separate native consumer keeps the SDK query/cache alive through kit teardown.
+				const off =
+					'onUpdate' in net.client
+						? net.client.onUpdate(
+								ref,
+								input,
+								() => {},
+								() => {},
+							)
+						: net.client.watchQuery(ref, input).onUpdate(() => {})
+				let kit = createKit({ client: net.client, adapter: storage.store, channel, scope })
+				let rows =
+					path === 'paginated'
+						? kit.collection({ id: 'rows', query: pages, pageSize: 1 })
+						: kit.collection({ id: 'rows', query })
+				try {
+					const ready = rows.preload()
+					net.open()
+					net.client.setAuth(
+						async () => 'viewer-A',
+						() => {},
+					)
+					await new Promise((resolve) => setTimeout(resolve, 20))
+					for (const add of net.adds()) net.transition(add.queryId, 'success', value)
+					await ready
+					await rows.utils.awaitSync()
+					await expect.poll(async () => (await storage.store.entries(scope)).length).toBe(1)
+					// Preserve the actual kit pagination query too, independently of the kit's subscription.
+					const add = net.adds().at(-1)!
+					const retain =
+						'onUpdate' in net.client
+							? net.client.onUpdate(
+									ref,
+									add.args[0]!,
+									() => {},
+									() => {},
+								)
+							: net.client.watchQuery(ref, add.args[0]!).onUpdate(() => {})
+					try {
+						channel.publish({ scope, origin: 'refusing-peer', kind: 'invalidate', identity })
+						await expect.poll(() => rows.toArray).toEqual([])
+						await expect.poll(async () => storage.store.pending(scope)).toContain(identity)
+						await expect.poll(async () => storage.store.entries(scope)).toEqual([])
+						if (path === 'scope' || path === 'paginated') {
+							await kit.setScope(null)
+							await kit.setScope(scope)
+						} else {
+							await kit.close()
+
+							kit = createKit({ client: net.client, adapter: storage.store, channel, scope })
+							rows = kit.collection({ id: 'rows', query })
+							void rows.preload().catch(() => {})
+						}
+						recheckClient(net.client)
+						await new Promise((resolve) => setTimeout(resolve, 60))
+						expect.soft(rows.toArray).toEqual([])
+						expect.soft(await storage.store.entries(scope)).toEqual([])
+						expect.soft(await storage.store.pending(scope)).toContain(identity)
+						for (const latest of net.adds()) net.transition(latest.queryId, 'success', value)
+						await expect.poll(() => rows.toArray.map((row) => row.text)).toEqual(['private-cached'])
+						await rows.utils.awaitSync()
+						expect(await storage.store.pending(scope)).not.toContain(identity)
+					} finally {
+						retain()
+					}
+				} finally {
+					await kit.close()
+					off()
+					await net.client.close()
+					await storage.cleanup()
+				}
+			})
+
+for (const sdk of ['simple', 'react'] as const)
+	for (const kind of storageKinds)
+		test(`${sdk}/${kind}: a reload marker rejects an SDK cache populated before kit open`, async () => {
+			const storage = await testStorage(kind),
+				net = nativeClient(sdk),
+				scope = 'reload-marker'
+			const identity = refusalIdentity(scope, 'fencing:rows', {})
+			await storage.store.mark(scope, identity)
+			await storage.reopen()
+			const off =
+				'onUpdate' in net.client
+					? net.client.onUpdate(
+							query,
+							{},
+							() => {},
+							() => {},
+						)
+					: net.client.watchQuery(query, {}).onUpdate(() => {})
+			net.open()
+			net.client.setAuth(
+				async () => 'viewer-A',
+				() => {},
+			)
+			await new Promise((resolve) => setTimeout(resolve, 20))
+			const id = net.adds()[0]!.queryId
+			net.transition(id, 'success', [{ _id: 'old', text: 'private-cached' }])
+			await new Promise((resolve) => setTimeout(resolve, 20))
+			const kit = createKit({ client: net.client, adapter: storage.store, scope })
+			const rows = kit.collection({ id: 'rows', query })
+			try {
+				void rows.preload().catch(() => {})
+				await new Promise((resolve) => setTimeout(resolve, 60))
+				expect(rows.toArray).toEqual([])
+				expect(await storage.store.entries(scope)).toEqual([])
+				expect(await storage.store.pending(scope)).toContain(identity)
+				await expect(rows.utils.awaitSync()).rejects.toThrow(/refused/i)
+				net.transition(id, 'success', [{ _id: 'old', text: 'private-cached' }])
+				await expect.poll(() => rows.toArray.map((row) => row.text)).toEqual(['private-cached'])
+				await rows.utils.awaitSync()
+				expect(await storage.store.pending(scope)).not.toContain(identity)
+			} finally {
+				await kit.close()
+				off()
+				await net.client.close()
+				await storage.cleanup()
+			}
+		})

@@ -55,7 +55,9 @@ export function KitScope({ kit, scope, identity, onError }: KitScopeProps) {
 			if (current) current.failed = true
 			const operation = current?.operation
 			if (operation) owner.current.reportedOpening = { operation, cause }
-			if (current && current.target !== null) {
+			// Engine retirement owns row fencing and retained storage-failure state.
+			const retired = 'code' in cause && cause.code === 'SCOPE_RETIRED'
+			if (current && current.target !== null && !retired) {
 				current.target = null
 				current.operation = undefined
 				void kit.setScope(null).catch(() => {})

@@ -20,6 +20,17 @@ export function checkScopeActive(
 	return check && Promise.resolve(epoch).then((bound) => check(scope, bound))
 }
 
+/** Cache open-time authority; successful publication checks are synchronous.
+ * Registry scopeEpoch resolves only after its durable ACTIVE check passes. */
+export function scopePublicationCheck(epoch: Promise<number>) {
+	let ready = false
+	const pending = epoch.then(() => {
+		ready = true
+	})
+	void pending.catch(() => {})
+	return () => (ready ? undefined : pending)
+}
+
 const localChannels = new WeakMap<SyncPersistence, SyncInvalidationChannel>()
 
 /** A superseded scope belongs to a newer sign-in; resolve that sign-in before opening. */

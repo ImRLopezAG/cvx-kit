@@ -18,6 +18,7 @@ export function deferredPersistence(
 	let started = false
 	let cancelled = false
 	let preparationFailed = false
+	let channelDriver: SyncPersistence | undefined
 	const ready = new Promise<SyncPersistence>((yes, no) => {
 		resolve = yes
 		reject = no
@@ -48,7 +49,7 @@ export function deferredPersistence(
 					}
 				}
 			}
-			if (driver) connect(driver)
+			if (channelDriver) connect(channelDriver)
 			else subscribers.add(connect)
 			return () => {
 				active = false
@@ -97,6 +98,15 @@ export function deferredPersistence(
 		start() {
 			if (started || cancelled) return
 			started = true
+			// Retirement observation must not wait for confirmed opening hooks.
+			void Promise.resolve(input)
+				.then((value) => {
+					if (cancelled) return
+					channelDriver = value
+					for (const connect of subscribers) connect(value)
+					subscribers.clear()
+				})
+				.catch(() => {})
 			void Promise.resolve()
 				.then(async () => {
 					try {
@@ -116,8 +126,6 @@ export function deferredPersistence(
 						if (cancelled) return
 						onResolved?.(value)
 						value = scope === undefined ? value : bindScopePersistence(value, scope)
-						for (const connect of subscribers) connect(value)
-						subscribers.clear()
 						driver = value
 						resolve(value)
 					} catch (cause) {

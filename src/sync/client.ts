@@ -82,7 +82,7 @@ type NativeSync = {
 	}
 	remoteQuerySet: {
 		version: { identity: number }
-		remoteQueryResults(): Map<number, unknown>
+		remoteQueryResults(): Map<number, { success: boolean; value?: Value }>
 	}
 }
 /** Current blank native state, not a lifetime history or completion of token fetching. */
@@ -282,13 +282,32 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 				// value and apply the same evidence rule after synchronous SDK dispatch.
 				queueMicrotask(notify)
 			}
+			function answer() {
+				// Publish a proven server value in its SDK callback. Optimistic callbacks
+				// can precede mutation registration; their overlays must use the deferred path.
+				try {
+					const base = nativeSync(client)
+					const result = base?.remoteQuerySet
+						.remoteQueryResults()
+						.get(base.state.queryId(getFunctionName(ref), args)!)
+					if (current && result?.success && result.value === current() && eligible(ref, args)) {
+						++revision
+						notify()
+						return
+					}
+				} catch {
+					// Refusal and unsupported getters retain the existing checked error path.
+				}
+				schedule()
+			}
+
 			closers.add(onClose)
 			try {
 				if ('onUpdate' in client) {
 					const watch = client.onUpdate(
 						ref,
 						args,
-						(value) => (native ? schedule() : publish(() => receive(value))),
+						(value) => (native ? answer() : publish(() => receive(value))),
 						(error) =>
 							native
 								? schedule()
@@ -302,7 +321,7 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 				} else {
 					const watch = client.watchQuery(ref, args)
 					current = () => watch.localQueryResult()
-					release = watch.onUpdate(native ? schedule : notify)
+					release = watch.onUpdate(native ? answer : notify)
 				}
 				if (!active) release()
 				else if (native) {

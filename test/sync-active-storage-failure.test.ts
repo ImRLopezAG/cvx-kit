@@ -5,7 +5,7 @@ import { createKit, memoryAdapter, openedScopeRegistry } from '../src/sync'
 import { nativeClient } from './fixture-sync/native-client'
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 20))
 for (const sdk of ['simple', 'react'] as const)
-	test(`${sdk}: active-check storage failure never becomes a server refusal`, async () => {
+	test(`${sdk}: post-open storage failure does not revalidate answers or become a server refusal`, async () => {
 		const net = nativeClient(sdk),
 			raw = memoryAdapter()
 		let failing = false
@@ -53,9 +53,9 @@ for (const sdk of ['simple', 'react'] as const)
 			messages.length = 0
 			failing = true
 			net.transition(id, 'success', [{ _id: 'unchecked' }])
-			await expect.poll(() => rows.utils.getState().status).toBe('stale')
-			expect(rows.toArray.map((row) => row._id)).toEqual(['current'])
-			expect(rows.utils.getState().error).toBeInstanceOf(Error)
+			await expect.poll(() => rows.toArray.map((row) => row._id)).toEqual(['unchecked'])
+			expect(rows.utils.getState().status).toBe('live')
+			expect(rows.utils.getState().error).toBeUndefined()
 			expect(await raw.pending('A')).toEqual([])
 			expect(messages).toEqual([])
 			failing = false

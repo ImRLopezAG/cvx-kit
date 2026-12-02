@@ -1,7 +1,7 @@
 import { mutationArgs } from './mutation-args'
 import { queryRows } from './query-result'
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- Convex callbacks, stored JSON and function-or-args options are parsed at this I/O boundary. */
-import { checkScopeActive, ScopeRetiredError } from './opened-scopes'
+import { scopePublicationCheck, ScopeRetiredError } from './opened-scopes'
 import { deferredPersistence } from './deferred-persistence'
 import {
 	LocalClientError,
@@ -191,6 +191,7 @@ type SessionOptions = Omit<KitOptions, 'scope'> & {
 	subscriptions?: ReturnType<typeof retainedSubscriptions>
 	initialPageId?: number
 	initialScopeEpoch?: Promise<number>
+	initialScopeAuthority?: () => Promise<void> | undefined
 	preserveRows?: boolean
 	initialDisplay?: {
 		keys: Set<Key>
@@ -248,6 +249,7 @@ export function kitCollection<
 		subscriptions?: ReturnType<typeof retainedSubscriptions>
 		initialPageId?: number
 		initialScopeEpoch?: Promise<number>
+		initialScopeAuthority?: () => Promise<void> | undefined
 		initialDisplay?: SessionOptions['initialDisplay']
 	},
 ): KitCollection<Extract<Row<Q>, object>, M, P> {
@@ -277,6 +279,7 @@ export function kitCollection<
 			subscriptions: hydration?.subscriptions,
 			initialPageId: hydration?.initialPageId,
 			initialScopeEpoch: hydration?.initialScopeEpoch,
+			initialScopeAuthority: hydration?.initialScopeAuthority,
 			initialDisplay: hydration?.initialDisplay,
 		},
 		hydration?.reuse,
@@ -286,7 +289,11 @@ export function kitCollection<
 type KitHydration = {
 	initialScope: string | null
 	hadScope: boolean
-	readonly scopeEpoch?: { scope: string; promise: Promise<number> }
+	readonly scopeEpoch?: {
+		scope: string
+		promise: Promise<number>
+		check(): Promise<void> | undefined
+	}
 	seed(id: string): KitCollection<object> | undefined
 	subscriptions(id: string): ReturnType<typeof retainedSubscriptions> | undefined
 	paginationId(id: string): number | undefined
@@ -351,7 +358,10 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 	}
 	let options = openOptions(requested)
 	const capturedEpoch = hydration?.scopeEpoch
-	if (capturedEpoch?.scope === requested) options.initialScopeEpoch = capturedEpoch.promise
+	if (capturedEpoch?.scope === requested) {
+		options.initialScopeEpoch = capturedEpoch.promise
+		options.initialScopeAuthority = capturedEpoch.check
+	}
 	let switching = false
 	let confirmingScope = false
 	let closed = false
@@ -1886,17 +1896,12 @@ function session(
 		adapter.scopeEpoch?.(scope) ??
 		adapter.scopeRegistry?.epoch(scope) ??
 		Promise.resolve(0)
-	const checkActive = () => {
-		const read = (raw: SyncPersistence) => checkScopeActive(raw, scope, scopeEpoch)
-		const pending =
-			'then' in options.adapter
-				? Promise.resolve(options.adapter).then(read)
-				: read(options.adapter)
-		return pending?.catch((cause) => {
+	const authority = options.initialScopeAuthority ?? scopePublicationCheck(scopeEpoch)
+	const checkActive = () =>
+		authority()?.catch((cause) => {
 			if (cause instanceof ScopeRetiredError) retireSession(cause)
 			throw cause
 		})
-	}
 	void checkActive()?.catch(() => {})
 	let boundEpoch: number | undefined
 	void scopeEpoch

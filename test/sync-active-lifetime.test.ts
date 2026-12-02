@@ -6,7 +6,7 @@ import { resolve } from 'node:path'
 import { expect, test } from 'vite-plus/test'
 
 for (const sdk of ['simple', 'react'] as const)
-	for (const retired of ['initial', 'peer'] as const)
+	for (const retired of ['initial', 'peer-before-open', 'peer-after-open'] as const)
 		for (const engine of ['held', 'loaded'] as const)
 			test(`${sdk}: ${retired} retirement fences ${engine} engine publication`, () => {
 				const directory = mkdtempSync(resolve(tmpdir(), 'sync-active-lifetime-'))
@@ -38,11 +38,15 @@ let load, prepare
 globalThis.engineGate = new Promise(resolve => { load = resolve })
 const preparation = new Promise(resolve => { prepare = resolve })
 const net = nativeClient(${JSON.stringify(sdk)}), raw = memoryAdapter()
-const queued = []
-const channel = { subscribe() { return () => {} }, publish(message) { queued.push(message) } }
+const queued = [], listeners = new Set()
+const channel = { subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) }, publish(message) { queued.push(message) } }
 const registry = openedScopeRegistry({ adapter: raw, deployment: 'active-test', channel })
 await registry.activate('A')
 if (${JSON.stringify(retired)} === 'initial') await registry.purgeOtherScopes({ keep: 'B' })
+if (${JSON.stringify(retired)} === 'peer-before-open') {
+ const peer = openedScopeRegistry({ adapter: raw, deployment: 'active-test', channel })
+ await peer.purgeOtherScopes({ keep: 'B' }); peer.close()
+}
 const kit = createKit({ client: net.client, adapter: registry.adapter, scope: 'A',
  beforeScope: () => preparation })
 const rows = kit.collection({ id: 'rows', query: 'active:rows' })
@@ -53,18 +57,25 @@ net.open()
 if (${JSON.stringify(engine)} === 'loaded') { load(); await tick() }
 net.client.setAuth(async () => 'token', () => {})
 await tick()
-if (${JSON.stringify(retired)} === 'peer') {
+if (${JSON.stringify(retired)} === 'peer-after-open') {
  const peer = openedScopeRegistry({ adapter: raw, deployment: 'active-test', channel })
  await peer.purgeOtherScopes({ keep: 'B' }); peer.close()
  assert.ok(queued.length > 0, 'retirement notification is queued')
 }
-if (${JSON.stringify(retired)} === 'peer' || ${JSON.stringify(engine)} === 'held')
+if (${JSON.stringify(retired)} === 'peer-after-open' || ${JSON.stringify(engine)} === 'held')
  assert.ok(net.adds().length > 0, 'query registers independently of preparation')
 if (net.adds().length) net.transition(net.adds().at(-1).queryId, 'success', [{ _id: 'retired-A' }])
 await tick(); await tick()
-assert.deepEqual(rows.toArray, [], 'durably retired scope must never publish')
+if (${JSON.stringify(retired)} === 'peer-after-open') {
+ assert.deepEqual(rows.toArray.map(row => row._id), ['retired-A'], 'successful open authority remains valid until notification')
+ assert.equal(net.mutations().length, 0, 'no outbound handoff during held preparation')
+ for (const message of queued) for (const listener of listeners) listener(message)
+ await tick()
+}
+assert.deepEqual(rows.toArray, [], 'retirement must fence publication')
 assert.notEqual(rows.utils.getState().status, 'live')
-assert.ok(frames.every(frame => frame.length === 0), 'no transient retired publication')
+if (${JSON.stringify(retired)} !== 'peer-after-open')
+ assert.ok(frames.every(frame => frame.length === 0), 'no transient retired publication')
 prepare(); load(); await tick(); await tick()
 assert.deepEqual(rows.toArray, [], 'hydration must retain the closed lifetime')
 off.unsubscribe(); await kit.close().catch(() => {}); await net.client.close(); registry.close()

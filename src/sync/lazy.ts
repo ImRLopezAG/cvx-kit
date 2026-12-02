@@ -20,7 +20,7 @@ import { refusalIdentity, queryRefusal } from './refusal'
 import { rejectedDeliveryReply, type DeliveryReply } from './receipt'
 import type { KitWriteState } from './delivery'
 import { mutationArgs } from './mutation-args'
-import { ScopeRetiredError, checkScopeActive } from './opened-scopes'
+import { ScopeRetiredError, scopePublicationCheck } from './opened-scopes'
 import { validInvalidation } from './channel'
 import type {
 	KitOptions,
@@ -111,18 +111,13 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			initialScope = null
 			for (const binding of bindings.values()) binding.retire(cause)
 		}
-		const check = () => {
-			const read = (adapter: Awaited<KitOptions['adapter']>) =>
-				adapter && checkScopeActive(adapter, scope, promise)
-			const pending =
-				input.adapter && 'then' in input.adapter
-					? Promise.resolve(input.adapter).then(read)
-					: read(input.adapter)
-			return pending?.catch((cause) => {
+		const authority = scopePublicationCheck(promise)
+		const check = () =>
+			authority()?.catch((cause) => {
 				if (cause instanceof ScopeRetiredError) retire(cause)
 				throw cause
 			})
-		}
+
 		let noticed: { epoch: number; replaced: boolean } | undefined
 		const subscribe = (adapter: Awaited<KitOptions['adapter']>) =>
 			(input.channel ?? adapter?.channel)?.subscribe((message) => {
@@ -249,7 +244,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 								return epoch
 							})
 							void promise.catch(() => {})
-							return { scope: captured.scope, promise }
+							return { scope: captured.scope, promise, check: captured.check }
 						},
 						seed: (id) => bindings.get(id)?.collection,
 						subscriptions: (id) => bindings.get(id)?.subscriptions,
@@ -682,6 +677,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 										displayGeneration === generation && displayScope === requested
 											? { keys: displayKeys, observed: liveObserved, pages: displayPages }
 											: undefined,
+									initialScopeAuthority: earlyEpoch?.check,
 									initialScopeEpoch: earlyEpoch?.promise.then((epoch) => {
 										if (earlyEpoch?.error) throw earlyEpoch.error
 										return epoch

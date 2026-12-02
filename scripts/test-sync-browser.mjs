@@ -36,7 +36,7 @@ const bundle = await build({
 		: [],
 	stdin: {
 		contents:
-			"import {autonomousOfflineBrowser} from './test/fixture-sync/autonomous-offline-browser.mjs'; import {deliveryPredictionBrowser} from './test/fixture-sync/delivery-prediction-browser.mjs'; import {storageLifecycleBrowser} from './test/fixture-sync/storage-lifecycle-browser.mjs'; import {freshOfflineBrowser} from './test/fixture-sync/fresh-offline-browser.mjs'; import {pendingAuthBrowser} from './test/fixture-sync/pending-auth-browser.mjs'; import {providerLoadBrowser} from './test/fixture-sync/provider-load-browser.mjs'; import {registryRecoveryBrowser} from './test/fixture-sync/registry-recovery-browser.mjs'; import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {cursorPages} from './src/sync/pages.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={pendingAuthBrowser,autonomousOfflineBrowser,deliveryPredictionBrowser,storageLifecycleBrowser,freshOfflineBrowser,providerLoadBrowser,registryRecoveryBrowser,cursorPages,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
+			"import {autonomousOfflineBrowser} from './test/fixture-sync/autonomous-offline-browser.mjs'; import {deliveryPredictionBrowser} from './test/fixture-sync/delivery-prediction-browser.mjs'; import {storageLifecycleBrowser} from './test/fixture-sync/storage-lifecycle-browser.mjs'; import {freshOfflineBrowser} from './test/fixture-sync/fresh-offline-browser.mjs'; import {pendingAuthBrowser} from './test/fixture-sync/pending-auth-browser.mjs'; import {providerLoadBrowser} from './test/fixture-sync/provider-load-browser.mjs'; import {warmMonotonicBrowser} from './test/fixture-sync/warm-monotonic-browser.mjs'; import {registryRecoveryBrowser} from './test/fixture-sync/registry-recovery-browser.mjs'; import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {cursorPages} from './src/sync/pages.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={warmMonotonicBrowser,pendingAuthBrowser,autonomousOfflineBrowser,deliveryPredictionBrowser,storageLifecycleBrowser,freshOfflineBrowser,providerLoadBrowser,registryRecoveryBrowser,cursorPages,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
 		resolveDir: process.cwd(),
 	},
 	bundle: true,
@@ -142,6 +142,87 @@ try {
 	})
 	await proof('autonomous-reconnect queued writes drain without caller assistance', () => autonomousReconnectChecks({ context, ready, saveEvidence }))
 	await proof('interrupted-storage deletion purge crash and partial schema reloads', () => interruptedStorageChecks({ context, ready, saveEvidence }))
+	await proof('phase23 warm reload monotonic generic and Accord startup recipe with synthetic peer', async () => {
+		const observations = []
+		for (const startup of ['generic', 'accord'])
+			for (const sdk of ['simple', 'react'])
+				for (const resultKind of ['array', 'object', 'page'])
+					for (const registered of [false, true])
+						for (const tokenDelay of [0, 50])
+							for (const queryDelay of [0, 50]) {
+								const options = { name: 'phase23-' + crypto.randomUUID(), startup, sdk, resultKind, registered, tokenDelay, queryDelay }
+								const observation = { ...options }
+								observations.push(observation)
+								for (const seed of [true, false]) {
+									const tab = await context.newPage()
+									await tab.addInitScript(() => Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => true }))
+									try {
+										await ready(tab)
+										observation[seed ? 'seed' : 'warm'] = await tab.evaluate(async (options) => {
+											const fixture = await syncTest.warmMonotonicBrowser(options)
+											try {
+												return await fixture.run()
+											} catch (error) {
+												return { ...fixture.snapshot(), failure: String(error) }
+											} finally {
+												await fixture.close()
+											}
+										}, { ...options, seed })
+									} catch (error) {
+										observation[seed ? 'seed' : 'warm'] = { failure: String(error) }
+									} finally {
+										await tab.close()
+									}
+								}
+							}
+		// Persist all notifications before assertions, including failed matrix cells.
+		saveEvidence('phase23-warm-monotonic', observations)
+		for (const observation of observations) {
+			const label = JSON.stringify({ startup: observation.startup, sdk: observation.sdk, resultKind: observation.resultKind, registered: observation.registered, tokenDelay: observation.tokenDelay, queryDelay: observation.queryDelay })
+			for (const phase of ['seed', 'warm']) {
+				assert.equal(observation[phase].failure, undefined, phase + ' ' + label)
+				assert.deepEqual(observation[phase].errors, [], phase + ' ' + label)
+			}
+			assert(observation.seed.persisted > 0, 'seed must durably persist through the real adapter ' + label)
+			const { trace, frames, expectedCount } = observation.warm
+			assert.deepEqual(observation.warm.sourceNames, Array(expectedCount).fill('current'), 'source accepts fresh rows ' + label)
+			assert.deepEqual(observation.warm.dependentNames, Array(expectedCount).fill('current'), 'dependent accepts fresh rows ' + label)
+			assert.deepEqual(frames.at(-1)?.renderedNames, Array(expectedCount).fill('current'), 'render accepts fresh rows ' + label)
+			assert(trace.some((entry) => entry.status === 'historical' && entry.sourceNames?.length === expectedCount && entry.sourceNames.every((name) => name === 'saved')), 'historical rows originate from seed ' + label)
+			assert(trace.some((entry) => entry.event === 'historical:checkpoint'), 'must observe restored historical rows ' + label)
+			assert(trace.some((entry) => entry.event === 'live:checkpoint' && entry.status === 'live'), 'must reach live ' + label)
+			assert(trace.some((entry) => entry.event === 'subscribeState:notification'), 'must observe state notifications ' + label)
+			assert.equal(trace.filter((entry) => entry.event === 'first-render:setScope').length, 2, 'both shell mounts set the same router kit scope ' + label)
+			if (observation.startup === 'accord') {
+				for (const phase of ['seed', 'warm']) {
+					const events = observation[phase].trace
+					assert(events.findIndex((entry) => entry.event === 'first-render:setScope') >= 0 && events.findIndex((entry) => entry.event === 'first-render:setScope') < events.findIndex((entry) => entry.event === 'notes:collectionCreated'), 'scope starts before notes declaration ' + phase + ' ' + label)
+					assert(events.some((entry) => entry.event === 'kit:created' && entry.expectAuth && entry.serverLedger && entry.promiseAdapter), 'Accord startup options exercised ' + phase + ' ' + label)
+					assert(events.some((entry) => entry.event === 'viewer:commit' && entry.confirmed), 'plain viewer query confirms grants ' + phase + ' ' + label)
+				}
+				assert(trace.some((entry) => entry.event === 'peer:transition' && entry.notesHeld && entry.paths.includes('tasks:viewer')), 'viewer answer bypasses warm notes gate ' + label)
+			}
+			if (observation.registered) {
+				assert(trace.some((entry) => entry.event === 'registry:purged'), 'confirmed async purge exercised ' + label)
+				assert(trace.some((entry) => entry.event === 'registry:activated'), 'confirmed activation exercised ' + label)
+			}
+			for (const entry of trace)
+				assert(!(entry.status === 'loading' && entry.source?.length), 'loading with retained rows: ' + label + ' ' + JSON.stringify(entry))
+			for (const field of ['source', 'dependent']) {
+				const first = trace.findIndex((entry) => entry[field]?.length === expectedCount)
+				assert(first >= 0, field + ' must populate ' + label)
+				for (const entry of trace.slice(first).filter((entry) => entry[field]))
+					assert.equal(entry[field].length, expectedCount, field + ' lost retained rows: ' + label + ' ' + JSON.stringify(entry))
+			}
+			const firstFrame = frames.findIndex((frame) => frame.rendered.length === expectedCount)
+			assert(firstFrame >= 0, 'rendered rows must populate ' + label)
+			for (const frame of frames.slice(firstFrame)) {
+				assert.equal(frame.rendered.length, expectedCount, 'render lost retained rows: ' + label + ' ' + JSON.stringify(frame))
+				assert.equal(frame.text, frame.rendered.map((id, index) => id + ':' + frame.renderedNames[index]).join(','), 'committed DOM matches query rows ' + label)
+			}
+		}
+		return true
+	})
 	await proof('fast-confirmation mounted provider loads at 0/1/2/5 ms', async () => {
 		const observations = []
 		const matrixId = crypto.randomUUID()

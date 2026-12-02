@@ -12,6 +12,12 @@ are this file's matching section.
 
 ## [Unreleased]
 
+### Fixed
+
+- Warm sync reloads keep `historical` status while saved rows remain visible during same-scope confirmation. Screens that show a skeleton for `loading` no longer blink when confirmed preparation reopens the collection.
+- Sync queries recover from a refusal during a slow token refresh when a fresh, confirmed server answer succeeds. Refused rows still disappear immediately; cached answers and optimistic updates cannot restore them.
+- Sync collection errors expose a readable message and code, including errors thrown as objects, strings or `undefined`. Convex error codes are retained.
+
 ## [2.0.0-rc.18]
 
 Makes single imports cheap. No change to the experimental sync module's behaviour.

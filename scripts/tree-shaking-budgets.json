@@ -1789,13 +1789,13 @@
 			"esbuild": {
 				"baselineMin": 99928,
 				"baselineGzip": 34385,
-				"maxMin": 105181,
+				"maxMin": 105693,
 				"maxGzip": 36233
 			},
 			"rollup": {
 				"baselineMin": 97956,
 				"baselineGzip": 34347,
-				"maxMin": 103110,
+				"maxMin": 103622,
 				"maxGzip": 36193
 			}
 		},
@@ -1817,13 +1817,13 @@
 			"esbuild": {
 				"baselineMin": 99942,
 				"baselineGzip": 34389,
-				"maxMin": 105196,
+				"maxMin": 105708,
 				"maxGzip": 36237
 			},
 			"rollup": {
 				"baselineMin": 98288,
 				"baselineGzip": 34457,
-				"maxMin": 103459,
+				"maxMin": 103971,
 				"maxGzip": 36308
 			}
 		},

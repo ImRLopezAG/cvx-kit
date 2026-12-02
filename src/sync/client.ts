@@ -251,12 +251,18 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 					else {
 						const captured = revision
 						void check
-							.then(() => {
-								if (!active || closed || captured !== revision) return
-								// Read again after storage; never replay a buffered old SDK value.
-								const latest = current!()
-								if (latest !== undefined) publish(() => receive(latest))
-							})
+							.then(
+								() => {
+									if (!active || closed || captured !== revision) return
+									// Read again after storage; never replay a buffered old SDK value.
+									const latest = current!()
+									if (latest !== undefined) publish(() => receive(latest))
+								},
+								(cause) => {
+									if (active && !closed && captured === revision)
+										fail?.(new LocalClientError('Scope authority could not be read', { cause }))
+								},
+							)
 							.catch((error) => {
 								if (active && !closed && captured === revision) fail?.(error)
 							})

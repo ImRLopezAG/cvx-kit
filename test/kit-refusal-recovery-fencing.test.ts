@@ -263,6 +263,14 @@ for (const sdk of ['simple', 'react'] as const)
 						expect.soft(rows.toArray).toEqual([])
 						expect.soft(await storage.store.entries(scope)).toEqual([])
 						expect.soft(await storage.store.pending(scope)).toContain(identity)
+						expect.soft(rows.utils.getState()).toMatchObject({
+							status: 'error',
+							error: { code: 'QUERY_REFUSED', message: expect.stringMatching(/refused/i) },
+						})
+						await expect(rows.utils.awaitSync()).rejects.toMatchObject({
+							code: 'QUERY_REFUSED',
+							message: expect.stringMatching(/refused/i),
+						})
 						for (const latest of net.adds()) net.transition(latest.queryId, 'success', value)
 						await expect.poll(() => rows.toArray.map((row) => row.text)).toEqual(['private-cached'])
 						await rows.utils.awaitSync()
@@ -313,7 +321,11 @@ for (const sdk of ['simple', 'react'] as const)
 				expect(rows.toArray).toEqual([])
 				expect(await storage.store.entries(scope)).toEqual([])
 				expect(await storage.store.pending(scope)).toContain(identity)
-				await expect(rows.utils.awaitSync()).rejects.toThrow(/refused/i)
+				expect.soft(rows.utils.getState()).toMatchObject({
+					status: 'error',
+					error: { code: 'QUERY_REFUSED', message: expect.stringMatching(/refused/i) },
+				})
+				await expect(rows.utils.awaitSync()).rejects.toMatchObject({ code: 'QUERY_REFUSED' })
 				net.transition(id, 'success', [{ _id: 'old', text: 'private-cached' }])
 				await expect.poll(() => rows.toArray.map((row) => row.text)).toEqual(['private-cached'])
 				await rows.utils.awaitSync()

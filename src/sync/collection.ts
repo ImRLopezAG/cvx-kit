@@ -65,6 +65,7 @@ import {
 	refusalFence,
 	refusalIdentity,
 	refusalForStorage,
+	restoredRefusalError,
 	isRefusalMarker,
 	sessionRefusal,
 	queryRefusal,
@@ -1336,8 +1337,7 @@ function collectionForSession<
 			collection.startSyncImmediate()
 			// Refusal keeps the subscription alive, but callers still reject until fresh success.
 			await runtime.fence.ready
-			if (refused || runtime.fence.has(refusal))
-				throw error ?? stateError('Access refused; waiting for a fresh server answer')
+			if (refused || runtime.fence.has(refusal)) throw error ?? restoredRefusalError()
 			await first.promise
 			if (stopped || refused) throw error ?? new Error('Collection is closed')
 			await accepted
@@ -1504,6 +1504,15 @@ function collectionForSession<
 						[key, refusal],
 						async () => {
 							await runtime.fence.ready
+							if (valid() && runtime.fence.has(refusal) && !refused) {
+								// Restore diagnostics without moving the subscription's freshness boundary.
+								refused = true
+								error = restoredRefusalError()
+								status = 'error'
+								first.reject(error)
+								first = deferred<void>()
+								notifyState()
+							}
 							// Only the retained first-scope designation permits historical
 							// restoration before this client has confirmed its viewer.
 							if (options.requireEvidence && !canAdmit(client)) return
@@ -2406,7 +2415,12 @@ function session(
 		const identity = isRefusalMarker(message.identity)
 			? message.identity
 			: refusalForStorage(message.identity)
-		if (identity) deny(identity, new Error('Access refused by a peer'), false)
+		if (identity)
+			deny(
+				identity,
+				Object.assign(restoredRefusalError(), { message: 'Access refused by a peer' }),
+				false,
+			)
 	})
 	let confirming = false
 	let confirmation: Promise<void> | undefined

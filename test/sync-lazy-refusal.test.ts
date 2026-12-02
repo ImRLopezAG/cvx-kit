@@ -6,7 +6,13 @@ import { resolve } from 'node:path'
 import { expect, test } from 'vite-plus/test'
 
 for (const sdk of ['simple', 'react'] as const)
-	for (const scenario of ['pending-markers', 'adopted-pages', 'adopted-split'] as const) {
+	for (const scenario of [
+		'pending-markers',
+		'adopted-pages',
+		'adopted-split',
+		'loaded-marker',
+		'pending-loaded-marker',
+	] as const) {
 		test(`${sdk}: lazy refusal survives ${scenario}`, () => {
 			const directory = mkdtempSync(resolve(tmpdir(), 'sync-lazy-display-'))
 			try {
@@ -45,15 +51,27 @@ const scenario = ${JSON.stringify(scenario)}
 const storage = memoryAdapter(), channel = createMemoryInvalidationChannel()
 let releaseMarkers
 const markerGate = new Promise(resolve => { releaseMarkers = resolve })
-const adapter = scenario === 'pending-markers'
+const adapter = (scenario === 'pending-markers' || scenario === 'pending-loaded-marker')
  ? {...storage, async pending(scope) { const markers = await storage.pending(scope); await markerGate; return markers }}
  : storage
+if (scenario === 'loaded-marker' || scenario === 'pending-loaded-marker') await storage.mark('A', refusalIdentity('A','rows:page',{}))
 const kit = createKit({ client:net.client, adapter, channel, scope:'A', auth:false })
 const query = makeFunctionReference('rows:page')
 const rows = kit.collection({ id:'rows', query, pageSize:2 })
 const observer = rows.subscribeChanges(() => {})
 net.open()
 const first = net.adds()[0].queryId
+if (scenario === 'loaded-marker' || scenario === 'pending-loaded-marker') {
+ const pending = scenario === 'pending-loaded-marker' ? rows.utils.awaitSync().then(()=> 'resolved',e=>e.code) : undefined
+ releaseMarkers()
+ await tick()
+ assert.equal(rows.utils.getState().status,'error','loaded marker reports error before engine loads')
+ assert.equal(rows.utils.getState().error.code,'QUERY_REFUSED')
+ const outcome = await Promise.race([pending ?? rows.utils.awaitSync().then(()=> 'resolved',e=>e.code),tick().then(()=> 'pending')])
+ assert.equal(outcome,'QUERY_REFUSED','awaitSync rejects before engine loads')
+ load();await tick();observer.unsubscribe();await kit.close();await net.client.close()
+ console.log('passed');process.exit(0)
+}
 const value = {page:[{_id:'private'}],continueCursor:'next',isDone:false}
 net.transition(first, 'success', value)
 await tick()

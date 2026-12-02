@@ -81,6 +81,13 @@ export function refusalFence(load: () => Promise<(string | null)[]>) {
 }
 export type RefusalPermit = ReturnType<ReturnType<typeof refusalFence>['acquire']>
 
+/** Older durable markers contain no server diagnostics, only the denied query identity. */
+export function restoredRefusalError() {
+	return Object.assign(new Error('Access refused; waiting for a fresh server answer'), {
+		code: 'QUERY_REFUSED',
+	})
+}
+
 /** Only an expired/missing mutation session holds later commands by default. */
 export function sessionRefusal(error: unknown): boolean {
 	if (!(error instanceof Object)) return false

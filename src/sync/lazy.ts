@@ -27,7 +27,7 @@ import {
 } from './client'
 import { cursorPages } from './pages'
 import { queryRows } from './query-result'
-import { refusalIdentity, queryRefusal } from './refusal'
+import { refusalIdentity, queryRefusal, restoredRefusalError } from './refusal'
 import { rejectedDeliveryReply, type DeliveryReply } from './receipt'
 import type { KitWriteState } from './delivery'
 import { mutationArgs } from './mutation-args'
@@ -184,6 +184,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 					if (closed || epoch !== generation || !earlyEpoch) return
 					for (const key of markers) if (key !== null) earlyEpoch.refusals.add(key)
 					earlyEpoch.refusalsLoaded = true
+					for (const binding of bindings.values()) binding.restoreRefusal()
 					recheckClient(clientBoundary(input.client, input.auth))
 				})
 				.catch(() => {})
@@ -633,7 +634,30 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			},
 			awaitSync: () => {
 				collection.startSyncImmediate()
-				return action((utils) => utils.awaitSync())
+				return new Promise<void>((resolve, reject) => {
+					const check = () => {
+						if (
+							!targetUtils &&
+							state.status === 'error' &&
+							earlyEpoch?.refusals.has(displayIdentity()!)
+						) {
+							stateListeners.delete(check)
+							reject(state.error)
+						}
+					}
+					stateListeners.add(check)
+					check()
+					void action((utils) => utils.awaitSync()).then(
+						() => {
+							stateListeners.delete(check)
+							resolve()
+						},
+						(cause) => {
+							stateListeners.delete(check)
+							reject(cause)
+						},
+					)
+				})
 			},
 			refresh: () => action((utils) => utils.refresh()),
 			retryPersistence: () => action((utils) => utils.retryPersistence()),
@@ -781,6 +805,14 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 					return
 				return { keys: displayKeys, observed: liveObserved, pages: displayPages }
 			},
+			restoreRefusal() {
+				const identity = displayIdentity()
+				if (target || released || retired || !identity || !earlyEpoch?.refusals.has(identity))
+					return
+				clearDisplay()
+				state = { status: 'error', error: restoredRefusalError(), hasMore: false }
+				notify()
+			},
 			invalidateDisplay() {
 				cancelAdmissions(new ScopeRetiredError())
 				if (target) return
@@ -891,6 +923,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			}
 			const binding = shell(declaration)
 			bindings.set(declaration.id, binding)
+			binding.restoreRefusal()
 			if (engine) binding.hydrate(engine)
 			if (failure) binding.fail(failure)
 			return binding.collection

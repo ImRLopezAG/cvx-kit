@@ -60,11 +60,7 @@ import type { SyncPersistence } from './persistence'
 import type { SyncQueuedWrite, SyncFailedWrite, SyncOutboxState } from './outbox-state'
 import { isSyncEngineAcknowledgement } from './protocol'
 
-import {
-	rejectedDeliveryReply,
-	WritesPurgedError,
-	WriteOutcomeUnknownError,
-} from './receipt'
+import { rejectedDeliveryReply, WritesPurgedError, WriteOutcomeUnknownError } from './receipt'
 // oxlint-disable-next-line cvx/no-internal-reexports -- Existing engine consumers share the public receipt constructors across the lazy boundary.
 export { rejectedDeliveryReply, WritesPurgedError, WriteOutcomeUnknownError } from './receipt'
 // oxlint-disable-next-line cvx/no-internal-reexports -- Keep the engine's existing receipt type import path source-compatible.
@@ -89,8 +85,10 @@ export type UncertainWrite = Readonly<{
 export type KitWriteState = Readonly<{
 	/** Platform and WebSocket connectivity, independent of authentication or native overlays. */
 	online: boolean
-	/** Transport and confirmed authority permit native handoff. Holds and storage health are separate. */
+	/** Transport, confirmed authority, activation, storage and holds permit native handoff. */
 	canDeliver: boolean
+	/** Current delivery gate; pending native mutations do not pause handoff authority. */
+	pauseReason: 'none' | 'offline' | 'confirming' | 'preparing' | 'held' | 'storage' | 'scope'
 	/** Writes are currently refused because durable storage is unavailable. */
 	storageUnavailable: boolean
 	held: boolean
@@ -167,6 +165,7 @@ export function deliveryQueue(config: {
 	scope: string
 	scopeEpoch?: Promise<number>
 	admissionError?(): Error | undefined
+	pauseReason?(): KitWriteState['pauseReason']
 	/** Exact native handoff authority gate; never replace this with transport connectivity. */
 	online(): boolean
 	/** Connectivity for display only; omitted by standalone queues whose online gate is transport-only. */
@@ -1606,11 +1605,22 @@ export function deliveryQueue(config: {
 					})
 			const storageError = config.admissionError?.()
 			const failure = error ?? storageError
+			const online = config.transportOnline?.() ?? config.online()
+			const storageUnavailable =
+				storageError !== undefined || error instanceof PersistenceUnavailableError
+			const paused = config.pauseReason?.()
+			const pauseReason = ((): KitWriteState['pauseReason'] => {
+				if (closed || paused === 'scope') return 'scope'
+				if (storageUnavailable) return 'storage'
+				if (held || cached.held) return 'held'
+				if (!online) return 'offline'
+				return paused ?? (config.online() ? 'none' : 'confirming')
+			})()
 			const value = {
-				online: config.transportOnline?.() ?? config.online(),
-				canDeliver: config.online(),
-				storageUnavailable:
-					storageError !== undefined || error instanceof PersistenceUnavailableError,
+				online,
+				canDeliver: pauseReason === 'none' && config.online(),
+				pauseReason,
+				storageUnavailable,
 				held: held || cached.held,
 				holdCause: held ? holdCause : cached.held ? cached.holdCause : undefined,
 				pendingCount: rows.size,

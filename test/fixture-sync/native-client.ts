@@ -71,6 +71,19 @@ export function nativeClient(kind: 'simple' | 'react') {
 				.flatMap((m) => m.modifications)
 				.filter((m) => m.type === 'Add'),
 		mutations: () => socket.sent.filter((m) => m.type === 'Mutation'),
+		resolveMutation() {
+			const message = socket.sent.filter((m) => m.type === 'Mutation').at(-1)!
+			socket.onmessage?.({
+				data: JSON.stringify({
+					type: 'MutationResponse',
+					requestId: message.requestId,
+					success: true,
+					result: null,
+					ts: timestamp(tick + 1),
+					logLines: [],
+				}),
+			})
+		},
 		rejectMutation() {
 			const message = socket.sent.filter((m) => m.type === 'Mutation').at(-1)!
 			socket.onmessage?.({

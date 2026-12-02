@@ -1,4 +1,5 @@
 import { mutationArgs } from './mutation-args'
+import { writeSnapshotKey as writeKey } from './write-snapshot'
 import { queryRows } from './query-result'
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- Convex callbacks, stored JSON and function-or-args options are parsed at this I/O boundary. */
 import { scopePublicationCheck, ScopeRetiredError } from './opened-scopes'
@@ -11,6 +12,7 @@ import {
 	canAcknowledge,
 	canPublish,
 	canAdmit,
+	admissionIdentity,
 	recheckClient,
 	checkedPublication,
 	publicationCheck,
@@ -82,7 +84,19 @@ export type KitMutationOptions<F extends Mutation, R extends object> = {
 	optimistic?: (args: FunctionArgs<F>, tx: KitEditor<R>) => void
 	landed?: (args: FunctionArgs<F>, rows: readonly R[]) => boolean
 }
-type MutationInput<T> = T extends ArrayBuffer
+// Match mutationArgs: preserve primitives (including branded IDs) and built-in leaves.
+type MutationInput<T> = T extends
+	| string
+	| number
+	| boolean
+	| bigint
+	| symbol
+	| null
+	| undefined
+	| ArrayBuffer
+	| ArrayBufferView
+	| Date
+	| ((...args: never[]) => void)
 	? T
 	: T extends readonly unknown[]
 		? { [K in keyof T]: MutationInput<T[K]> }
@@ -185,6 +199,7 @@ type SessionOptions = Omit<KitOptions, 'scope'> & {
 	pending: boolean
 	hidePendingRows?: boolean
 	waitForEvidence?: boolean
+	deferRetired?: () => boolean
 	requireEvidence?: boolean
 	onConfirmed?: () => void
 	onRetired?: (cause: Error) => void
@@ -233,11 +248,15 @@ const callerOwners = new WeakMap<object, WeakMap<object, object>>()
 const freshReaders = new WeakMap<object, () => Promise<object[]>>()
 const sessions = new WeakMap<object, WeakMap<object, Map<string, ReturnType<typeof session>>>>()
 const detachScope = new WeakMap<object, (preserve?: boolean) => void>()
+// Preparation previews never enter the outgoing lifetime's durable queue.
+const preparationPreviews = new WeakMap<
+	object,
+	Map<string, (input: DefaultFunctionArgs) => () => void>
+>()
 const baseKeys = new WeakMap<object, Set<Key>>()
 // Retain the installed declaration through detach; argument thunks may already have changed.
 const collectionDeclarations = new WeakMap<object, string>()
 const pageSessions = new WeakMap<object, { readonly id: number; readonly pending: boolean }>()
-
 export function kitCollection<
 	Q extends Query,
 	M extends MutationRefs = {},
@@ -345,6 +364,10 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 			preserveRows: confirming,
 			hidePendingRows: hadScope,
 			waitForEvidence: fresh,
+			deferRetired:
+				fresh && !confirming
+					? () => (hydration ? hydration.initialScope === next : initialScope === next)
+					: undefined,
 			requireEvidence: !fresh,
 			beforeScope: confirming || next === null ? undefined : inputOptions.beforeScope,
 			onConfirmed: () => {
@@ -390,7 +413,8 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 	const unavailable = () => closed || switching
 	function switchScope(next: string | null, confirming = false): Promise<void> {
 		if (invokingPreparation) return Promise.reject(reentrant())
-		if (closed) return Promise.reject(new LocalClientError('The kit is closed'))
+		if (closed)
+			return Promise.reject(new LocalClientError('The kit is closed', 'KIT_SCOPE_UNAVAILABLE'))
 		if (!confirming && next === requested && switching && !failed) return completion
 		if (!confirming && next === requested && !failed && !currentSession().closed)
 			return completion.then(() => (next === null ? undefined : currentSession().verify()))
@@ -475,7 +499,7 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 					for (const binding of collections.values()) binding.detach()
 					void retiring.close().catch(() => {})
 				}
-				if (hookRejected)
+				if (hookRejected || (confirming && cause instanceof ScopeRetiredError))
 					for (const listener of scopeErrors)
 						listener(cause instanceof Error ? cause : new Error(String(cause)))
 			}
@@ -494,7 +518,7 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 		collection<Q extends Query, M extends MutationRefs = {}, P extends QueryRefs = {}>(
 			input: Omit<KitCollectionOptions<Q, M, P>, keyof KitOptions>,
 		) {
-			if (closed) throw new LocalClientError('The kit is closed')
+			if (closed) throw new LocalClientError('The kit is closed', 'KIT_SCOPE_UNAVAILABLE')
 			const signature = () =>
 				JSON.stringify([
 					getFunctionName(input.query),
@@ -537,10 +561,10 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 					collections.delete(input.id)
 				},
 				() => {
-					if (!switching || !confirmingScope) return
+					if (closed || failed || requested === null || !switching || !confirmingScope) return
 					const epoch = generation
 					return completion.then(() => {
-						if (epoch !== generation) throw new ScopeRetiredError()
+						if (closed || epoch !== generation) throw new ScopeRetiredError()
 					})
 				},
 				() => (switching ? runtime?.queue.state() : undefined),
@@ -613,6 +637,16 @@ function sessionOptions(options: KitOptions): SessionOptions {
 }
 
 /** Keep the public handle and its subscriptions while replacing all scope-owned closures. */
+function scopePreparationError(cause: unknown) {
+	return cause instanceof ScopeRetiredError || cause instanceof LocalClientError
+		? cause
+		: new LocalClientError(
+				cause instanceof Error ? cause.message : String(cause),
+				'SCOPE_PREPARATION_FAILED',
+				{ cause },
+			)
+}
+
 function switchableCollection<Q extends Query, M extends MutationRefs, P extends QueryRefs>(
 	input: Omit<KitCollectionOptions<Q, M, P>, keyof KitOptions>,
 	initial: SessionOptions,
@@ -655,6 +689,7 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	let switchingWrites: KitWriteState = {
 		online: false,
 		canDeliver: false,
+		pauseReason: 'scope',
 		storageUnavailable: false,
 		held: false,
 		pendingCount: 0,
@@ -679,10 +714,26 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	}
 	const guard = <T>(action: () => Promise<T>) =>
 		unavailable()
-			? Promise.reject(new LocalClientError('The kit is closed or switching scope'))
+			? Promise.reject(
+					new LocalClientError('The kit is closed or switching scope', 'KIT_SCOPE_UNAVAILABLE'),
+				)
 			: action()
+	let stateSnapshot = seed?.utils.getState()
+	let writeSnapshot = seed?.utils.getWriteState()
+	let writeSnapshotKey = writeSnapshot ? writeKey(writeSnapshot) : ''
 	const stable: KitUtils = {
-		getState: () => current.getState(),
+		getState: () => {
+			const value = current.getState()
+			if (
+				!stateSnapshot ||
+				stateSnapshot.status !== value.status ||
+				stateSnapshot.hasMore !== value.hasMore ||
+				!Object.is(stateSnapshot.error, value.error) ||
+				!Object.is(stateSnapshot.persistenceError, value.persistenceError)
+			)
+				stateSnapshot = value
+			return stateSnapshot
+		},
 		subscribeState(listener) {
 			stateListeners.add(listener)
 			return () => {
@@ -692,24 +743,37 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 		getWriteState: () => {
 			const state = current.getWriteState()
 			const pending = pendingWrites()
+			let value = state
 			if (pending && !detached)
-				return {
+				value = {
 					...state,
 					canDeliver: false,
+					pauseReason: 'preparing',
 					storageUnavailable: pending.storageUnavailable,
 					error: pending.error,
 				}
-			if (!detached) return state
+			else if (detached) {
+				if (
+					switchingWrites.storageUnavailable !== state.storageUnavailable ||
+					switchingWrites.error !== state.error
+				)
+					switchingWrites = {
+						...switchingWrites,
+						storageUnavailable: state.storageUnavailable,
+						error: state.error,
+					}
+				value = switchingWrites
+			}
+			const key = writeKey(value)
 			if (
-				switchingWrites.storageUnavailable !== state.storageUnavailable ||
-				switchingWrites.error !== state.error
-			)
-				switchingWrites = {
-					...switchingWrites,
-					storageUnavailable: state.storageUnavailable,
-					error: state.error,
-				}
-			return switchingWrites
+				!writeSnapshot ||
+				key !== writeSnapshotKey ||
+				!Object.is(writeSnapshot.error, value.error)
+			) {
+				writeSnapshot = value
+				writeSnapshotKey = key
+			}
+			return writeSnapshot
 		},
 		subscribeWrites(listener) {
 			writeListeners.add(listener)
@@ -801,10 +865,63 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 			Object.keys(read()).map((alias) => [
 				alias,
 				(...args: Parameters<Functions<F>[string]>) => {
-					if (mutation && unavailable())
-						return rejectedDeliveryReply(
-							new LocalClientError('The kit is closed or switching scope'),
-						)
+					if (mutation && unavailable()) {
+						const preparing = confirmation()
+						if (!preparing)
+							return rejectedDeliveryReply(
+								new LocalClientError(
+									'The kit is closed or switching scope',
+									'KIT_SCOPE_UNAVAILABLE',
+								),
+							)
+						const boundary = clientBoundary(initial.client, initial.auth)
+						const identity = admissionIdentity(boundary)
+						if (identity === undefined)
+							return rejectedDeliveryReply(
+								new LocalClientError(
+									'The viewer is not confirmed; mutations require a confirmed scope',
+									'VIEWER_UNCONFIRMED',
+								),
+							)
+						let input: DefaultFunctionArgs
+						try {
+							input = decodeArgs(encode(mutationArgs(args[0] ?? {})))
+						} catch (cause) {
+							return rejectedDeliveryReply(cause)
+						}
+						const stopPreview = preparationPreviews.get(collection)?.get(alias)?.(input)
+						const stored = deferred<void>()
+						const prepared = preparing.catch((cause) => {
+							throw scopePreparationError(cause)
+						})
+						const reply = prepared
+							.then(() => {
+								stopPreview?.()
+								if (unavailable() || disposed)
+									throw new LocalClientError(
+										'The kit is closed or switching scope',
+										'KIT_SCOPE_UNAVAILABLE',
+									)
+								if (admissionIdentity(boundary) !== identity)
+									throw new LocalClientError(
+										'The viewer is not confirmed; mutations require a confirmed scope',
+										'VIEWER_UNCONFIRMED',
+									)
+								// SAFETY: this is the same alias's validated argument object, now owned by the replacement session.
+								const actual = read()[alias](
+									...([input] as Parameters<Functions<F>[string]>),
+								) as DeliveryReply<unknown>
+								void actual.stored.then(stored.resolve, stored.reject)
+								return actual
+							})
+							.catch((cause) => {
+								stopPreview?.()
+								stored.reject(cause)
+								throw cause
+							})
+						void reply.catch(() => {})
+						return Object.assign(reply, { stored: stored.promise })
+					}
 					return guard(() => read()[alias](...args))
 				},
 			]),
@@ -1565,6 +1682,8 @@ function collectionForSession<
 		await refresh()
 		return pages.flatMap((page) => page.rows)
 	})
+	const previews = new Map<string, (input: DefaultFunctionArgs) => () => void>()
+	preparationPreviews.set(collection, previews)
 	// SAFETY: each mapped alias invokes its supplied mutation ref with its inferred args.
 	collection.mutations = Object.fromEntries(
 		Object.entries(options.mutations ?? {}).map(([alias, raw]) => {
@@ -1574,6 +1693,19 @@ function collectionForSession<
 			const registration = options.id + '\n' + alias + '\n' + getFunctionName(config.mutation)
 			registrations.push(registration)
 			const targets = new Set([options.id])
+			previews.set(alias, (input) => {
+				const answer = deferred<never>()
+				const localId = `sync:local:${crypto.randomUUID()}` as const
+				const preview = runtime.journal.run(() => answer.promise, {
+					clientKey: localId,
+					optimistic: config.optimistic
+						? (edit) => config.optimistic!(input, editor(collection, edit, localId, targets))
+						: undefined,
+					onPredictionError: () => {},
+				})
+				void preview.catch(() => {})
+				return () => answer.reject(new LocalClientError('Preparation preview replaced'))
+			})
 			runtime.queue.register(registration, {
 				targets,
 				activate(input, localId, answer, retry, predictionError, restoredTargets) {
@@ -1663,10 +1795,14 @@ function collectionForSession<
 			return [
 				alias,
 				(input: DefaultFunctionArgs = {}) => {
-					if (options.pending || (runtime.awaitingEvidence && !options.waitForEvidence))
+					if (
+						options.pending ||
+						(runtime.awaitingEvidence && (!options.waitForEvidence || !freshClient(options.client)))
+					)
 						return rejectedDeliveryReply(
 							new LocalClientError(
 								'The viewer is not confirmed; mutations require a confirmed scope',
+								'VIEWER_UNCONFIRMED',
 							),
 						)
 					if ((stopped && !refused) || runtime.closed)
@@ -1903,12 +2039,14 @@ function session(
 		adapter.scopeRegistry?.epoch(scope) ??
 		Promise.resolve(0)
 	const authority = options.initialScopeAuthority ?? scopePublicationCheck(scopeEpoch)
-	const checkActive = () =>
-		authority()?.catch((cause) => {
+	const checkActive = () => {
+		confirmPreparation()
+		return authority()?.catch((cause) => {
 			if (cause instanceof ScopeRetiredError) retireSession(cause)
+			if (dormant()) return
 			throw cause
 		})
-	void checkActive()?.catch(() => {})
+	}
 	let boundEpoch: number | undefined
 	void scopeEpoch
 		.then((epoch) => {
@@ -1973,6 +2111,14 @@ function session(
 		serverLedger: options.serverLedger,
 		scope,
 		admissionError: () => verificationError,
+		pauseReason: () =>
+			closed || options.pending
+				? 'scope'
+				: !durablePrepared
+					? 'preparing'
+					: !evidenceReady || !canPublish(client)
+						? 'confirming'
+						: 'none',
 		transportOnline: () =>
 			platformOnline() && (client.connectionState?.().isWebSocketConnected ?? true),
 		online: () =>
@@ -1980,7 +2126,7 @@ function session(
 			durablePrepared &&
 			!options.pending &&
 			evidenceReady &&
-			canAcknowledge(client) &&
+			canPublish(client) &&
 			platformOnline() &&
 			(client.connectionState?.().isWebSocketConnected ?? true),
 		execute: (ref, args) => {
@@ -2034,7 +2180,7 @@ function session(
 	})
 	let confirming = false
 	function confirmPreparation() {
-		if (!closed && provisionalPreparation && !confirming && canPublish(client)) {
+		if (!closed && (provisionalPreparation || dormant()) && !confirming && canPublish(client)) {
 			confirming = true
 			void persistence.prepared
 				.then(() => {
@@ -2045,6 +2191,7 @@ function session(
 		}
 	}
 	const connectionChanged = () => {
+		confirmPreparation()
 		queue.changed()
 		for (const source of sources) source.connection()
 	}
@@ -2058,9 +2205,21 @@ function session(
 	function retireSession(cause: ScopeRetiredError) {
 		if (closed) return
 		verificationError = cause
+		if (dormant()) {
+			queue.changed()
+			confirmPreparation()
+			return
+		}
 		void close(cause).catch(() => {})
 		queue.changed()
 		options.onRetired?.(cause)
+	}
+	function dormant() {
+		return (
+			options.deferRetired?.() &&
+			boundEpoch === undefined &&
+			verificationError instanceof ScopeRetiredError
+		)
 	}
 	async function purge(publish = true) {
 		persistence.start()
@@ -2141,6 +2300,7 @@ function session(
 		},
 		grant(permit: ReturnType<typeof fence.acquire>) {
 			confirmPreparation()
+			if (dormant()) return false
 			if ('close' in options.client && !durablePrepared) return false
 			if (provisionalPreparation && options.onConfirmed && canPublish(client)) return false
 			if (options.pending && options.hidePendingRows) return false
@@ -2170,6 +2330,15 @@ function session(
 		retry,
 		async verify() {
 			persistence.start()
+			await persistence.prepared
+			try {
+				await scopeEpoch
+			} catch (cause) {
+				if (cause instanceof ScopeRetiredError) retireSession(cause)
+				if (!dormant()) throw cause
+				confirmPreparation()
+				return
+			}
 			if (ledger.error()) await retry()
 			await ledger.run('verify', 'load', undefined, async () => {
 				try {

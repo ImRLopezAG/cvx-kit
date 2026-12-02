@@ -13,6 +13,8 @@ for (const sdk of ['simple', 'react'] as const) {
 		const net = nativeClient(sdk)
 		const kit = createKit({ client: net.client, adapter: memoryAdapter(), scope: 'A' })
 		const rows = kit.collection({ id: 'rows', query, mutations: { write } })
+		const frames: boolean[] = []
+		let off = () => {}
 		try {
 			void rows.preload().catch(() => {})
 			await tick()
@@ -24,19 +26,32 @@ for (const sdk of ['simple', 'react'] as const) {
 			await tick()
 			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one' }])
 			await expect.poll(() => rows.utils.getState().status).toBe('live')
-			void rows.mutations.write({}).catch(() => {})
+			await expect.poll(() => rows.utils.getWriteState().canDeliver).toBe(true)
+			off = rows.utils.subscribeWrites(() => frames.push(rows.utils.getWriteState().canDeliver))
+			const reply = rows.mutations.write({})
+			await reply.stored
 			await expect.poll(() => net.mutations().length).toBe(1)
 			expect(rows.utils.getWriteState().online).toBe(true)
-			expect(rows.utils.getWriteState()).toMatchObject({ canDeliver: false })
+			expect(rows.utils.getWriteState()).toMatchObject({ canDeliver: true, pauseReason: 'none' })
 			expect(rows.utils.getWriteState().pending.map((entry) => entry.status)).toEqual(['sent'])
-			// Transport display must never release a second queued write through the overlay gate.
-			void rows.mutations.write({}).catch(() => {})
+			// The first native request remains pending without suppressing handoff authority.
 			await tick()
-			await rows.utils.flushWrites()
 			expect(net.mutations()).toHaveLength(1)
+			net.resolveMutation()
+			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one' }])
+			await reply
+			await expect.poll(() => rows.utils.getWriteState().pendingCount).toBe(0)
+			expect(frames.length).toBeGreaterThan(0)
+			expect(frames.every(Boolean)).toBe(true)
+			off()
 			net.disconnect()
-			expect(rows.utils.getWriteState()).toMatchObject({ online: false, canDeliver: false })
+			expect(rows.utils.getWriteState()).toMatchObject({
+				online: false,
+				canDeliver: false,
+				pauseReason: 'offline',
+			})
 		} finally {
+			off()
 			await kit.close()
 			await net.client.close()
 		}

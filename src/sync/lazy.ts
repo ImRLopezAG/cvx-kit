@@ -20,6 +20,7 @@ import { refusalIdentity, queryRefusal } from './refusal'
 import { rejectedDeliveryReply, type DeliveryReply } from './receipt'
 import type { KitWriteState } from './delivery'
 import { mutationArgs } from './mutation-args'
+import { writeSnapshotKey as writeKey } from './write-snapshot'
 import { ScopeRetiredError, scopePublicationCheck } from './opened-scopes'
 import { validInvalidation } from './channel'
 import type {
@@ -44,6 +45,7 @@ type Producer = ReturnType<SyncStart>
 const emptyWrites: KitWriteState = {
 	online: false,
 	canDeliver: false,
+	pauseReason: 'scope',
 	storageUnavailable: false,
 	held: false,
 	pendingCount: 0,
@@ -114,6 +116,10 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 		const authority = scopePublicationCheck(promise)
 		const check = () =>
 			authority()?.catch((cause) => {
+				// A fresh preview may discover an already-retired lifetime. Keep its
+				// auth observers so confirmed preparation can activate a new one.
+				if (cause instanceof ScopeRetiredError && initialScope === scope && !earlyEpoch?.error)
+					return
 				if (cause instanceof ScopeRetiredError) retire(cause)
 				throw cause
 			})
@@ -165,7 +171,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			})
 			.catch(() => {})
 		void promise.catch((cause) => {
-			if (cause instanceof ScopeRetiredError) retire(cause)
+			if (cause instanceof ScopeRetiredError && initialScope !== scope) retire(cause)
 		})
 	}
 	let invokingPreparation = false
@@ -220,7 +226,8 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 	const listeners = new Set<(cause: Error) => void>()
 	const bindings = new Map<string, ReturnType<typeof shell>>()
 	if (input.adapter instanceof Promise) void input.adapter.catch(() => {})
-	const unavailable = () => new LocalClientError('The kit is closed or switching scope')
+	const unavailable = () =>
+		new LocalClientError('The kit is closed or switching scope', 'KIT_SCOPE_UNAVAILABLE')
 	function failed(cause: unknown) {
 		failure = cause
 		initialScope = null
@@ -500,15 +507,36 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			subscriptions.close()
 			bindings.delete(declaration.id)
 		}
+		let stateSnapshot = state
+		let writeSnapshot = emptyWrites
+		let writeSnapshotKey = writeKey(emptyWrites)
 		const utils: KitUtils = {
-			getState: () => (retired ? state : (targetUtils?.getState() ?? state)),
+			getState: () => {
+				const value = retired ? state : (targetUtils?.getState() ?? state)
+				if (
+					stateSnapshot.status !== value.status ||
+					stateSnapshot.hasMore !== value.hasMore ||
+					!Object.is(stateSnapshot.error, value.error) ||
+					!Object.is(stateSnapshot.persistenceError, value.persistenceError)
+				)
+					stateSnapshot = value
+				return stateSnapshot
+			},
 			subscribeState(listener) {
 				stateListeners.add(listener)
 				return () => {
 					stateListeners.delete(listener)
 				}
 			},
-			getWriteState: () => targetUtils?.getWriteState() ?? emptyWrites,
+			getWriteState: () => {
+				const value = targetUtils?.getWriteState() ?? emptyWrites
+				const key = writeKey(value)
+				if (key !== writeSnapshotKey || !Object.is(writeSnapshot.error, value.error)) {
+					writeSnapshot = value
+					writeSnapshotKey = key
+				}
+				return writeSnapshot
+			},
 			subscribeWrites(listener) {
 				writeListeners.add(listener)
 				return () => {
@@ -576,7 +604,24 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				(...args: never[]) => {
 					if (retired) return rejectedDeliveryReply(state.error)
 					if (released || closed) return rejectedDeliveryReply(unavailable())
+					if (requested === null)
+						return rejectedDeliveryReply(
+							new LocalClientError(
+								'The viewer is not confirmed; mutations require a confirmed scope',
+								'VIEWER_UNCONFIRMED',
+							),
+						)
 					if (target) return mutations[alias]!(...args)
+					if (
+						!canAdmit(clientBoundary(input.client, input.auth)) &&
+						!(requested === initialScope && freshClient(input.client))
+					)
+						return rejectedDeliveryReply(
+							new LocalClientError(
+								'The viewer is not confirmed; mutations require a confirmed scope',
+								'VIEWER_UNCONFIRMED',
+							),
+						)
 					let captured: never[]
 					try {
 						// SAFETY: this alias receives its declaration's argument object; sanitization validates its values.

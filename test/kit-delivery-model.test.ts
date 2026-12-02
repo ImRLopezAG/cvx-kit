@@ -973,8 +973,13 @@ for (const kind of storageKinds)
 				const execute = vi.spyOn(net.client, 'mutation').mockImplementation(() => {
 					expect(confirmed, `${kind} seed${seed}: no handoff before confirmation`).toBe(true)
 					expect(prepared, `${kind} seed${seed}: no handoff before preparation`).toBe(true)
-					expect(verified, `${kind} seed${seed}: no handoff before authority verification`).toBe(true)
-					expect(rows.utils.getWriteState().canDeliver, `${kind} seed${seed}: handoff requires canDeliver`).toBe(true)
+					expect(verified, `${kind} seed${seed}: no handoff before authority verification`).toBe(
+						true,
+					)
+					expect(
+						rows.utils.getWriteState().canDeliver,
+						`${kind} seed${seed}: handoff requires canDeliver`,
+					).toBe(true)
 					calls++
 					return native.promise
 				})
@@ -1192,3 +1197,142 @@ for (const kind of storageKinds)
 			)
 		}
 	}, 60000)
+
+for (const kind of storageKinds)
+	test(`${kind}: seeded mutation during confirmed preparation model`, async () => {
+		const storage = await testStorage(kind)
+		const query = makeFunctionReference<'query', {}, { _id: string; name: string }[]>(
+			'preparation-model:rows',
+		)
+		const write = makeFunctionReference<'mutation', { name: string }, string>(
+			'preparation-model:write',
+		)
+		let completed = 0
+		try {
+			for (let seed = 1; seed <= 8; seed++) {
+				const choose = random(seed),
+					scope = `preparing-${seed}`
+				const net = nativeClient(seed % 2 ? 'simple' : 'react')
+				const registry = openedScopeRegistry({ adapter: storage.store, deployment: 'test' })
+				const gate = deferred<void>(),
+					native = deferred<string>()
+				let preparing = false,
+					active = false,
+					calls = 0,
+					effects = 0,
+					settlements = 0
+				let outcome: string | undefined
+				const execute = vi.spyOn(net.client, 'mutation').mockImplementation(() => {
+					expect(active, `seed${seed}: active epoch before handoff`).toBe(true)
+					expect(
+						rows.utils.getWriteState().canDeliver,
+						`seed${seed}: handoff agrees with caller state`,
+					).toBe(true)
+					calls++
+					effects++
+					return native.promise
+				})
+				const kit = createKit({
+					client: net.client,
+					adapter: registry.adapter,
+					scope,
+					serverLedger: seed % 4 < 2,
+					beforeScope: async (_, state) => {
+						if (!state.confirmed) return
+						preparing = true
+						await gate.promise
+						await registry.activate(scope)
+						active = true
+					},
+				})
+				const key = JSON.stringify([
+					1,
+					scope,
+					'collection',
+					'preparation-model:rows',
+					'rows',
+					null,
+					'',
+					'{}',
+					true,
+				])
+				await storage.store.write(scope, key, '[{"_id":"one","name":"saved"}]')
+				const rows = kit.collection({
+					id: 'rows',
+					query,
+					mutations: {
+						write: {
+							mutation: write,
+							optimistic: (args, tx) =>
+								tx.update('one', (row) => {
+									row.name = args.name
+								}),
+						},
+					},
+				})
+
+				try {
+					await rows.preload()
+					net.open()
+					net.client.setAuth(
+						async () => `token-${seed}`,
+						() => {},
+					)
+					await pump()
+					net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', name: 'server' }])
+					await expect.poll(() => preparing).toBe(true)
+					const reply = rows.mutations.write({ name: `prediction-${seed}` })
+					let stored = false
+					void reply.stored.then(() => {
+						stored = true
+					})
+					void reply.then(
+						(value) => {
+							outcome = value
+							settlements++
+						},
+						() => {
+							settlements++
+						},
+					)
+					expect(rows.toArray.map((row) => row.name)).toEqual([`prediction-${seed}`])
+					for (let n = 0; n < 2 + choose(8); n++) {
+						await pump()
+						expect(calls).toBe(0)
+						expect(stored).toBe(false)
+						expect(settlements).toBe(0)
+						expect(await storage.store.outbox!(scope, (state) => state.entries.length)).toBe(0)
+					}
+					await registry.purgeOtherScopes({ keep: 'other' })
+					gate.resolve()
+					await kit.setScope(scope)
+					await reply.stored
+					expect(await storage.store.scopeRegistry!.epoch(scope)).toBeGreaterThan(0)
+					expect(settlements).toBe(0)
+					if (!calls)
+						net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', name: 'server' }])
+					await expect.poll(() => calls).toBe(1)
+					native.resolve(`result-${seed}`)
+					await expect.poll(() => settlements).toBe(1)
+					expect(outcome).toBe(`result-${seed}`)
+					await rows.utils.flushWrites()
+					for (let n = 0; n < 2 + choose(8); n++) await pump()
+					expect(calls).toBe(1)
+					expect(effects).toBe(1)
+					expect(settlements).toBe(1)
+					expect(await storage.store.outbox!(scope, (state) => state.entries.length)).toBe(0)
+					completed++
+				} finally {
+					gate.resolve()
+					native.resolve(`result-${seed}`)
+					await kit.close().catch(() => {})
+					await net.client.close()
+					execute.mockRestore()
+					registry.close()
+				}
+			}
+			expect(completed).toBe(8)
+		} finally {
+			await storage.cleanup()
+		}
+	}, 15000)

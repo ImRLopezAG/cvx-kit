@@ -4,7 +4,18 @@ import { getFunctionName, type FunctionReference, type DefaultFunctionArgs } fro
 import type { Value } from 'convex/values'
 
 /** Created only at the local SDK boundary, never inferred from a server's message. */
-export class LocalClientError extends Error {}
+export class LocalClientError extends Error {
+	readonly code: string
+	constructor(
+		message: string,
+		code: string | ErrorOptions = 'LOCAL_CLIENT_ERROR',
+		options?: ErrorOptions,
+	) {
+		super(message, typeof code === 'string' ? options : code)
+		this.code = typeof code === 'string' ? code : 'LOCAL_CLIENT_ERROR'
+		this.name = 'LocalClientError'
+	}
+}
 type Read = (
 	ref: FunctionReference<'query'>,
 	args: DefaultFunctionArgs,
@@ -42,8 +53,12 @@ const clientRechecks = new WeakMap<KitClient, () => void>()
 export const recheckClient = (client: KitClient) => clientRechecks.get(client)?.()
 const publications = new WeakMap<KitClient, () => boolean>()
 const admissions = new WeakMap<KitClient, () => boolean>()
+const admissionIdentities = new WeakMap<KitClient, () => number | undefined>()
 /** Offline admission may retain a confirmed identity, but never bless an applied new token. */
 export const canAdmit = (client: KitClient) => admissions.get(client)?.() ?? true
+/** Capture identity for memory-only admissions that must wait for scope activation. */
+export const admissionIdentity = (client: KitClient) =>
+	admissionIdentities.get(client)?.() ?? (admissions.has(client) ? undefined : 0)
 /** Display needs a confirmed viewer, but may include a native optimistic overlay. */
 export const canPublish = (client: KitClient) => publications.get(client)?.() ?? true
 const acknowledgements = new WeakMap<KitClient, () => boolean>()
@@ -413,6 +428,9 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 	publications.set(boundary, canDisplay)
 	if (auth) admissions.set(client, canEnqueue)
 	admissions.set(boundary, canEnqueue)
+	const identity = () => (canEnqueue() ? (native ? confirmedIdentity : 0) : undefined)
+	if (auth) admissionIdentities.set(client, identity)
+	admissionIdentities.set(boundary, identity)
 	const canAccept = () => notifyingSafe && eligible()
 	if (auth) acknowledgements.set(client, canAccept)
 	acknowledgements.set(boundary, canAccept)

@@ -23,6 +23,9 @@ const bundles = {}
 const served = new Map()
 const modes = ['kit','hooks']
 const shape = arg('--shape','single')
+const notesRender = arg('--notes-render','off')
+if (!['off','ready','query-parent'].includes(notesRender)) throw Error('Unknown notes rendering scenario')
+if (notesRender !== 'off' && (!correctness || shape !== 'paginated')) throw Error('Notes rendering scenarios require --correctness --shape paginated')
 const cleanup = arg('--cleanup','on') === 'on'
 const registrySetting = arg('--registry','on')
 if (!['on','off'].includes(registrySetting)) throw Error('Registry must be on or off')
@@ -106,7 +109,7 @@ try {
 		return route.fulfill({contentType:'text/html',body:`<!doctype html><div id="root"></div><script>globalThis.startupTrace=[];globalThis.startupOptions=${JSON.stringify(options)};startupTrace.push({type:'scriptRequestStart',at:performance.now()});addEventListener('unhandledrejection',e=>startupTrace.push({type:'unhandledrejection',message:String(e.reason),at:performance.now()}));</script><script type="module" src="/${options.mode}/${bundles[options.mode].entry}"></script>`})
 	})
 	const run=async(mode,name,seed=false)=>{
-		options={mode,rtt,name,shape,cleanup,registry,seed,held,holdEngine}
+		options={mode,rtt,name,shape,cleanup,registry,seed,held,holdEngine,notesRender}
 		const page=await context.newPage(), pageErrors=[]
 		page.on('pageerror',error=>pageErrors.push(error.message))
 		try{
@@ -139,12 +142,20 @@ try {
 				if(!trace.some(event=>event.type==='Authenticate'&&event.forceRefreshToken===forced))fail('Missing native Authenticate',{forced})
 				if(!trace.some(event=>event.type==='tokenRequest'&&event.forceRefreshToken===forced))fail('Missing provider token request',{forced})
 			}
-			const mods=trace.flatMap(event=>event.mods??[]), allowed=new Set([result.path,'tasks:viewer','tasks:sentinel'])
+			const mods=trace.flatMap(event=>event.mods??[]), allowed=new Set([result.path,'tasks:viewer','tasks:sentinel',...(notesRender==='query-parent'?['records:current']:[])])
 			const unused=mods.filter(mod=>mod.type==='Add'&&(!allowed.has(mod.path)||(mod.path==='notifications:feed'&&(mod.args?.[0]?.tier!==undefined||mod.args?.[0]?.unreadOnly!==undefined))))
 			if(unused.length)fail('Unused declaration subscribed',{unused})
 			const firstBatch=trace.find(event=>event.type==='ModifyQuerySet'&&event.mods?.some(mod=>mod.type==='Add'))
 			const batchPaths=firstBatch?.mods.filter(mod=>mod.type==='Add').map(mod=>mod.path)??[]
-			if(![result.path,'tasks:viewer','tasks:sentinel'].every(path=>batchPaths.includes(path)))fail('Consumed query and sentinels must join FIRST same SDK batch',{batchPaths})
+			const requiredFirst=notesRender==='query-parent'?['records:current','tasks:viewer']:[result.path,'tasks:viewer','tasks:sentinel']
+			if(!requiredFirst.every(path=>batchPaths.includes(path)))fail('Ready queries must join FIRST same SDK batch',{batchPaths,requiredFirst})
+			if(notesRender!=='off'){
+				const notesAdd=mods.find(mod=>mod.type==='Add'&&mod.path==='notes:list')
+				if(notesAdd?.args?.[0]?.recordId!=='recordA')fail('Notes must use parent record arg',{notesAdd})
+				if(notesRender==='query-parent'&&batchPaths.includes('notes:list'))fail('Query-dependent notes subscribed before parent answer',{batchPaths})
+				const ready=trace.find(event=>event.type==='notes:parentReady'), created=trace.find(event=>event.type==='notes:collectionCreated')
+				if(!ready||(mode==='kit'&&(!created||created.recordId!=='recordA')))fail('Missing render-created notes evidence')
+			}
 			const first=result.frames.find(frame=>frame.count), live=result.frames.find(frame=>frame.names.includes('Current row'))
 			const saved=result.frames.find(frame=>frame.names.includes('Saved row'))
 			const firstCurrentAnswer=trace.find(event=>event.type==='SDK:answer:start'&&event.paths.includes(result.path))
@@ -202,7 +213,7 @@ try {
 	startupBudget.acceptedReleaseException=rtt===0?'RTT 0 residual accepted for this release':rtt===80&&shape==='array'&&!cleanup&&paired.firstAuthenticate.p50<=5&&paired.firstRows.p50<=0&&paired.liveRows.p50<=5.2?'RTT 80 array cleanup-off up to 5.2 ms accepted as noise':null
 	startupBudget.releasePassed=startupBudget.passed||!!startupBudget.acceptedReleaseException
 	for(const [file,expected]of Object.entries(inputHashes))if(createHash('sha256').update(readFileSync(resolve(file))).digest('hex')!==expected)failures.push({reason:'Input hash changed during browser run',file})
-	const report={schema:'phase18-accord-v1',capturedAt:new Date().toISOString(),harnessSha256:createHash('sha256').update(readFileSync(new URL(import.meta.url))).digest('hex'),source,inputHashes,bundles,browser:browser.version(),correctness,samples,rtt,shape,cleanup,registry,held,holdEngine,summary,paired,openAuthorityRace,startupBudget,failures,observations,pairs,
+	const report={schema:'phase18-accord-v1',capturedAt:new Date().toISOString(),harnessSha256:createHash('sha256').update(readFileSync(new URL(import.meta.url))).digest('hex'),source,inputHashes,bundles,browser:browser.version(),correctness,samples,rtt,shape,cleanup,registry,held,holdEngine,notesRender,summary,paired,openAuthorityRace,startupBudget,failures,observations,pairs,
 		limitations:['Controlled native SDK peer; no live backend, WorkOS verification, or security acceptance inferred. RTT is one scheduled response delay plus half-RTT socket open.',
 			'Paired deltas subtract per-round cold-navigation hooks timestamps from kit timestamps; starting mode rotates. IndexedDB is seeded using an excluded real SDK kit load per pair.',
 			'SOURCE task observations are diagnostic only. They inspect collection.toArray in two nested queueMicrotask callbacks after native socket.onmessage, permitting the boundary safety notification microtask; immediate stack exit is diagnostic only. React layout-effect commits are separate and naturally scheduled. This samples a known boundary microtask chain; arbitrary future microtasks are not globally introspectable. Held gates are correctness-only and released by explicit browser checkpoint.',

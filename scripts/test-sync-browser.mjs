@@ -497,28 +497,37 @@ try {
    return failures.length?failures:true
   }finally{await peer.close()}
  })
- await proof('real KitScope/provider load onto an initially purged scope keeps its dependent alive', async () => {
-  for(const serverLedger of [false,true]) {
-   await page.evaluate(async options=>{globalThis.providerRecovery=await syncTest.registryRecoveryBrowser(options)},
-    {name:'provider-initial-retired-'+crypto.randomUUID(),serverLedger,initialRetired:true})
-   try {
-    const result=await page.evaluate(async()=>{
-     const f=providerRecovery
-     try {
-      await f.live();await f.write()
-      // Durable lifetime validation must report the initially retired scope.
-      // The confirmed hook activates a new lifetime; its dependent must recover.
-      const expectedRetirement='The scope has been retired; activate it before opening a new session'
-      return f.dependent.has('live')&&f.errors.length>0&&f.errors.every(error=>error===expectedRetirement)&&
-       f.preparations.some(preparation=>preparation.scope==='A'&&preparation.confirmed) ? true :
-       {dependent:f.dependent.toArray,rows:f.rows.toArray,state:f.rows.utils.getState(),errors:f.errors,preparations:f.preparations}
-     }
-     catch(e){return {error:e.message,errors:f.errors}}
-    })
-    if(result!==true)return {serverLedger,...result}
-   }finally{await page.evaluate(()=>providerRecovery.close())}
-  }
-  return true
+ await proof('real KitScope/provider reopens a scope purged by another document without reporting an error', async () => {
+  const peer = await context.newPage()
+  await ready(peer)
+  try {
+   for(const serverLedger of [false,true]) {
+    const name='provider-initial-retired-'+crypto.randomUUID()
+    await peer.evaluate(async name=>{
+     const raw=await syncTest.indexedDbAdapter({name})
+     const registry=syncTest.openedScopeRegistry({adapter:raw,deployment:'test'})
+     try {await registry.activate('A');await registry.purgeOtherScopes({keep:'B'})}
+     finally {registry.close();await raw.close()}
+    },name)
+    await page.evaluate(async options=>{globalThis.providerRecovery=await syncTest.registryRecoveryBrowser(options)},
+     {name,serverLedger,initialRetired:'peer'})
+    try {
+     const result=await page.evaluate(async()=>{
+      const f=providerRecovery
+      try {
+       await f.live();await f.write()
+       return f.dependent.has('live')&&f.errors.length===0&&f.beforeActivation.length>0&&
+        f.beforeActivation.every(frame=>frame.rows===0&&frame.dependent===0&&!frame.canDeliver)&&
+        f.preparations.some(preparation=>preparation.scope==='A'&&preparation.confirmed) ? true :
+        {dependent:f.dependent.toArray,rows:f.rows.toArray,state:f.rows.utils.getState(),errors:f.errors,preparations:f.preparations,beforeActivation:f.beforeActivation}
+      }
+      catch(e){return {error:e.message,errors:f.errors}}
+     })
+     if(result!==true)return {serverLedger,...result}
+    }finally{await page.evaluate(()=>providerRecovery.close())}
+   }
+   return true
+  }finally{await peer.close()}
  })
  await proof('two independent browser tabs reject old lifetime writes and snapshots before retirement notification', async () => {
   // Separate contexts do not share IndexedDB. Two tabs in the SAME browser context

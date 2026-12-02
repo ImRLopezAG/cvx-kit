@@ -19,17 +19,21 @@ async function until(check, label) {
 /** Real React/auth/SDK state machines; only the socket's server responses are inert. */
 export async function registryRecoveryBrowser({ name, serverLedger, initialRetired = false }) {
 	const raw = await indexedDbAdapter({ name })
-	if (initialRetired) {
+	if (initialRetired === true) {
 		const previous = openedScopeRegistry({ adapter: raw, deployment: 'test' })
 		await previous.activate('A')
 		await previous.purgeOtherScopes({ keep: 'B' })
 		previous.close()
 	}
 	const registry = openedScopeRegistry({ adapter: raw, deployment: 'test' })
+	if (initialRetired && !(await raw.pending('A')).includes(null))
+		throw Error('expected a durable retirement before this document opens')
 	if (!initialRetired) await registry.activate('A')
 	const messages = [],
 		errors = [],
 		preparations = []
+	const beforeActivation = []
+	let activated = !initialRetired
 	const active = new Map()
 	let socket,
 		scheduled = false,
@@ -114,6 +118,7 @@ export async function registryRecoveryBrowser({ name, serverLedger, initialRetir
 			if (confirmed) {
 				await registry.purgeOtherScopes({ keep: scope })
 				await registry.activate(scope)
+				activated = true
 			}
 		},
 	})
@@ -123,6 +128,11 @@ export async function registryRecoveryBrowser({ name, serverLedger, initialRetir
 		mutations: { write: makeFunctionReference('recovery:write') },
 	})
 	const dependent = createLiveQueryCollection((q) => q.from({ row: rows }))
+	const captureRetired = () => {
+		if (!activated) beforeActivation.push({ rows: rows.size, dependent: dependent.size, canDeliver: rows.utils.getWriteState().canDeliver })
+	}
+	const retirementObservation = rows.subscribeChanges(captureRetired)
+	captureRetired()
 	const dependentSubscription = dependent.subscribeChanges(() => {})
 	void dependent.preload().catch(() => {})
 	const container = document.createElement('div')
@@ -175,6 +185,7 @@ export async function registryRecoveryBrowser({ name, serverLedger, initialRetir
 		dependent,
 		errors,
 		preparations,
+		beforeActivation,
 		messages,
 		handlers,
 		async replaceErrorHandler() {
@@ -208,6 +219,7 @@ export async function registryRecoveryBrowser({ name, serverLedger, initialRetir
 		async close() {
 			root.unmount()
 			dependentSubscription.unsubscribe()
+			retirementObservation.unsubscribe()
 			await dependent.cleanup()
 			await pause()
 			await kit.close().catch(() => {})

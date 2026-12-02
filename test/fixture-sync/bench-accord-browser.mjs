@@ -5,6 +5,7 @@ export async function accordBrowser(api, options) {
 		useQuery, usePaginatedQuery, makeFunctionReference, useLiveQuery, createKit,
 		openedScopeRegistry, indexedDbAdapter, KitScope} = api
 	const {mode, rtt, name, shape, cleanup, seed} = options
+	const notesRender = options.notesRender ?? 'off'
 	const registry = options.registry !== false
 	const held = !seed && (options.held || options.holdEngine)
 	const privacyHeld = held && mode === 'kit'
@@ -12,8 +13,8 @@ export async function accordBrowser(api, options) {
 	const mark = (type, detail = {}) => {trace.push({at:performance.now(),type,...detail})}
 	const pause = ms => new Promise(resolve => setTimeout(resolve,ms))
 	const later = (fn, ms=rtt) => ms ? setTimeout(fn,ms) : queueMicrotask(fn)
-	const path = {array:'finance:listAccounts',single:'sales:getSetup',paginated:'notifications:feed'}[shape]
-	const ref = makeFunctionReference(path), viewerRef = makeFunctionReference('tasks:viewer'), sentinelRef = makeFunctionReference('tasks:sentinel')
+	const path = notesRender !== 'off' ? 'notes:list' : {array:'finance:listAccounts',single:'sales:getSetup',paginated:'notifications:feed'}[shape]
+	const ref = makeFunctionReference(path), viewerRef = makeFunctionReference('tasks:viewer'), sentinelRef = makeFunctionReference('tasks:sentinel'), parentRef = makeFunctionReference('records:current')
 	const rows = [{_id:'row',notificationId:'row',name:seed?'Saved row':'Current row'}]
 	const active = new Map(), issued = new Map(), frames = [], errors = [], publications = []
 	let socket, scheduled=false, querySet=0, identity=0, tick=0, task=0, sourceTask=null, collection, kit, raw, device, opening
@@ -34,7 +35,7 @@ export async function accordBrowser(api, options) {
 		if(privacyHeld && answeredCurrent && !publicationReleased){pendingAnswer=true;mark('SDK:answer:held');return}
 		const next={querySet,identity,ts:btoa(String.fromCharCode(++tick&255,0,0,0,0,0,0,0))}
 		const modifications=[...active].map(([queryId,m])=>({type:'QueryUpdated',queryId,logLines:[],journal:null,
-			value:m.udfPath==='tasks:viewer'?{userId:'viewerA',permissions:['read'],departments:[]}:m.udfPath==='tasks:sentinel'?{ok:true}:m.udfPath==='sales:getSetup'?rows[0]:m.udfPath==='finance:listAccounts'?rows:{page:rows,isDone:true,continueCursor:'done'}}))
+			value:m.udfPath==='records:current'?{recordId:'recordA'}:m.udfPath==='tasks:viewer'?{userId:'viewerA',permissions:['read'],departments:[]}:m.udfPath==='tasks:sentinel'?{ok:true}:m.udfPath==='sales:getSetup'?rows[0]:m.udfPath==='finance:listAccounts'?rows:{page:rows,isDone:true,continueCursor:'done'}}))
 		sourceTask=++task
 		mark('SDK:answer:start',{task:sourceTask,paths:[...active.values()].map(m=>m.udfPath),current:!seed})
 		socket.onmessage?.({data:JSON.stringify({type:'Transition',startVersion:version,endVersion:next,modifications})})
@@ -116,12 +117,13 @@ export async function accordBrowser(api, options) {
 			mark('beforeScope:end',{confirmed,scope})
 		}})
 		const declarations=[['accounts','finance:listAccounts',{}],['setup','sales:getSetup',{}],['needs-you','notifications:feed',{args:{tier:'needs-you'},pageSize:20,getKey:r=>r.notificationId}],['unread','notifications:feed',{args:{unreadOnly:true},pageSize:20,getKey:r=>r.notificationId}],['newest','notifications:feed',{pageSize:20,getKey:r=>r.notificationId}]]
-		for(const[id,query,extra]of declarations){const declared=kit.collection({id,query:makeFunctionReference(query),...extra});if(id==={array:'accounts',single:'setup',paginated:'newest'}[shape])collection=declared}
+		for(const[id,query,extra]of declarations){if(notesRender!=='off'&&id==='newest')continue;const declared=kit.collection({id,query:makeFunctionReference(query),...extra});if(id==={array:'accounts',single:'setup',paginated:'newest'}[shape])collection=declared}
 		mark('declarationsEnd')
 	}
 	const fetchAccessToken=async({forceRefreshToken})=>{mark('tokenRequest',{forceRefreshToken});if(mode==='kit'&&options.holdEngine&&!seed&&!globalThis.accordEngineHeld)await new Promise(resolve=>{globalThis.accordEngineArrived=resolve});const token=`e30.${btoa(JSON.stringify({iat:Math.floor(Date.now()/1000),exp:Math.floor(Date.now()/1000)+3600,refresh:forceRefreshToken}))}.signature`;issued.set(token,forceRefreshToken);return token}
 	const useAuth=()=>({isLoading:false,isAuthenticated:true,fetchAccessToken})
 	const h=React.createElement
+	const NotesContext=notesRender!=='off'?React.createContext(null):null
 	function Scope(){
 		React.useState(()=>{if(kit){mark('scopeStart');opening=kit.setScope('sessionA').then(()=>mark('scopeEnd')).catch(error=>errors.push(error.message))}})
 		const viewer=useQuery(viewerRef,{}), auth=useConvexAuth()
@@ -129,11 +131,29 @@ export async function accordBrowser(api, options) {
 		React.useLayoutEffect(()=>mark('viewer:commit',{confirmed:!!confirmed,authenticated:auth.isAuthenticated}))
 		return kit?h(KitScope,{kit,scope:confirmed??'sessionA',identity:client.url+'|viewerA',onError:error=>errors.push(String(error))}):null
 	}
-	function Screen(){
+	function Parent(){
+		const record = useQuery(parentRef, notesRender==='query-parent'?{}:'skip')
+		const recordId = notesRender==='query-parent'?record?.recordId:'recordA'
+		if(!recordId)return null
+		mark('notes:parentReady',{recordId})
+		return h(RenderedNotes,{recordId})
+	}
+	function RenderedNotes({recordId}){
+		const contextKit=React.useContext(NotesContext)
+		React.useMemo(()=>{
+			if(mode==='kit'&&notesRender!=='off'){
+				collection=contextKit.collection({id:`notes:${recordId}`,query:ref,args:{recordId},pageSize:20})
+				mark('notes:collectionCreated',{recordId})
+			}
+			return collection
+		},[contextKit,recordId])
+		return h(Screen,{recordId})
+	}
+	function Screen({recordId}={}){
 		useQuery(sentinelRef,{})
 		const auth=useConvexAuth()
 		const local=mode==='kit'?useLiveQuery(q=>q.from({row:collection})):null
-		const plain=mode==='hooks'?(shape==='paginated'?usePaginatedQuery(ref,{}, {initialNumItems:20}).results:useQuery(ref,{})):null
+		const plain=mode==='hooks'?(shape==='paginated'?usePaginatedQuery(ref,notesRender!=='off'?{recordId}:{}, {initialNumItems:20}).results:useQuery(ref,{})):null
 		const state=mode==='kit'?React.useSyncExternalStore(collection.utils.subscribeState,collection.utils.getState):null
 		const data=mode==='kit'?local.data??[]:shape==='single'?(plain?[plain]:[]):plain??[]
 		React.useLayoutEffect(()=>{
@@ -148,7 +168,7 @@ export async function accordBrowser(api, options) {
 		return h('main',null,data.map(row=>row.name).join(',')||'pending')
 	}
 	const root=createRoot(document.getElementById('root'));mark('renderStart')
-	root.render(h(ConvexProviderWithAuth,{client,useAuth},h(Scope),h(Screen)))
+	root.render(h(ConvexProviderWithAuth,{client,useAuth},h(Scope),notesRender!=='off'?h(NotesContext.Provider,{value:kit},h(Parent)):h(Screen)))
 	const deadline=performance.now()+10000
 	while(!frames.some(frame=>frame.names.includes(rows[0].name)&&(mode==='hooks'||frame.status==='live'))||trace.filter(t=>t.type==='Authenticate').length<2){
 		if(performance.now()>deadline||errors.length)throw Error('Accord startup incomplete '+JSON.stringify({trace,frames,errors}))

@@ -147,9 +147,12 @@ try {
 			const syncExit=trace.find(event=>event.type==='SDK:answer:syncExit'&&event.task===firstCurrentAnswer?.task)
 			const taskCheckpoint=trace.find(event=>event.type==='SDK:answer:taskCheckpoint'&&event.task===firstCurrentAnswer?.task)
 			const publication=result.publications.find(item=>item.names.includes('Current row'))
-			const lateCache=result.frames.filter(frame=>frame.names.includes('Saved row')&&frame.at>=firstCurrentAnswer?.at)
+			// Existing previews may remain while durable lifetime/viewer authority is unresolved.
+			// No new saved publication may follow the SDK answer, and no frame may roll back live rows.
+			const waitingPreview=result.frames.filter(frame=>frame.names.includes('Saved row')&&frame.at>=firstCurrentAnswer?.at&&frame.at<publication?.at)
+			const lateCache=result.frames.filter(frame=>frame.names.includes('Saved row')&&frame.at>=publication?.at)
 			const lateCachePublications=result.publications.filter(item=>item.names.includes('Saved row')&&item.at>=firstCurrentAnswer?.at)
-			if(mode==='kit'&&(lateCache.length||lateCachePublications.length))fail('Saved rows committed after valid current SDK answer',{lateCache,lateCachePublications})
+			if(mode==='kit'&&(lateCache.length||lateCachePublications.length))fail('Saved publication followed SDK answer or frame rolled back live rows',{lateCache,lateCachePublications})
 			if(mode==='kit'&&(held||holdEngine)){
 				const privacy=at('privacyEpoch:passed'), released=at('privacyGate:release'), checkpoint=trace.find(event=>event.type==='publicationCheckpoint')
 				if(!Number.isFinite(privacy)||!publication||publication.at<privacy)fail('Publication preceded privacy epoch verification')
@@ -178,7 +181,7 @@ try {
 			for(const key of ['firstAuthenticate','forcedAuthenticate','committedAuthenticated','firstRows','liveRows','sdkAnswer','answerToLiveCommit'])if(!Number.isFinite(metrics[key]))fail('Missing required metric',{key,value:metrics[key]})
 			if(mode==='kit'&&!Number.isFinite(metrics.collectionPublication))fail('Missing collection publication')
 			pair.metrics[mode]=metrics
-			observations.push({round,mode,...result,metrics,subscriptions:{unusedAdds:unused.length,firstBatchPaths:batchPaths},sourceTask:{diagnosticOnly:true,observedSameTask:!!taskCheckpoint?.rows.includes('Current row'),task:firstCurrentAnswer?.task,syncExit,taskCheckpoint},lateCache,lateCachePublications})
+			observations.push({round,mode,...result,metrics,subscriptions:{unusedAdds:unused.length,firstBatchPaths:batchPaths},sourceTask:{diagnosticOnly:true,observedSameTask:!!taskCheckpoint?.rows.includes('Current row'),task:firstCurrentAnswer?.task,syncExit,taskCheckpoint},waitingPreview,lateCache,lateCachePublications})
 		}
 		pair.kitMinusHooks=Object.fromEntries(['firstAuthenticate','firstRows','liveRows'].map(key=>[key,pair.metrics.kit[key]-pair.metrics.hooks[key]]))
 		pairs.push(pair)

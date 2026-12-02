@@ -63,16 +63,26 @@ const needsPeer = {
 	'./sync/node': ['@tanstack/db'],
 	'./sync/sqlite': ['@tanstack/db'],
 }
-const skipped = new Set(['./package.json', './test', './zod', './zod/classic'])
+const skipped = new Set(['./package.json', './test'])
 // Component configs are bundled by Convex, not imported by Node (their component
 // dependencies use extensionless ESM imports); the script bundles them instead.
 const bundled = (key) => key.includes('convex.config')
 const imported = []
+const zodEntries = []
 for (const [key, target] of Object.entries(manifest.exports)) {
 	// Types-only entries (no runtime condition) have nothing to import.
 	if (skipped.has(key) || bundled(key) || (typeof target === 'object' && !target.import && !target.default))
 		continue
 	const specifier = 'cvx-kit' + key.slice(1)
+	if (key === './zod' || key.startsWith('./zod/')) {
+		await assert.rejects(import(specifier), (error) => {
+			assert.equal(error.code, 'ERR_MODULE_NOT_FOUND')
+			assert.match(error.message, /Cannot find package 'zod'/)
+			return true
+		})
+		zodEntries.push(key)
+		continue
+	}
 	try {
 		await import(specifier)
 		imported.push(key)
@@ -87,12 +97,8 @@ for (const [key, target] of Object.entries(manifest.exports)) {
 	}
 }
 assert.ok(imported.length >= 20, 'only ' + imported.length + ' core entries imported')
-await assert.rejects(import('cvx-kit/zod'), (error) => {
-	assert.equal(error.code, 'ERR_MODULE_NOT_FOUND')
-	assert.match(error.message, /Cannot find package 'zod'/)
-	return true
-})
-console.log(imported.length + ' core entries import without zod; cvx-kit/zod fails with module-not-found for zod')
+assert.ok(zodEntries.length >= 5, 'only ' + zodEntries.length + ' Zod entries checked')
+console.log(imported.length + ' core entries import without zod; ' + zodEntries.length + ' Zod entries fail with module-not-found for zod')
 `
 
 const idsProbe = `
@@ -150,7 +156,10 @@ try {
 		// Plain Convex ledger users must also bundle without the optional Effect peer.
 		await esbuild.build({
 			absWorkingDir: fixture,
-			stdin: { contents: "export { syncEngineMutation } from 'cvx-kit/sync/server'", resolveDir: fixture },
+			stdin: {
+				contents: "export { syncEngineMutation } from 'cvx-kit/sync/server'",
+				resolveDir: fixture,
+			},
 			bundle: true,
 			write: false,
 			platform: 'browser',

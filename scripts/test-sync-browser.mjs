@@ -285,6 +285,18 @@ try {
 				await freshOffline.confirmScope()
 				await freshOffline.rows.utils.flushWrites()
 			})
+			// Local flush completion is not a server-handoff barrier. Observe automatic
+			// delivery without another flush, resume or write call.
+			await page.evaluate(async () => {
+				const deadline = performance.now() + 2500
+				let state
+				do {
+					state = await freshOffline.inspect()
+					if (state.sent === 1 && state.stored.length === 0) return
+					await new Promise((resolve) => setTimeout(resolve, 16))
+				} while (performance.now() < deadline)
+				throw Error('Automatic delivery did not settle: ' + JSON.stringify(state))
+			})
 			const delivered = await page.evaluate(() => freshOffline.inspect())
 			await page.evaluate(() => freshOffline.close())
 			return delivered.status === 'live' &&

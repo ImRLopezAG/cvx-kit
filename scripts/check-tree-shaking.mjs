@@ -102,7 +102,11 @@ function serverCase(b) {
 function boundaryFailures(b, result) {
 	const failures = []
 	const callback = callbacks.has(b.export) && ['.', './triggers'].includes(b.entry)
-	const client = b.entry === './react' || b.entry === './sync'
+	const client =
+		b.entry === './react' ||
+		b.entry === './filters' ||
+		b.entry === './sync' ||
+		(b.entry.startsWith('./sync/') && b.entry !== './sync/server')
 	for (const m of result.modules) {
 		if (callback && b.export !== 'tenantOwnership' && validator.test(m))
 			failures.push(`callback retains validator namespace: ${m}`)
@@ -374,6 +378,22 @@ async function negativeControls() {
 			true,
 		)
 		const dynamicBoundaries = boundaryFailures({ entry: './sync', export: 'createKit' }, dynamic)
+		fs.writeFileSync(path.join(fixture, 'dist/auth.mjs'), 'export const server = 42;')
+		const serverImport = await bundle(
+			bundler,
+			`import {server} from ${JSON.stringify(path.join(root, 'dist/auth.mjs'))}; console.log(server);`,
+		)
+		const clientEntries = [
+			'./filters',
+			'./sync/browser',
+			'./sync/sqlite',
+			'./sync/expo',
+			'./sync/auto',
+		]
+		const clientBoundaries = clientEntries.map((entry) => ({
+			entry,
+			failures: boundaryFailures({ entry, export: 'fixture', condition: 'browser' }, serverImport),
+		}))
 		root = saved
 		const caught =
 			budget.length === 2 &&
@@ -382,6 +402,7 @@ async function negativeControls() {
 			boundaries.some((s) => s.includes('client peer')) &&
 			scopeBoundaries.some((s) => s.includes('KitScope')) &&
 			startupBoundaries.some((s) => s.includes('engine in static')) &&
+			clientBoundaries.every((b) => b.failures.some((s) => s.includes('client retains server'))) &&
 			dynamicBoundaries.length === 0 &&
 			dynamic.modules.some((m) => engine.test(m))
 		report.negativeControls.push({
@@ -391,6 +412,7 @@ async function negativeControls() {
 			boundaries,
 			scopeBoundaries,
 			startupBoundaries,
+			clientBoundaries,
 			deferredEngineAllowed: dynamicBoundaries.length === 0,
 			deferredStaticModules: dynamic.staticModules,
 			min: result.min,

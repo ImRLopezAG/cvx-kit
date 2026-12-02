@@ -12,6 +12,16 @@ are this file's matching section.
 
 ## [Unreleased]
 
+### Fixed
+
+- Unused schema and contract initializers no longer keep unrelated code in bundles. A consumer importing three small helpers fell from 54.8 KB to 1.2 KB minified with esbuild (54.3 KB to 1.1 KB with Rollup). Importing a trigger helper can now retain only a few hundred bytes instead of about 36 KB. These are selective-import measurements, not a reduction promised for every app.
+- Package side-effect metadata now preserves the classic Zod entry's prototype installation when bundling. Built and packed exports have permanent esbuild and Rollup size budgets and checks for unrelated server, React and sync-engine code.
+
+### Added
+
+- `cvx-kit/zod/core` and `cvx-kit/zod/classic/core` convert schemas without installing prototype methods. Their `kZodIds` registry is shared with the existing entries, and importing only the registry leaves conversion code out of the bundle.
+- `installZod()` from `cvx-kit/zod/install` explicitly installs the Mini `.toZod()` method and is safe to call repeatedly. Existing `cvx-kit/zod` and `cvx-kit/zod/classic` imports still install it on import.
+
 ## [2.0.0-rc.17]
 
 Fixes a lost write in rc.16 and what two applications found on it. All changes are in the experimental sync module.

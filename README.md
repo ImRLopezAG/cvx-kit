@@ -86,6 +86,8 @@ Production ESM bundlers can discard unused named exports. Server entries such as
 
 The `k` namespace keeps its validator factories together. Importing `cvx-kit/zod` (also reached through `cvx-kit/zod/classic`) installs schema prototype methods, and importing `cvx-kit/json-schema` registers JSON Schema conversion; these imports intentionally have side effects. Tree-shaking removes unused code from a bundle; it does not defer native ESM module evaluation.
 
+Use `cvx-kit/zod/core` for conversion functions or `kZodIds` without installing `.toZod()`, or `cvx-kit/zod/classic/core` for pure classic conversion. Registry-only imports discard the converter. To install the Mini method explicitly, call `installZod()` from `cvx-kit/zod/install`; importing that function alone does not install it. All paths share the same registry. Existing `cvx-kit/zod` and `cvx-kit/zod/classic` imports keep their install-on-import behavior.
+
 Release checks run `bun run check:tree-shaking` against built entries and `bun run test:package:tree-shaking` against the packed artifact, using both esbuild and Rollup. Per-export byte budgets and module exclusions live in `scripts/tree-shaking-budgets.json` and `scripts/check-tree-shaking.mjs`; budget changes require measured evidence.
 
 ## Per-request import cost

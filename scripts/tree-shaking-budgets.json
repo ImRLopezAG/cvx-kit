@@ -2487,58 +2487,58 @@
 		},
 		"./zod/classic[]#toZod": {
 			"esbuild": {
-				"baselineMin": 32329,
-				"baselineGzip": 10557,
-				"maxMin": 34202,
-				"maxGzip": 11213
+				"baselineMin": 32587,
+				"baselineGzip": 10648,
+				"maxMin": 34473,
+				"maxGzip": 11309
 			},
 			"rollup": {
-				"baselineMin": 11638,
-				"baselineGzip": 4438,
-				"maxMin": 12476,
-				"maxGzip": 4788
+				"baselineMin": 32432,
+				"baselineGzip": 10601,
+				"maxMin": 34310,
+				"maxGzip": 11260
 			}
 		},
 		"./zod[]#kZodIds": {
 			"esbuild": {
-				"baselineMin": 31198,
-				"baselineGzip": 10130,
-				"maxMin": 33014,
-				"maxGzip": 10765
+				"baselineMin": 31414,
+				"baselineGzip": 10214,
+				"maxMin": 33241,
+				"maxGzip": 10853
 			},
 			"rollup": {
-				"baselineMin": 90,
-				"baselineGzip": 98,
-				"maxMin": 351,
-				"maxGzip": 231
+				"baselineMin": 31248,
+				"baselineGzip": 10135,
+				"maxMin": 33067,
+				"maxGzip": 10770
 			}
 		},
 		"./zod[]#toZod": {
 			"esbuild": {
-				"baselineMin": 31247,
-				"baselineGzip": 10147,
-				"maxMin": 33066,
-				"maxGzip": 10783
+				"baselineMin": 31414,
+				"baselineGzip": 10216,
+				"maxMin": 33241,
+				"maxGzip": 10855
 			},
 			"rollup": {
-				"baselineMin": 11292,
-				"baselineGzip": 4249,
-				"maxMin": 12113,
-				"maxGzip": 4590
+				"baselineMin": 31265,
+				"baselineGzip": 10141,
+				"maxMin": 33085,
+				"maxGzip": 10777
 			}
 		},
 		"./zod[]#toZodWithFactory": {
 			"esbuild": {
-				"baselineMin": 31229,
-				"baselineGzip": 10143,
-				"maxMin": 33047,
-				"maxGzip": 10779
+				"baselineMin": 31443,
+				"baselineGzip": 10212,
+				"maxMin": 33272,
+				"maxGzip": 10851
 			},
 			"rollup": {
-				"baselineMin": 10537,
-				"baselineGzip": 3958,
-				"maxMin": 11320,
-				"maxGzip": 4284
+				"baselineMin": 31279,
+				"baselineGzip": 10143,
+				"maxMin": 33099,
+				"maxGzip": 10779
 			}
 		},
 		".[]#Foundation": {
@@ -3141,6 +3141,90 @@
 				"baselineGzip": 15534,
 				"maxMin": 52518,
 				"maxGzip": 16439
+			}
+		},
+		"./zod/core[]#kZodIds": {
+			"esbuild": {
+				"baselineMin": 62,
+				"baselineGzip": 82,
+				"maxMin": 322,
+				"maxGzip": 215
+			},
+			"rollup": {
+				"baselineMin": 64,
+				"baselineGzip": 80,
+				"maxMin": 324,
+				"maxGzip": 212
+			}
+		},
+		"./zod/core[]#toZod": {
+			"esbuild": {
+				"baselineMin": 11458,
+				"baselineGzip": 4344,
+				"maxMin": 12287,
+				"maxGzip": 4690
+			},
+			"rollup": {
+				"baselineMin": 11372,
+				"baselineGzip": 4271,
+				"maxMin": 12197,
+				"maxGzip": 4613
+			}
+		},
+		"./zod/core[]#toZodWithFactory": {
+			"esbuild": {
+				"baselineMin": 10626,
+				"baselineGzip": 4028,
+				"maxMin": 11414,
+				"maxGzip": 4358
+			},
+			"rollup": {
+				"baselineMin": 10511,
+				"baselineGzip": 3945,
+				"maxMin": 11293,
+				"maxGzip": 4271
+			}
+		},
+		"./zod/classic/core[]#kZodIds": {
+			"esbuild": {
+				"baselineMin": 62,
+				"baselineGzip": 82,
+				"maxMin": 322,
+				"maxGzip": 215
+			},
+			"rollup": {
+				"baselineMin": 64,
+				"baselineGzip": 80,
+				"maxMin": 324,
+				"maxGzip": 212
+			}
+		},
+		"./zod/classic/core[]#toZod": {
+			"esbuild": {
+				"baselineMin": 11778,
+				"baselineGzip": 4500,
+				"maxMin": 12623,
+				"maxGzip": 4853
+			},
+			"rollup": {
+				"baselineMin": 11663,
+				"baselineGzip": 4439,
+				"maxMin": 12503,
+				"maxGzip": 4789
+			}
+		},
+		"./zod/install[]#installZod": {
+			"esbuild": {
+				"baselineMin": 31407,
+				"baselineGzip": 10210,
+				"maxMin": 33234,
+				"maxGzip": 10849
+			},
+			"rollup": {
+				"baselineMin": 31243,
+				"baselineGzip": 10137,
+				"maxMin": 33062,
+				"maxGzip": 10772
 			}
 		}
 	}

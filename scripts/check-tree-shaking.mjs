@@ -41,6 +41,8 @@ const report = {
 	inventory: [],
 	cases: [],
 	registrations: [],
+	zodProbes: [],
+	typeProbes: [],
 	negativeControls: [],
 	failures: [],
 }
@@ -108,6 +110,15 @@ function boundaryFailures(b, result) {
 		b.entry === './sync' ||
 		(b.entry.startsWith('./sync/') && b.entry !== './sync/server')
 	for (const m of result.modules) {
+		if (['./zod/core', './zod/classic/core'].includes(b.entry)) {
+			if (/^dist\/(?:zod(?:-classic|-install)?|json-schema)\.mjs$/.test(m))
+				failures.push(`pure Zod retains installation or JSON Schema module: ${m}`)
+			if (
+				b.export === 'kZodIds' &&
+				!['dist/zod-registry.mjs', 'dist/zod-core.mjs', 'dist/zod-classic-core.mjs'].includes(m)
+			)
+				failures.push(`Zod registry retains converter module: ${m}`)
+		}
 		if (callback && b.export !== 'tenantOwnership' && validator.test(m))
 			failures.push(`callback retains validator namespace: ${m}`)
 		if (
@@ -397,6 +408,27 @@ async function negativeControls() {
 			entry,
 			failures: boundaryFailures({ entry, export: 'fixture', condition: 'browser' }, serverImport),
 		}))
+		for (const name of ['zod-convert', 'zod-install', 'json-schema'])
+			fs.writeFileSync(
+				path.join(fixture, `dist/${name}.mjs`),
+				'export function retained() { return Date.now(); }',
+			)
+		const registryConverter = await bundle(
+			bundler,
+			`import {retained} from ${JSON.stringify(path.join(root, 'dist/zod-convert.mjs'))}; console.log(retained);`,
+		)
+		const registryBoundaries = boundaryFailures(
+			{ entry: './zod/core', export: 'kZodIds' },
+			registryConverter,
+		)
+		const installedConverter = await bundle(
+			bundler,
+			`import {retained as install} from ${JSON.stringify(path.join(root, 'dist/zod-install.mjs'))}; import {retained as json} from ${JSON.stringify(path.join(root, 'dist/json-schema.mjs'))}; console.log(install, json);`,
+		)
+		const pureBoundaries = boundaryFailures(
+			{ entry: './zod/core', export: 'toZod' },
+			installedConverter,
+		)
 		root = saved
 		const caught =
 			budget.length === 2 &&
@@ -407,7 +439,10 @@ async function negativeControls() {
 			startupBoundaries.some((s) => s.includes('engine in static')) &&
 			clientBoundaries.every((b) => b.failures.some((s) => s.includes('client retains server'))) &&
 			dynamicBoundaries.length === 0 &&
-			dynamic.modules.some((m) => engine.test(m))
+			dynamic.modules.some((m) => engine.test(m)) &&
+			registryBoundaries.some((s) => s.includes('registry retains converter')) &&
+			pureBoundaries.some((s) => s.endsWith('dist/zod-install.mjs')) &&
+			pureBoundaries.some((s) => s.endsWith('dist/json-schema.mjs'))
 		report.negativeControls.push({
 			bundler,
 			caught,
@@ -416,6 +451,8 @@ async function negativeControls() {
 			scopeBoundaries,
 			startupBoundaries,
 			clientBoundaries,
+			registryBoundaries,
+			pureBoundaries,
 			deferredEngineAllowed: dynamicBoundaries.length === 0,
 			deferredStaticModules: dynamic.staticModules,
 			min: result.min,
@@ -521,6 +558,166 @@ async function registrations() {
 			}
 		}
 	}
+
+	const entryFile = (entry) => {
+		const row = report.inventory.find((i) => i.entry === entry && i.exports)
+		if (!row) throw Error(`Missing Zod probe entry ${entry}`)
+		return JSON.stringify(path.join(root, row.file))
+	}
+	const setup = `import assert from 'node:assert/strict'; import {k} from ${entryFile('./k')};
+const schema = k.string(); let prototype = Object.getPrototypeOf(schema);
+while (!Object.hasOwn(prototype, 'toZod')) prototype = Object.getPrototypeOf(prototype);
+const before = Object.getOwnPropertyDescriptor(prototype, 'toZod');`
+	const stub = `assert.throws(() => schema.toZod(), {message: "k: .toZod() needs the Zod interop entry; add \\u0060import 'cvx-kit/zod'\\u0060 first"});`
+	const probes = [
+		{
+			name: 'pure-conversion',
+			source: `${setup}
+import * as mini from ${entryFile('./zod/core')};
+import * as classic from ${entryFile('./zod/classic/core')};
+${stub}
+const task = k.object({name: k.string().trim().min(1), owner: k.id('users')});
+assert.deepEqual(mini.toZod(task).parse({name: ' hi ', owner: 'u1'}), {name: 'hi', owner: 'u1'});
+assert.equal(mini.toZod(task).safeParse({name: '', owner: 'u1'}).success, false);
+assert.equal(classic.toZod(schema).optional().parse(undefined), undefined);
+assert.equal(mini.kZodIds, classic.kZodIds);
+for (const converter of [mini.toZod, classic.toZod]) assert.deepEqual(mini.kZodIds.get(converter(k.id('users'))), {tableName: 'users'});
+assert.deepEqual(Object.getOwnPropertyDescriptor(prototype, 'toZod'), before);`,
+		},
+		{
+			name: 'explicit-installation',
+			source: `${setup}
+import {installZod} from ${entryFile('./zod/install')};
+${stub}
+installZod(); const installed = Object.getOwnPropertyDescriptor(prototype, 'toZod');
+assert.notEqual(installed.value, before.value);
+assert.equal(schema.toZod().parse('old'), 'old');
+assert.equal(k.string().toZod().parse('new'), 'new');
+assert.equal('optional' in schema.toZod(), false);
+installZod(); assert.deepEqual(Object.getOwnPropertyDescriptor(prototype, 'toZod'), installed);`,
+		},
+		{
+			name: 'legacy-identity',
+			source: `${setup}
+import * as mini from ${entryFile('./zod/core')};
+import * as classic from ${entryFile('./zod/classic/core')};
+import * as legacy from ${entryFile('./zod')};
+import * as legacyClassic from ${entryFile('./zod/classic')};
+import {installZod} from ${entryFile('./zod/install')};
+assert.equal(legacy.toZod, mini.toZod);
+assert.equal(legacy.toZodWithFactory, mini.toZodWithFactory);
+assert.equal(legacyClassic.toZod, classic.toZod);
+for (const entry of [classic, legacy]) assert.equal(entry.kZodIds, mini.kZodIds);
+for (const converter of [mini.toZod, classic.toZod, legacy.toZod, legacyClassic.toZod]) assert.deepEqual(legacy.kZodIds.get(converter(k.id('users'))), {tableName: 'users'});
+const installed = Object.getOwnPropertyDescriptor(prototype, 'toZod');
+installZod(); assert.deepEqual(Object.getOwnPropertyDescriptor(prototype, 'toZod'), installed);
+assert.equal(schema.toZod().parse('ok'), 'ok');
+assert.equal('optional' in schema.toZod(), false);
+assert.equal(legacyClassic.toZod(schema).optional().parse(undefined), undefined);`,
+		},
+	]
+	// Native ESM resolves peers relative to copied dist, including extracted packages.
+	// Keep the inspected target immutable and use the checker's installed tool/peer tree.
+	const nativeRoot = path.join(temporary, 'native-zod-package')
+	fs.mkdirSync(nativeRoot)
+	fs.copyFileSync(path.join(root, 'package.json'), path.join(nativeRoot, 'package.json'))
+	fs.cpSync(path.join(root, 'dist'), path.join(nativeRoot, 'dist'), { recursive: true })
+	fs.symlinkSync(
+		path.dirname(path.dirname(requireTool.resolve('typescript/package.json'))),
+		path.join(nativeRoot, 'node_modules'),
+		'dir',
+	)
+	const nativeSource = (source) =>
+		source.replaceAll(
+			JSON.stringify(path.join(root, 'dist')).slice(1, -1),
+			JSON.stringify(path.join(nativeRoot, 'dist')).slice(1, -1),
+		)
+	for (const probe of probes)
+		for (const bundler of ['esbuild', 'rollup', 'native-esm']) {
+			try {
+				const result =
+					bundler === 'native-esm'
+						? { code: nativeSource(probe.source), imports: [] }
+						: await bundle(bundler, probe.source)
+				const execution = await execute(result, `${bundler}-${probe.name}`)
+				report.zodProbes.push({ name: probe.name, bundler, ...execution })
+				if (!execution.passed)
+					report.failures.push(`${probe.name}/${bundler}: Zod behavior proof failed`)
+			} catch (error) {
+				report.zodProbes.push({ name: probe.name, bundler, passed: false, error: error.message })
+				report.failures.push(`${probe.name}/${bundler}: ${error.message}`)
+			}
+		}
+}
+function publishedZodTypes(pkg) {
+	// A separate TS program per surface prevents global augmentation leaking between proofs.
+	const fixture = path.join(temporary, 'published-zod-types')
+	fs.mkdirSync(fixture)
+	fs.writeFileSync(path.join(fixture, 'package.json'), JSON.stringify(pkg))
+	fs.cpSync(path.join(root, 'dist'), path.join(fixture, 'dist'), { recursive: true })
+	fs.symlinkSync(
+		path.dirname(path.dirname(requireTool.resolve('typescript/package.json'))),
+		path.join(fixture, 'node_modules'),
+		'dir',
+	)
+	const base = `import {k} from '${pkg.name}/k';
+import {toZod} from '${pkg.name}/zod/core';
+import {toZod as toClassicZod} from '${pkg.name}/zod/classic/core';
+import type {input, output} from 'zod';
+import type {GenericId} from 'convex/values';
+import type {KZod, KClassicZod, KZodIdMeta} from '${pkg.name}/zod/core';
+type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
+type Assert<T extends true> = T;
+const source = k.string().transform(value => value.length);
+const mini = toZod(source); const classic = toClassicZod(source);
+const checks: [Assert<Equal<input<typeof mini>, k.input<typeof source>>>, Assert<Equal<output<typeof mini>, k.output<typeof source>>>, Assert<Equal<input<typeof classic>, k.input<typeof source>>>, Assert<Equal<output<typeof classic>, k.output<typeof source>>>] = [true, true, true, true];
+const id = toZod(k.id('users'));
+const branded: Assert<Equal<output<typeof id>, GenericId<'users'>>> = true;
+const miniAlias: KZod<typeof source> = mini; const classicAlias: KClassicZod<typeof source> = classic;
+const meta: KZodIdMeta = {tableName: 'users'};
+classic.optional(); void checks; void branded; void miniAlias; void classicAlias; void meta;`
+	for (const [name, extra] of [
+		['pure', `// @ts-expect-error Pure entries do not augment schema methods.\nsource.toZod();`],
+		[
+			'installer',
+			`import {installZod} from '${pkg.name}/zod/install'; installZod(); const converted = source.toZod(); const valid: Assert<Equal<output<typeof converted>, number>> = true; void valid;`,
+		],
+		['legacy', `import '${pkg.name}/zod'; source.toZod();`],
+		['legacy-classic', `import '${pkg.name}/zod/classic'; source.toZod();`],
+	]) {
+		const file = path.join(fixture, `${name}.mts`)
+		fs.writeFileSync(file, `${base}\n${extra}\n`)
+		try {
+			execFileSync(
+				process.execPath,
+				[
+					path.join(path.dirname(requireTool.resolve('typescript/package.json')), 'bin/tsc'),
+					'--ignoreConfig',
+					'--noEmit',
+					'--strict',
+					'--skipLibCheck',
+					'--target',
+					'ES2025',
+					'--module',
+					'NodeNext',
+					'--moduleResolution',
+					'NodeNext',
+					'--types',
+					'node',
+					file,
+				],
+				{ encoding: 'utf8', stdio: 'pipe', timeout: 30000 },
+			)
+			report.typeProbes.push({ name, passed: true })
+		} catch (error) {
+			report.typeProbes.push({
+				name,
+				passed: false,
+				error: String(error.stdout || error.stderr || error.message).slice(-4000),
+			})
+			report.failures.push(`${name}: published Zod type proof failed`)
+		}
+	}
 }
 try {
 	root = path.resolve(args[0] || '.')
@@ -581,6 +778,7 @@ try {
 			if (!measured.has(id))
 				report.failures.push(`Stale budget (export removed or condition changed): ${id}`)
 		await registrations()
+		publishedZodTypes(pkg)
 	}
 } catch (error) {
 	report.failures.push(error.stack || error.message)
@@ -589,7 +787,7 @@ try {
 	fs.rmSync(temporary, { recursive: true, force: true })
 }
 console.log(
-	`${report.cases.length} bundle cases; ${report.registrations.length} registration probes; ${report.failures.length} failures. Report: ${output}`,
+	`${report.cases.length} bundle cases; ${report.registrations.length} registration probes; ${report.zodProbes.length} Zod behavior probes; ${report.typeProbes.length} declaration probes; ${report.failures.length} failures. Report: ${output}`,
 )
 for (const failure of report.failures) console.error(failure)
 if (report.failures.length) process.exitCode = 1

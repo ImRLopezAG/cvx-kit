@@ -200,6 +200,10 @@ export async function providerLoadBrowser({ name, delay = 0, before = 'none', pe
 		messages,
 		snapshot: () => ({
 			status: rows.utils.getState().status,
+			error: String(rows.utils.getState().error),
+			persistenceError: String(rows.utils.getState().persistenceError),
+			platformOnline: navigator.onLine,
+			connection: client.connectionState(),
 			rows: rows.toArray,
 			errors,
 			frames,

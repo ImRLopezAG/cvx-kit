@@ -156,6 +156,11 @@ try {
 		for (const delay of delays)
 			for (let load = 0; load < loads; load++) {
 				const tab = await context.newPage()
+				// This online-only proof uses a synthetic socket, independent of host connectivity.
+				await tab.addInitScript(() => Object.defineProperty(navigator, 'onLine', {
+					configurable: true,
+					get: () => true,
+				}))
 				await ready(tab)
 				try {
 					const result = await tab.evaluate(
@@ -192,6 +197,7 @@ try {
 					browser: browser.version(),
 					source: source ?? join(process.cwd(), 'src'),
 					before: process.env.SYNC_BROWSER_BEFORE ?? 'none',
+					platformConnectivity: 'navigator.onLine fixed true for online-only synthetic transport proof',
 					loads,
 					delays,
 					sourceBundleSha256: createHash('sha256').update(bundle.outputFiles[0].text).digest('hex'),

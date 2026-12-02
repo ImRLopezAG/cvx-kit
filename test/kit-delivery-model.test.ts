@@ -1146,6 +1146,7 @@ for (const kind of storageKinds)
 						// No app flush, retry, resume or setScope drives this wake.
 						await expect.poll(() => rows.utils.getWriteState().canDeliver).toBe(true)
 						expect(verified).toBe(true)
+						expect(rows.utils.getState().status).toBe('live')
 						expect(rows.utils.getWriteState()).toMatchObject({
 							online: true,
 							canDeliver: true,

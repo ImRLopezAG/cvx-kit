@@ -15,6 +15,7 @@ are this file's matching section.
 ### Fixed
 
 - Warm sync reloads keep `historical` status while saved rows remain visible during same-scope confirmation. Screens that show a skeleton for `loading` no longer blink when confirmed preparation reopens the collection.
+- Paginated sync collections retain their saved page intervals across same-scope confirmation, including ranges still receiving fresh answers. Changing query arguments starts a new range.
 - Sync queries recover from a refusal during a slow token refresh when a fresh, confirmed server answer succeeds. Refused rows still disappear immediately; cached answers and optimistic updates cannot restore them.
 - Sync collection errors expose a readable message and code, including errors thrown as objects, strings or `undefined`. Convex error codes are retained.
 

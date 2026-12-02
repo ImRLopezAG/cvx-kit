@@ -192,7 +192,7 @@ export async function warmMonotonicBrowser({ name, sdk, resultKind, registered, 
 	}
 	function ConfirmedScope({ viewer }) {
 		const scope = viewer ? viewerScope(viewer) : sessionScope
-		React.useLayoutEffect(() => mark('viewer:commit', { confirmed: !!viewer, scope }))
+		React.useLayoutEffect(() => { mark('viewer:commit', { confirmed: !!viewer, scope }) })
 		return h(KitScope, { kit, scope, identity: deployment + '|viewerA', onError: (error) => errors.push(String(error)) })
 	}
 	function RenderedNotes() {
@@ -239,7 +239,11 @@ export async function warmMonotonicBrowser({ name, sdk, resultKind, registered, 
 				schedule()
 			}
 			await until(() => getState?.().status === 'live' && rows.size >= 1, 'first live result missing')
-			if (seed && resultKind === 'page') await rows.loadMore()
+			if (seed && resultKind === 'page') {
+				await opening
+				await until(() => rows.utils.getWriteState().canDeliver, 'seed scope did not finish confirmed preparation')
+				await rows.loadMore()
+			}
 			await until(() => rows.size === expectedCount && frames.at(-1)?.rendered.length === expectedCount && getState().status === 'live', 'complete live range missing')
 			if (seed) await rows.utils.awaitSync()
 			await opening

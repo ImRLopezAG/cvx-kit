@@ -267,6 +267,7 @@ const baseKeys = new WeakMap<object, Set<Key>>()
 // Retain the installed declaration through detach; argument thunks may already have changed.
 const collectionDeclarations = new WeakMap<object, string>()
 const pageSessions = new WeakMap<object, { readonly id: number; readonly pending: boolean }>()
+const retainedPageRanges = new WeakMap<object, { declaration: string; pages: unknown }>()
 export function kitCollection<
 	Q extends Query,
 	M extends MutationRefs = {},
@@ -1287,6 +1288,10 @@ function collectionForSession<
 		| undefined
 	if (adoptedPages && pageConfig) adoptedPages.configure(pageConfig)
 	const paginated = pageConfig ? (adoptedPages ?? cursorPages<R>(pageConfig)) : undefined
+	const retainedRange = options.preserveRows && reuse ? retainedPageRanges.get(reuse) : undefined
+	const retainedPages =
+		retainedRange?.declaration === declaration(initialArgs) ? retainedRange.pages : undefined
+	if (reuse) retainedPageRanges.delete(reuse)
 	function saveSnapshot(value: unknown) {
 		if (options.pending || !runtime.grant(permit) || !canAcknowledge(client)) return
 		const bytes = encode(value)
@@ -1527,6 +1532,7 @@ function collectionForSession<
 							recheckClient(client)
 						}
 					})
+				if (retainedPages) paginated?.restore(retainedPages)
 				open(initialArgs, null)
 				return () => {
 					stop()
@@ -2101,6 +2107,11 @@ function collectionForSession<
 	runtime.collections.set(options.id, { key: () => key, definition, collection })
 	collectionDeclarations.set(collection, declaration(initialArgs))
 	detachScope.set(collection, (preserve = false) => {
+		if (preserve && paginated) {
+			const saved = paginated.snapshot()
+			if (saved)
+				retainedPageRanges.set(collection, { declaration: declaration(initialArgs), pages: saved })
+		} else retainedPageRanges.delete(collection)
 		scopeDetached = true
 		stopped = true
 		if (!preserve) {

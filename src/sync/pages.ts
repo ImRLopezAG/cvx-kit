@@ -58,6 +58,7 @@ export function cursorPages<R extends object>(config: {
 	const restoreConcurrency = 16
 	let waiting: Page<R>[] = [],
 		admitting = false
+	let restoredSnapshot: SavedPages<R> | undefined
 	const unconfirmed = new Set<Page<R>>()
 	const input = (page: Page<R>): DefaultFunctionArgs => {
 		const paginationOpts: DefaultFunctionArgs = { numItems: config.size, cursor: page.cursor, id }
@@ -270,6 +271,7 @@ export function cursorPages<R extends object>(config: {
 		subscribe(next)
 	}
 	function reset() {
+		restoredSnapshot = undefined
 		waiting = []
 		unconfirmed.clear()
 		for (const page of pages) stopPage(page)
@@ -285,6 +287,14 @@ export function cursorPages<R extends object>(config: {
 		subscribe(first)
 	}
 	return {
+		snapshot: () => {
+			if (
+				!pages.length ||
+				pages.some((page) => page.split || page.result?.pageStatus === 'SplitRequired')
+			)
+				return
+			return pages.every((page) => page.result) ? snapshot() : restoredSnapshot
+		},
 		get id() {
 			return id
 		},
@@ -300,6 +310,7 @@ export function cursorPages<R extends object>(config: {
 			}
 		},
 		stop() {
+			restoredSnapshot = undefined
 			stopped = true
 			invalidated = false
 			waiting = []
@@ -310,6 +321,7 @@ export function cursorPages<R extends object>(config: {
 			loading = undefined
 		},
 		invalidate() {
+			restoredSnapshot = undefined
 			invalidated = true
 			const clear = (page: Page<R>) => {
 				page.result = undefined
@@ -367,6 +379,8 @@ export function cursorPages<R extends object>(config: {
 			// preceding page is sealed against the next saved cursor.
 			// SAFETY: each saved page above passed the cursor, rows and result metadata checks.
 			restored.at(-1)!.endCursor = (value.pages.at(-1) as SavedPages<R>['pages'][number]).endCursor
+			// SAFETY: the complete saved range passed the structural checks above.
+			restoredSnapshot = value as SavedPages<R>
 			if (!stopped) {
 				waiting = []
 				unconfirmed.clear()

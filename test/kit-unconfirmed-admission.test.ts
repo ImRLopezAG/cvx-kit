@@ -63,12 +63,18 @@ for (const sdk of ['simple', 'react'] as const) {
 			await pause()
 			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'A' }])
 			// The SDK has confirmed A synchronously; the async preparation replacement is pending.
-			const result = outcome(rows.mutations.write({ marker: 'confirmed-before-replacement' }))
+			const reply = rows.mutations.write({ marker: 'confirmed-before-replacement' })
+			const result = outcome(reply),
+				stored = outcome(reply.stored)
 			await expect.poll(() => confirmed).toBe(true)
 			await pause()
-			expect(await adapter.outbox!('A', (state) => state.entries.length)).toBe(1)
+			expect(stored.value).toBe('pending')
+			expect(await adapter.outbox!('A', (state) => state.entries.length)).toBe(0)
+			expect(net.mutations()).toHaveLength(0)
 			release()
 			await kit.setScope('A')
+			await reply.stored
+			expect(stored.value).toBe('resolved')
 			await pause(50)
 			expect.soft(result.value).toBe('pending')
 			if (!net.mutations().length) {

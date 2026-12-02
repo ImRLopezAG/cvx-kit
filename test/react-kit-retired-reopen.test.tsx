@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { act, createElement, type ComponentProps } from 'react'
+import { act, createElement, useSyncExternalStore, type ComponentProps } from 'react'
 import { createRoot } from 'react-dom/client'
 import { flushSync } from 'react-dom'
+import { useLiveQuery } from '@tanstack/react-db'
 import { ConvexProviderWithAuth } from 'convex/react'
 import { makeFunctionReference } from 'convex/server'
 import { expect, test } from 'vite-plus/test'
@@ -40,6 +41,7 @@ function fixture(sdk: 'simple' | 'react', paginated: boolean) {
 		const reportAfterConfirmed: boolean[] = []
 		const beforeActivation: string[][] = []
 		const liveFrames: string[][] = []
+		const renderedLiveFrames: string[][] = []
 		let activated = false
 		let opened = false
 		let rows!: ReturnType<typeof declareRows>
@@ -106,7 +108,15 @@ function fixture(sdk: 'simple' | 'react', paginated: boolean) {
 						reportAfterConfirmed.push(calls.includes(true))
 					},
 				}),
+				createElement(Screen),
 			)
+		function Screen() {
+			const result = useLiveQuery({ query: (q) => q.from({ row: rows }) })
+			const state = useSyncExternalStore(rows.utils.subscribeState, rows.utils.getState)
+			useSyncExternalStore(rows.utils.subscribeWrites, rows.utils.getWriteState)
+			if (state.status === 'live') renderedLiveFrames.push(result.data.map((row) => row._id))
+			return null
+		}
 		try {
 			await act(async () => {
 				// Commit the loading provider before the async durable ACTIVE check settles.
@@ -142,6 +152,7 @@ function fixture(sdk: 'simple' | 'react', paginated: boolean) {
 				capture()
 				expect(liveFrames.length).toBeGreaterThan(0)
 				expect(liveFrames.every((frame) => frame.length > 0)).toBe(true)
+				expect(renderedLiveFrames.every((frame) => frame.length > 0)).toBe(true)
 				if (retireWith) {
 					// Grants change in the same page without changing the authenticated viewer.
 					await act(async () => {

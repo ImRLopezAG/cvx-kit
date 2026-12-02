@@ -1,10 +1,7 @@
 // @vitest-environment node
 import { ConvexError } from 'convex/values'
 import { expect, test, vi } from 'vite-plus/test'
-import {
-	makeFunctionReference,
-	type DefaultFunctionArgs,
-} from 'convex/server'
+import { makeFunctionReference, type DefaultFunctionArgs } from 'convex/server'
 import { createKit } from '../src/sync'
 import { deliveryQueue, type DeliveryWrite } from '../src/sync/delivery'
 import type { SyncPersistence } from '../src/sync'
@@ -950,6 +947,7 @@ for (const kind of storageKinds)
 			otherIdentity: 0,
 			purged: 0,
 			quiescent: 0,
+			identityChangesAfterStore: 0,
 			anonymous: 0,
 		}
 		try {
@@ -975,23 +973,25 @@ for (const kind of storageKinds)
 				let outcome: { value: string } | { code?: string; error: string } | undefined
 				const execute = vi
 					.spyOn(net.client, 'mutation')
-					.mockImplementation((_ref: Parameters<typeof net.client.mutation>[0], args: DefaultFunctionArgs) => {
-						expect(confirmed, `${kind} seed${seed}: no handoff before confirmation`).toBe(true)
-						if (seed % 8 === 0)
-							expect(args, `seed${seed}: replacement only sends a new command`).toMatchObject({
-								marker: `current:${seed}`,
+					.mockImplementation(
+						(_ref: Parameters<typeof net.client.mutation>[0], args: DefaultFunctionArgs) => {
+							expect(confirmed, `${kind} seed${seed}: no handoff before confirmation`).toBe(true)
+							expect(args, `seed${seed}: stored command survives identity changes`).toMatchObject({
+								marker: `prediction:${seed}`,
 							})
-						expect(prepared, `${kind} seed${seed}: no handoff before preparation`).toBe(true)
-						expect(verified, `${kind} seed${seed}: no handoff before authority verification`).toBe(
-							true,
-						)
-						expect(
-							rows.utils.getWriteState().canDeliver,
-							`${kind} seed${seed}: handoff requires canDeliver`,
-						).toBe(true)
-						calls++
-						return native.promise
-					})
+							expect(prepared, `${kind} seed${seed}: no handoff before preparation`).toBe(true)
+							expect(
+								verified,
+								`${kind} seed${seed}: no handoff before authority verification`,
+							).toBe(true)
+							expect(
+								rows.utils.getWriteState().canDeliver,
+								`${kind} seed${seed}: handoff requires canDeliver`,
+							).toBe(true)
+							calls++
+							return native.promise
+						},
+					)
 				const kit = createKit({
 					client: net.client,
 					adapter: {
@@ -1048,7 +1048,8 @@ for (const kind of storageKinds)
 				})
 				try {
 					await rows.preload()
-					void rows.mutations.write({ marker: `prediction:${seed}` }).then(
+					const reply = rows.mutations.write({ marker: `prediction:${seed}` })
+					void reply.then(
 						(value) => {
 							settlements++
 							outcome = { value }
@@ -1058,6 +1059,7 @@ for (const kind of storageKinds)
 							outcome = { error: error.message, code: error.code }
 						},
 					)
+					await reply.stored
 					await rows.utils.flushWrites()
 					expect(
 						await storage.store.outbox!(scope, (state) => state.entries.length),
@@ -1168,22 +1170,16 @@ for (const kind of storageKinds)
 						})
 						// Quiescent invariant: queued + online + current evidence + completed
 						// preparation + no hold must reach handoff without another host command.
-						let current: Promise<string> | undefined
 						if (refreshIdentity) {
-							await expect.poll(() => settlements).toBe(1)
-							expect(outcome).toMatchObject({ code: 'VIEWER_UNCONFIRMED' })
-							expect(calls, `seed${seed}: no original handoff under replacement`).toBe(0)
-							expect(await storage.store.outbox!(scope, (state) => state.entries.length)).toBe(0)
-							current = rows.mutations.write({ marker: `current:${seed}` })
-							void current.catch(() => {})
+							expect(settlements, `seed${seed}: stored caller remains pending`).toBe(0)
+							coverage.identityChangesAfterStore++
 						}
 						await expect.poll(() => calls).toBe(1)
 						coverage.quiescent++
 						effects++
 						native.resolve(`result:${seed}`)
 						await expect.poll(() => settlements).toBe(1)
-						if (current) await expect(current).resolves.toBe(`result:${seed}`)
-						else expect(outcome).toEqual({ value: `result:${seed}` })
+						expect(outcome).toEqual({ value: `result:${seed}` })
 						await rows.utils.flushWrites()
 						expect(await storage.store.outbox!(scope, (state) => state.entries.length)).toBe(0)
 					}
@@ -1205,6 +1201,7 @@ for (const kind of storageKinds)
 					execute.mockRestore()
 				}
 			}
+			expect(coverage.identityChangesAfterStore).toBe(8)
 		} finally {
 			await storage.cleanup()
 			console.log(
@@ -1382,16 +1379,18 @@ for (const kind of storageKinds)
 					storedOutcome: HeldAdmissionOutcome | undefined
 				const execute = vi
 					.spyOn(net.client, 'mutation')
-					.mockImplementation((_ref: Parameters<typeof net.client.mutation>[0], args: DefaultFunctionArgs) => {
-						expect(
-							args,
-							`${kind} seed${seed}: no held command handoff under replacement`,
-						).toMatchObject({ marker: `current:${seed}` })
-						expect(prepared, `seed${seed}: preparation before handoff`).toBe(true)
-						expect(rows.utils.getWriteState().canDeliver).toBe(true)
-						calls++
-						return native.promise
-					})
+					.mockImplementation(
+						(_ref: Parameters<typeof net.client.mutation>[0], args: DefaultFunctionArgs) => {
+							expect(
+								args,
+								`${kind} seed${seed}: no held command handoff under replacement`,
+							).toMatchObject({ marker: `current:${seed}` })
+							expect(prepared, `seed${seed}: preparation before handoff`).toBe(true)
+							expect(rows.utils.getWriteState().canDeliver).toBe(true)
+							calls++
+							return native.promise
+						},
+					)
 				const kit = createKit({
 					client: net.client,
 					adapter: storage.store,

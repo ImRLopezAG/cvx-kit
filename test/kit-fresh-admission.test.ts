@@ -157,7 +157,9 @@ for (const kind of storageKinds)
 					let opened = false
 					try {
 						await rows.preload()
-						const caller = observe(rows.mutations.rename({ name: 'queued' }))
+						const reply = rows.mutations.rename({ name: 'queued' })
+						const caller = observe(reply)
+						await reply.stored
 						await rows.utils.flushWrites()
 						expect(await fixture.store.outbox!('A', (state) => state.entries.length)).toBe(1)
 						expect(caller.status).toBe('pending')
@@ -210,21 +212,11 @@ for (const kind of storageKinds)
 							net.transition(net.adds().at(-1)!.queryId, 'success', [
 								{ _id: 'one', name: 'server' },
 							])
-							let current = caller
-							if (ending === 'server-refused') {
-								await expect.poll(() => caller.status).toBe('error')
-								expect(caller.error).toMatchObject({ code: 'VIEWER_UNCONFIRMED' })
-								expect(net.mutations()).toHaveLength(0)
-								await expect
-									.poll(() => fixture.store.outbox!('A', (state) => state.entries.length))
-									.toBe(0)
-								await expect.poll(() => rows.utils.getWriteState().canDeliver).toBe(true)
-								current = observe(rows.mutations.rename({ name: 'current-confirmed' }))
-							}
+							expect(caller.status).toBe('pending')
 							await expect.poll(() => net.mutations().length).toBe(1)
 							net.rejectMutation()
-							await expect.poll(() => current.status).toBe('error')
-							expect(current.error?.message).toMatch(/rejected/)
+							await expect.poll(() => caller.status).toBe('error')
+							expect(caller.error?.message).toMatch(/rejected/)
 							await rows.utils.flushWrites()
 							expect(await fixture.store.outbox!('A', (state) => state.entries.length)).toBe(0)
 							expect(net.mutations()).toHaveLength(1)

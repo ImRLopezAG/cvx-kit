@@ -206,8 +206,9 @@ type SessionOptions = Omit<KitOptions, 'scope'> & {
 	hidePendingRows?: boolean
 	waitForEvidence?: boolean
 	deferRetired?: () => boolean
+	deferConfirmedPreparation?: boolean
 	requireEvidence?: boolean
-	onConfirmed?: () => void
+	onConfirmed?: () => void | Promise<void>
 	onRetired?: (cause: Error) => void
 	subscriptions?: ReturnType<typeof retainedSubscriptions>
 	initialPageId?: number
@@ -358,11 +359,23 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 		: inputOptions.scope !== null && freshClient(inputOptions.client)
 			? inputOptions.scope
 			: null
+	let firstScope = inputOptions.scope
+	let confirmedPreparationComplete = false
+	let failed = false
 	let requested = inputOptions.scope
 	let hadScope = hydration?.hadScope ?? requested !== null
 	let purged = false
 	const scopeErrors = new Set<(cause: Error) => void>()
 	function openOptions(next: string | null, confirming = false): SessionOptions {
+		const deferConfirmedPreparation =
+			!confirmedPreparationComplete &&
+			!failed &&
+			next !== null &&
+			!confirming &&
+			inputOptions.auth !== false &&
+			next === firstScope &&
+			!!inputOptions.beforeScope &&
+			'close' in inputOptions.client
 		const fresh =
 			next !== null &&
 			next === initialScope &&
@@ -370,16 +383,18 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 		return {
 			...sessionOptions({ ...inputOptions, scope: next }),
 			preserveRows: confirming,
+			deferConfirmedPreparation,
 			hidePendingRows: hadScope,
 			waitForEvidence: fresh,
-			deferRetired:
-				fresh && !confirming
+			deferRetired: deferConfirmedPreparation
+				? () => !closed && !failed && next === requested && !confirmedPreparationComplete
+				: fresh && !confirming
 					? () => (hydration ? hydration.initialScope === next : initialScope === next)
 					: undefined,
 			requireEvidence: !fresh,
 			beforeScope: confirming || next === null ? undefined : inputOptions.beforeScope,
 			onConfirmed: () => {
-				if (!purged && next === requested) void switchScope(next, true).catch(() => {})
+				if (!purged && next === requested) return switchScope(next, true)
 			},
 			onRetired: (cause) => {
 				if (next !== requested || closed || switching) return
@@ -395,11 +410,11 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 	}
 	let switching = false
 	let confirmingScope = false
+	let openingScope = false
 	let closed = false
 	let generation = 0
 	let admissionGeneration = 0
 	let completion = Promise.resolve()
-	let failed = false
 	let cancelConfirmation = () => {}
 	let runtime: ReturnType<typeof session> | undefined
 	const ownedSessions = new Set<ReturnType<typeof session>>()
@@ -429,6 +444,7 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 			return completion.then(() => (next === null ? undefined : currentSession().verify()))
 		if (next !== requested) ++admissionGeneration
 		const sameScope = next !== null && next === requested
+		if (firstScope === null && next !== null && !confirmedPreparationComplete) firstScope = next
 		if (!hadScope && next !== null && freshClient(inputOptions.client)) initialScope = next
 		else if (!confirming && next !== requested) initialScope = null
 		cancelConfirmation()
@@ -438,6 +454,7 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 		hadScope ||= next !== null
 		switching = true
 		confirmingScope = confirming
+		openingScope = confirming
 		const epoch = ++generation
 		const retiring = currentSession()
 		const retirement = retiring.retirementError()
@@ -476,6 +493,7 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 					}),
 				])
 				if (closed || epoch !== generation) return
+				confirmedPreparationComplete = true
 				cancelConfirmation = () => {}
 			}
 			if (retry) {
@@ -491,10 +509,15 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 			options = { ...openOptions(next, confirming), preserveRows: preserve }
 			runtime = shared(options, confirming && 'close' in inputOptions.client)
 			ownedSessions.add(runtime)
+			const displayOpening = !confirming && !!options.deferConfirmedPreparation
+			if (displayOpening) {
+				openingScope = true
+				for (const binding of collections.values()) binding.reopen(options)
+			}
 			await runtime.verify()
 			if (closed || epoch !== generation) return
 			if (confirming && 'close' in inputOptions.client) await detach()
-			for (const binding of collections.values()) binding.reopen(options)
+			if (!displayOpening) for (const binding of collections.values()) binding.reopen(options)
 			switching = false
 			failed = false
 		})().catch((cause) => {
@@ -552,7 +575,7 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 				return existing.collection as KitCollection<Extract<Row<Q>, object>, M, P>
 			}
 			if (!switching) currentSession()
-			const displayDuringConfirmation = confirmingScope && 'close' in inputOptions.client
+			const displayDuringConfirmation = openingScope && 'close' in inputOptions.client
 			const declarationOptions =
 				switching && !displayDuringConfirmation
 					? { ...sessionOptions({ ...inputOptions, scope: null }), hidePendingRows: true }
@@ -572,20 +595,21 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 				},
 				() => {
 					currentSession().start()
-					currentSession().confirm()
+					const confirmation = currentSession().confirm()
 					if (closed || failed || requested === null) return
 					const epoch = admissionGeneration
 					const preparing =
 						switching && confirmingScope
 							? completion
-							: !switching &&
-								  !currentSession().durablePrepared &&
-								  canAdmit(clientBoundary(inputOptions.client, inputOptions.auth))
-								? currentSession().prepared.then(() => {
-										currentSession().confirm()
-										return completion
-									})
-								: undefined
+							: (confirmation ??
+								(!switching &&
+								!currentSession().durablePrepared &&
+								canAdmit(clientBoundary(inputOptions.client, inputOptions.auth))
+									? currentSession().prepared.then(() => {
+											currentSession().confirm()
+											return completion
+										})
+									: undefined))
 					return preparing?.then(() => {
 						if (closed || epoch !== admissionGeneration) throw new ScopeRetiredError()
 					})
@@ -793,7 +817,7 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 				value = {
 					...state,
 					canDeliver: false,
-					pauseReason: 'preparing',
+					pauseReason: pending.storageUnavailable ? 'storage' : 'preparing',
 					storageUnavailable: pending.storageUnavailable,
 					error: pending.error,
 				}
@@ -804,6 +828,7 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 				)
 					switchingWrites = {
 						...switchingWrites,
+						pauseReason: !disposed && state.storageUnavailable ? 'storage' : 'scope',
 						storageUnavailable: state.storageUnavailable,
 						error: state.error,
 					}
@@ -1344,12 +1369,14 @@ function collectionForSession<
 						keys.add(k)
 					}
 					const publication = collection._deferPublication()
+					const nextStatus = historical ? 'historical' : runtime.online() ? 'live' : 'stale'
 					publications++
 					let published = false
 					const releasePublication = () => {
 						if (published) return
 						published = true
 						publications--
+						if (publications === 0 && valid()) status = nextStatus
 						publication.publish()
 						if (publications !== 0) return
 						notifyState()
@@ -1365,7 +1392,6 @@ function collectionForSession<
 					for (const row of rows)
 						params.write({ type: previousKeys?.has(keyOf(row)) ? 'update' : 'insert', value: row })
 					baseKeys.set(collection, keys)
-					status = historical ? 'historical' : runtime.online() ? 'live' : 'stale'
 					error = undefined
 					const result = whenSyncAccepted(
 						runtime.journal.publish(collection, () => params.commit()),
@@ -2065,7 +2091,8 @@ function session(
 			? () => {
 					// Preparation concerns viewer identity, not transport resync or mutation overlays.
 					const confirmed = canAdmit(client)
-					provisionalPreparation = !confirmed
+					provisionalPreparation = !confirmed || !!options.deferConfirmedPreparation
+					if (confirmed && options.deferConfirmedPreparation) return
 					return options.beforeScope!(scope, { confirmed })
 				}
 			: undefined,
@@ -2180,16 +2207,23 @@ function session(
 		pauseReason: () =>
 			closed || options.pending
 				? 'scope'
-				: !durablePrepared
+				: !durablePrepared || provisionalPreparation
 					? 'preparing'
 					: !evidenceReady || !canPublish(client)
 						? 'confirming'
 						: 'none',
+		transportConnecting: () => {
+			const connection = client.connectionState?.()
+			return (
+				platformOnline() && connection?.connectionCount === 0 && connection.connectionRetries === 0
+			)
+		},
 		transportOnline: () =>
 			platformOnline() && (client.connectionState?.().isWebSocketConnected ?? true),
 		online: () =>
 			verificationError === undefined &&
 			durablePrepared &&
+			!provisionalPreparation &&
 			!options.pending &&
 			evidenceReady &&
 			canPublish(client) &&
@@ -2245,16 +2279,22 @@ function session(
 		if (identity) deny(identity, new Error('Access refused by a peer'), false)
 	})
 	let confirming = false
+	let confirmation: Promise<void> | undefined
 	function confirmPreparation() {
 		if (!closed && (provisionalPreparation || dormant()) && !confirming && canPublish(client)) {
 			confirming = true
-			void persistence.prepared
-				.then(() => {
-					if (!closed && canPublish(client)) options.onConfirmed?.()
-					else confirming = false
-				})
-				.catch(() => {})
+			confirmation = Promise.all([
+				persistence.prepared,
+				scopeEpoch.catch((cause) => {
+					if (!dormant()) throw cause
+				}),
+			]).then(() => {
+				if (!closed && canPublish(client)) return options.onConfirmed?.()
+				else confirming = false
+			})
+			void confirmation.catch(() => {})
 		}
+		return confirmation
 	}
 	const connectionChanged = () => {
 		confirmPreparation()
@@ -2418,6 +2458,7 @@ function session(
 					await adapter.pending(scope)
 					verificationError = undefined
 				} catch (cause) {
+					if (cause instanceof ScopeRetiredError) retireSession(cause)
 					if (!persistence.preparationFailed && !(cause instanceof ScopeRetiredError))
 						verificationError =
 							cause instanceof Error

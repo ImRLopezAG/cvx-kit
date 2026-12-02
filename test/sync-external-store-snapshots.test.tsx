@@ -3,7 +3,7 @@ import { act, createElement, useSyncExternalStore } from 'react'
 import { createRoot } from 'react-dom/client'
 import { makeFunctionReference } from 'convex/server'
 import { expect, test, vi } from 'vite-plus/test'
-import { createKit, memoryAdapter, type KitUtils } from '../src/sync'
+import { createKit, memoryAdapter, type KitUtils, ScopeRetiredError } from '../src/sync'
 import { createKit as createEagerKit } from '../src/sync/collection'
 import { PersistenceUnavailableError } from '../src/sync/unavailable'
 import { nativeClient } from './fixture-sync/native-client'
@@ -223,10 +223,13 @@ for (const sdk of ['simple', 'react'] as const) {
 			await net.client.close()
 		}
 	})
-	for (const mode of ['pending-scope', 'storage-unavailable'] as const)
+	for (const mode of ['pending-scope', 'storage-unavailable', 'storage-replaced'] as const)
 		test(`${sdk}: ${mode} snapshots remain stable`, async () => {
 			const net = nativeClient(sdk)
-			const failure = new PersistenceUnavailableError('unavailable', 'snapshot storage unavailable')
+			const failure =
+				mode === 'storage-replaced'
+					? new ScopeRetiredError(true)
+					: new PersistenceUnavailableError('unavailable', 'snapshot storage unavailable')
 			const adapter = memoryAdapter(),
 				pending = adapter.pending.bind(adapter)
 			let failing = false
@@ -244,7 +247,7 @@ for (const sdk of ['simple', 'react'] as const) {
 				void rows.preload().catch(() => {})
 				await tick()
 				net.open()
-				if (mode === 'storage-unavailable') {
+				if (mode !== 'pending-scope') {
 					net.client.setAuth(
 						async () => 'token-A',
 						() => {},
@@ -255,7 +258,8 @@ for (const sdk of ['simple', 'react'] as const) {
 					failing = true
 					await expect(kit.setScope('A')).rejects.toBe(failure)
 					await expect.poll(() => rows.utils.getWriteState().storageUnavailable).toBe(true)
-					expect(rows.utils.getState().persistenceError).toBe(failure)
+					if (mode !== 'storage-replaced')
+						expect(rows.utils.getState().persistenceError).toBe(failure)
 				}
 				const state = rows.utils.getState(),
 					writes = rows.utils.getWriteState()
@@ -271,3 +275,29 @@ for (const sdk of ['simple', 'react'] as const) {
 			}
 		})
 }
+
+for (const sdk of ['simple', 'react'] as const)
+	for (const failure of ['lost', 'first-failed'] as const)
+		test(`${sdk}: first connection is confirming, ${failure} connection is offline`, async () => {
+			const net = nativeClient(sdk)
+			const kit = createKit({ client: net.client, adapter: memoryAdapter(), scope: 'A' })
+			const rows = kit.collection({ id: 'rows', query })
+			try {
+				void rows.preload().catch(() => {})
+				await tick()
+				expect(rows.utils.getWriteState().online).toBe(false)
+				expect(rows.utils.getWriteState().pauseReason).toBe('confirming')
+				expect(identities(rows.utils)).toEqual({ state: true, writes: true })
+				if (failure === 'lost') {
+					net.open()
+					await tick()
+				}
+				net.disconnect()
+				await tick()
+				expect(rows.utils.getWriteState().pauseReason).toBe('offline')
+				if (failure === 'first-failed') await net.reconnect()
+			} finally {
+				await kit.close().catch(() => {})
+				await net.client.close()
+			}
+		})

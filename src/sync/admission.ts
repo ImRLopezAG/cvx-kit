@@ -49,15 +49,14 @@ export function captureAdmission(input: {
 	return { ...input, client, scope: input.scope, identity }
 }
 
-/** One authority decision for predictions, atomic admission and native handoff. */
+/** Authority for in-memory requests, up to their atomic durable admission. */
 export function checkAdmission(
 	request: AdmissionRequest,
-	step: 'prediction' | 'commit' | 'handoff',
+	step: 'prediction' | 'commit',
 	displayPermitted = true,
 	activated = false,
 ): boolean {
-	// Committed records may be adopted by a new session; its queue fences the current scope.
-	if (step !== 'handoff' && !activated && !request.current()) throw scopeUnavailable()
+	if (!activated && !request.current()) throw scopeUnavailable()
 	const now = admissionFacts(request.client)
 	if (request.identity) {
 		// A command issued before any token may adopt only the first applied identity.
@@ -65,7 +64,7 @@ export function checkAdmission(
 			request.identity.applied === 0
 				? now && now.applied <= 1
 				: now?.applied === request.identity.applied
-		if (!expected || (step === 'handoff' && !canAdmit(request.client))) throw unconfirmed()
+		if (!expected) throw unconfirmed()
 	}
 	return step !== 'prediction' || ((activated || request.displayPermitted) && displayPermitted)
 }

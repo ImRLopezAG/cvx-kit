@@ -141,6 +141,7 @@ for (const sdk of ['simple', 'react'] as const) {
 						settled = true
 					},
 				)
+				await queued.stored
 				await rows.utils.flushWrites()
 				expect(await fixture.store.outbox!('a', (s) => s.entries.length)).toBe(1)
 				const pending = kit.setScope(null)
@@ -184,12 +185,17 @@ for (const sdk of ['simple', 'react'] as const) {
 				await kit.setScope('a')
 				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'a' }])
 				await rows.utils.awaitSync()
-				await expect.poll(() => queuedError).toMatchObject({ code: 'VIEWER_UNCONFIRMED' })
-				expect(net.mutations()).toHaveLength(0)
+				await expect.poll(() => net.mutations().length).toBe(1)
+				expect(settled).toBe(false)
+				expect(queuedError).toBeUndefined()
+				net.resolveMutation()
+				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'a' }])
+				await queued
+				expect(settled).toBe(true)
 				await expect.poll(() => fixture.store.outbox!('a', (state) => state.entries.length)).toBe(0)
 				const current = originalWrite()
 				void current.catch(() => {})
-				await expect.poll(() => net.mutations().length).toBe(1)
+				await expect.poll(() => net.mutations().length).toBe(2)
 				net.rejectMutation()
 				await expect(current).rejects.toThrow('rejected')
 				await rows.utils.flushWrites()

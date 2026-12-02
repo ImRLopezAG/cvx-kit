@@ -59,13 +59,17 @@ for (const kind of storageKinds)
 					})
 					const rows = kit.collection(options)
 					let queuedError: unknown
-					let current: Promise<unknown> | undefined
+					let queued: Promise<unknown> | undefined
 					try {
 						await rows.preload()
-						if (!restored)
-							void rows.mutations.write({ name: 'queued' }).catch((error) => {
+						if (!restored) {
+							const reply = rows.mutations.write({ name: 'queued' })
+							queued = reply
+							void reply.catch((error) => {
 								queuedError = error
 							})
+							await reply.stored
+						}
 						await expect.poll(() => adapter.outbox!('A', (state) => state.entries.length)).toBe(1)
 						net.open()
 						await tick()
@@ -98,13 +102,6 @@ for (const kind of storageKinds)
 						await expect.poll(() => rows.utils.getState().status).toBe('live')
 						if (overlay === 'auth')
 							expect(rows.utils.getWriteState()).toMatchObject({ online: true, held: false })
-						if (overlay === 'auth' && !restored) {
-							await expect.poll(() => queuedError).toMatchObject({ code: 'VIEWER_UNCONFIRMED' })
-							expect(net.mutations()).toHaveLength(0)
-							await expect.poll(() => adapter.outbox!('A', (state) => state.entries.length)).toBe(0)
-							current = rows.mutations.write({ name: 'current-confirmed' })
-							void current.catch(() => {})
-						}
 						if (overlay === 'mutation') {
 							await tick()
 							await tick()
@@ -114,8 +111,9 @@ for (const kind of storageKinds)
 						await expect
 							.poll(() => net.mutations().length, { timeout: 1000 })
 							.toBe(overlay === 'mutation' ? 2 : 1)
+						expect(queuedError).toBeUndefined()
 						net.rejectMutation()
-						if (current) await expect(current).rejects.toThrow('rejected')
+						if (queued) await expect(queued).rejects.toThrow('rejected')
 						await expect.poll(() => adapter.outbox!('A', (state) => state.entries.length)).toBe(0)
 						expect(net.mutations()).toHaveLength(overlay === 'mutation' ? 2 : 1)
 					} finally {

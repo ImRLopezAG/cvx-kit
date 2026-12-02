@@ -4,7 +4,7 @@ import { makeFunctionReference } from 'convex/server'
 import { captureAdmission } from '../src/sync/admission'
 import { canAdmit, clientBoundary } from '../src/sync/client'
 import { deliveryQueue, type DeliveryDefinition } from '../src/sync/delivery'
-import { memoryAdapter, type SyncPersistence } from '../src/sync/persistence'
+import { memoryAdapter } from '../src/sync/persistence'
 import { nativeClient } from './fixture-sync/native-client'
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
@@ -21,8 +21,8 @@ function gate() {
 }
 
 for (const sdk of ['simple', 'react'] as const)
-	for (const timing of ['already-sent', 'claim-during-refusal'] as const)
-		test(`${sdk}: identity refusal preserves peer ordering (${timing})`, async () => {
+	for (const timing of ['already-sent', 'claim-after-identity-change'] as const)
+		test(`${sdk}: durable identity change preserves peer ordering (${timing})`, async () => {
 			const net = nativeClient(sdk),
 				raw = memoryAdapter()
 			const boundary = clientBoundary(net.client)
@@ -32,28 +32,14 @@ for (const sdk of ['simple', 'react'] as const)
 				{},
 				() => {},
 			)
-			const refusal = gate(),
-				peerResult = gate(),
+			const peerResult = gate(),
 				currentResult = gate()
 			let online = false,
-				peerOnline = false,
-				armed = false,
-				gated = false
+				peerOnline = false
 			let peerCalls = 0,
 				currentCalls = 0,
+				oldSettled = false,
 				oldCode: string | undefined
-			// Pause before entering the atomic callback: a peer must remain free to commit.
-			const storage: SyncPersistence = {
-				...raw,
-				async outbox(scope, change, select) {
-					if (armed && select?.ids?.length) {
-						armed = false
-						gated = true
-						await refusal.promise
-					}
-					return raw.outbox!(scope, change, select)
-				},
-			}
 			const definition: DeliveryDefinition = {
 				targets: new Set(['rows']),
 				activate: (_args, _id, answer) => answer(),
@@ -61,7 +47,7 @@ for (const sdk of ['simple', 'react'] as const)
 				confirmed: () => {},
 			}
 			const first = deliveryQueue({
-				storage,
+				storage: raw,
 				scope: 'A',
 				online: () => online,
 				ledger: (f) => f(),
@@ -84,6 +70,7 @@ for (const sdk of ['simple', 'react'] as const)
 				})
 			const old = first.enqueue('rows', 'peer-order:write', {}, undefined, request(true))
 			void old.catch((error: { code?: string }) => {
+				oldSettled = true
 				oldCode = error.code
 			})
 			await old.stored
@@ -121,37 +108,34 @@ for (const sdk of ['simple', 'react'] as const)
 				await tick()
 				net.transition(net.adds().at(-1)!.queryId, 'success', [])
 				await until(() => canAdmit(boundary), 'replacement identity is confirmed')
-				let sent = await raw.outbox!('A', (state) => state.entries[0])
-				armed = timing === 'claim-during-refusal'
-				online = true
-				first.changed()
-				if (timing === 'claim-during-refusal') {
-					await until(() => gated, 'refusal transaction paused after initial read')
+				if (timing === 'claim-after-identity-change') {
 					expect(await raw.outbox!('A', (state) => state.entries[0])).toMatchObject({
 						id: oldId,
 						delivery: 'queued',
 					})
 					peerOnline = true
 					peer.changed()
-					await until(() => peerCalls === 1, 'peer sends while refusal transaction is gated')
-					sent = await raw.outbox!('A', (state) => state.entries[0])
+					await until(() => peerCalls === 1, 'peer sends stored command after identity change')
 				}
+				const sent = await raw.outbox!('A', (state) => state.entries[0])
 				expect(sent).toMatchObject({ id: oldId, delivery: 'sent' })
 				expect(sent!.owner).toBeTruthy()
 				expect(sent!.leaseUntil).toBeGreaterThan(Date.now())
-				refusal.release()
+				online = true
+				first.changed()
 				for (let i = 0; i < 30; i++) await tick()
 				const retained = await raw.outbox!('A', (state) =>
 					state.entries.find((row) => row.id === oldId),
 				)
 				expect
-					.soft(retained, 'identity refusal retains peer sent record and live lease')
+					.soft(retained, 'identity change retains peer sent record and live lease')
 					.toEqual(sent)
 				const current = first.enqueue('rows', 'peer-order:write', {}, undefined, request(false))
 				void current.catch(() => {})
 				await current.stored
 				for (let i = 0; i < 30; i++) await tick()
 				expect.soft(currentCalls, 'new same-target command cannot overtake unresolved peer').toBe(0)
+				expect(oldSettled, 'identity change does not reject the durable caller').toBe(false)
 				peerOnline = false
 				peerResult.release()
 				await expect
@@ -164,12 +148,11 @@ for (const sdk of ['simple', 'react'] as const)
 				)
 				currentResult.release()
 				await current
-				await until(() => oldCode !== undefined, 'old caller settles with typed refusal')
-				expect(oldCode).toBe('VIEWER_UNCONFIRMED')
+				// Independent queues share durable ordering, but cannot return a peer's native result.
+				await expect(old).rejects.toThrow('Write retired without a local native result')
+				expect(oldCode).toBeUndefined()
 				expect(peerCalls).toBe(1)
 			} finally {
-				armed = false
-				refusal.release()
 				peerResult.release()
 				currentResult.release()
 				await tick()

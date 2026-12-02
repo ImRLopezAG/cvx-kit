@@ -55,6 +55,11 @@ export function KitScope({ kit, scope, identity, onError }: KitScopeProps) {
 			if (current) current.failed = true
 			const operation = current?.operation
 			if (operation) owner.current.reportedOpening = { operation, cause }
+			if (current && current.target !== null) {
+				current.target = null
+				current.operation = undefined
+				void kit.setScope(null).catch(() => {})
+			}
 			reportScopeError(errorHandler.current, cause)
 		})
 		return () => off?.()

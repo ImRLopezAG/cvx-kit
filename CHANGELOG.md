@@ -17,7 +17,7 @@ are this file's matching section.
 - Strip reserved TanStack `$` row metadata from copied mutation inputs before prediction, storage and send. Caller values remain unchanged.
 - `online` reports transport connectivity. `canDeliver` reports whether current identity, source evidence and activation permit sending. Same-viewer token refresh does not make an open transport offline.
 - Lazy-load the sync engine and open IndexedDB in parallel with connection and authentication. Consumed queries register when their consumers mount, including paginated queries; unused declarations stay idle.
-- `live` means current-viewer server rows are showing and can precede `canDeliver`. `await kit.setScope(scope)` is the barrier for activation completion. `flushWrites()` during confirmation still rejects: await that scope request before flushing.
+- `live` means current-viewer server rows are showing and can precede `canDeliver`. `await kit.setScope(scope)` is the barrier for the requested activation; an initial provisional open does not wait for future authentication. Once the viewer is confirmed, await the current scope request before flushing. `flushWrites()` during confirmation still rejects.
 - Keep saved rows from replacing a current answer, including empty results, and preserve page cursor state when the engine takes ownership. Refusal, retirement and viewer checks still fence display and writes.
 - Measured against a backend that answers in a few milliseconds, the kit starts about 10–15 ms later than plain hooks; with 20 ms or more of round trip, saved rows appear first and live rows are within about 5 ms. The observed RTT 0 live-row delta was 15.1–16.2 ms, and the largest RTT 80 delta was 5.2 ms.
 

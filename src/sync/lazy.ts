@@ -278,7 +278,6 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 		let liveObserved = false
 		let displayGeneration = generation
 		let displayScope = requested
-		let displayDenied = false
 		let stopDisplay: (() => void) | undefined
 		let stopDisplayChannel: (() => void) | undefined
 		let displayPages: ReturnType<typeof cursorPages<object>> | undefined
@@ -322,11 +321,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			liveObserved = false
 		}
 		const publishDisplay = (rows: object[], more = false) => {
-			if (
-				!displayEligible() ||
-				(displayDenied && !canAcknowledge(clientBoundary(input.client, input.auth)))
-			)
-				return
+			if (!displayEligible() || !canAcknowledge(clientBoundary(input.client, input.auth))) return
 			const keys = new Set<string | number>()
 			for (const row of rows) {
 				const key = keyOf(row)
@@ -348,7 +343,6 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 		const failDisplay = (cause: unknown) => {
 			if (!displayEligible()) return
 			if (input.isRefusal?.(cause) ?? queryRefusal(cause)) {
-				displayDenied = true
 				clearDisplay()
 			}
 			state = { status: 'error', error: cause, hasMore: false }
@@ -420,7 +414,6 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 								message.identity ===
 									refusalIdentity(requested, getFunctionName(declaration.query), initialArgs))
 						) {
-							displayDenied = true
 							clearDisplay()
 						}
 					})
@@ -477,6 +470,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			}
 			if (standalone) earlyEpoch?.stop()
 			released = true
+			subscriptions.close()
 			bindings.delete(declaration.id)
 		}
 		const utils: KitUtils = {

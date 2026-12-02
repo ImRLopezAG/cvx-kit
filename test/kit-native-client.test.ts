@@ -116,7 +116,11 @@ for (const kind of storageKinds)
 						.poll(() => net.adds().filter((add) => !('id' in add.args[0]!.paginationOpts!)).length)
 						.toBe(1)
 					const fresh = net.adds().find((add) => !('id' in add.args[0]!.paginationOpts!))!
-					const active = net.adds().filter((add) => add.queryId !== fresh.queryId)
+					const removed = new Set(net.removes().map((remove) => remove.queryId))
+					const active = net
+						.adds()
+						.filter((add) => add.queryId !== fresh.queryId && !removed.has(add.queryId))
+					expect(removed.has(net.adds()[0]!.queryId)).toBe(true)
 					expect(active).toHaveLength(2)
 					expect(active.every((add) => 'id' in add.args[0]!.paginationOpts!)).toBe(true)
 					if (outcome === 'failure') net.transition(fresh.queryId, 'failure')

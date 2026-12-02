@@ -125,10 +125,10 @@ export function deferredPersistence(
 					}
 				}, reject)
 		},
-		cancelUnused() {
+		cancelUnused(cause: unknown = new ScopeRetiredError()) {
 			if (driver || cancelled) return false
 			cancelled = true
-			reject(new ScopeRetiredError())
+			reject(cause)
 			return true
 		},
 	}

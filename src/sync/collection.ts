@@ -671,7 +671,7 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 		getWriteState: () => {
 			const state = current.getWriteState()
 			const pending = pendingWrites()
-			if (pending)
+			if (pending && !detached)
 				return {
 					...state,
 					canDeliver: false,
@@ -1871,7 +1871,10 @@ function session(
 		.catch((cause) => {
 			// A lifetime without a bound epoch cannot safely accept retirement messages.
 			if (cause instanceof ScopeRetiredError) retireSession(cause)
-			else void close().catch(() => {})
+			else {
+				persistence.cancelUnused(cause)
+				void close().catch(() => {})
+			}
 		})
 	let verificationError: Error | undefined
 	let evidenceReady = !options.waitForEvidence
@@ -2085,7 +2088,7 @@ function session(
 				!(options.pending && options.hidePendingRows) &&
 				permit.current() &&
 				canPublish(client) &&
-				(!fence.has(permit.key) || canAcknowledge(client))
+				((fence.loaded && !fence.has(permit.key)) || canAcknowledge(client))
 			)
 		},
 		grant(permit: ReturnType<typeof fence.acquire>) {

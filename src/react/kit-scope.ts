@@ -21,6 +21,7 @@ type ScopeOwner = {
 	isAuthenticated: boolean
 	errorHandler: { current: KitScopeProps['onError'] }
 	reportedConflict?: Error
+	reportedOpening?: { operation: Promise<void>; cause: Error }
 }
 
 type ScopeCommit = {
@@ -48,7 +49,11 @@ export function KitScope({ kit, scope, identity, onError }: KitScopeProps) {
 		errorHandler.current = onError
 	}, [onError])
 	useEffect(() => {
-		const off = kit.subscribeScopeErrors?.((cause) => reportScopeError(errorHandler.current, cause))
+		const off = kit.subscribeScopeErrors?.((cause) => {
+			const operation = scopes.get(kit)?.operation
+			if (operation) owner.current.reportedOpening = { operation, cause }
+			reportScopeError(errorHandler.current, cause)
+		})
 		return () => off?.()
 	}, [kit])
 	const owner = useRef<ScopeOwner>({ scope, identity, isLoading, isAuthenticated, errorHandler })
@@ -171,7 +176,16 @@ function requestScope(
 		current.target = null
 		current.operation = undefined
 		void kit.setScope(null).catch(() => {})
-		for (const owner of current.owners) reportScopeError(owner.errorHandler.current, cause)
+		for (const owner of current.owners) {
+			const reported = owner.reportedOpening
+			if (
+				reported?.operation === operation &&
+				(reported.cause === cause ||
+					(!(cause instanceof Error) && reported.cause.message === String(cause)))
+			)
+				continue
+			reportScopeError(owner.errorHandler.current, cause)
+		}
 	})
 }
 

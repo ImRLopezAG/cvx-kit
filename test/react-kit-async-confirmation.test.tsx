@@ -140,70 +140,78 @@ test('KitScope inline onError uses the latest handler without reopening on a ren
 })
 
 for (const sdk of ['simple', 'react'] as const)
-	test(`${sdk} KitScope reports rejected confirmed opening and clears current rows`, async () => {
-		const net = nativeClient(sdk)
-		let reject!: (cause: Error) => void
-		const held = new Promise<void>((_resolve, no) => {
-			reject = no
-		})
-		void held.catch(() => {})
-		const adapter = memoryAdapter()
-		await adapter.write('A', key, '[{"_id":"saved"}]')
-		const kit = createKit({
-			client: net.client,
-			adapter,
-			scope: 'A',
-			beforeScope: (_scope, { confirmed }) => (confirmed ? held : undefined),
-		})
-		const rows = kit.collection({ id: 'rows', query })
-		const errors: unknown[] = []
-		const root = createRoot(document.createElement('div'))
-		// SAFETY: the simple client's public auth methods implement the provider contract.
-		const client =
-			sdk === 'simple'
-				? {
-						setAuth: net.client.setAuth.bind(net.client),
-						clearAuth: () => net.client.setAuth(async () => null),
-					}
-				: (net.client as ComponentProps<typeof ConvexProviderWithAuth>['client'])
-		const fetchAccessToken = async () => 'token'
-		const useAuth = () => ({ isLoading: false, isAuthenticated: true, fetchAccessToken })
-		try {
-			await rows.preload()
-			await act(async () => {
-				root.render(
-					createElement(
-						ConvexProviderWithAuth,
-						{ client, useAuth },
-						createElement(KitScope, { kit, scope: 'A', onError: (cause) => errors.push(cause) }),
-					),
-				)
+	for (const automatic of [false, true])
+		test(`${sdk} KitScope reports rejected confirmed opening once (automatic ${automatic}) and clears current rows`, async () => {
+			const net = nativeClient(sdk)
+			let reject!: (cause: Error) => void
+			const held = new Promise<void>((_resolve, no) => {
+				reject = no
+			})
+			void held.catch(() => {})
+			const adapter = memoryAdapter()
+			await adapter.write('A', key, '[{"_id":"saved"}]')
+			const kit = createKit({
+				client: net.client,
+				adapter,
+				scope: 'A',
+				beforeScope: (_scope, { confirmed }) => (confirmed ? held : undefined),
+			})
+			const rows = kit.collection({ id: 'rows', query })
+			// Keep the mounted owner observing, but let the native client confirm the
+			// initial scope without an outstanding host opening operation.
+			const ownerKit = automatic ? { ...kit, setScope: async () => {} } : kit
+			const errors: unknown[] = []
+			const root = createRoot(document.createElement('div'))
+			// SAFETY: the simple client's public auth methods implement the provider contract.
+			const client =
+				sdk === 'simple'
+					? {
+							setAuth: net.client.setAuth.bind(net.client),
+							clearAuth: () => net.client.setAuth(async () => null),
+						}
+					: (net.client as ComponentProps<typeof ConvexProviderWithAuth>['client'])
+			const fetchAccessToken = async () => 'token'
+			const useAuth = () => ({ isLoading: false, isAuthenticated: true, fetchAccessToken })
+			try {
+				await rows.preload()
+				await act(async () => {
+					root.render(
+						createElement(
+							ConvexProviderWithAuth,
+							{ client, useAuth },
+							createElement(KitScope, {
+								kit: ownerKit,
+								scope: 'A',
+								onError: (cause) => errors.push(cause),
+							}),
+						),
+					)
+					await pause()
+				})
+				net.open()
 				await pause()
-			})
-			net.open()
-			await pause()
-			await act(async () => {
-				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'live' }])
-				await pause(20)
-			})
-			await expect.poll(() => rows.utils.getState().status).toBe('live')
-			await act(async () => {
-				reject(new Error('do not open'))
-				await pause(20)
-			})
-			await expect.poll(() => errors.length).toBeGreaterThan(0)
-			expect(
-				errors.every((cause) => cause instanceof Error && cause.message === 'do not open'),
-			).toBe(true)
-			expect(rows.toArray).toEqual([])
-			expect(rows.utils.getState().status).not.toBe('live')
-			expect(rows.utils.getWriteState().canDeliver).toBe(false)
-		} finally {
-			await act(async () => {
-				root.unmount()
-				await pause()
-			})
-			await kit.close().catch(() => {})
-			await net.client.close()
-		}
-	})
+				await act(async () => {
+					net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'live' }])
+					await pause(20)
+				})
+				await expect.poll(() => rows.utils.getState().status).toBe('live')
+				await act(async () => {
+					reject(new Error('do not open'))
+					await pause(20)
+				})
+				await expect.poll(() => errors.length).toBe(1)
+				expect(
+					errors.every((cause) => cause instanceof Error && cause.message === 'do not open'),
+				).toBe(true)
+				expect(rows.toArray).toEqual([])
+				expect(rows.utils.getState().status).not.toBe('live')
+				expect(rows.utils.getWriteState().canDeliver).toBe(false)
+			} finally {
+				await act(async () => {
+					root.unmount()
+					await pause()
+				})
+				await kit.close().catch(() => {})
+				await net.client.close()
+			}
+		})

@@ -224,7 +224,7 @@ test('reopening keeps the open deadline and closes a connection delivered after 
 test('current-version fallback shares the original connection deadline', async () => {
 	const indexedDB = new IDBFactory(),
 		name = crypto.randomUUID()
-	const driver = await indexedDbAdapter({ indexedDB, name, openTimeoutMs: 10 })
+	const driver = await indexedDbAdapter({ indexedDB, name, openTimeoutMs: 1000 })
 	await completed(indexedDB.deleteDatabase(name))
 	// SAFETY: this host fixture supplies the error read by the adapter and accepts event handlers.
 	const lower = {
@@ -244,7 +244,7 @@ test('current-version fallback shares the original connection deadline', async (
 		},
 	)
 	try {
-		await vi.advanceTimersByTimeAsync(8)
+		await vi.advanceTimersByTimeAsync(998)
 		lower.onerror!.call(lower, new Event('error'))
 		await vi.advanceTimersByTimeAsync(3)
 		expect(result).toMatchObject({ reason: 'blocked' })

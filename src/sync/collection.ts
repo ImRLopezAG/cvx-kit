@@ -1314,11 +1314,13 @@ function collectionForSession<
 		subscribeState: state.subscribe,
 		async awaitSync() {
 			collection.startSyncImmediate()
+			// Refusal keeps the subscription alive, but callers still reject until fresh success.
+			if (refused) throw error
 			await first.promise
-			if (stopped) throw error ?? new Error('Collection is closed')
+			if (stopped || refused) throw error ?? new Error('Collection is closed')
 			await accepted
 			await runtime.ledger.wait()
-			if (stopped) throw error
+			if (stopped || refused) throw error
 		},
 		async refresh() {
 			if (stopped) throw error

@@ -95,6 +95,10 @@ for (const kind of ['array', 'record', 'paginated'] as const) {
 			fail(Object.assign(new Error('access refused'), { code: 'UNAUTHENTICATED' }))
 			await expect.poll(() => rows.utils.getState().status).toBe('error')
 			expect(rows.toArray).toEqual([])
+			await expect(rows.utils.awaitSync()).rejects.toMatchObject({
+				message: 'access refused',
+				code: 'UNAUTHENTICATED',
+			})
 			const attached = subscriptions
 			let settled = false
 			refreshed = rows.utils.refresh()

@@ -12,6 +12,26 @@ are this file's matching section.
 
 ## [Unreleased]
 
+## [2.0.0-rc.16]
+
+Fixes the regressions two applications found on rc.15. All changes are in the experimental sync module.
+
+### Changed (experimental sync)
+
+- A write made while a confirmed scope is still opening (rows are showing, `canDeliver` is false) is accepted. rc.15 rejected it. Its prediction is shown, it is held in memory, and it is stored when the scope has opened; `.stored` resolves then, so a reload before that loses it. It is rejected if the scope fails to open, the scope changes, or a different identity is applied before it is stored.
+- A write is only stored and sent under the identity that was applied when the app issued it.
+- Write state has `pauseReason`: `none`, `offline`, `confirming`, `preparing`, `held`, `storage` or `scope`. `canDeliver` stays true while a write is being sent.
+- Rejections for scope reasons carry a `code`: `KIT_SCOPE_UNAVAILABLE`, `VIEWER_UNCONFIRMED`, `SCOPE_PREPARATION_FAILED`, `SCOPE_RETIRED`.
+- `pendingCount` can stay above zero for a moment after a write's promise resolves, until the stored record is removed.
+- After a scope is purged and activated again, its `sync_engine` client id and sequence are kept, which the server needs to recognise repeated writes. A recorded refusal is kept too and hides that query's rows until the server answers it successfully.
+
+### Fixed (experimental sync)
+
+- With the registry, a scope purged before the page loaded stayed on `loading` and called `onError`. It now stays hidden until Convex confirms the viewer, runs `beforeScope` confirmed, and opens by itself if that activates it.
+- `getWriteState()` and `getState()` return the same object until the state changes. With a `beforeScope`, rc.15 returned a new object on every call, and `useSyncExternalStore` threw React error 185.
+- Mutation argument types accept Convex ids. rc.15 treated `Id<'table'>` as an object.
+- `utils.close()` and `utils.release()` reject a held write at once.
+
 ## [2.0.0-rc.15]
 
 Fixes what a run inside a real application and an interleaved timing run found on rc.14. All changes are in the experimental sync module.

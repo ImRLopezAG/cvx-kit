@@ -186,7 +186,7 @@ test.each(storageKinds)(
 			release()
 			await expect(writing).rejects.toThrow('retired')
 			// Await the same initial binding that the collection listener uses.
-			await current.adapter.scopeEpoch!('viewer')
+			await expect(current.adapter.scopeEpoch!('viewer')).rejects.toThrow('retired')
 			expect(rows.utils.getState().status).toBe('closed')
 			expect(await raw.read('viewer', 'late')).toBeUndefined()
 		} finally {

@@ -817,11 +817,11 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 		},
 	}
 	clientBoundary(input.client, input.auth)
-	bindInitialEpoch()
 	if (
 		typeof window !== 'undefined' ||
 		(typeof navigator !== 'undefined' && navigator.product === 'ReactNative')
 	) {
+		bindInitialEpoch()
 		void load().catch(() => {})
 	}
 	// SAFETY: declarations preserve the engine generic contract and forwarding aliases.

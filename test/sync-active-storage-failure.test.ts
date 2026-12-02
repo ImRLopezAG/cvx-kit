@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { makeFunctionReference } from 'convex/server'
 import { expect, test } from 'vite-plus/test'
 import { createKit, memoryAdapter, openedScopeRegistry } from '../src/sync'
 import { nativeClient } from './fixture-sync/native-client'
@@ -32,7 +33,10 @@ for (const sdk of ['simple', 'react'] as const)
 		})
 		await registry.activate('A')
 		const kit = createKit({ client: net.client, adapter: registry.adapter, scope: 'A' })
-		const rows = kit.collection({ id: 'rows', query: 'active:rows' as never })
+		const rows = kit.collection({
+			id: 'rows',
+			query: makeFunctionReference<'query', {}, { _id: string }[]>('active:rows'),
+		})
 		rows.startSyncImmediate()
 		net.open()
 		try {

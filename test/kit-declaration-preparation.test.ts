@@ -77,7 +77,34 @@ for (const sdk of ['simple', 'react'] as const)
 				await expect.poll(() => calls.filter(Boolean).length).toBe(1)
 				expect(await adapter.read('A', key)).toBe('[{"_id":"saved"}]')
 				expect(net.mutations()).toHaveLength(0)
-				await expect(rows.mutations.write()).rejects.toThrow('switching')
+				const reply = rows.mutations.write()
+				let stored = 'pending',
+					settled = false
+				void reply.stored.then(
+					() => {
+						stored = 'resolved'
+					},
+					() => {
+						stored = 'rejected'
+					},
+				)
+				void reply.then(
+					() => {
+						settled = true
+					},
+					() => {
+						settled = true
+					},
+				)
+				await tick()
+				expect(stored).toBe('pending')
+				expect(settled).toBe(false)
+				expect(rows.utils.getWriteState().canDeliver).toBe(false)
+				expect(await adapter.read('A', key)).toBe('[{"_id":"saved"}]')
+				expect(
+					await adapter.outbox!('A', (state) => state.entries.map((entry) => entry.id)),
+				).toEqual(['queued'])
+				expect(net.mutations()).toHaveLength(0)
 				expect(kit.collection({ id: 'rows', query, mutations: { write: mutation } })).toBe(rows)
 				const late = kit.collection({ id: 'late', query })
 				expect(kit.collection({ id: 'late', query })).toBe(late)
@@ -98,8 +125,12 @@ for (const sdk of ['simple', 'react'] as const)
 				await expect.poll(() => lateQuery.toArray.map((row) => row._id)).toEqual(['server'])
 				lateSub.unsubscribe()
 				await lateQuery.cleanup()
-				await expect.poll(() => net.mutations().length).toBe(1)
-				net.rejectMutation()
+				await reply.stored
+				for (let count = 1; count <= 2; count++) {
+					await expect.poll(() => net.mutations().length).toBe(count)
+					net.rejectMutation()
+				}
+				await expect(reply).rejects.toThrow('rejected')
 				await rows.utils.flushWrites()
 				await expect.poll(() => adapter.read('A', key)).toBe('[{"_id":"server"}]')
 				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'server' }])

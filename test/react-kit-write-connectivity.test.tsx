@@ -16,7 +16,8 @@ Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 for (const sdk of ['simple', 'react'] as const)
 	test(`${sdk}: real auth provider's second authentication does not display offline`, async () => {
 		const net = nativeClient(sdk)
-		const kit = createKit({ client: net.client, adapter: memoryAdapter(), scope: 'A' })
+		const adapter = memoryAdapter()
+		const kit = createKit({ client: net.client, adapter, scope: 'A' })
 		const rows = kit.collection({ id: 'rows', query, mutations: { write } })
 		// SAFETY: the React branch constructs the provider's actual native React client.
 		const client =
@@ -57,6 +58,8 @@ for (const sdk of ['simple', 'react'] as const)
 			})
 			expect(requests).toEqual([false, true])
 			await expect.poll(() => rows.utils.getState().status).toBe('live')
+			// The cold lazy engine can attach its write target after the row shell becomes live.
+			await expect.poll(() => rows.utils.getWriteState().online).toBe(true)
 			const online: boolean[] = []
 			const unsubscribe = rows.utils.subscribeWrites(() =>
 				online.push(rows.utils.getWriteState().online),
@@ -69,14 +72,22 @@ for (const sdk of ['simple', 'react'] as const)
 				expect(rows.utils.getWriteState()).toMatchObject({ online: true, canDeliver: false })
 				const reply = rows.mutations.write({})
 				void reply.catch(() => {})
-				await reply.stored
-				await rows.utils.flushWrites()
+				await expect(reply).rejects.toMatchObject({ code: 'VIEWER_UNCONFIRMED' })
+				await expect(reply.stored).rejects.toMatchObject({ code: 'VIEWER_UNCONFIRMED' })
+				expect(await adapter.outbox!('A', (state) => state.entries.length)).toBe(0)
 				expect(net.mutations()).toHaveLength(0)
 				await act(async () => {
 					net.transition(net.adds().at(-1)!.queryId, 'success', [], undefined, true)
 					await pause()
 				})
+				await expect.poll(() => rows.utils.getWriteState().canDeliver).toBe(true)
+				const confirmed = rows.mutations.write({})
+				void confirmed.catch(() => {})
+				await confirmed.stored
 				await expect.poll(() => net.mutations().length).toBe(1)
+				net.rejectMutation()
+				await expect(confirmed).rejects.toThrow('rejected')
+				await rows.utils.flushWrites()
 				expect(online).not.toContain(false)
 			} finally {
 				unsubscribe()

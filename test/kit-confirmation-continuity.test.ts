@@ -92,7 +92,36 @@ for (const sdk of ['simple', 'react'] as const)
 					expect(derived.toArray.map((r) => r.name)).toEqual([prediction ? 'predicted' : 'live'])
 					expect(rows.utils.getState().status).toBe('live')
 					expect(net.mutations()).toHaveLength(0)
-					await expect(rows.mutations.write({ name: 'blocked' })).rejects.toThrow('switching')
+					const name = prediction ? 'predicted' : 'live'
+					const reply = rows.mutations.write({ name })
+					let stored = 'pending',
+						settled = false
+					void reply.stored.then(
+						() => {
+							stored = 'resolved'
+						},
+						() => {
+							stored = 'rejected'
+						},
+					)
+					void reply.then(
+						() => {
+							settled = true
+						},
+						() => {
+							settled = true
+						},
+					)
+					await tick()
+					expect(stored).toBe('pending')
+					expect(settled).toBe(false)
+					expect(rows.utils.getWriteState().canDeliver).toBe(false)
+					expect(rows.toArray.map((row) => row.name)).toEqual([name])
+					expect(derived.toArray.map((row) => row.name)).toEqual([name])
+					expect(
+						await adapter.outbox!('A', (state) => state.entries.map((entry) => entry.id)),
+					).toEqual(prediction ? ['queued'] : [])
+					expect(net.mutations()).toHaveLength(0)
 					expect(await adapter.read('A', key)).toBe('[{"_id":"one","name":"saved"}]')
 					release()
 					await expect.poll(() => rows.utils.getState().status).toBe('live')
@@ -100,11 +129,13 @@ for (const sdk of ['simple', 'react'] as const)
 					expect(changes.some((item) => item.type === 'delete' && item.key === 'one')).toBe(false)
 					expect(rows.toArray[0].name).toBe(prediction ? 'predicted' : 'live')
 					expect(derived.toArray[0].name).toBe(prediction ? 'predicted' : 'live')
-					if (prediction) {
-						await expect.poll(() => net.mutations().length).toBe(1)
+					await reply.stored
+					for (let count = 1; count <= (prediction ? 2 : 1); count++) {
+						await expect.poll(() => net.mutations().length).toBe(count)
 						net.rejectMutation()
-						await rows.utils.flushWrites()
 					}
+					await expect(reply).rejects.toThrow('rejected')
+					await rows.utils.flushWrites()
 				} finally {
 					release()
 					off.unsubscribe()

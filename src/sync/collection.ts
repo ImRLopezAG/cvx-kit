@@ -730,7 +730,11 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 				offWrites?.()
 				onRelease()
 			}),
-		flushWrites: () => guard(() => current.flushWrites()),
+		async flushWrites() {
+			const preparing = confirmation()
+			if (preparing) await preparing
+			await guard(() => current.flushWrites())
+		},
 		resumeWrites: () => guard(() => current.resumeWrites()),
 		retryWrite: (id) => guard(() => current.retryWrite(id)),
 		discardWrite: (id) => guard(() => current.discardWrite(id)),

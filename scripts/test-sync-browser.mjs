@@ -36,7 +36,7 @@ const bundle = await build({
 		: [],
 	stdin: {
 		contents:
-			"import {autonomousOfflineBrowser} from './test/fixture-sync/autonomous-offline-browser.mjs'; import {deliveryPredictionBrowser} from './test/fixture-sync/delivery-prediction-browser.mjs'; import {storageLifecycleBrowser} from './test/fixture-sync/storage-lifecycle-browser.mjs'; import {freshOfflineBrowser} from './test/fixture-sync/fresh-offline-browser.mjs'; import {pendingAuthBrowser} from './test/fixture-sync/pending-auth-browser.mjs'; import {providerLoadBrowser} from './test/fixture-sync/provider-load-browser.mjs'; import {warmMonotonicBrowser} from './test/fixture-sync/warm-monotonic-browser.mjs'; import {registryRecoveryBrowser} from './test/fixture-sync/registry-recovery-browser.mjs'; import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {cursorPages} from './src/sync/pages.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={warmMonotonicBrowser,pendingAuthBrowser,autonomousOfflineBrowser,deliveryPredictionBrowser,storageLifecycleBrowser,freshOfflineBrowser,providerLoadBrowser,registryRecoveryBrowser,cursorPages,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
+			"import {peerRecoveryBrowser} from './test/fixture-sync/peer-recovery-browser.mjs'; import {autonomousOfflineBrowser} from './test/fixture-sync/autonomous-offline-browser.mjs'; import {deliveryPredictionBrowser} from './test/fixture-sync/delivery-prediction-browser.mjs'; import {storageLifecycleBrowser} from './test/fixture-sync/storage-lifecycle-browser.mjs'; import {freshOfflineBrowser} from './test/fixture-sync/fresh-offline-browser.mjs'; import {pendingAuthBrowser} from './test/fixture-sync/pending-auth-browser.mjs'; import {providerLoadBrowser} from './test/fixture-sync/provider-load-browser.mjs'; import {warmMonotonicBrowser} from './test/fixture-sync/warm-monotonic-browser.mjs'; import {registryRecoveryBrowser} from './test/fixture-sync/registry-recovery-browser.mjs'; import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {cursorPages} from './src/sync/pages.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={peerRecoveryBrowser,warmMonotonicBrowser,pendingAuthBrowser,autonomousOfflineBrowser,deliveryPredictionBrowser,storageLifecycleBrowser,freshOfflineBrowser,providerLoadBrowser,registryRecoveryBrowser,cursorPages,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
 		resolveDir: process.cwd(),
 	},
 	bundle: true,
@@ -1252,6 +1252,24 @@ try {
 			return fenced
 		},
 	)
+	for (const sdk of ['simple','react'])
+		for (const resultKind of ['array','page'])
+			await proof(`phase24 two tabs ${sdk} ${resultKind} recovery requires own confirmed answer`, async () => {
+				for (const tab of [page,peer])
+					await tab.evaluate(async options => {globalThis.peerRecovery=await syncTest.peerRecoveryBrowser(options)}, {sdk,resultKind,name:`phase24-${sdk}-${resultKind}`})
+				await page.evaluate(()=>peerRecovery.refuse())
+				await peer.waitForFunction(()=>peerRecovery.state().status==='error')
+				await page.evaluate(()=>peerRecovery.answer('first-recovered'))
+				await peer.waitForFunction(()=>!peerRecovery.state().connected)
+				assert.deepEqual(await peer.evaluate(()=>peerRecovery.state().rows),[])
+				assert.equal(await peer.evaluate(()=>peerRecovery.state().status),'error')
+				await peer.evaluate(()=>peerRecovery.reopen())
+				assert.deepEqual(await peer.evaluate(()=>peerRecovery.state().rows),[])
+				await peer.evaluate(()=>peerRecovery.answer('own-confirmed-answer'))
+				await peer.waitForFunction(()=>peerRecovery.state().rows[0]==='own-confirmed-answer')
+				for (const tab of [page,peer]) await tab.evaluate(()=>peerRecovery.close())
+				return true
+			})
 	await peer.close()
 	await proof('private/unavailable API rejects with an inspectable typed reason', () =>
 		page.evaluate(async () => {

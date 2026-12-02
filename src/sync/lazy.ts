@@ -14,6 +14,7 @@ import {
 	stateError,
 	clientBoundary,
 	recheckClient,
+	restartClientQueries,
 	checkedPublication,
 	publicationCheck,
 	warnUnconfirmedScope,
@@ -529,6 +530,14 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 					const adapter = input.adapter && !('then' in input.adapter) ? input.adapter : undefined
 					stopDisplayChannel = (input.channel ?? adapter?.channel)?.subscribe((message) => {
 						if (target || requested === null || !validInvalidation(message, requested)) return
+						if (message.kind === 'recover') {
+							if (
+								message.identity === displayIdentity() &&
+								earlyEpoch?.refusals.has(message.identity)
+							)
+								restartClientQueries(clientBoundary(input.client, input.auth))
+							return
+						}
 						if (
 							message.kind !== 'retire' &&
 							(message.identity === null ||

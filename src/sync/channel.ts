@@ -5,12 +5,14 @@ export type SyncInvalidation = Readonly<
 		origin: string
 	} & (
 		| { kind: 'invalidate' | 'evict'; identity: string | null }
+		| { kind: 'recover'; identity: string }
 		/** Retirement targets lifetimes bound before this durable epoch. */
 		| { kind: 'retire'; identity: null; epoch: number; storageReplaced?: boolean }
 	)
 >
 /** Delivery preserves publication order per origin. Null invalidates the scope. Invalidate identities
  * are refusal keys (legacy snapshot keys are normalized to their refusal identity).
+ * Recover requests a fresh local server answer; it never grants authorization.
  * Eviction identities are concrete storage keys and never revoke authorization.
  * Retire is terminal for every currently open session of the scope; its identity is null.
  */
@@ -51,7 +53,7 @@ export function validInvalidation(message: unknown, scope: string): message is S
 	if (
 		!('kind' in message) ||
 		typeof message.kind !== 'string' ||
-		!['invalidate', 'evict', 'retire'].includes(message.kind)
+		!['invalidate', 'evict', 'retire', 'recover'].includes(message.kind)
 	)
 		return false
 	if (
@@ -84,6 +86,7 @@ export function validInvalidation(message: unknown, scope: string): message is S
 				!Array.isArray(parts[2])
 			)
 		}
+		if (message.kind === 'recover') return false
 		const parts = JSON.parse(message.identity)
 		return Array.isArray(parts) && parts.length === 9 && parts[0] === 1 && parts[1] === scope
 	} catch {

@@ -26,6 +26,7 @@ import {
 	canPublish,
 	canAdmit,
 	recheckClient,
+	restartClientQueries,
 	checkedPublication,
 	publicationCheck,
 	warnUnconfirmedScope,
@@ -1217,6 +1218,7 @@ function collectionForSession<
 	let finishRun = () => {}
 	let stop = () => {},
 		publish: (rows: R[], historical?: boolean) => void = () => {}
+	let recovering = false
 	let first = deferred<void>(),
 		refreshEpoch = 0
 	let accepted = Promise.resolve(),
@@ -1642,6 +1644,7 @@ function collectionForSession<
 					throw new Error(
 						'kitCollection query must return objects, an object, null or a native page',
 					)
+				recovering = false
 				received = true
 				runtime.grant(permit)
 				// SAFETY: native query rows passed structural validation above; Q supplies their projection.
@@ -2114,6 +2117,15 @@ function collectionForSession<
 		refusal,
 		key,
 		notify: notifyState,
+		recover() {
+			if (stopped || !refused || !refusedSubscriptions.size || recovering) return
+			recovering = true
+			if (restartClientQueries(client)) return
+			paginated?.stop()
+			for (const page of pages) page.release()
+			pages.length = 0
+			open(initialArgs, null)
+		},
 		evict() {
 			evicted = true
 		},
@@ -2126,6 +2138,7 @@ function collectionForSession<
 			}
 		},
 		stop(cause, queryDenied = false, pending = false, keepRows = false) {
+			recovering = false
 			refused = queryDenied
 			if (!queryDenied)
 				runtime.journal.cancel(
@@ -2309,9 +2322,15 @@ function session(
 		evict(): void
 		connection(): void
 		notify(): void
+		recover(): void
 	}>()
-	function broadcast(identity: string | null, kind: 'invalidate' | 'evict' = 'invalidate') {
-		channel?.publish({ scope, identity, kind, origin })
+	function broadcast(
+		identity: string | null,
+		kind: 'invalidate' | 'evict' | 'recover' = 'invalidate',
+	) {
+		if (kind === 'recover') {
+			if (identity !== null) channel?.publish({ scope, identity, kind, origin })
+		} else channel?.publish({ scope, identity, kind, origin })
 	}
 	const store = retainedStore(adapter, scope, options.retention ?? {}, Date.now, (key, kind) => {
 		if (kind === 'evict') for (const s of sources) if (s.key === key) s.evict()
@@ -2321,7 +2340,10 @@ function session(
 		ledger.run('fence-load', 'load', undefined, () => adapter.pending(scope)),
 	)
 	void ledger.run('store-load', 'load', undefined, () => store.flush())
-	const acks = new Map<string, { allows(): boolean; complete(): Promise<void> }>()
+	const acks = new Map<
+		string,
+		{ recovery: boolean; allows(): boolean; complete(): Promise<void> }
+	>()
 	function enqueue<T>(
 		id: string,
 		kind: Parameters<typeof ledger.run>[1],
@@ -2402,6 +2424,10 @@ function session(
 			}
 			if (boundEpoch !== undefined) retire(boundEpoch)
 			else void scopeEpoch.then(retire).catch(() => {})
+			return
+		}
+		if (message.kind === 'recover') {
+			for (const source of sources) if (source.refusal === message.identity) source.recover()
 			return
 		}
 		if (message.kind === 'evict') {
@@ -2569,12 +2595,30 @@ function session(
 				evidenceReady = true
 				queue.changed()
 			}
+			const recoveringRefusal = fence.has(permit.key)
 			const needed = fence.has(permit.key) || !fence.loaded || store.needsGrant(permit.key)
 			if (!canAcknowledge(client)) return !needed && permit.allows()
 			if (!permit.grant()) return false
 			clearDeniedQueryReceipts(client, permit.key)
 			if (needed) {
-				const ack = { allows: permit.allows, complete: store.grantAcknowledgement(permit.key) }
+				const acknowledge = store.grantAcknowledgement(permit.key)
+				const ack = {
+					recovery: recoveringRefusal || acks.get(permit.key)?.recovery === true,
+					allows: permit.allows,
+					async complete() {
+						await acknowledge()
+						if (
+							ack.recovery &&
+							acks.get(permit.key) === ack &&
+							ack.allows() &&
+							!closed &&
+							!store.needsGrant(permit.key)
+						) {
+							ack.recovery = false
+							broadcast(permit.key, 'recover')
+						}
+					},
+				}
 				acks.set(permit.key, ack)
 				void enqueue('ack:' + permit.key, 'ack', async () => {
 					await store.flush()

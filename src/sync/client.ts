@@ -149,6 +149,15 @@ const boundaryClients = new WeakSet<KitClient>()
 const clientRechecks = new WeakMap<KitClient, () => void>()
 /** Retry cached delivery after a collection's durable refusal metadata loads. */
 export const recheckClient = (client: KitClient) => clientRechecks.get(client)?.()
+const queryRestarts = new WeakMap<KitClient, () => void>()
+const restarting = new WeakSet<object>()
+/** Reconnect deduplicated native queries without trusting their cached results. */
+export const restartClientQueries = (client: KitClient): boolean => {
+	const restart = queryRestarts.get(client)
+	if (!restart) return false
+	restart()
+	return true
+}
 const publications = new WeakMap<KitClient, () => boolean>()
 const admissions = new WeakMap<KitClient, () => boolean>()
 const admissionIdentities = new WeakMap<KitClient, () => number | undefined>()
@@ -190,6 +199,8 @@ export function warnUnconfirmedScope(client: KitClient) {
 	}
 }
 type NativeSync = {
+	webSocketManager?: { stop(): Promise<void>; tryRestart(): void }
+
 	hasSyncedPastLastReconnect(): boolean
 	addOnTransitionHandler(listener: () => void): () => void
 	state: {
@@ -569,6 +580,32 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 		}
 		queryEvidenceReaders.set(client, evidence)
 		queryEvidenceReaders.set(boundary, evidence)
+	}
+	if (native) {
+		const restart = () => {
+			const base = nativeSync(client)
+			const manager = base?.webSocketManager
+			if (
+				closed ||
+				!base ||
+				restarting.has(base) ||
+				typeof manager?.stop !== 'function' ||
+				typeof manager.tryRestart !== 'function'
+			)
+				return
+			restarting.add(base)
+			// A new socket discards RemoteQuerySet, reauthenticates and reissues all queries,
+			// including queries kept subscribed by a consumer outside this kit.
+			void manager
+				.stop()
+				.then(() => {
+					if (!closed) manager.tryRestart()
+				})
+				.catch(() => {})
+				.finally(() => restarting.delete(base))
+		}
+		queryRestarts.set(client, restart)
+		queryRestarts.set(boundary, restart)
 	}
 	const canDisplay = () => notifyingVisible && eligible(undefined, {}, false)
 	if (auth) publications.set(client, canDisplay)

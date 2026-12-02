@@ -140,5 +140,5 @@ export function nativeClient(kind: 'simple' | 'react') {
 	}
 }
 function timestamp(n: number) {
-	return Buffer.from([n, 0, 0, 0, 0, 0, 0, 0]).toString('base64')
+	return btoa(String.fromCharCode(n & 255, 0, 0, 0, 0, 0, 0, 0))
 }

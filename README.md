@@ -80,6 +80,14 @@ Guides:
 - [`migration.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/migration.md) — restructuring an existing raw Convex project into this architecture
 - [`llms.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/llms.md) — optional condensed reference for coding agents
 
+## Tree-shaking
+
+Production ESM bundlers can discard unused named exports. Server entries such as `cvx-kit`, `cvx-kit/auth`, `cvx-kit/table`, `cvx-kit/triggers`, and `cvx-kit/sync/server` do not import the React or sync client. Use `cvx-kit/react` and `cvx-kit/sync` in clients; the sync engine loads dynamically when needed. Platform adapters belong to their named runtime (`sync/node`, `sync/browser`, or `sync/expo`).
+
+The `k` namespace keeps its validator factories together. Importing `cvx-kit/zod` (also reached through `cvx-kit/zod/classic`) installs schema prototype methods, and importing `cvx-kit/json-schema` registers JSON Schema conversion; these imports intentionally have side effects. Tree-shaking removes unused code from a bundle; it does not defer native ESM module evaluation.
+
+Release checks run `bun run check:tree-shaking` against built entries and `bun run test:package:tree-shaking` against the packed artifact, using both esbuild and Rollup. Per-export byte budgets and module exclusions live in `scripts/tree-shaking-budgets.json` and `scripts/check-tree-shaking.mjs`; budget changes require measured evidence.
+
 ## Per-request import cost
 
 Convex evaluates a function's whole static import graph on every request, and queries and mutations cannot use dynamic `import()`. Whatever a module builds at import is paid on every call. The kit builders do not convert validators at registration. Convex reads them when it exports function metadata at push, and the handler builds its parse state on first call. To keep a module from building schemas for functions it is not serving, declare them lazily:

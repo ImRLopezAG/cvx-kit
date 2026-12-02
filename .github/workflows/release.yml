@@ -58,6 +58,11 @@ jobs:
           bun run build
           bun run skills:check
 
+      - name: Check built and packed tree-shaking
+        run: |
+          bun run check:tree-shaking
+          bun run test:package:tree-shaking
+
       - name: Publish to npm
         # --tag latest is explicit so a corrective release lower than a
         # mistakenly published higher version can still become latest

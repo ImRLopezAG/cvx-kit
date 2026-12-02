@@ -26,6 +26,11 @@ jobs:
         run: bun run build
 
       # Unit, regression, stress, and packed compatibility suites run locally.
+      - name: Check built and packed tree-shaking
+        run: |
+          bun run check:tree-shaking
+          bun run test:package:tree-shaking
+
       - name: Test integration boundaries
         run: bun run test:integration
 

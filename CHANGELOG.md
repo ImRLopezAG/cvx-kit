@@ -12,15 +12,20 @@ are this file's matching section.
 
 ## [Unreleased]
 
+## [2.0.0-rc.18]
+
+Makes single imports cheap. No change to the experimental sync module's behaviour.
+
 ### Fixed
 
-- Unused schema and contract initializers no longer keep unrelated code in bundles. A consumer importing three small helpers fell from 54.8 KB to 1.2 KB minified with esbuild (54.3 KB to 1.1 KB with Rollup). Importing a trigger helper can now retain only a few hundred bytes instead of about 36 KB. These are selective-import measurements, not a reduction promised for every app.
-- Package side-effect metadata now preserves the classic Zod entry's prototype installation when bundling. Built and packed exports have permanent esbuild and Rollup size budgets and checks for unrelated server, React and sync-engine code.
+- Importing one small export no longer keeps unrelated code in the bundle. Schemas and contracts that were built when a module loaded are now built on first use. A consumer importing three small helpers went from 54.8 KB to 1.2 KB minified with esbuild (54.3 KB to 1.1 KB with Rollup). A trigger helper such as `appendOnly` from `cvx-kit/triggers` went from about 36 KB to a few hundred bytes. An export that builds a schema, such as `paginated` or `rateLimit`, still brings the validator code with it.
+- `sideEffects` in `package.json` now lists only the files that have them: the `cvx-kit/zod`, `cvx-kit/zod/classic` and `cvx-kit/json-schema` entries. A bundler could previously drop the classic Zod entry's installation.
 
 ### Added
 
-- `cvx-kit/zod/core` and `cvx-kit/zod/classic/core` convert schemas without installing prototype methods. Their `kZodIds` registry is shared with the existing entries, and importing only the registry leaves conversion code out of the bundle.
-- `installZod()` from `cvx-kit/zod/install` explicitly installs the Mini `.toZod()` method and is safe to call repeatedly. Existing `cvx-kit/zod` and `cvx-kit/zod/classic` imports still install it on import.
+- `cvx-kit/zod/core` and `cvx-kit/zod/classic/core` convert schemas without installing anything when imported. Importing only `kZodIds` from `cvx-kit/zod/core` is about 60 bytes; from `cvx-kit/zod` it was about 31 KB. The registry is the same object on every path.
+- `installZod()` from `cvx-kit/zod/install` installs the `.toZod()` method when called, and can be called more than once. `cvx-kit/zod` and `cvx-kit/zod/classic` still install it when imported.
+- The release checks build one consumer per export from the built package and from the packed tarball, with a size limit for each, and fail if server code contains React, TanStack DB or browser code, or if `KitScope` or `createKit` statically include the sync engine.
 
 ## [2.0.0-rc.17]
 

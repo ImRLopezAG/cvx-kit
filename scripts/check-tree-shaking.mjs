@@ -19,7 +19,10 @@ function option(name, fallback) {
 	if (!args[i + 1] || args[i + 1].startsWith('--')) throw Error(`Missing value for ${name}`)
 	return args.splice(i, 2)[1]
 }
-const output = path.resolve(option('--output', 'tree-shaking-results.json'))
+const output = path.resolve(
+	option('--output', null) ??
+		path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'cvx-tree-results-')), 'results.json'),
+)
 const toolsDir = option('--tools-dir', null)
 const budgetsPath = path.resolve(
 	option('--budgets', fileURLToPath(new URL('./tree-shaking-budgets.json', import.meta.url))),

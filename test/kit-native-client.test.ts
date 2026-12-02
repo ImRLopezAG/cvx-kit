@@ -443,3 +443,61 @@ for (const kind of storageKinds)
 				await storage.cleanup()
 			}
 		})
+
+for (const sdk of ['simple', 'react'] as const)
+	for (const paginated of [false, true])
+		test(`${sdk}: close cancels answered refresh waiting for refusal metadata (pages ${paginated})`, async () => {
+			const storage = await testStorage('memory'),
+				net = nativeClient(sdk)
+			let release!: () => void
+			const held = new Promise<void>((resolve) => {
+				release = resolve
+			})
+			const rows = kitCollection({
+				auth: false,
+				id: 'held-metadata',
+				scope: 'A',
+				client: net.client,
+				query: makeFunctionReference<'query'>('rows:heldMetadata'),
+				pageSize: paginated ? 1 : undefined,
+				adapter: {
+					...storage.store,
+					async pending(scope) {
+						await held
+						return storage.store.pending(scope)
+					},
+				},
+			})
+			try {
+				void rows.preload().catch(() => {})
+				net.open()
+				await new Promise((resolve) => setTimeout(resolve, 10))
+				const reply = rows.utils.refresh()
+				let outcome: 'pending' | 'resolved' | Error = 'pending'
+				void reply.then(
+					() => {
+						outcome = 'resolved'
+					},
+					(cause) => {
+						outcome = cause
+					},
+				)
+				const add = net.adds()[0]!
+				net.transition(
+					add.queryId,
+					'success',
+					paginated
+						? { page: [{ _id: 'answer' }], continueCursor: 'end', isDone: true }
+						: [{ _id: 'answer' }],
+				)
+				await new Promise((resolve) => setTimeout(resolve, 20))
+				expect(outcome).toBe('pending')
+				void rows.utils.close()
+				await expect.poll(() => outcome).toBeInstanceOf(LocalClientError)
+			} finally {
+				release()
+				await rows.utils.close()
+				await net.client.close()
+				await storage.cleanup()
+			}
+		})

@@ -1657,6 +1657,30 @@ function collectionForSession<
 			release()
 		}
 	}
+	function waitForRefusalMetadata(signal: AbortSignal) {
+		return new Promise<void>((resolve, reject) => {
+			const cancel = () => {
+				signal.removeEventListener('abort', cancel)
+				reject(new LocalClientError('The query owner is closed'))
+			}
+			if (signal.aborted) {
+				cancel()
+				return
+			}
+			signal.addEventListener('abort', cancel, { once: true })
+			void runtime.fence.ready.then(
+				() => {
+					signal.removeEventListener('abort', cancel)
+					if (signal.aborted) cancel()
+					else resolve()
+				},
+				(cause) => {
+					signal.removeEventListener('abort', cancel)
+					reject(cause)
+				},
+			)
+		})
+	}
 	async function refresh() {
 		const signal = replaceRead()
 		const nextArgs = args()
@@ -1702,7 +1726,8 @@ function collectionForSession<
 				await paginated.refresh(async (input) => {
 					const args = { ...initialArgs, ...input }
 					const result = await ownedQuery(client, options.query, args, signal)
-					await runtime.fence.ready
+					await waitForRefusalMetadata(signal)
+					if (signal.aborted) throw new LocalClientError('The query owner is closed')
 					if (!admitResult(args))
 						throw new LocalClientError('Query has no fresh answer after refusal')
 					return result
@@ -1719,7 +1744,8 @@ function collectionForSession<
 				await Promise.all(
 					pages.map(async (page) => {
 						const result = await ownedQuery(client, options.query, page.args, signal)
-						await runtime.fence.ready
+						await waitForRefusalMetadata(signal)
+						if (signal.aborted) throw new LocalClientError('The query owner is closed')
 						if (!admitResult(page.args))
 							throw new LocalClientError('Query has no fresh answer after refusal')
 						page.accept(result)

@@ -378,7 +378,10 @@ async function negativeControls() {
 			true,
 		)
 		const dynamicBoundaries = boundaryFailures({ entry: './sync', export: 'createKit' }, dynamic)
-		fs.writeFileSync(path.join(fixture, 'dist/auth.mjs'), 'export const server = 42;')
+		fs.writeFileSync(
+			path.join(fixture, 'dist/auth.mjs'),
+			'export function server() { return Date.now(); }',
+		)
 		const serverImport = await bundle(
 			bundler,
 			`import {server} from ${JSON.stringify(path.join(root, 'dist/auth.mjs'))}; console.log(server);`,

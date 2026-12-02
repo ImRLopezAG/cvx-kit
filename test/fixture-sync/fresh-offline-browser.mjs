@@ -259,6 +259,9 @@ export async function freshOfflineBrowser({
 			}
 			return this.snapshot()
 		},
+		confirmScope() {
+			return kit.setScope('A')
+		},
 		write(name) {
 			caller = 'pending'
 			void rows.mutations.write({ name }).then(

@@ -282,6 +282,7 @@ try {
 			await page.evaluate(async () => {
 				freshOffline.releasePreparation()
 				await freshOffline.live()
+				await freshOffline.confirmScope()
 				await freshOffline.rows.utils.flushWrites()
 			})
 			const delivered = await page.evaluate(() => freshOffline.inspect())

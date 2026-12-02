@@ -18,6 +18,7 @@ import {
 	publicationCheck,
 	warnUnconfirmedScope,
 	freshClient,
+	freshAdmission,
 } from './client'
 import {
 	deliveryQueue,
@@ -1802,7 +1803,7 @@ function collectionForSession<
 			const admit = (input: DefaultFunctionArgs, clientKey?: string) => {
 				if (
 					options.pending ||
-					(runtime.awaitingEvidence && (!options.waitForEvidence || !freshClient(options.client)))
+					(runtime.awaitingEvidence && (!options.waitForEvidence || !freshAdmission(options.client)))
 				)
 					return rejectedDeliveryReply(
 						new LocalClientError(

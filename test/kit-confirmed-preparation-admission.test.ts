@@ -21,6 +21,61 @@ function observe(reply: Promise<unknown>) {
 	)
 	return result
 }
+for (const sdk of ['simple', 'react'] as const)
+	for (const hydrated of [false, true])
+		test(`${sdk}: initial token before first socket admits offline writes hydrated=${hydrated}`, async () => {
+			const net = nativeClient(sdk),
+				adapter = memoryAdapter()
+			await adapter.write(
+				'A',
+				JSON.stringify([1, 'A', 'collection', 'preparing:rows', 'rows', null, '', '{}', true]),
+				'[{"_id":"one","name":"saved"}]',
+			)
+			const kit = createKit({ client: net.client, adapter, scope: 'A' })
+			const rows = kit.collection({
+				id: 'rows',
+				query,
+				mutations: {
+					rename: {
+						mutation,
+						optimistic: (args, tx) =>
+							tx.update('one', (row) => {
+								row.name = args.name
+							}),
+					},
+				},
+			})
+			try {
+				if (hydrated) await rows.preload()
+				net.client.setAuth(
+					async () => 'initial-A',
+					() => {},
+				)
+				await tick()
+				expect(net.client.connectionState()).toMatchObject({
+					connectionCount: 0,
+					isWebSocketConnected: false,
+				})
+				const reply = rows.mutations.rename({ name: 'offline' }),
+					caller = observe(reply)
+				await reply.stored
+				await expect.poll(() => rows.toArray.map((row) => row.name)).toEqual(['offline'])
+				expect(caller.status).toBe('pending')
+				expect(await adapter.outbox!('A', (state) => state.entries.length)).toBe(1)
+				expect(net.mutations()).toHaveLength(0)
+				net.open()
+				await tick()
+				expect(net.mutations()).toHaveLength(0)
+				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', name: 'server' }])
+				await expect.poll(() => net.mutations().length).toBe(1)
+				net.rejectMutation()
+				await expect.poll(() => caller.status).toBe('rejected')
+			} finally {
+				if (net.client.connectionState().connectionCount === 0) net.open()
+				await kit.close()
+				await net.client.close()
+			}
+		})
 for (const sdk of ['simple', 'react'] as const) {
 	for (const end of ['activate', 'reject', 'identity', 'confirmed-identity', 'retire'] as const)
 		test(`${sdk}: mutation during confirmed preparation ${end}`, async () => {

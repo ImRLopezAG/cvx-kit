@@ -4,6 +4,7 @@ import { getFunctionName, type FunctionReference, type DefaultFunctionArgs } fro
 import { convexToJson, jsonToConvex, type Value } from 'convex/values'
 import {
 	freshClient,
+	freshAdmission,
 	LocalClientError,
 	clientBoundary,
 	recheckClient,
@@ -614,7 +615,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 						)
 					if (
 						!canAdmit(clientBoundary(input.client, input.auth)) &&
-						!(requested === initialScope && freshClient(input.client))
+						!(requested === initialScope && freshAdmission(input.client))
 					)
 						return rejectedDeliveryReply(
 							new LocalClientError(

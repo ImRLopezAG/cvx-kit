@@ -121,6 +121,26 @@ export function freshClient(client: KitClient): boolean {
 	}
 }
 
+/** Initial offline admission survives the SDK applying its first token while paused. */
+export function freshAdmission(client: KitClient): boolean {
+	if (freshClient(client)) return true
+	if (!('close' in client)) return false
+	try {
+		const sync = nativeSync(client)
+		const connection = client.connectionState?.()
+		return (
+			!!sync &&
+			connection?.connectionCount === 0 &&
+			connection.isWebSocketConnected === false &&
+			sync.state.identityVersion === 0 &&
+			sync.remoteQuerySet.version.identity === 0 &&
+			sync.remoteQuerySet.remoteQueryResults().size === 0
+		)
+	} catch {
+		return false
+	}
+}
+
 /** Observe SDK evidence and lifetime without changing the app's mutation path. */
 export function clientBoundary(client: KitClient, auth = true): KitClient {
 	if (boundaryClients.has(client)) return client

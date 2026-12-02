@@ -959,10 +959,13 @@ for (const kind of storageKinds)
 					scope = `fresh-${seed}`,
 					net = nativeClient(sdk),
 					native = deferred<string>(),
-					preparation = deferred<void>()
+					preparation = deferred<void>(),
+					verification = deferred<void>()
 				let opened = false,
 					confirmed = false,
 					prepared = false,
+					verified = false,
+					verifying = false,
 					calls = 0,
 					effects = 0,
 					settlements = 0
@@ -970,12 +973,25 @@ for (const kind of storageKinds)
 				const execute = vi.spyOn(net.client, 'mutation').mockImplementation(() => {
 					expect(confirmed, `${kind} seed${seed}: no handoff before confirmation`).toBe(true)
 					expect(prepared, `${kind} seed${seed}: no handoff before preparation`).toBe(true)
+					expect(verified, `${kind} seed${seed}: no handoff before authority verification`).toBe(true)
+					expect(rows.utils.getWriteState().canDeliver, `${kind} seed${seed}: handoff requires canDeliver`).toBe(true)
 					calls++
 					return native.promise
 				})
 				const kit = createKit({
 					client: net.client,
-					adapter: storage.store,
+					adapter: {
+						...storage.store,
+						pending: async (scope) => {
+							if (prepared) {
+								verifying = true
+								await verification.promise
+							}
+							const markers = await storage.store.pending(scope)
+							if (prepared) verified = true
+							return markers
+						},
+					},
 					scope,
 					serverLedger,
 					beforeScope: async (_scope, state) => {
@@ -1009,6 +1025,12 @@ for (const kind of storageKinds)
 								}),
 						},
 					},
+				})
+				const stopWrites = rows.utils.subscribeWrites(() => {
+					if (rows.utils.getWriteState().canDeliver) {
+						expect(prepared, `seed${seed}: delivery requires completed beforeScope`).toBe(true)
+						expect(verified, `seed${seed}: delivery requires authority verification`).toBe(true)
+					}
 				})
 				try {
 					await rows.preload()
@@ -1102,6 +1124,7 @@ for (const kind of storageKinds)
 						// A host flush/retry here would conceal a missing permitting-edge wake.
 						for (let n = 0; n < 1 + choose(16); n++) await pump()
 						expect(calls).toBe(0)
+						expect(rows.utils.getWriteState().canDeliver).toBe(false)
 						const refreshIdentity = seed % 8 === 0
 						if (refreshIdentity) {
 							net.client.setAuth(
@@ -1115,7 +1138,14 @@ for (const kind of storageKinds)
 							for (let n = 0; n < 2 + choose(8); n++) await pump()
 							net.transition(net.adds().at(-1)!.queryId, 'success', [], undefined, true)
 						}
-						await expect.poll(() => prepared && rows.utils.getState().status === 'live').toBe(true)
+						await expect.poll(() => verifying).toBe(true)
+						expect(rows.utils.getWriteState().canDeliver).toBe(false)
+						expect(calls).toBe(0)
+						verification.resolve()
+						// Activation, rather than displayed live rows, is the permitting edge.
+						// No app flush, retry, resume or setScope drives this wake.
+						await expect.poll(() => rows.utils.getWriteState().canDeliver).toBe(true)
+						expect(verified).toBe(true)
 						expect(rows.utils.getWriteState()).toMatchObject({
 							online: true,
 							canDeliver: true,
@@ -1140,6 +1170,8 @@ for (const kind of storageKinds)
 						expect(effects).toBe(0)
 					coverage.seeds++
 				} finally {
+					stopWrites()
+					verification.resolve()
 					preparation.resolve()
 					native.resolve(`result:${seed}`)
 					await kit.close().catch(() => {})

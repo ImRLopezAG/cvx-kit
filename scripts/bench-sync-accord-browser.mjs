@@ -24,6 +24,10 @@ const served = new Map()
 const modes = ['kit','hooks']
 const shape = arg('--shape','single')
 const cleanup = arg('--cleanup','on') === 'on'
+const registrySetting = arg('--registry','on')
+if (!['on','off'].includes(registrySetting)) throw Error('Registry must be on or off')
+const registry = registrySetting === 'on'
+const scopeEpochChecksActive = readFileSync(resolve(source,'sync/opened-scopes.ts'),'utf8').includes('await checkScopeActive(adapter, scope, epoch)')
 const held = process.argv.includes('--hold-confirmed')
 const holdEngine = process.argv.includes('--hold-engine')
 if (!['single','array','paginated'].includes(shape)) throw Error('Unknown shape')
@@ -102,7 +106,7 @@ try {
 		return route.fulfill({contentType:'text/html',body:`<!doctype html><div id="root"></div><script>globalThis.startupTrace=[];globalThis.startupOptions=${JSON.stringify(options)};startupTrace.push({type:'scriptRequestStart',at:performance.now()});addEventListener('unhandledrejection',e=>startupTrace.push({type:'unhandledrejection',message:String(e.reason),at:performance.now()}));</script><script type="module" src="/${options.mode}/${bundles[options.mode].entry}"></script>`})
 	})
 	const run=async(mode,name,seed=false)=>{
-		options={mode,rtt,name,shape,cleanup,seed,held,holdEngine}
+		options={mode,rtt,name,shape,cleanup,registry,seed,held,holdEngine}
 		const page=await context.newPage(), pageErrors=[]
 		page.on('pageerror',error=>pageErrors.push(error.message))
 		try{
@@ -124,7 +128,7 @@ try {
 		}finally{await page.close()}
 	}
 	for(let round=0;round<samples;round++){
-		const name='accord-'+shape+'-'+cleanup+'-'+round
+		const name='accord-'+shape+'-'+cleanup+'-'+registry+'-'+round
 		await run('kit',name,true)
 		const pair={round,order:round%2?['kit','hooks']:['hooks','kit'],metrics:{}}
 		for(const mode of pair.order){
@@ -147,6 +151,8 @@ try {
 			const syncExit=trace.find(event=>event.type==='SDK:answer:syncExit'&&event.task===firstCurrentAnswer?.task)
 			const taskCheckpoint=trace.find(event=>event.type==='SDK:answer:taskCheckpoint'&&event.task===firstCurrentAnswer?.task)
 			const publication=result.publications.find(item=>item.names.includes('Current row'))
+			const openAuthority=trace.find(event=>event.type==='lifetimeOpen:end'&&event.scope==='sessionA')
+			if(mode==='kit'&&registry&&!openAuthority)fail('Missing open-time lifetime authority result')
 			// Existing previews may remain while durable lifetime/viewer authority is unresolved.
 			// No new saved publication may follow the SDK answer, and no frame may roll back live rows.
 			const waitingPreview=result.frames.filter(frame=>frame.names.includes('Saved row')&&frame.at>=firstCurrentAnswer?.at&&frame.at<publication?.at)
@@ -177,6 +183,7 @@ try {
 				sdkAnswer:firstCurrentAnswer?.at,collectionPublication:publication?.at,answerToPublication:publication?.at-firstCurrentAnswer?.at,answerToLiveCommit:live?.at-firstCurrentAnswer?.at,
 				publicationToLiveCommit:live?.at-publication?.at,firstMount:at('rows:commit'),snapshotReadStart:at('IDB:read:start'),snapshotReadEnd:at('IDB:read:end'),
 				beforeScopeConfirmedStart:trace.find(event=>event.type==='beforeScope:start'&&event.confirmed)?.at,beforeScopeConfirmedEnd:trace.find(event=>event.type==='beforeScope:end'&&event.confirmed)?.at,
+				lifetimeOpenStart:at('lifetimeOpen:start'),lifetimeOpenEnd:openAuthority?.at,lifetimeOpenBeforeAnswer:openAuthority&&firstCurrentAnswer?openAuthority.at<=firstCurrentAnswer.at:undefined,
 				registryPurgeStart:at('registry:purge:start'),registryPurgeEnd:at('registry:purge:end'),registryActivateStart:at('registry:activate:start'),registryActivateEnd:at('registry:activate:end')}
 			for(const key of ['firstAuthenticate','forcedAuthenticate','committedAuthenticated','firstRows','liveRows','sdkAnswer','answerToLiveCommit'])if(!Number.isFinite(metrics[key]))fail('Missing required metric',{key,value:metrics[key]})
 			if(mode==='kit'&&!Number.isFinite(metrics.collectionPublication))fail('Missing collection publication')
@@ -189,17 +196,20 @@ try {
 	await context.close()
 	const summary=Object.fromEntries(modes.map(mode=>{const cells=observations.filter(item=>item.mode===mode);return[mode,{...Object.fromEntries(Object.keys(cells[0].metrics).map(key=>[key,stats(cells.map(item=>item.metrics[key]))])),savedFirst:cells.filter(item=>item.metrics.savedRows<item.metrics.liveRows).length}]}))
 	const paired=Object.fromEntries(['firstAuthenticate','firstRows','liveRows'].map(key=>[key,{...stats(pairs.map(pair=>pair.kitMinusHooks[key])),positivePairs:pairs.filter(pair=>pair.kitMinusHooks[key]>0).length,positiveFraction:pairs.filter(pair=>pair.kitMinusHooks[key]>0).length/pairs.length}]))
+	const authoritySamples=observations.filter(item=>item.mode==='kit'&&registry)
+	const openAuthorityRace={applicable:registry,basis:scopeEpochChecksActive?'Registered scopeEpoch includes durable ACTIVE validation':'Baseline scopeEpoch only binds epoch; not durable ACTIVE authority',samples:authoritySamples.length,readyBeforeFirstAnswer:authoritySamples.filter(item=>item.metrics.lifetimeOpenBeforeAnswer===true).length,firstAnswerWaited:authoritySamples.filter(item=>item.metrics.lifetimeOpenBeforeAnswer===false).length,openMinusFirstAnswer:stats(authoritySamples.map(item=>item.metrics.lifetimeOpenEnd-item.metrics.sdkAnswer))}
 	const startupBudget={diagnosticOnly:correctness,limitsMs:{firstAuthenticate:5,firstRows:0,liveRows:5},passed:Object.values(paired).every(metric=>metric.n===samples)&&paired.firstAuthenticate.p50<=5&&paired.firstRows.p50<=0&&paired.liveRows.p50<=5}
 	startupBudget.acceptedReleaseException=rtt===0?'RTT 0 residual accepted for this release':rtt===80&&shape==='array'&&!cleanup&&paired.firstAuthenticate.p50<=5&&paired.firstRows.p50<=0&&paired.liveRows.p50<=5.2?'RTT 80 array cleanup-off up to 5.2 ms accepted as noise':null
 	startupBudget.releasePassed=startupBudget.passed||!!startupBudget.acceptedReleaseException
 	for(const [file,expected]of Object.entries(inputHashes))if(createHash('sha256').update(readFileSync(resolve(file))).digest('hex')!==expected)failures.push({reason:'Input hash changed during browser run',file})
-	const report={schema:'phase18-accord-v1',capturedAt:new Date().toISOString(),harnessSha256:createHash('sha256').update(readFileSync(new URL(import.meta.url))).digest('hex'),source,inputHashes,bundles,browser:browser.version(),correctness,samples,rtt,shape,cleanup,held,holdEngine,summary,paired,startupBudget,failures,observations,pairs,
+	const report={schema:'phase18-accord-v1',capturedAt:new Date().toISOString(),harnessSha256:createHash('sha256').update(readFileSync(new URL(import.meta.url))).digest('hex'),source,inputHashes,bundles,browser:browser.version(),correctness,samples,rtt,shape,cleanup,registry,held,holdEngine,summary,paired,openAuthorityRace,startupBudget,failures,observations,pairs,
 		limitations:['Controlled native SDK peer; no live backend, WorkOS verification, or security acceptance inferred. RTT is one scheduled response delay plus half-RTT socket open.',
 			'Paired deltas subtract per-round cold-navigation hooks timestamps from kit timestamps; starting mode rotates. IndexedDB is seeded using an excluded real SDK kit load per pair.',
 			'SOURCE task observations are diagnostic only. They inspect collection.toArray in two nested queueMicrotask callbacks after native socket.onmessage, permitting the boundary safety notification microtask; immediate stack exit is diagnostic only. React layout-effect commits are separate and naturally scheduled. This samples a known boundary microtask chain; arbitrary future microtasks are not globally introspectable. Held gates are correctness-only and released by explicit browser checkpoint.',
+			'lifetimeOpen:end observes registered adapter scopeEpoch promise fulfillment; openAuthorityRace.basis identifies whether this revision includes a durable ACTIVE read there. Registry-off cells have no authority lifetime. The observer preserves the adapter object identity and adds promise bookkeeping shared by all revisions. First answer means the first SDK Transition containing the consumed query, including any answer not yet viewer-eligible.',
 			'Adapter method timing covers the public persistence boundary. No production test seams; internal verification stages are not separately observable. p99 at n30 is maximum.']}
 	if(assertBudget&&!startupBudget.releasePassed)failures.push({reason:'Paired startup exceeds 5ms budget',startupBudget})
 	mkdirSync(dirname(output),{recursive:true});writeFileSync(output,JSON.stringify(report,null,2)+'\n')
-	console.log(JSON.stringify({output,correctness,shape,cleanup,samples,paired,startupBudget,failures},null,2))
+	console.log(JSON.stringify({output,correctness,shape,cleanup,registry,samples,paired,startupBudget,failures},null,2))
 	if(failures.length)process.exitCode=correctness?1:2
 }finally{await browser.close()}

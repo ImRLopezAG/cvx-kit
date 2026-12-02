@@ -5,6 +5,7 @@ export async function accordBrowser(api, options) {
 		useQuery, usePaginatedQuery, makeFunctionReference, useLiveQuery, createKit,
 		openedScopeRegistry, indexedDbAdapter, KitScope} = api
 	const {mode, rtt, name, shape, cleanup, seed} = options
+	const registry = options.registry !== false
 	const held = !seed && (options.held || options.holdEngine)
 	const privacyHeld = held && mode === 'kit'
 	const trace = globalThis.startupTrace
@@ -93,12 +94,21 @@ export async function accordBrowser(api, options) {
 			}
 		}})
 		raw=indexedDbAdapter({name}).then(instrument)
-		device=openedScopeRegistry({deployment:client.url,adapter:raw})
+		device=registry?openedScopeRegistry({deployment:client.url,adapter:raw}):undefined
+		const adapter=device?device.adapter.then(adapter=>{
+			// Preserve the registered adapter identity used by the shared lifetime checker.
+			const scopeEpoch=adapter.scopeEpoch.bind(adapter)
+			adapter.scopeEpoch=scope=>{
+				mark('lifetimeOpen:start',{scope})
+				return scopeEpoch(scope).then(epoch=>{mark('lifetimeOpen:end',{scope,epoch});return epoch},error=>{mark('lifetimeOpen:error',{scope,message:String(error)});throw error})
+			}
+			return adapter
+		}):raw
 		mark('declarationsStart')
-		kit=createKit({client,adapter:device.adapter,scope:null,serverLedger:true,beforeScope:async(scope,{confirmed})=>{
+		kit=createKit({client,adapter,scope:null,serverLedger:true,beforeScope:async(scope,{confirmed})=>{
 			mark('beforeScope:start',{confirmed,scope})
 			if(confirmed && held && !seed){mark('beforeScope:held');globalThis.accordBeforeHeld=true;await confirmedGate}
-			if(confirmed&&cleanup){
+			if(confirmed&&cleanup&&device){
 				mark('registry:purge:start');const receipt=await device.purgeOtherScopes({keep:scope});mark('registry:purge:end',{receipt})
 				if(receipt.superseded.length)throw Error('Another tab signed in')
 				mark('registry:activate:start');await device.activate(scope);mark('registry:activate:end')

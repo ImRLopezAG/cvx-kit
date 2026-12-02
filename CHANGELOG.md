@@ -19,7 +19,9 @@ are this file's matching section.
 - Lazy-load the sync engine and open IndexedDB in parallel with connection and authentication. Consumed queries register when their consumers mount, including paginated queries; unused declarations stay idle.
 - `live` means current-viewer server rows are showing and can precede `canDeliver`. `await kit.setScope(scope)` is the barrier for the requested activation; an initial provisional open does not wait for future authentication. Once the viewer is confirmed, await the current scope request before flushing. `flushWrites()` during confirmation still rejects.
 - Keep saved rows from replacing a current answer, including empty results, and preserve page cursor state when the engine takes ownership. Refusal, retirement and viewer checks still fence display and writes.
-- Measured against a backend that answers in a few milliseconds, the kit starts about 10–15 ms later than plain hooks; with 20 ms or more of round trip, saved rows appear first and live rows are within about 5 ms. The observed RTT 0 live-row delta was 15.1–16.2 ms, and the largest RTT 80 delta was 5.2 ms.
+- Require durable ACTIVE-lifetime authority before registry-backed collections publish server rows or restore saved previews. The shell and engine share this check; already-retired scopes and retirement with a delayed tab notification stay empty. Query subscriptions still start early.
+- Clear displayed rows when the confirmed host `beforeScope` hook rejects, report the error through `KitScope onError`, and allow a retry through `kit.setScope(scope)`. An internal storage failure after a successful hook can retain authorized rows; it is not treated as a server refusal.
+- In measured Accord startup with the scope registry enabled, first Authenticate was 27–30 ms behind plain hooks at RTT 0; live rows were 31–35 ms behind at RTT 0, 38–42 ms at RTT 20 and 62–64 ms at RTT 50. At RTT 50, saved rows appeared about 39 ms ahead of hooks. The durable privacy check adds delay and can overlap token refresh; the earlier roughly 5 ms live-row claim did not reproduce.
 
 ## [2.0.0-rc.14]
 

@@ -1,10 +1,15 @@
+import {
+	captureAdmission,
+	checkAdmission,
+	forwardedAdmissions,
+	type AdmissionRequest,
+} from './admission'
 /* oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters -- Host detection and opaque SDK callbacks cross this boundary; the engine validates callback values before publication. */
 import { createCollection, type CollectionConfig } from '@tanstack/db'
 import { getFunctionName, type FunctionReference, type DefaultFunctionArgs } from 'convex/server'
 import { convexToJson, jsonToConvex, type Value } from 'convex/values'
 import {
 	freshClient,
-	freshAdmission,
 	LocalClientError,
 	clientBoundary,
 	recheckClient,
@@ -78,6 +83,7 @@ function observe(action: () => void) {
 	}
 }
 function lazyKit(input: KitOptions, standalone: boolean): Kit {
+	clientBoundary(input.client, input.auth)
 	let requested = input.scope
 	let hadScope = requested !== null
 	let initialScope = requested !== null && freshClient(input.client) ? requested : null
@@ -479,6 +485,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 		}
 		const release = async (close: boolean) => {
 			if (released) return
+			cancelAdmissions()
 			if (!target && loading) {
 				await load()
 			}
@@ -599,55 +606,73 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				},
 			},
 		}) as Shell
+		const cancelledAdmissions = new Set<(cause: unknown) => void>()
+		const cancelAdmissions = (cause: unknown = unavailable()) => {
+			for (const reject of cancelledAdmissions) reject(cause)
+			cancelledAdmissions.clear()
+		}
 		const mutationAliases = Object.fromEntries(
-			Object.keys(declaration.mutations ?? {}).map((alias) => [
-				alias,
-				(...args: never[]) => {
-					if (retired) return rejectedDeliveryReply(state.error)
-					if (released || closed) return rejectedDeliveryReply(unavailable())
-					if (target) return mutations[alias]!(...args)
-					if (requested === null)
-						return rejectedDeliveryReply(
-							new LocalClientError(
-								'The viewer is not confirmed; mutations require a confirmed scope',
-								'VIEWER_UNCONFIRMED',
-							),
-						)
-					if (
-						!canAdmit(clientBoundary(input.client, input.auth)) &&
-						!(requested === initialScope && freshAdmission(input.client))
-					)
-						return rejectedDeliveryReply(
-							new LocalClientError(
-								'The viewer is not confirmed; mutations require a confirmed scope',
-								'VIEWER_UNCONFIRMED',
-							),
-						)
-					let captured: never[]
+			Object.keys(declaration.mutations ?? {}).map((alias) => {
+				const invoke = (
+					inputArgs: DefaultFunctionArgs,
+					request?: AdmissionRequest,
+					clientKey?: string,
+				): DeliveryReply<unknown> => {
 					try {
-						// SAFETY: this alias receives its declaration's argument object; sanitization validates its values.
-						captured = [
-							snapshotArgs(mutationArgs((args[0] ?? {}) as DefaultFunctionArgs)),
-						] as never[]
+						if (retired) throw state.error
+						if (released || closed) throw unavailable()
+						if (target) {
+							// SAFETY: the alias was declared on this shell and installed by its typed engine target.
+							return request
+								? forwardedAdmissions.get(mutations[alias])!(inputArgs, request, clientKey)
+								: mutations[alias]!(inputArgs as never)
+						}
+						const scope = requested,
+							epoch = generation
+						request ??= captureAdmission({
+							client: input.client,
+							auth: input.auth,
+							scope,
+							generation: epoch,
+							current: () =>
+								!closed && !released && !retired && requested === scope && generation === epoch,
+							displayPermitted: liveObserved,
+							initial: requested === initialScope,
+						})
+						const captured = snapshotArgs(mutationArgs(inputArgs))
+						let resolveStored!: () => void, rejectStored!: (cause: unknown) => void
+						const stored = new Promise<void>((resolve, reject) => {
+							resolveStored = resolve
+							rejectStored = reject
+						})
+						let cancel!: (cause: unknown) => void
+						const cancelled = new Promise<never>((_, reject) => {
+							cancel = reject
+						})
+						cancelledAdmissions.add(cancel)
+						const reply = Promise.race([ready(), cancelled])
+							.then(() => {
+								checkAdmission(request!, 'commit')
+								const actual = forwardedAdmissions.get(mutations[alias])!(
+									captured,
+									request!,
+									clientKey,
+								)
+								void actual.stored.then(resolveStored, rejectStored)
+								return actual
+							})
+							.finally(() => cancelledAdmissions.delete(cancel))
+						void reply.catch(rejectStored)
+						void stored.catch(() => {})
+						return Object.assign(reply, { stored })
 					} catch (cause) {
 						return rejectedDeliveryReply(cause)
 					}
-					let resolveStored!: () => void
-					let rejectStored!: (cause: unknown) => void
-					const stored = new Promise<void>((resolve, reject) => {
-						resolveStored = resolve
-						rejectStored = reject
-					})
-					const reply = ready().then(() => {
-						const actual = mutations[alias]!(...captured)
-						void actual.stored.then(resolveStored, rejectStored)
-						return actual
-					})
-					void reply.catch(rejectStored)
-					void stored.catch(() => {})
-					return Object.assign(reply, { stored })
-				},
-			]),
+				}
+				const call = (args: DefaultFunctionArgs = {}) => invoke(args)
+				forwardedAdmissions.set(call, invoke)
+				return [alias, call]
+			}),
 		)
 		const queryAliases = Object.fromEntries(
 			Object.keys(declaration.queries ?? {}).map((alias) => [
@@ -677,6 +702,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				return { keys: displayKeys, observed: liveObserved, pages: displayPages }
 			},
 			invalidateDisplay() {
+				cancelAdmissions(new ScopeRetiredError())
 				if (target) return
 				subscriptions.hold()
 				stopDisplay?.()
@@ -693,6 +719,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				retired = false
 			},
 			retire(cause: ScopeRetiredError) {
+				cancelAdmissions(cause)
 				retired = true
 				clearDisplay()
 				stopDisplay?.()
@@ -705,6 +732,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				notify()
 			},
 			dispose() {
+				cancelAdmissions()
 				released = true
 				stopDisplay?.()
 				stopDisplayChannel?.()

@@ -1,3 +1,4 @@
+import { checkAdmission, type AdmissionRequest } from './admission'
 import { ScopeRetiredError } from './opened-scopes'
 import { validInvalidation } from './channel'
 import { PersistenceUnavailableError } from './unavailable'
@@ -111,6 +112,7 @@ export type DeliveryDefinition = {
 		retry: (error: unknown) => Promise<void>,
 		predictionError: (error: unknown) => void,
 		targets: readonly string[],
+		request?: AdmissionRequest,
 	):
 		| Promise<Value | typeof acknowledgedWithoutResult>
 		| { presentation: Promise<Value | typeof acknowledgedWithoutResult>; prepared: Promise<void> }
@@ -126,6 +128,8 @@ type NativeCall = NativeAttempt & {
 }
 type NativeOutcome = { result: Value; resultUnavailable?: boolean } | { error: unknown }
 type LogicalReceipt = {
+	admission?: AdmissionRequest
+	admissionFailure?: NativeOutcome
 	reply: ReturnType<typeof deferred<Value>>
 	outcome?: NativeOutcome & NativeAttempt
 	/** A closed session persisted this exact intent but fenced handoff first. */
@@ -636,6 +640,11 @@ export function deliveryQueue(config: {
 					)
 						interruptWrite(row.id)
 				} else if (item.admitted) {
+					const admissionFailure = receipts.get(item.entry.id)?.admissionFailure
+					if (admissionFailure) {
+						finish(item, admissionFailure)
+						continue
+					}
 					if (purging) {
 						settlePurged(item)
 						continue
@@ -747,6 +756,7 @@ export function deliveryQueue(config: {
 				notify()
 			},
 			entry.targets,
+			receipt.admission,
 		)
 		if ('presentation' in activation) {
 			item.presentation = activation.presentation
@@ -766,6 +776,11 @@ export function deliveryQueue(config: {
 			// Retain bounded evidence while presentation is live. A peer can remove
 			// the row before this session closes or its admission callback returns.
 			if (!closed || !item.admitted || !item.removed) continue
+			const admissionFailure = receipts.get(item.entry.id)?.admissionFailure
+			if (admissionFailure) {
+				finish(item, admissionFailure)
+				continue
+			}
 			const { failure } = item.removed
 			const own = item.outcome ?? receipts.get(item.entry.id)?.outcome
 			finish(
@@ -963,6 +978,8 @@ export function deliveryQueue(config: {
 		)
 			return
 		if (existing) return existing
+		const admission = receipts.get(entry.id)?.admission
+		if (admission) checkAdmission(admission, 'handoff')
 		const result = deferred<Value>()
 		const call: NativeCall = {
 			promise: result.promise,
@@ -1132,6 +1149,49 @@ export function deliveryQueue(config: {
 			if (!isDelivery(raw)) continue
 			const current = token(raw.id)
 			let entry = raw
+			const admission = receipts.get(entry.id)?.admission
+			if (admission && !knownCall(entry)) {
+				try {
+					checkAdmission(admission, 'handoff')
+				} catch (cause) {
+					const retained = await transact(
+						(state) => {
+							if (!currentRun() || !active(entry.id, current)) return false
+							const row = state.entries.find((row) => row.id === entry.id)
+							const receipt = receipts.get(entry.id)
+							// A sibling session may have handed off since the outer check.
+							if (knownCall(row && isDelivery(row) ? row : entry)) {
+								if (receipt) receipt.admissionFailure = undefined
+								return false
+							}
+							if (receipt) receipt.admissionFailure = { error: cause }
+							// Refusing this caller cannot erase a peer's sent or ambiguous intent.
+							if (
+								row &&
+								isDelivery(row) &&
+								(row.delivery === 'sent' ||
+									row.sentBy !== undefined ||
+									row.sentAttempt !== undefined ||
+									(row.owner && row.owner !== owner && (row.leaseUntil ?? 0) > Date.now()))
+							)
+								return structuredClone(row)
+							state.entries = state.entries.filter((row) => row.id !== entry.id)
+						},
+						{ ids: [entry.id] },
+					)
+					if (retained !== false) {
+						if (retained) {
+							schedule()
+							if (config.serverLedger || retained.engine) break
+							for (const target of retained.targets) blocked.add(target)
+						} else {
+							const item = items.get(entry.id)
+							if (item) finish(item, { error: cause })
+						}
+						continue
+					}
+				}
+			}
 			const definition = definitions.get(entry.fingerprint)
 			if (!definition || entry.targets.some((target) => blocked.has(target))) {
 				schedule()
@@ -1386,7 +1446,13 @@ export function deliveryQueue(config: {
 		unregister(key: string) {
 			definitions.delete(key)
 		},
-		enqueue(key: string, name: string, args: DefaultFunctionArgs, clientKey?: string) {
+		enqueue(
+			key: string,
+			name: string,
+			args: DefaultFunctionArgs,
+			clientKey?: string,
+			admission?: AdmissionRequest,
+		) {
 			const unavailable = config.admissionError?.()
 			if (unavailable !== undefined) return rejectedDeliveryReply(unavailable)
 			if (closed || purging)
@@ -1408,6 +1474,7 @@ export function deliveryQueue(config: {
 			}
 			const current = token(id),
 				admittedIn = admissionGeneration
+			if (admission) receipts.set(id, { reply: deferred<Value>(), admission })
 			const item = activate(entry)!
 			item.owner = 'saving'
 			// Prediction may declare explicit cross-collection targets synchronously during activation.
@@ -1422,6 +1489,8 @@ export function deliveryQueue(config: {
 								current.revision !== (revisions.get(id) ?? 0)
 							)
 								return
+							// Queue admission already captured this lifetime; a terminal close may finish its save.
+							if (admission) checkAdmission(admission, 'commit', true, true)
 							if (config.serverLedger) {
 								if (!state.engine || !Number.isSafeInteger(state.engine.next))
 									throw new Error('Server ledger sequence exhausted')

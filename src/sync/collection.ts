@@ -1,3 +1,10 @@
+import {
+	captureAdmission,
+	checkAdmission,
+	forwardedAdmissions,
+	scopeUnavailable,
+	type AdmissionRequest,
+} from './admission'
 import { mutationArgs } from './mutation-args'
 import { writeSnapshotKey as writeKey } from './write-snapshot'
 import { queryRows } from './query-result'
@@ -12,13 +19,11 @@ import {
 	canAcknowledge,
 	canPublish,
 	canAdmit,
-	admissionIdentity,
 	recheckClient,
 	checkedPublication,
 	publicationCheck,
 	warnUnconfirmedScope,
 	freshClient,
-	freshAdmission,
 } from './client'
 import {
 	deliveryQueue,
@@ -252,12 +257,9 @@ const detachScope = new WeakMap<object, (preserve?: boolean) => void>()
 // Preparation previews never enter the outgoing lifetime's durable queue.
 const preparationPreviews = new WeakMap<
 	object,
-	Map<string, (input: DefaultFunctionArgs) => { clientKey: string; stop(): void }>
+	Map<string, (input: DefaultFunctionArgs) => { clientKey: string; stop(): Promise<void> }>
 >()
-const preparedAdmissions = new WeakMap<
-	Function,
-	(input: DefaultFunctionArgs, clientKey?: string) => DeliveryReply<unknown>
->()
+const predictionPermits = new WeakMap<object, () => boolean>()
 const baseKeys = new WeakMap<object, Set<Key>>()
 // Retain the installed declaration through detach; argument thunks may already have changed.
 const collectionDeclarations = new WeakMap<object, string>()
@@ -324,6 +326,7 @@ type KitHydration = {
 	display?(id: string): SessionOptions['initialDisplay']
 }
 export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
+	clientBoundary(inputOptions.client, inputOptions.auth)
 	let invokingPreparation = false
 	const preparations = new Set<object>()
 	const beforeScope = inputOptions.beforeScope
@@ -394,6 +397,7 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 	let confirmingScope = false
 	let closed = false
 	let generation = 0
+	let admissionGeneration = 0
 	let completion = Promise.resolve()
 	let failed = false
 	let cancelConfirmation = () => {}
@@ -423,6 +427,7 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 		if (!confirming && next === requested && switching && !failed) return completion
 		if (!confirming && next === requested && !failed && !currentSession().closed)
 			return completion.then(() => (next === null ? undefined : currentSession().verify()))
+		if (next !== requested) ++admissionGeneration
 		const sameScope = next !== null && next === requested
 		if (!hadScope && next !== null && freshClient(inputOptions.client)) initialScope = next
 		else if (!confirming && next !== requested) initialScope = null
@@ -566,13 +571,39 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 					collections.delete(input.id)
 				},
 				() => {
-					if (closed || failed || requested === null || !switching || !confirmingScope) return
-					const epoch = generation
-					return completion.then(() => {
-						if (closed || epoch !== generation) throw new ScopeRetiredError()
+					currentSession().start()
+					currentSession().confirm()
+					if (closed || failed || requested === null) return
+					const epoch = admissionGeneration
+					const preparing =
+						switching && confirmingScope
+							? completion
+							: !switching &&
+								  !currentSession().durablePrepared &&
+								  canAdmit(clientBoundary(inputOptions.client, inputOptions.auth))
+								? currentSession().prepared.then(() => {
+										currentSession().confirm()
+										return completion
+									})
+								: undefined
+					return preparing?.then(() => {
+						if (closed || epoch !== admissionGeneration) throw new ScopeRetiredError()
 					})
 				},
 				() => (switching ? runtime?.queue.state() : undefined),
+				(displayPermitted) => {
+					const scope = requested,
+						epoch = admissionGeneration
+					return captureAdmission({
+						client: inputOptions.client,
+						auth: inputOptions.auth,
+						scope,
+						generation: epoch,
+						current: () => !closed && requested === scope && epoch === admissionGeneration,
+						displayPermitted,
+						initial: requested === initialScope,
+					})
+				},
 				// SAFETY: the seed is the real shell for this same typed declaration id.
 				hydration?.seed(input.id) as KitCollection<Extract<Row<Q>, object>, M, P> | undefined,
 			)
@@ -595,6 +626,7 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 		purge: () => {
 			if (invokingPreparation) return Promise.reject(reentrant())
 			purged = true
+			++admissionGeneration
 			initialScope = null
 			cancelConfirmation()
 			preparations.clear()
@@ -659,6 +691,7 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	onRelease: () => void,
 	confirmation: () => Promise<void> | undefined,
 	pendingWrites: () => KitWriteState | undefined,
+	capture: (displayPermitted: boolean) => AdmissionRequest,
 	seed?: KitCollection<Extract<Row<Q>, object>, M, P>,
 ) {
 	const subscriptions =
@@ -669,6 +702,13 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	let current!: KitUtils
 	let detached = false
 	let disposed = false
+	const disposal = deferred<never>()
+	const previews = new Set<{ stop(): Promise<void> }>()
+	const disposeAdmissions = () => {
+		disposed = true
+		disposal.reject(scopeUnavailable())
+		return Promise.all([...previews].map((preview) => preview.stop()))
+	}
 	type SyncStart = CollectionConfig<Extract<Row<Q>, object>, Key, never, KitUtils>['sync']['sync']
 	let startSync: SyncStart
 	let restartSync: (() => void) | undefined
@@ -749,7 +789,7 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 			const state = current.getWriteState()
 			const pending = pendingWrites()
 			let value = state
-			if (pending && !detached)
+			if (pending && !detached && !disposed)
 				value = {
 					...state,
 					canDeliver: false,
@@ -757,7 +797,7 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 					storageUnavailable: pending.storageUnavailable,
 					error: pending.error,
 				}
-			else if (detached) {
+			else if (detached || disposed) {
 				if (
 					switchingWrites.storageUnavailable !== state.storageUnavailable ||
 					switchingWrites.error !== state.error
@@ -800,7 +840,7 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 		retryPersistence: () => guard(() => current.retryPersistence()),
 		purge: () => guard(() => current.purge()),
 		async close() {
-			disposed = true
+			disposeAdmissions()
 			subscriptions?.close()
 			try {
 				await current.close()
@@ -811,15 +851,14 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 				onRelease()
 			}
 		},
-		release: () =>
-			guard(async () => {
-				await current.release()
-				disposed = true
-				subscriptions?.close()
-				offState?.()
-				offWrites?.()
-				onRelease()
-			}),
+		release: async () => {
+			await disposeAdmissions()
+			await current.release()
+			subscriptions?.close()
+			offState?.()
+			offWrites?.()
+			onRelease()
+		},
 		flushWrites: () => guard(() => current.flushWrites()),
 		resumeWrites: () => guard(() => current.resumeWrites()),
 		retryWrite: (id) => guard(() => current.retryWrite(id)),
@@ -865,71 +904,68 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 		read: () => Functions<F>,
 		mutation = false,
 	): Functions<F> {
-		// SAFETY: every alias forwards its original typed argument tuple to the same declared reference.
+		// SAFETY: every declared alias retains its matching native ref and argument type.
 		return Object.fromEntries(
-			Object.keys(read()).map((alias) => [
-				alias,
-				(...args: Parameters<Functions<F>[string]>) => {
-					if (mutation && unavailable()) {
-						const preparing = confirmation()
-						// Early identity/serialization refusals still own this derived rejection.
-						void preparing?.catch(() => {})
+			Object.keys(read()).map((alias) => {
+				const invoke = (
+					input: DefaultFunctionArgs,
+					request?: AdmissionRequest,
+					clientKey?: string,
+				): DeliveryReply<unknown> => {
+					const preparing = confirmation()
+					void preparing?.catch(() => {})
+					try {
+						if (disposed || (unavailable() && !preparing)) throw scopeUnavailable()
+						request ??= capture(predictionPermits.get(collection)?.() ?? false)
+						checkAdmission(request, 'commit')
+						input = decodeArgs(encode(mutationArgs(input)))
 						if (!preparing)
-							return rejectedDeliveryReply(
-								new LocalClientError(
-									'The kit is closed or switching scope',
-									'KIT_SCOPE_UNAVAILABLE',
-								),
-							)
-						const boundary = clientBoundary(initial.client, initial.auth)
-						const identity = admissionIdentity(boundary)
-						if (identity === undefined)
-							return rejectedDeliveryReply(
-								new LocalClientError(
-									'The viewer is not confirmed; mutations require a confirmed scope',
-									'VIEWER_UNCONFIRMED',
-								),
-							)
-						let input: DefaultFunctionArgs
-						try {
-							input = decodeArgs(encode(mutationArgs(args[0] ?? {})))
-						} catch (cause) {
-							return rejectedDeliveryReply(cause)
-						}
-						const preview = preparationPreviews.get(collection)?.get(alias)?.(input)
+							return forwardedAdmissions.get(read()[alias])!(input, request, clientKey)
+						const preview = checkAdmission(
+							request,
+							'prediction',
+							predictionPermits.get(collection)?.() ?? false,
+						)
+							? preparationPreviews.get(collection)?.get(alias)?.(input)
+							: undefined
+						if (preview) previews.add(preview)
 						const stored = deferred<void>()
-						const prepared = preparing.catch((cause) => {
-							throw scopePreparationError(cause)
-						})
-						const reply = prepared
+						const reply = Promise.race([
+							preparing.catch((cause) => {
+								throw scopePreparationError(cause)
+							}),
+							disposal.promise,
+						])
 							.then(() => {
-								preview?.stop()
-								if (unavailable() || disposed)
-									throw new LocalClientError(
-										'The kit is closed or switching scope',
-										'KIT_SCOPE_UNAVAILABLE',
-									)
-								if (admissionIdentity(boundary) !== identity)
-									throw new LocalClientError(
-										'The viewer is not confirmed; mutations require a confirmed scope',
-										'VIEWER_UNCONFIRMED',
-									)
-								// SAFETY: this is the same alias's validated argument object, now owned by the replacement session.
-								const actual = preparedAdmissions.get(read()[alias])!(input, preview?.clientKey)
+								void preview?.stop()
+								if (preview) previews.delete(preview)
+								if (disposed || unavailable()) throw scopeUnavailable()
+								checkAdmission(request!, 'commit')
+								const actual = forwardedAdmissions.get(read()[alias])!(
+									input,
+									request!,
+									clientKey ?? preview?.clientKey,
+								)
 								void actual.stored.then(stored.resolve, stored.reject)
 								return actual
 							})
 							.catch((cause) => {
-								preview?.stop()
+								void preview?.stop()
+								if (preview) previews.delete(preview)
 								stored.reject(cause)
 								throw cause
 							})
 						void reply.catch(() => {})
 						return Object.assign(reply, { stored: stored.promise })
+					} catch (cause) {
+						return rejectedDeliveryReply(cause)
 					}
-					return guard(() => read()[alias](...args))
-				},
-			]),
+				}
+				const call = (...args: Parameters<Functions<F>[string]>) =>
+					mutation ? invoke(args[0] ?? {}) : guard(() => read()[alias](...args))
+				if (mutation) forwardedAdmissions.set(call, invoke)
+				return [alias, call]
+			}),
 		) as Functions<F>
 	}
 	const mutationAliases = aliases<M>(() => mutations, true)
@@ -943,7 +979,7 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	return {
 		collection,
 		dispose() {
-			disposed = true
+			disposeAdmissions()
 			subscriptions?.close()
 			offWrites?.()
 			offState?.()
@@ -1687,7 +1723,11 @@ function collectionForSession<
 		await refresh()
 		return pages.flatMap((page) => page.rows)
 	})
-	const previews = new Map<string, (input: DefaultFunctionArgs) => { clientKey: string; stop(): void }>()
+	predictionPermits.set(collection, () => runtime.canPredict())
+	const previews = new Map<
+		string,
+		(input: DefaultFunctionArgs) => { clientKey: string; stop(): Promise<void> }
+	>()
 	preparationPreviews.set(collection, previews)
 	// SAFETY: each mapped alias invokes its supplied mutation ref with its inferred args.
 	collection.mutations = Object.fromEntries(
@@ -1711,12 +1751,18 @@ function collectionForSession<
 				void preview.catch(() => {})
 				return {
 					clientKey: localId,
-					stop: () => answer.reject(new LocalClientError('Preparation preview replaced')),
+					stop: () => {
+						answer.reject(new LocalClientError('Preparation preview replaced'))
+						return preview.then(
+							() => {},
+							() => {},
+						)
+					},
 				}
 			})
 			runtime.queue.register(registration, {
 				targets,
-				activate(input, localId, answer, retry, predictionError, restoredTargets) {
+				activate(input, localId, answer, retry, predictionError, restoredTargets, request) {
 					const prepared = deferred<void>()
 					const retained: { unsubscribe(): void }[] = []
 					const release = () => {
@@ -1735,10 +1781,12 @@ function collectionForSession<
 									// SAFETY: this mutation predicts this collection's rows; cross-target callbacks must use shared correlation fields.
 									matches: config.matches as PredictionMatch | undefined,
 									onPredictionError: predictionError,
-									optimistic: config.optimistic
-										? (edit) =>
-												config.optimistic!(input, editor(collection, edit, localId, targets))
-										: undefined,
+									optimistic:
+										config.optimistic &&
+										(!request || checkAdmission(request, 'prediction', runtime.canPredict(), true))
+											? (edit) =>
+													config.optimistic!(input, editor(collection, edit, localId, targets))
+											: undefined,
 								},
 								retry,
 							)
@@ -1800,17 +1848,25 @@ function collectionForSession<
 						runtime.rowKeys.set(String(key), entry.clientKey)
 				},
 			})
-			const admit = (input: DefaultFunctionArgs, clientKey?: string) => {
-				if (
-					options.pending ||
-					(runtime.awaitingEvidence && (!options.waitForEvidence || !freshAdmission(options.client)))
-				)
-					return rejectedDeliveryReply(
-						new LocalClientError(
-							'The viewer is not confirmed; mutations require a confirmed scope',
-							'VIEWER_UNCONFIRMED',
-						),
-					)
+			const admit = (
+				input: DefaultFunctionArgs,
+				request?: AdmissionRequest,
+				clientKey?: string,
+			) => {
+				try {
+					request ??= captureAdmission({
+						client: options.client,
+						auth: options.auth,
+						scope: options.pending ? null : options.scope,
+						generation: 0,
+						current: () => !runtime.closed && !scopeDetached && (!stopped || refused),
+						displayPermitted: runtime.canPredict(),
+						initial: !!options.waitForEvidence,
+					})
+					checkAdmission(request, 'commit')
+				} catch (cause) {
+					return rejectedDeliveryReply(cause)
+				}
 				if ((stopped && !refused) || runtime.closed)
 					return rejectedDeliveryReply(error ?? new Error('Collection is closed'))
 				if (!client.mutation)
@@ -1821,10 +1877,11 @@ function collectionForSession<
 					getFunctionName(config.mutation),
 					mutationArgs(input),
 					clientKey,
+					request,
 				)
 			}
 			const mutate = (input: DefaultFunctionArgs = {}) => admit(input)
-			preparedAdmissions.set(mutate, admit)
+			forwardedAdmissions.set(mutate, admit)
 			return [alias, mutate]
 		}),
 	) as Functions<M>
@@ -2273,9 +2330,16 @@ function session(
 	}
 	return {
 		checkActive,
+		confirm: confirmPreparation,
+		// The journal enforces each edited collection's refusal permit separately.
+		canPredict: () =>
+			!closed && boundEpoch !== undefined && !(options.pending && options.hidePendingRows),
 		retirementError: () => verificationError ?? ledger.error(),
 		start: persistence.start,
 		prepared: persistence.prepared,
+		get durablePrepared() {
+			return durablePrepared
+		},
 		journal,
 		serverLedger: !!options.serverLedger,
 		auth: options.auth !== false,

@@ -54,6 +54,10 @@ export const recheckClient = (client: KitClient) => clientRechecks.get(client)?.
 const publications = new WeakMap<KitClient, () => boolean>()
 const admissions = new WeakMap<KitClient, () => boolean>()
 const admissionIdentities = new WeakMap<KitClient, () => number | undefined>()
+const identityFacts = new WeakMap<KitClient, () => { applied: number; version: number }>()
+const appliedIdentities = new WeakMap<object, { applied: number }>()
+/** Monotonic applied-token history also survives SDK version resets on reconnect. */
+export const admissionFacts = (client: KitClient) => identityFacts.get(client)?.()
 /** Offline admission may retain a confirmed identity, but never bless an applied new token. */
 export const canAdmit = (client: KitClient) => admissions.get(client)?.() ?? true
 /** Capture identity for memory-only admissions that must wait for scope activation. */
@@ -92,6 +96,9 @@ type NativeSync = {
 	addOnTransitionHandler(listener: () => void): () => void
 	state: {
 		identityVersion: number
+		setAuth?: (...args: never[]) => void
+		setAdminAuth?: (...args: never[]) => void
+		clearAuth?: (...args: never[]) => void
 		hasAuth?(): boolean
 		queryId(name: string, args: DefaultFunctionArgs): number | null
 	}
@@ -149,6 +156,19 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 	const native = 'close' in client && typeof client.close === 'function'
 	let closed = 'closed' in client && client.closed === true
 	let sync = native && !closed ? nativeSync(client) : undefined
+	if (sync && !appliedIdentities.has(sync.state)) {
+		const history = { applied: sync.state.hasAuth?.() ? 1 : 0 }
+		appliedIdentities.set(sync.state, history)
+		for (const name of ['setAuth', 'setAdminAuth', 'clearAuth'] as const) {
+			const apply = sync.state[name]
+			if (typeof apply !== 'function') continue
+			sync.state[name] = function (this: NativeSync['state'], ...args: never[]) {
+				const result = apply.apply(this, args)
+				++history.applied
+				return result
+			}
+		}
+	}
 	let unsupported = native && !closed && !sync
 	let notifyingSafe = true,
 		notifyingVisible = true
@@ -451,6 +471,12 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 	const identity = () => (canEnqueue() ? (native ? confirmedIdentity : 0) : undefined)
 	if (auth) admissionIdentities.set(client, identity)
 	admissionIdentities.set(boundary, identity)
+	const facts = () => ({
+		applied: sync ? (appliedIdentities.get(sync.state)?.applied ?? -1) : native ? -1 : 0,
+		version: sync?.state.identityVersion ?? 0,
+	})
+	identityFacts.set(client, facts)
+	identityFacts.set(boundary, facts)
 	const canAccept = () => notifyingSafe && eligible()
 	if (auth) acknowledgements.set(client, canAccept)
 	acknowledgements.set(boundary, canAccept)

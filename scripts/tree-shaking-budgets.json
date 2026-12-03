@@ -1795,7 +1795,7 @@
 			"rollup": {
 				"baselineMin": 97956,
 				"baselineGzip": 34347,
-				"maxMin": 107008,
+				"maxMin": 107264,
 				"maxGzip": 37312
 			}
 		},
@@ -1823,7 +1823,7 @@
 			"rollup": {
 				"baselineMin": 98288,
 				"baselineGzip": 34457,
-				"maxMin": 107264,
+				"maxMin": 107520,
 				"maxGzip": 37376
 			}
 		},

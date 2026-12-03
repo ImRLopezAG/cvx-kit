@@ -1445,6 +1445,7 @@ function collectionForSession<
 					params.commit()
 					state.notify()
 				}
+				const historicalPublications = new Set<() => void>()
 				publish = (rows, historical = false) => {
 					if (!valid() || !(historical ? permit.allows() : runtime.display(permit))) return
 					const keys = new Set<Key>()
@@ -1460,6 +1461,7 @@ function collectionForSession<
 					const releasePublication = () => {
 						if (published) return
 						published = true
+						historicalPublications.delete(releasePublication)
 						publications--
 						if (publications === 0 && valid()) status = nextStatus
 						publication.publish()
@@ -1467,6 +1469,7 @@ function collectionForSession<
 						notifyState()
 						if (valid() && (!historical || !runtime.ledger.error())) params.markReady()
 					}
+					if (historical) historicalPublications.add(releasePublication)
 					const previousKeys = baseKeys.get(collection)
 					// A first load has no base to replace. A snapshot during reload
 					// would mark it ready before held row events reach dependents.
@@ -1490,7 +1493,11 @@ function collectionForSession<
 							if (!valid()) return
 							baseReady = true
 							base.resolve()
-							if (!historical && 'close' in options.client) releasePublication()
+							if (!historical && 'close' in options.client) {
+								// The current server base supersedes any held saved base.
+								for (const release of historicalPublications) release()
+								releasePublication()
+							}
 							await runtime.queue.prepare()
 						})
 						.finally(releasePublication)

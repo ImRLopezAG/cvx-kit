@@ -125,7 +125,7 @@ export async function probeLazyAtomicRestore(
 			}
 			assert.deepEqual(rows.toArray, [], `${kind}: held shell must not publish saved rows`)
 			assert.deepEqual(live.toArray, [], `${kind}: held dependent must remain empty`)
-			assert.deepEqual(frames, [], `${kind}: held subscribers must not see an unpredicted row`)
+			assert.equal(frames.length, 0, `${kind}: held subscribers must not see an unpredicted row`)
 			release()
 			await ready
 			await live.preload()

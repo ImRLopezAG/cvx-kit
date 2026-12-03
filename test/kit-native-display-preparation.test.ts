@@ -331,7 +331,7 @@ for (const sdk of ['simple', 'react'] as const) {
 			})
 	for (const resultKind of ['array', 'object', 'page'] as const)
 		for (const order of ['saved-first', 'live-first', 'anonymous-first'] as const)
-			test(`${sdk} ${resultKind} ${order} display does not wait for prediction storage`, async () => {
+			test(`${sdk} ${resultKind} ${order} holds saved display for predictions while live display bypasses storage`, async () => {
 				const net = nativeClient(sdk),
 					storage = memoryAdapter()
 				let releaseOutbox!: () => void, releaseRead!: () => void
@@ -401,9 +401,11 @@ for (const sdk of ['simple', 'react'] as const) {
 					if (order === 'saved-first') {
 						releaseRead()
 						await microtasks()
+						// The base exists internally, but no subscriber may receive it before replay.
 						expect.soft(rows.toArray.map((row) => row._id)).toEqual(['saved'])
-						expect.soft(projected.toArray.map((row) => row._id)).toEqual(['saved'])
-						expect.soft(rows.utils.getState().status).toBe('historical')
+						expect.soft(frames).toEqual([])
+						expect.soft(projected.toArray).toEqual([])
+						expect.soft(rows.utils.getState().status).toBe('loading')
 					}
 					net.open()
 					if (order !== 'anonymous-first') {
@@ -427,6 +429,10 @@ for (const sdk of ['simple', 'react'] as const) {
 					releaseRead()
 					await microtasks()
 					if (order === 'anonymous-first') {
+						expect.soft(frames).toEqual([])
+						expect.soft(rows.utils.getState().status).toBe('loading')
+						releaseOutbox()
+						await microtasks()
 						expect.soft(rows.toArray.map((row) => row._id)).toEqual(['saved'])
 						expect.soft(rows.utils.getState().status).toBe('historical')
 					} else {

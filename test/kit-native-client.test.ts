@@ -120,7 +120,13 @@ for (const kind of storageKinds)
 					const active = net
 						.adds()
 						.filter((add) => add.queryId !== fresh.queryId && !removed.has(add.queryId))
-					expect(removed.has(net.adds()[0]!.queryId)).toBe(true)
+					// Publication can finish after the saved intervals are installed. Only
+					// an obsolete unbounded first watch must have been replaced.
+					const obsolete = net.adds().filter((add) => {
+						const opts = add.args[0]!.paginationOpts!
+						return 'id' in opts && opts.cursor === null && opts.endCursor === undefined
+					})
+					expect(obsolete.every((add) => removed.has(add.queryId))).toBe(true)
 					expect(active).toHaveLength(2)
 					expect(active.every((add) => 'id' in add.args[0]!.paginationOpts!)).toBe(true)
 					if (outcome === 'failure') net.transition(fresh.queryId, 'failure')

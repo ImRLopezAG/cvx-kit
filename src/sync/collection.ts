@@ -2601,6 +2601,7 @@ function session(
 	async function close(retirement?: ScopeRetiredError) {
 		if (!closed) {
 			closed = true
+			journal.cancel(undefined, retirement ?? new SyncError('Collection is closed'))
 			persistence.cancelUnused()
 			unpeer?.()
 			unconnection?.()

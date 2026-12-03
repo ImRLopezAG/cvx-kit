@@ -264,8 +264,19 @@ export function optimisticWrites() {
 			})
 		},
 		cancel(source: object | undefined, error: Error) {
-			batch(targets(), () => {
-				for (const work of pending) if (!source || work.targets.has(source)) work.cancel(error)
+			const affected = component(source ? [source] : targets())
+			const cancelled = [...pending].filter((work) => !source || work.targets.has(source))
+			// A stopped source must not be restarted by replay while other layers retire.
+			if (source) suspended.add(source)
+			else for (const target of affected.sources) suspended.add(target)
+			batch(affected.sources, () => {
+				// Remove every doomed layer before replaying surviving cross-source work.
+				for (const work of cancelled) {
+					rollback(work)
+					work.layered = false
+				}
+				for (const work of cancelled) work.cancel(error)
+				rebase(affected.works)
 			})
 		},
 		async run<Result>(

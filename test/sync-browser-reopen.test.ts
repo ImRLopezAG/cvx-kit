@@ -195,7 +195,7 @@ test('failed automatic reopen rejects that call and the next fresh write can rec
 test('reopening keeps the open deadline and closes a connection delivered after timeout', async () => {
 	const indexedDB = new IDBFactory(),
 		name = crypto.randomUUID()
-	const driver = await indexedDbAdapter({ indexedDB, name, openTimeoutMs: 10 })
+	const driver = await indexedDbAdapter({ indexedDB, name, openTimeoutMs: 1000 })
 	await completed(indexedDB.deleteDatabase(name))
 	const request = indexedDB.open(name, 2)
 	request.onupgradeneeded = () => request.result.createObjectStore('scopes')
@@ -206,15 +206,24 @@ test('reopening keeps the open deadline and closes a connection delivered after 
 	const stalled = { result: late } as IDBOpenDBRequest
 	const open = vi.spyOn(indexedDB, 'open').mockReturnValueOnce(stalled)
 	try {
-		await expect(driver.write('s', 'k', 'never replayed')).rejects.toMatchObject({
-			reason: 'blocked',
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+		let finished = false
+		const operation = driver.write('s', 'k', 'never replayed').catch((error) => {
+			finished = true
+			return error
 		})
+		await vi.advanceTimersByTimeAsync(999)
+		expect(finished).toBe(false)
+		await vi.advanceTimersByTimeAsync(2)
+		expect(await operation).toMatchObject({ reason: 'blocked' })
+		vi.useRealTimers()
 		stalled.onsuccess!.call(stalled, new Event('success'))
 		expect(() => late.transaction('scopes')).toThrow()
 		await completed(indexedDB.deleteDatabase(name))
 		await driver.write('s', 'fresh', 'saved')
 		expect(await driver.read('s', 'fresh')).toBe('saved')
 	} finally {
+		vi.useRealTimers()
 		open.mockRestore()
 		late.close()
 		await driver.close()

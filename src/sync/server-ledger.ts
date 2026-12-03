@@ -1,3 +1,4 @@
+import { SyncError } from './errors'
 import type {
 	DataModelFromSchemaDefinition,
 	SchemaDefinition,
@@ -32,7 +33,7 @@ export type EngineModel = DataModelFromSchemaDefinition<
 export function scopeKeys(fields: Readonly<Record<string, KArgField | Value>>, scopeFirst = false) {
 	const keys = Object.keys(fields).sort()
 	for (const key of keys)
-		if (reserved.has(key)) throw new Error(`sync_engine reserves field ${key}`)
+		if (reserved.has(key)) throw new SyncError(`sync_engine reserves field ${key}`)
 	// Hosts with tenant-first policies need tenant before any additional scope columns.
 	return scopeFirst && keys.includes('tenant')
 		? ['tenant', ...keys.filter((key) => key !== 'tenant')]
@@ -52,12 +53,12 @@ export async function prepare(
 		!Number.isSafeInteger(envelope.seq) ||
 		envelope.seq < 1
 	)
-		throw new Error(
+		throw new SyncError(
 			'sync_engine requires a clientId of 1..128 characters and a positive safe integer seq',
 		)
 	const keys = scopeKeys(scope, scopeFirst)
 	const identity = await ctx.auth.getUserIdentity()
-	if (!identity) throw new Error('sync_engine requires an authenticated subject')
+	if (!identity) throw new SyncError('sync_engine requires an authenticated subject')
 	// SAFETY: both schema helpers declare the fixed engine indexes; dynamic scope fields are host-owned.
 	const db = ctx.db as GenericDatabaseWriter<EngineModel>
 	const row = await db

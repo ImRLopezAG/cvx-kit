@@ -1,3 +1,4 @@
+import { SyncError } from './errors'
 import { ownedMarkers } from './ownership'
 import { isRefusalMarker, refusalForStorage } from './refusal'
 import type { RetentionPolicy, SyncPersistence } from './persistence'
@@ -21,7 +22,7 @@ export function retainedStore(
 	const policy = { ...defaultRetention, ...retention }
 	for (const [name, value] of Object.entries(policy)) {
 		if (!Number.isSafeInteger(value) || value < 0)
-			throw new Error(name + ' must be a nonnegative safe integer')
+			throw new SyncError(name + ' must be a nonnegative safe integer')
 	}
 	const markers = ownedMarkers(driver, scope)
 	const pending = new Set<string | null>()
@@ -102,7 +103,7 @@ export function retainedStore(
 			const result = await driver.write(scope, key, snapshot, { ...policy, now: now() })
 			for (const victim of result?.evicted ?? []) notify(victim, 'evict')
 			return result?.admitted === false
-				? new Error('Snapshot exceeds the retention budget')
+				? new SyncError('Snapshot exceeds the retention budget')
 				: undefined
 		},
 		mark,

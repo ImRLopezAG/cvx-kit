@@ -1,3 +1,4 @@
+import { SyncError } from './errors'
 /* oxlint-disable anti-slop/no-unknown-parameters -- Registration combines heterogeneous app validators; Convex validates their native form. */
 import {
 	defineTable,
@@ -167,7 +168,8 @@ export function syncEngineMutation(builder: Function, options: EngineOptions<any
 		const args = definition.args ?? {}
 		const fields =
 			args instanceof KObject ? args.shape : args.kind === 'object' ? args.fields : args
-		if (Object.hasOwn(fields, '_sync')) throw new Error('sync_engine reserves the _sync argument')
+		if (Object.hasOwn(fields, '_sync'))
+			throw new SyncError('sync_engine reserves the _sync argument')
 		const extended =
 			args instanceof KObject
 				? args.extend(
@@ -206,11 +208,11 @@ export async function cleanupSyncEngine(
 ): Promise<number> {
 	const limit = options.limit ?? 100
 	if (!Number.isFinite(options.olderThan) || !Number.isInteger(limit) || limit < 1 || limit > 1000)
-		throw new Error('sync_engine cleanup requires finite olderThan and limit 1..1000')
+		throw new SyncError('sync_engine cleanup requires finite olderThan and limit 1..1000')
 	const scope = options.scope ?? {}
 	const keys = scopeKeys(scope, options.scopeFirst)
 	if (keys.length && !options.scopeFirst)
-		throw new Error(
+		throw new SyncError(
 			'sync_engine scoped cleanup requires scopeFirst: true and the matching schema index',
 		)
 	// SAFETY: cleanup accesses only the table supplied by syncEngineTable.

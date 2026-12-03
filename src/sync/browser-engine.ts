@@ -1,3 +1,4 @@
+import { SyncError } from './errors'
 import { ScopeRetiredError } from './opened-scopes'
 import {
 	emptyOutboxMeta,
@@ -36,7 +37,7 @@ export async function openIndexedDbAdapter(options: BrowserPersistenceOptions): 
 	const name = options.name ?? 'cvx-kit-sync'
 	const operationTimeoutMs = options.operationTimeoutMs ?? 5000
 	if (!Number.isSafeInteger(operationTimeoutMs) || operationTimeoutMs < 1)
-		throw new Error('operationTimeoutMs must be a positive safe integer')
+		throw new SyncError('operationTimeoutMs must be a positive safe integer')
 	let terminal: PersistenceUnavailableError | undefined
 	let closed = false
 	let reopening: Promise<void> | undefined
@@ -64,7 +65,7 @@ export async function openIndexedDbAdapter(options: BrowserPersistenceOptions): 
 		for (const name of ['scopes', 'outbox']) {
 			const store = tx.objectStore(name)
 			if (store.keyPath !== null || store.autoIncrement)
-				throw new Error('Sync stores require out-of-line keys without auto-increment')
+				throw new SyncError('Sync stores require out-of-line keys without auto-increment')
 		}
 		const outbox = tx.objectStore('outbox')
 		const indexes = {
@@ -81,7 +82,7 @@ export async function openIndexedDbAdapter(options: BrowserPersistenceOptions): 
 				index.unique !== (name === 'id') ||
 				index.multiEntry
 			)
-				throw new Error('Sync outbox index is incompatible: ' + name)
+				throw new SyncError('Sync outbox index is incompatible: ' + name)
 		}
 	}
 	function openDatabase() {
@@ -294,7 +295,7 @@ export async function openIndexedDbAdapter(options: BrowserPersistenceOptions): 
 						if (JSON.stringify(state) !== before) store.put(state, scope)
 					} catch (cause) {
 						failure =
-							cause instanceof Error ? cause : new Error('IndexedDB callback failed', { cause })
+							cause instanceof Error ? cause : new SyncError('IndexedDB callback failed', { cause })
 						tx.abort()
 					}
 				}

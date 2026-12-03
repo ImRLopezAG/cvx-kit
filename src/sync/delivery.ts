@@ -1,3 +1,4 @@
+import { normalizeError, SyncError } from './errors'
 import { checkAdmission, type AdmissionRequest } from './admission'
 import { ScopeRetiredError } from './opened-scopes'
 import { validInvalidation } from './channel'
@@ -239,9 +240,15 @@ export function deliveryQueue(config: {
 	const failedMaxAgeMs = config.failedMaxAgeMs ?? 7 * 86400000
 	const failedMaxEntries = config.failedMaxEntries ?? 100
 	if (!Number.isFinite(failedMaxAgeMs) || failedMaxAgeMs < 0)
-		throw new RangeError('failedMaxAgeMs must be finite and nonnegative')
+		throw normalizeError(
+			new RangeError('failedMaxAgeMs must be finite and nonnegative'),
+			'SYNC_FAILED',
+		)
 	if (!Number.isSafeInteger(failedMaxEntries) || failedMaxEntries < 0)
-		throw new RangeError('failedMaxEntries must be a nonnegative safe integer')
+		throw normalizeError(
+			new RangeError('failedMaxEntries must be a nonnegative safe integer'),
+			'SYNC_FAILED',
+		)
 	let failedTimer: ReturnType<typeof setTimeout> | undefined
 	function retainedFailures(failed: readonly SyncFailedWrite[]) {
 		if (failedMaxAgeMs === 0 || failedMaxEntries === 0) return []
@@ -499,7 +506,7 @@ export function deliveryQueue(config: {
 		const next = config.ledger(() =>
 			saving.then(async () => {
 				if (!config.storage.outbox)
-					throw new Error('The adapter must support atomic outbox records')
+					throw new SyncError('The adapter must support atomic outbox records')
 				const answer = await config.storage.outbox(
 					config.scope,
 					(state) => {
@@ -673,7 +680,7 @@ export function deliveryQueue(config: {
 							? own
 							: discarding.has(item.entry.id)
 								? {
-										error: new Error(
+										error: new SyncError(
 											'Write discarded; a native call already sent cannot be undone',
 										),
 									}
@@ -745,13 +752,13 @@ export function deliveryQueue(config: {
 			async () => {
 				await new Promise<void>((resolve, reject) => {
 					if (closed) {
-						reject(new Error('Collection is closed'))
+						reject(new SyncError('Collection is closed'))
 						return
 					}
 					const stop = () => {
 						clearTimeout(handle)
 						presentations.delete(stop)
-						reject(new Error('Collection is closed'))
+						reject(new SyncError('Collection is closed'))
 					}
 					const handle = setTimeout(() => {
 						presentations.delete(stop)
@@ -760,7 +767,7 @@ export function deliveryQueue(config: {
 					presentations.add(stop)
 					handle.unref?.()
 				})
-				if (closed) throw new Error('Collection is closed')
+				if (closed) throw new SyncError('Collection is closed')
 			},
 			(cause) => {
 				predictionErrors.set(entry.id, cause instanceof Error ? cause.message : String(cause))
@@ -956,15 +963,15 @@ export function deliveryQueue(config: {
 		).finally(() => discarding.delete(id))
 		if (!decisionActive()) return
 		if (retry && decision === 'failed')
-			throw new Error(
+			throw new SyncError(
 				'A terminal failure is settled; invoke the named mutation again to create a new write',
 			)
-		if (retry && decision === 'missing') throw new Error('Write is no longer pending')
+		if (retry && decision === 'missing') throw new SyncError('Write is no longer pending')
 		uncertain.delete(id)
 		const item = items.get(id)
 		if (!retry && item) {
 			finish(item, {
-				error: new Error('Write discarded; a native call already sent cannot be undone'),
+				error: new SyncError('Write discarded; a native call already sent cannot be undone'),
 			})
 		}
 		notify()
@@ -1443,9 +1450,9 @@ export function deliveryQueue(config: {
 			const unavailable = config.admissionError?.()
 			if (unavailable !== undefined) return rejectedDeliveryReply(unavailable)
 			if (closed || purging)
-				return rejectedDeliveryReply(new Error('Collection is closed or purging'))
+				return rejectedDeliveryReply(new SyncError('Collection is closed or purging'))
 			const definition = definitions.get(key)
-			if (!definition) return rejectedDeliveryReply(new Error('Mutation is not registered'))
+			if (!definition) return rejectedDeliveryReply(new SyncError('Mutation is not registered'))
 			const stored = deferred<void>()
 			const id = crypto.randomUUID()
 			const entry: DeliveryWrite = {
@@ -1480,15 +1487,15 @@ export function deliveryQueue(config: {
 							if (admission) checkAdmission(admission, 'commit', true, true)
 							if (config.serverLedger) {
 								if (!state.engine || !Number.isSafeInteger(state.engine.next))
-									throw new Error('Server ledger sequence exhausted')
+									throw new SyncError('Server ledger sequence exhausted')
 								entry.engine = { clientId: state.engine.clientId, seq: state.engine.next++ }
 							}
-							if (state.held || held) throw new Error('Writes are held after refusal')
+							if (state.held || held) throw new SyncError('Writes are held after refusal')
 							if (
 								(state.count ?? state.entries.length) >= (config.maxEntries ?? 1000) ||
 								(state.bytes ?? 0) + outboxCharge(entry) > (config.maxBytes ?? 4000000)
 							)
-								throw new Error('Write queue bounds exceeded')
+								throw new SyncError('Write queue bounds exceeded')
 							state.entries.push(entry)
 							return true
 						},
@@ -1501,10 +1508,10 @@ export function deliveryQueue(config: {
 							stored.reject(
 								purging || item.purged
 									? new WritesPurgedError()
-									: new Error('Write admission cancelled'),
+									: new SyncError('Write admission cancelled'),
 							)
 							if (purging || item.purged) return
-							finish(item, { error: new Error('Write admission cancelled') })
+							finish(item, { error: new SyncError('Write admission cancelled') })
 							return
 						}
 						const receipt = receipts.get(id)
@@ -1515,7 +1522,7 @@ export function deliveryQueue(config: {
 						void drain().catch(() => {})
 					},
 					(cause) => {
-						stored.reject(cause)
+						stored.reject(writeError(cause))
 						finish(item, { error: cause })
 					},
 				)
@@ -1609,7 +1616,7 @@ export function deliveryQueue(config: {
 			for (const item of items.values()) {
 				if (calls.get(item.entry.id)?.length) continue
 				const error = Object.assign(
-					new Error(
+					new SyncError(
 						'The kit is closed; this write is still stored and will be sent on the next open',
 					),
 					{ code: 'WRITE_STORED_ON_CLOSE' },
@@ -1634,7 +1641,7 @@ export function deliveryQueue(config: {
 			for (const stop of presentations) stop()
 			invalidate()
 			if (timer) clearTimeout(timer)
-			for (const item of items.values()) item.answer.reject(new Error('Collection is closed'))
+			for (const item of items.values()) item.answer.reject(new SyncError('Collection is closed'))
 			await saving
 			observeTerminal(new Set(), [])
 			releaseEmptyScopes()

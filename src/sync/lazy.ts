@@ -1,3 +1,4 @@
+import { SyncError } from './errors'
 import {
 	captureAdmission,
 	checkAdmission,
@@ -262,7 +263,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 		failure = cause
 		initialScope = null
 		for (const binding of bindings.values()) observe(() => binding.fail(cause))
-		const error = cause instanceof Error ? cause : new Error(String(cause))
+		const error = cause instanceof Error ? cause : new SyncError(String(cause))
 		for (const listener of listeners) observe(() => listener(error))
 	}
 	function load(): Promise<Kit> {
@@ -370,7 +371,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			((row: Parameters<NonNullable<Declaration['getKey']>>[0]) => {
 				if ('_id' in row && (typeof row._id === 'string' || typeof row._id === 'number'))
 					return row._id
-				throw new Error('kitCollection requires getKey for rows without _id')
+				throw new SyncError('kitCollection requires getKey for rows without _id')
 			})
 		const displayReceipts = new Map<
 			string,
@@ -465,7 +466,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			const keys = new Set<string | number>()
 			for (const row of rows) {
 				const key = keyOf(row)
-				if (keys.has(key)) throw new Error('Duplicate collection row key')
+				if (keys.has(key)) throw new SyncError('Duplicate collection row key')
 				keys.add(key)
 			}
 			liveObserved = true
@@ -740,7 +741,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				((row) => {
 					if ('_id' in row && (typeof row._id === 'string' || typeof row._id === 'number'))
 						return row._id
-					throw new Error('kitCollection requires getKey for rows without _id')
+					throw new SyncError('kitCollection requires getKey for rows without _id')
 				}),
 			gcTime: declaration.gcTime,
 			utils: { ...utils },
@@ -759,7 +760,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 						.catch((cause) => {
 							if (run.active && !released && !closed)
 								observe(() =>
-									params.fail(cause instanceof Error ? cause : new Error(String(cause))),
+									params.fail(cause instanceof Error ? cause : new SyncError(String(cause))),
 								)
 						})
 					return () => {
@@ -950,7 +951,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 								},
 							) as Shell)
 						: (kit.collection(engineDeclaration) as Shell)
-				if (target !== collection) throw new Error('Collection already belongs to another kit')
+				if (target !== collection) throw new SyncError('Collection already belongs to another kit')
 				displayRecovery?.guard.release()
 				displayRecovery = undefined
 				if (!displayPages) stopDisplay?.()
@@ -983,12 +984,12 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				declaration.pageSize !== undefined &&
 				(!Number.isSafeInteger(declaration.pageSize) || declaration.pageSize < 1)
 			)
-				throw new Error('pageSize must be a positive safe integer')
+				throw new SyncError('pageSize must be a positive safe integer')
 			const existing = bindings.get(declaration.id)
 			if (existing && engine && !standalone) return engine.collection(declaration)
 			if (existing) {
 				if (existing.signature !== signature(declaration))
-					throw new Error(
+					throw new SyncError(
 						`Collection id ${declaration.id} has different query arguments; release it before reuse`,
 					)
 				return existing.collection
@@ -1056,7 +1057,9 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			if (failure)
 				queueMicrotask(() => {
 					if (listeners.has(listener))
-						observe(() => listener(failure instanceof Error ? failure : new Error(String(failure))))
+						observe(() =>
+							listener(failure instanceof Error ? failure : new SyncError(String(failure))),
+						)
 				})
 			return () => {
 				listeners.delete(listener)

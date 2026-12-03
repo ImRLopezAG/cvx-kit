@@ -1,3 +1,4 @@
+import { SyncError } from './errors'
 import { persistenceCheck, type PersistenceCleanup, type SyncPersistence } from './persistence'
 export type PersistenceCheckReport = {
 	ok: boolean
@@ -13,7 +14,7 @@ export async function checkPersistenceReport(
 ): Promise<PersistenceCheckReport> {
 	const timeoutMs = options.timeoutMs ?? 5000
 	if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1)
-		throw new Error('timeoutMs must be a positive safe integer')
+		throw new SyncError('timeoutMs must be a positive safe integer')
 	const start = performance.now()
 	let timer: ReturnType<typeof setTimeout> | undefined
 	let cleanup: PersistenceCleanup = { status: 'pending', scopes: [], failures: [] }

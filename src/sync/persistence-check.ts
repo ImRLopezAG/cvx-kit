@@ -1,3 +1,4 @@
+import { normalizeError, SyncError } from './errors'
 import type { PersistenceCleanup, SyncPersistence } from './persistence'
 import { outboxCharge } from './outbox-records'
 import { refusalIdentity } from './refusal'
@@ -25,20 +26,20 @@ export async function runPersistenceCheck(
 				queued[0].id !== 'queued' ||
 				(await driver.outbox(other, (state) => state.entries)).length
 			)
-				throw new Error('Persistence outbox scope/admission contract failed')
+				throw new SyncError('Persistence outbox scope/admission contract failed')
 			queued.length = 0
 			let rejected = false
 			try {
 				await driver.outbox(scope, (state) => {
 					state.entries.length = 0
-					throw new Error('outbox rollback')
+					throw new SyncError('outbox rollback')
 				})
 			} catch {
 				rejected = true
 			}
 			await driver.purge(scope)
 			if (!rejected || (await driver.outbox(scope, (state) => state.entries)).length !== 1)
-				throw new Error('Persistence outbox atomicity/isolation contract failed')
+				throw new SyncError('Persistence outbox atomicity/isolation contract failed')
 			await driver.outbox(scope, (state) => {
 				state.entries.push({ ...item, id: 'second', clientKey: 'sync:local:second' })
 			})
@@ -48,12 +49,12 @@ export async function runPersistenceCheck(
 				{},
 			)
 			if (metadata.n !== 0 || metadata.count !== 2 || !(metadata.bytes! > 0))
-				throw new Error('Persistence outbox record selection/accounting contract failed')
+				throw new SyncError('Persistence outbox record selection/accounting contract failed')
 			const selected = await driver.outbox(
 				scope,
 				(state) => {
 					if (state.entries.length !== 1 || state.entries[0].id !== 'queued')
-						throw new Error('Persistence outbox head selection failed')
+						throw new SyncError('Persistence outbox head selection failed')
 					state.entries[0].owner = 'claim'
 					return state.entries[0]
 				},
@@ -64,7 +65,7 @@ export async function runPersistenceCheck(
 				clientKeys: ['sync:local:second'],
 			})
 			if (exact.length !== 1 || exact[0].id !== 'second')
-				throw new Error('Persistence outbox client selection failed')
+				throw new SyncError('Persistence outbox client selection failed')
 			await driver.outbox(
 				scope,
 				(state) => {
@@ -74,7 +75,7 @@ export async function runPersistenceCheck(
 			)
 			const remaining = await driver.outbox(scope, (state) => state.entries)
 			if (remaining.length !== 1 || remaining[0].id !== 'second')
-				throw new Error('Persistence outbox selected removal erased a peer record')
+				throw new SyncError('Persistence outbox selected removal erased a peer record')
 			await driver.outbox(scope, (state) => {
 				state.failed.push({
 					id: 'failed',
@@ -88,7 +89,7 @@ export async function runPersistenceCheck(
 				scope,
 				(state) => {
 					if (state.entries.length || state.failed.length !== 1 || state.failed[0].id !== 'failed')
-						throw new Error('Persistence outbox failed selection contract failed')
+						throw new SyncError('Persistence outbox failed selection contract failed')
 					state.failed = []
 				},
 				{ failed: true },
@@ -101,7 +102,7 @@ export async function runPersistenceCheck(
 				afterFailed.count !== 1 ||
 				afterFailed.bytes !== outboxCharge(remaining[0])
 			)
-				throw new Error('Persistence outbox failed removal/accounting contract failed')
+				throw new SyncError('Persistence outbox failed removal/accounting contract failed')
 		}
 		equal(await driver.read(scope, 'page'), undefined)
 		await driver.write(scope, 'page', envelope)
@@ -144,15 +145,15 @@ export async function runPersistenceCheck(
 		for (const key of aliases) await driver.write(scope, key, envelope)
 		await driver.mark(scope, refusal)
 		if (!(await driver.pending(scope)).includes(refusal))
-			throw new Error('Persistence refusal marker contract failed')
+			throw new SyncError('Persistence refusal marker contract failed')
 		for (const key of aliases) {
 			equal(await driver.read(scope, key), undefined)
 			if ((await driver.write(scope, key, 'stale'))?.admitted)
-				throw new Error('Persistence refusal admission contract failed')
+				throw new SyncError('Persistence refusal admission contract failed')
 			await driver.remove(scope, key)
 		}
 		if (!(await driver.pending(scope)).includes(refusal))
-			throw new Error('Persistence refusal survives deletion contract failed')
+			throw new SyncError('Persistence refusal survives deletion contract failed')
 		await driver.unmark(scope, refusal)
 		await driver.write(scope, aliases[0]!, envelope)
 		equal(await driver.read(scope, aliases[0]!), envelope)
@@ -162,21 +163,21 @@ export async function runPersistenceCheck(
 		await driver.write(scope, 'old', 'old', policy)
 		const admitted = await driver.write(scope, 'new', 'new', { ...policy, now: 2 })
 		if (!admitted?.admitted || !admitted.evicted.includes('old'))
-			throw new Error('Persistence admission contract failed')
+			throw new SyncError('Persistence admission contract failed')
 		equal(await driver.read(scope, 'old'), undefined)
 		if ((await driver.entries(scope)).length !== 1)
-			throw new Error('Persistence metadata contract failed')
+			throw new SyncError('Persistence metadata contract failed')
 		equal(await driver.read(scope, 'new', { now: 5, ttlMs: 10 }), 'new')
 		if ((await driver.entries(scope))[0]?.usedAt !== 5)
-			throw new Error('Persistence LRU contract failed')
+			throw new SyncError('Persistence LRU contract failed')
 		await driver.mark(scope, 'new')
 		const blockedWrite = await driver.write(scope, 'new', 'forbidden', policy)
-		if (blockedWrite.admitted) throw new Error('Persistence marked admission contract failed')
+		if (blockedWrite.admitted) throw new SyncError('Persistence marked admission contract failed')
 		equal(await driver.read(scope, 'new'), 'new')
 		equal(await driver.read(scope, 'new', { now: 6, ttlMs: 10 }), undefined)
 		await driver.purge(scope)
 		if (!(await driver.pending(scope)).includes('new'))
-			throw new Error('Persistence marker contract failed')
+			throw new SyncError('Persistence marker contract failed')
 		await driver.unmark(scope, 'new')
 		await driver.mark(scope, null)
 		await driver.write(scope, 'blocked', 'blocked', policy)
@@ -185,46 +186,46 @@ export async function runPersistenceCheck(
 		await driver.mark(scope, 'one', 'one', 'two')
 		const markers = await driver.pending(scope)
 		if (markers.length !== 2 || !markers.includes('one') || !markers.includes('two'))
-			throw new Error('Persistence grouped marker contract failed')
+			throw new SyncError('Persistence grouped marker contract failed')
 		await driver.unmark(scope, 'one')
 		await driver.unmark(scope, 'two')
 		await driver.write(scope, 'expired', 'old', { ...policy, now: 20 })
 		equal(await driver.read(scope, 'expired', { now: 30, ttlMs: 10 }), undefined)
 		if ((await driver.entries(scope)).length !== 0)
-			throw new Error('Persistence expiry contract failed')
+			throw new SyncError('Persistence expiry contract failed')
 		const bytes = { ...policy, maxEntries: 10, maxBytes: 6, maxEntryBytes: 4 }
 		const oversized = await driver.write(scope, 'huge', '12345', bytes)
-		if (oversized.admitted) throw new Error('Persistence per-entry byte contract failed')
+		if (oversized.admitted) throw new SyncError('Persistence per-entry byte contract failed')
 		equal(await driver.read(scope, 'huge'), undefined)
 		await driver.write(scope, 'replace', '1234', bytes)
 		if ((await driver.write(scope, 'replace', '12345', bytes)).admitted)
-			throw new Error('Persistence oversized replacement contract failed')
+			throw new SyncError('Persistence oversized replacement contract failed')
 		equal(await driver.read(scope, 'replace'), undefined)
 		if ((await driver.entries(scope)).length !== 0)
-			throw new Error('Persistence oversized metadata contract failed')
+			throw new SyncError('Persistence oversized metadata contract failed')
 		await driver.write(scope, 'bytes-old', '1234', bytes)
 		const byteEviction = await driver.write(scope, 'bytes-new', '5678', { ...bytes, now: 2 })
 		if (!byteEviction.admitted || !byteEviction.evicted.includes('bytes-old'))
-			throw new Error('Persistence aggregate byte contract failed')
+			throw new SyncError('Persistence aggregate byte contract failed')
 		equal(await driver.read(scope, 'bytes-old'), undefined)
 		equal(await driver.read(scope, 'bytes-new'), '5678')
 		if ((await driver.entries(scope)).length !== 1)
-			throw new Error('Persistence byte metadata contract failed')
+			throw new SyncError('Persistence byte metadata contract failed')
 		await driver.purge(scope)
 		await driver.write(scope, 'clock', 'clock', { ...policy, now: 100 })
 		await driver.read(scope, 'clock', { now: 90, ttlMs: 10 })
 		if ((await driver.entries(scope))[0]?.usedAt !== 100)
-			throw new Error('Persistence monotonic clock contract failed')
+			throw new SyncError('Persistence monotonic clock contract failed')
 		await driver.write(scope, 'new-clock', 'row', { ...policy, maxEntries: 2, now: 80 })
 		if ((await driver.entries(scope)).find((e) => e.key === 'new-clock')?.usedAt !== 100)
-			throw new Error('Persistence monotonic admission contract failed')
+			throw new SyncError('Persistence monotonic admission contract failed')
 		{
 			const older = await driver.mark(scope, 'owned')
 			await driver.mark(scope, 'owned')
-			if (!older?.[0]) throw new Error('Persistence marker receipt contract failed')
+			if (!older?.[0]) throw new SyncError('Persistence marker receipt contract failed')
 			await driver.unmark(scope, 'owned', older[0].generation)
 			if (!(await driver.pending(scope)).includes('owned'))
-				throw new Error('Persistence marker ownership contract failed')
+				throw new SyncError('Persistence marker ownership contract failed')
 		}
 	} catch (error) {
 		original = error
@@ -264,12 +265,17 @@ export async function runPersistenceCheck(
 	// Preserve the original rejection object; structured reports retain every cleanup failure.
 	if (failed) throw original
 	if (cleanup.failures.length)
-		throw new AggregateError(
-			cleanup.failures.map((failure) => new Error(failure.operation + ': ' + failure.message)),
-			cleanup.failures.map((failure) => failure.operation + ': ' + failure.message).join('; '),
+		throw normalizeError(
+			new AggregateError(
+				cleanup.failures.map(
+					(failure) => new SyncError(failure.operation + ': ' + failure.message),
+				),
+				cleanup.failures.map((failure) => failure.operation + ': ' + failure.message).join('; '),
+			),
+			'SYNC_FAILED',
 		)
 }
 
 function equal(actual: string | undefined, expected: string | undefined) {
-	if (actual !== expected) throw new Error('Persistence contract failed')
+	if (actual !== expected) throw new SyncError('Persistence contract failed')
 }

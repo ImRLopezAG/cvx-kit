@@ -1,3 +1,4 @@
+import { SyncError } from './errors'
 /* oxlint-disable anti-slop/no-unknown-type-aliases, anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-runtime-typeof -- Fixture results cross the same opaque function-reference boundary as a Convex client. */
 import type { ConvexClient } from 'convex/browser'
 import {
@@ -67,10 +68,10 @@ export function testKit<
 		ref: F,
 		args: FunctionArgs<F>,
 	): Promise<FunctionReturnType<F> | typeof loading> {
-		if (closed) throw new Error('Test kit is closed')
+		if (closed) throw new SyncError('Test kit is closed')
 		const name = getFunctionName(ref)
 		const fixture = queries.get(name)
-		if (!fixture) throw new Error(`No query fixture for ${name}`)
+		if (!fixture) throw new SyncError(`No query fixture for ${name}`)
 		const result = await fixture(structuredClone(args))
 		if (result === loading) return loading
 		if (result instanceof QueryError) throw result.cause
@@ -81,7 +82,7 @@ export function testKit<
 		query: (ref, args) =>
 			new Promise((resolve, reject) => {
 				if (closed) {
-					reject(new Error('Test kit is closed'))
+					reject(new SyncError('Test kit is closed'))
 					return
 				}
 				const release = client.onUpdate(
@@ -98,7 +99,7 @@ export function testKit<
 				)
 				const cancel = () => {
 					cleanup()
-					reject(new Error('Test kit is closed'))
+					reject(new SyncError('Test kit is closed'))
 				}
 				function cleanup() {
 					release()
@@ -125,7 +126,7 @@ export function testKit<
 					}
 				} catch (cause) {
 					if (active && !closed && version === generation) {
-						currentError = cause instanceof Error ? cause : new Error(String(cause))
+						currentError = cause instanceof Error ? cause : new SyncError(String(cause))
 						onError?.(currentError)
 					}
 				}
@@ -148,13 +149,13 @@ export function testKit<
 			})
 		},
 		async mutation(ref, args) {
-			if (closed) throw new Error('Test kit is closed')
+			if (closed) throw new SyncError('Test kit is closed')
 			const name = getFunctionName(ref)
 			const recorded = calls.get(name) ?? []
 			calls.set(name, recorded)
 			recorded.push(structuredClone(args))
 			const fixture = mutations.get(name)
-			if (!fixture) throw new Error(`No mutation fixture for ${name}`)
+			if (!fixture) throw new SyncError(`No mutation fixture for ${name}`)
 			// SAFETY: each resolver was registered from this reference's typed mutation fixture.
 			return structuredClone(await fixture(structuredClone(args))) as FunctionReturnType<typeof ref>
 		},
@@ -213,14 +214,14 @@ export function testKit<
 		adapter,
 		/** Release queued preview writes using confirmed, connected fixture evidence. */
 		async confirm() {
-			if (closed) throw new Error('Test kit is closed')
+			if (closed) throw new SyncError('Test kit is closed')
 			confirmed = true
 			for (const listener of connections) listener()
 			await Promise.all([...watches.values()].flatMap((set) => [...set].map((emit) => emit())))
 		},
 		/** Replace a fixture and deliver it to every active subscription for that query. */
 		async setQuery<K extends keyof Q>(alias: K, result: QueryFixture<Q[K]>) {
-			if (closed) throw new Error('Test kit is closed')
+			if (closed) throw new SyncError('Test kit is closed')
 			const name = getFunctionName(options.queries[alias])
 			queries.set(name, resolver(result))
 			await Promise.all([...(watches.get(name) ?? [])].map((emit) => emit()))

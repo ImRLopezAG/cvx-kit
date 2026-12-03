@@ -1,3 +1,4 @@
+import { SyncError } from './errors'
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof, anti-slop/no-unsafe-dictionary-type -- Native page results and cursor errors are parsed at this boundary. */
 import type { DefaultFunctionArgs } from 'convex/server'
 import { convexToJson, type Value } from 'convex/values'
@@ -132,12 +133,12 @@ export function cursorPages<R extends object>(config: {
 				const removed = pages.pop()!
 				stopPage(removed)
 				wanted = pages.length
-				loading?.reject(new Error('Paginated collection exceeds retention.maxEntryBytes'))
+				loading?.reject(new SyncError('Paginated collection exceeds retention.maxEntryBytes'))
 				loading = undefined
 				output()
 				return
 			}
-			config.fail(new Error('Paginated collection exceeds retention.maxEntryBytes'))
+			config.fail(new SyncError('Paginated collection exceeds retention.maxEntryBytes'))
 			return
 		}
 		config.publish(
@@ -194,7 +195,7 @@ export function cursorPages<R extends object>(config: {
 					typeof value.continueCursor !== 'string' ||
 					typeof value.isDone !== 'boolean'
 				)
-					throw new Error('Invalid paginated query result')
+					throw new SyncError('Invalid paginated query result')
 				// SAFETY: native rows passed structural checks; the query owns their typed projection.
 				page.result = value as Result<R>
 				const result = page.result
@@ -331,7 +332,7 @@ export function cursorPages<R extends object>(config: {
 			unconfirmed.clear()
 			for (const page of pages) stopPage(page)
 			pages = []
-			loading?.reject(new Error('Collection subscription stopped'))
+			loading?.reject(new SyncError('Collection subscription stopped'))
 			loading = undefined
 		},
 		invalidate() {
@@ -373,13 +374,13 @@ export function cursorPages<R extends object>(config: {
 					typeof p.isDone !== 'boolean' ||
 					!(p.endCursor === undefined || typeof p.endCursor === 'string')
 				)
-					throw new Error('Invalid saved paginated collection')
+					throw new SyncError('Invalid saved paginated collection')
 				const previous = restored.at(-1)
 				if (
 					(restored.length === 0 ? p.cursor !== null : p.cursor !== previous!.endCursor) ||
 					(p.endCursor !== undefined && p.endCursor !== p.continueCursor)
 				)
-					throw new Error('Invalid saved paginated interval')
+					throw new SyncError('Invalid saved paginated interval')
 				// Seal the shared boundary from the saved continuation even for older
 				// snapshots which did not explicitly record an intermediate endCursor.
 				restored.push(make(p.cursor, p.endCursor ?? p.continueCursor))
@@ -453,7 +454,7 @@ export function cursorPages<R extends object>(config: {
 					typeof value.continueCursor !== 'string' ||
 					typeof value.isDone !== 'boolean'
 				)
-					throw new Error('Invalid fresh paginated query result')
+					throw new SyncError('Invalid fresh paginated query result')
 				// SAFETY: fresh native rows passed the object-array check above.
 				rows.push(...(value.page as R[]))
 				if (value.isDone) break

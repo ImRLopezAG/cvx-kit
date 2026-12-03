@@ -1,3 +1,4 @@
+import { SyncError } from './errors'
 import type { SyncPersistence } from './persistence'
 import type { SyncInvalidationChannel } from './channel'
 import { createMemoryInvalidationChannel, validInvalidation } from './channel'
@@ -109,7 +110,7 @@ function resolvedScopeRegistry(options: OpenedScopeOptions & { adapter: SyncPers
 	const { adapter: raw, deployment } = options
 	const registry = raw.scopeRegistry
 	if (!registry || !raw.withScopeEpoch)
-		throw new Error('The adapter must support atomic scope epoch binding')
+		throw new SyncError('The adapter must support atomic scope epoch binding')
 	let channel = options.channel ?? raw.channel ?? localChannels.get(raw)
 	if (!channel) {
 		channel = createMemoryInvalidationChannel()
@@ -321,7 +322,7 @@ function resolvedScopeRegistry(options: OpenedScopeOptions & { adapter: SyncPers
 			// oxlint-disable-next-line anti-slop/no-runtime-typeof -- Normalize the public single-ID or nonempty ID-list option.
 			const ids = typeof keep === 'string' ? [keep] : keep
 			if (!ids?.length || ids.some((id) => !id.trim()))
-				throw new Error('Destructive cleanup requires a nonempty confirmed scope to keep')
+				throw new SyncError('Destructive cleanup requires a nonempty confirmed scope to keep')
 			const retained = new Set(ids)
 			const receipt: ScopeCleanupResult = { purged: [], superseded: [] }
 			await Promise.all(registrations.values())

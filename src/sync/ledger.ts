@@ -1,3 +1,4 @@
+import { normalizeError } from './errors'
 import { ScopeRetiredError } from './opened-scopes'
 
 type Kind = 'load' | 'cache' | 'invalidation' | 'ack' | 'purge' | 'cleanup' | 'retry' | 'queue'
@@ -88,7 +89,11 @@ export function durabilityLedger() {
 					}
 					return result
 				} catch (cause) {
-					work.error = cause ?? new Error('Persistence operation failed without an error')
+					work.error = normalizeError(
+						cause,
+						'PERSISTENCE_FAILED',
+						'Persistence operation failed without an error',
+					)
 					work.fatal = barrier
 					complete()
 					throw work.error

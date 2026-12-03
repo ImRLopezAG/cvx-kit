@@ -1,3 +1,4 @@
+import { SyncError } from './errors'
 import type { SyncPersistence } from './persistence'
 import type { SyncInvalidationChannel } from './channel'
 import { ScopeRetiredError, bindScopePersistence } from './opened-scopes'
@@ -71,7 +72,7 @@ export function deferredPersistence(
 		reopen: () => ready.then((value) => value.reopen?.()),
 		outbox: (scope, change, select) =>
 			ready.then((value) => {
-				if (!value.outbox) throw new Error('The adapter must support atomic outbox records')
+				if (!value.outbox) throw new SyncError('The adapter must support atomic outbox records')
 				return value.outbox(scope, change, select)
 			}),
 		read: (...args) => ready.then((value) => value.read(...args)),

@@ -1,3 +1,4 @@
+import { SyncError } from './errors'
 import {
 	captureAdmission,
 	checkAdmission,
@@ -554,7 +555,7 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 					}
 					if (hookRejected || (confirming && cause instanceof ScopeRetiredError))
 						for (const listener of scopeErrors)
-							listener(cause instanceof Error ? cause : new Error(String(cause)))
+							listener(cause instanceof Error ? cause : new SyncError(String(cause)))
 				}
 				throw cause
 			})
@@ -591,7 +592,7 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 			const existing = collections.get(input.id)
 			if (existing) {
 				if (collectionDeclarations.get(existing.collection) !== signature())
-					throw new Error(
+					throw new SyncError(
 						`Collection id ${input.id} has different query arguments; release it before reuse`,
 					)
 				// SAFETY: matching declarations retain the first typed handle across session replacement.
@@ -1086,7 +1087,7 @@ function collectionForSession<
 	const name = getFunctionName(options.query),
 		pageSize = options.pageSize
 	if (pageSize !== undefined && (!Number.isSafeInteger(pageSize) || pageSize < 1))
-		throw new Error('pageSize must be a positive safe integer')
+		throw new SyncError('pageSize must be a positive safe integer')
 	let requestedItems: number | undefined = pageSize
 	const args = () => (typeof options.args === 'function' ? options.args() : (options.args ?? {}))
 	let initialArgs = args()
@@ -1116,7 +1117,7 @@ function collectionForSession<
 	const existing = runtime.collections.get(options.id)
 	if (existing) {
 		if (existing.key() !== key || existing.definition !== definition)
-			throw new Error(
+			throw new SyncError(
 				`Collection id ${options.id} has different query arguments; release it before reuse`,
 			)
 		// SAFETY: a session id binds its first declaration; repeated callers share that collection.
@@ -1266,7 +1267,7 @@ function collectionForSession<
 	const keyOf = (row: R): Key => {
 		if (options.getKey) return options.getKey(row)
 		if ('_id' in row && (typeof row._id === 'string' || typeof row._id === 'number')) return row._id
-		throw new Error('kitCollection requires getKey for rows without _id')
+		throw new SyncError('kitCollection requires getKey for rows without _id')
 	}
 	const pageConfig =
 		pageSize === undefined
@@ -1306,7 +1307,7 @@ function collectionForSession<
 						error = undefined
 						evicted = true
 						lastSnapshot = undefined
-						first.reject(new Error('Pagination range invalidated'))
+						first.reject(new SyncError('Pagination range invalidated'))
 						first = deferred<void>()
 						runtime.journal.reset(collection, clear)
 						// Serialize removal behind older saves and before any replacement save.
@@ -1359,7 +1360,7 @@ function collectionForSession<
 			await runtime.fence.ready
 			if (refused || runtime.fence.has(refusal)) throw error ?? restoredRefusalError()
 			await first.promise
-			if (stopped || refused) throw error ?? new Error('Collection is closed')
+			if (stopped || refused) throw error ?? new SyncError('Collection is closed')
 			await accepted
 			await runtime.ledger.wait()
 			if (stopped || refused) throw error
@@ -1383,7 +1384,9 @@ function collectionForSession<
 			runtime.start()
 			await runtime.queue.prepare()
 			if (runtime.queue.state().pendingCount)
-				throw new Error('Finish or discard pending session writes before releasing a collection')
+				throw new SyncError(
+					'Finish or discard pending session writes before releasing a collection',
+				)
 			if (stopped) return
 			stopped = true
 			recovery.release()
@@ -1391,7 +1394,7 @@ function collectionForSession<
 			queryOwner.abort()
 			status = 'closed'
 			// oxlint-disable-next-line anti-slop/no-known-value-widening -- One state error slot holds either server failures or this local lifecycle failure.
-			error = new Error('Collection was released')
+			error = new SyncError('Collection was released')
 			stop()
 			publish = () => {}
 			runtime.journal.release(collection)
@@ -1441,7 +1444,7 @@ function collectionForSession<
 					// A scope handoff may precede the first subscriber. Keep that
 					// subscriber loading until reopen installs the replacement run.
 					if (bindUtils && !terminal()) return () => {}
-					throw new Error('Collection is closed')
+					throw new SyncError('Collection is closed')
 				}
 				const previousRecovery = recovery
 				recovery = refusalRecovery(client, refusal, recover)
@@ -1470,7 +1473,7 @@ function collectionForSession<
 					const keys = new Set<Key>()
 					for (const row of rows) {
 						const k = keyOf(row)
-						if (keys.has(k)) throw new Error('Duplicate collection row key')
+						if (keys.has(k)) throw new SyncError('Duplicate collection row key')
 						keys.add(k)
 					}
 					const publication = collection._deferPublication()
@@ -1541,7 +1544,7 @@ function collectionForSession<
 					paginated?.stop()
 					for (const page of pages) page.release()
 					pages.length = 0
-					first.reject(error ?? new Error('Collection subscription stopped'))
+					first.reject(error ?? new SyncError('Collection subscription stopped'))
 				}
 				const epoch = refreshEpoch
 				void runtime.ledger
@@ -1582,7 +1585,7 @@ function collectionForSession<
 								if (paginated) hasMore = paginated.hasMore()
 								if (received) return
 								if (!Array.isArray(rows) || !rows.every(isRow))
-									throw new Error('Invalid saved collection rows')
+									throw new SyncError('Invalid saved collection rows')
 								// SAFETY: saved rows passed array/object checks; full app projection remains the query contract.
 								publish(rows as R[], true)
 							} catch (cause) {
@@ -1687,13 +1690,13 @@ function collectionForSession<
 						typeof result.continueCursor !== 'string' ||
 						typeof result.isDone !== 'boolean'
 					)
-						throw new Error('Invalid paginated query result')
+						throw new SyncError('Invalid paginated query result')
 					rows = result.page
 					page.cursor = result.continueCursor
 					page.done = result.isDone
 				} else rows = queryRows(result)
 				if (!Array.isArray(rows) || !rows.every(isRow))
-					throw new Error(
+					throw new SyncError(
 						'kitCollection query must return objects, an object, null or a native page',
 					)
 				received = true
@@ -1752,7 +1755,7 @@ function collectionForSession<
 			paginated?.stop()
 			for (const page of pages) page.release()
 			pages.length = 0
-			runtime.journal.cancel(collection, new Error('Collection arguments changed'))
+			runtime.journal.cancel(collection, new SyncError('Collection arguments changed'))
 			initialArgs = nextArgs
 			collectionDeclarations.set(collection, declaration(nextArgs))
 			recovery.release()
@@ -1827,7 +1830,7 @@ function collectionForSession<
 
 		collection.startSyncImmediate()
 		++refreshEpoch
-		first.reject(new Error('Collection refresh replaced'))
+		first.reject(new SyncError('Collection refresh replaced'))
 		first = deferred<void>()
 		received = false
 		paginated?.stop()
@@ -1875,7 +1878,7 @@ function collectionForSession<
 			update(key, change) {
 				if (runtime.journal.isSuspended(source)) return
 				const before = source.get(key)
-				if (!before) throw new Error('Optimistic row is not in the collection')
+				if (!before) throw new SyncError('Optimistic row is not in the collection')
 				const draft: T = structuredClone(before)
 				change(draft)
 				const previous = new Map(Object.entries(before))
@@ -1892,14 +1895,14 @@ function collectionForSession<
 			localId: () => localId as T extends { _id: infer I } ? I : string,
 			in: (other) => {
 				const target = [...runtime.sources].find((item) => Object.is(item.collection, other))
-				if (!target) throw new Error('Prediction target belongs to a different scope')
+				if (!target) throw new SyncError('Prediction target belongs to a different scope')
 				targets.add(target.id)
 				return editor(other, edit, localId, targets)
 			},
 		}
 	}
 	freshReaders.set(collection, async () => {
-		if (stopped || runtime.closed) throw error ?? new Error('Collection is closed')
+		if (stopped || runtime.closed) throw error ?? new SyncError('Collection is closed')
 		const signal = replaceRead()
 		if (client.query) {
 			try {
@@ -1919,7 +1922,7 @@ function collectionForSession<
 				if (Array.isArray(rows) && rows.every(isRow)) return rows
 				if (rows === null) return []
 				if (isRow(rows)) return [rows]
-				throw new Error('Invalid fresh query result')
+				throw new SyncError('Invalid fresh query result')
 			} catch (cause) {
 				if (!signal.aborted) fail(cause)
 				throw cause
@@ -2074,9 +2077,9 @@ function collectionForSession<
 					return rejectedDeliveryReply(cause)
 				}
 				if ((stopped && !refused) || runtime.closed)
-					return rejectedDeliveryReply(error ?? new Error('Collection is closed'))
+					return rejectedDeliveryReply(error ?? new SyncError('Collection is closed'))
 				if (!client.mutation)
-					return rejectedDeliveryReply(new Error('This Convex client has no mutation method'))
+					return rejectedDeliveryReply(new SyncError('This Convex client has no mutation method'))
 				runtime.start()
 				return runtime.queue.enqueue(
 					registration,
@@ -2107,7 +2110,7 @@ function collectionForSession<
 			unknown = false
 		function simulated<T extends object>(target: KitCollection<T>): KitEditor<T> {
 			const rows = copies.get(target)
-			if (!rows) throw new Error('Prediction target belongs to a different scope')
+			if (!rows) throw new SyncError('Prediction target belongs to a different scope')
 			return {
 				insert(row) {
 					const key = target.getKeyFromItem(row)
@@ -2146,8 +2149,8 @@ function collectionForSession<
 			alias,
 			(args: DefaultFunctionArgs = {}) => {
 				if (!client.query)
-					return Promise.reject(new Error('This Convex client has no query method'))
-				if (stopped || runtime.closed) return Promise.reject(new Error('Collection is closed'))
+					return Promise.reject(new SyncError('This Convex client has no query method'))
+				if (stopped || runtime.closed) return Promise.reject(new SyncError('Collection is closed'))
 				queryOwner.abort()
 				queryOwner = new AbortController()
 				return ownedQuery(client, ref, args, queryOwner.signal)
@@ -2203,7 +2206,7 @@ function collectionForSession<
 			if (!queryDenied)
 				runtime.journal.cancel(
 					collection,
-					cause instanceof Error ? cause : new Error(String(cause)),
+					cause instanceof Error ? cause : new SyncError(String(cause)),
 				)
 			if (queryDenied) {
 				for (const [args, receipt] of refusedSubscriptions) {
@@ -2288,9 +2291,9 @@ function shared(options: SessionOptions, replace = false) {
 		scopes.set(options.scope, current)
 	}
 	if (current.serverLedger !== !!options.serverLedger)
-		throw new Error('Collections sharing a session must use the same serverLedger mode')
+		throw new SyncError('Collections sharing a session must use the same serverLedger mode')
 	if (current.auth !== (options.auth !== false))
-		throw new Error('Collections sharing a session must use the same auth mode')
+		throw new SyncError('Collections sharing a session must use the same auth mode')
 	return current
 }
 function session(
@@ -2332,7 +2335,7 @@ function session(
 		.catch((cause) => {
 			if (!persistence.preparationFailed || closed) return
 			for (const source of sources) source.stop(cause)
-			options.onRetired?.(cause instanceof Error ? cause : new Error(String(cause)))
+			options.onRetired?.(cause instanceof Error ? cause : new SyncError(String(cause)))
 			void close().catch(() => {})
 		})
 	if (!options.pending) warnUnconfirmedScope(options.client)
@@ -2454,7 +2457,8 @@ function session(
 			platformOnline() &&
 			(client.connectionState?.().isWebSocketConnected ?? true),
 		execute: (ref, args) => {
-			if (!client.mutation) return Promise.reject(new Error('Convex client has no mutation method'))
+			if (!client.mutation)
+				return Promise.reject(new SyncError('Convex client has no mutation method'))
 			return client.mutation(ref, args)
 		},
 		ledger: (action) => ledger.run('queue', 'queue', undefined, action),
@@ -2565,7 +2569,7 @@ function session(
 	async function purge(publish = true) {
 		persistence.start()
 		queue.beginPurge()
-		for (const s of sources) s.stop(new Error('Collection scope purged'), false, publish)
+		for (const s of sources) s.stop(new SyncError('Collection scope purged'), false, publish)
 		const marking = ledger.run('purge-mark', 'purge', undefined, () => store.mark([null], false))
 		if (publish) broadcast(null)
 		await enqueue('purge', 'purge', async () => {
@@ -2585,7 +2589,7 @@ function session(
 			unplatform()
 			for (const s of sources)
 				s.stop(
-					retirement ?? new Error('Collection is closed'),
+					retirement ?? new SyncError('Collection is closed'),
 					false,
 					false,
 					retirement?.storageReplaced,
@@ -2714,7 +2718,7 @@ function session(
 						verificationError =
 							cause instanceof Error
 								? cause
-								: new Error('Scope storage verification failed', { cause })
+								: new SyncError('Scope storage verification failed', { cause })
 					throw cause
 				} finally {
 					queue.changed()

@@ -1,3 +1,4 @@
+import { SyncError } from './errors'
 /* oxlint-disable anti-slop/no-object-parameters, anti-slop/no-unknown-parameters -- The typed public editor erases heterogeneous session collection rows only inside this ownership-checked dispatcher. */
 import { convexToJson, type Value } from 'convex/values'
 import { acknowledgedWithoutResult } from './answer'
@@ -239,7 +240,7 @@ export function optimisticWrites() {
 		},
 		release(source: object) {
 			if ([...pending].some((work) => work.targets.has(source)))
-				throw new Error('Cannot release a collection with pending optimistic writes')
+				throw new SyncError('Cannot release a collection with pending optimistic writes')
 			handles.delete(source)
 		},
 		reset<T>(source: object, action: () => T): T {
@@ -307,10 +308,10 @@ export function optimisticWrites() {
 				index?: number,
 			) {
 				if (!editing)
-					throw new Error('An optimistic editor is usable only during its synchronous effect')
+					throw new SyncError('An optimistic editor is usable only during its synchronous effect')
 				const handle = handles.get(source)
 				if (!handle)
-					throw new Error(
+					throw new SyncError(
 						'Optimistic writes require a kit collection in the same client, adapter and scope',
 					)
 				if (suspended.has(source)) return
@@ -320,7 +321,7 @@ export function optimisticWrites() {
 				}
 				const collection = collectionOf(source)
 				if (!collection.isReady() && !handle.ready?.())
-					throw new Error('Optimistic writes require a ready local source')
+					throw new SyncError('Optimistic writes require a ready local source')
 				const rowKey = kind === 'insert' ? handle.key(value!) : key!
 				if (kind === 'insert' && rowKey === work.clientKey && !work.insertBases.has(source))
 					work.insertBases.set(source, new Set(collection.keys()))
@@ -351,7 +352,7 @@ export function optimisticWrites() {
 							const returned: unknown = options.optimistic?.(editor)
 							if (returned !== undefined) {
 								void Promise.resolve(returned).catch(() => {})
-								throw new Error('Optimistic effects must be synchronous and return no value')
+								throw new SyncError('Optimistic effects must be synchronous and return no value')
 							}
 						} finally {
 							editing = false

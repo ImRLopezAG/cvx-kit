@@ -1,4 +1,9 @@
 /* oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters -- Opaque SDK and host failures are normalized at the public boundary. */
+/** Fallback for kit-generated failures without a more specific lifecycle code. */
+export class SyncError extends Error {
+	readonly code = 'SYNC_FAILED'
+}
+
 /** Normalize opaque failures once at the boundary while preserving typed lifecycle errors. */
 export function normalizeError(
 	cause: unknown,

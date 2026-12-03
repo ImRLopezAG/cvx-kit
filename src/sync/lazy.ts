@@ -28,7 +28,7 @@ import {
 	denyClientQueryReceipts,
 } from './client'
 import { cursorPages } from './pages'
-import { platformOnline } from './connectivity'
+import { platformOnline, subscribePlatformOnline } from './connectivity'
 import { queryRows } from './query-result'
 import { refusalIdentity, queryRefusal, restoredRefusalError } from './refusal'
 import { rejectedDeliveryReply, type DeliveryReply } from './receipt'
@@ -662,8 +662,15 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			},
 			subscribeWrites(listener) {
 				writeListeners.add(listener)
+				const changed = () => {
+					if (!targetUtils) observe(listener)
+				}
+				const offConnection = input.client.subscribeToConnectionState?.(changed)
+				const offPlatform = subscribePlatformOnline(changed)
 				return () => {
 					writeListeners.delete(listener)
+					offConnection?.()
+					offPlatform()
 				}
 			},
 			awaitSync: () => {

@@ -16,13 +16,17 @@ for (const sdk of ['simple', 'react'] as const)
 		const net = nativeClient(sdk)
 		const kit = createKit({ client: net.client, adapter: memoryAdapter(), scope: null })
 		const rows = kit.collection({ id: 'rows', query })
+		const observed: boolean[] = []
+		const stop = rows.utils.subscribeWrites(() => observed.push(rows.utils.getWriteState().online))
 		try {
 			net.open()
 			await settle()
 			expect(net.adds()).toEqual([])
 			expect(rows.utils.getWriteState()).toMatchObject({ online: true, canDeliver: false })
+			expect(observed).toContain(true)
 			expect(net.adds()).toEqual([])
 		} finally {
+			stop()
 			await kit.close()
 			await net.client.close()
 		}

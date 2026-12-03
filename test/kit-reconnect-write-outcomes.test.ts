@@ -2,8 +2,9 @@
 import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import { createKit, memoryAdapter } from '../src/sync'
-import { deliveryQueue } from '../src/sync/delivery'
+import { deliveryQueue, type DeliveryDefinition } from '../src/sync/delivery'
 import { nativeClient } from './fixture-sync/native-client'
+import { storageKinds, testStorage } from './fixture-sync/stores'
 
 const query = makeFunctionReference<'query', {}, { _id: string; label: string }[]>(
 	'reconnectOutcomes:rows',
@@ -372,3 +373,82 @@ for (const rejection of [
 			await queue.close()
 		}
 	})
+
+for (const sdk of ['simple', 'react'] as const)
+	for (const kind of storageKinds)
+		for (const outcome of ['success', 'rejection'] as const)
+			test(`${sdk} ${kind}: closed queue preserves delayed native ${outcome} after peer retirement`, async () => {
+				const f = await setup(sdk)
+				const storage = await testStorage(kind)
+				let executions = 0,
+					presented = 0
+				const config = {
+					storage: storage.store,
+					scope: 'closed-terminal-before-reply',
+					online: () => true,
+					ledger: <T>(action: () => Promise<T>) => action(),
+					retryMs: 100000,
+				}
+				const definition: DeliveryDefinition = {
+					targets: new Set(['rows']),
+					activate: (_args, _id, answer) => answer(),
+					landed: async () => true,
+					confirmed() {
+						presented++
+					},
+				}
+				const queue = deliveryQueue({
+					...config,
+					execute: () => {
+						executions++
+						return f.net.client.mutation(mutation, { label: 'closed-native' })
+					},
+				})
+				queue.register('write', definition)
+				let peer: ReturnType<typeof deliveryQueue> | undefined
+				try {
+					const reply = queue.enqueue('write', 'reconnectOutcomes:write', {})
+					const result = observe(reply)
+					await reply.stored
+					await expect.poll(() => f.net.mutations().length).toBe(1)
+					if (outcome === 'success') f.apply()
+					await queue.close()
+					expect(result.status).toBe('pending')
+					await storage.store.outbox!(config.scope, (state) => {
+						for (const entry of state.entries) entry.leaseUntil = 0
+					})
+					peer = deliveryQueue({
+						...config,
+						execute: async () => {
+							throw new Error('A landed peer command must not be resent')
+						},
+					})
+					peer.register('write', definition)
+					await peer.retry()
+					expect(await storage.store.outbox!(config.scope, (state) => state.entries)).toEqual([])
+					await settle()
+					expect(result.status).toBe('pending')
+					if (outcome === 'success') f.net.resolveMutation()
+					else f.net.rejectMutation()
+					f.answer()
+					await expect
+						.poll(() => result.status)
+						.toBe(outcome === 'success' ? 'resolved' : 'rejected')
+					if (outcome === 'rejection')
+						expect(result.error).toMatchObject({
+							code: 'WRITE_FAILED',
+							message: expect.stringContaining('rejected'),
+						})
+					expect(executions).toBe(1)
+					expect(f.net.mutations()).toHaveLength(1)
+					expect(presented).toBe(0)
+					expect(queue.state().pendingCount).toBe(0)
+					if (outcome === 'success') expect([...f.applied.values()]).toEqual([1])
+				} finally {
+					await queue.close()
+					await peer?.close()
+					await f.kit.close()
+					await f.net.client.close()
+					await storage.cleanup()
+				}
+			})

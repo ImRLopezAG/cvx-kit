@@ -33,6 +33,15 @@ migration when declarations preserve the same fields and indexes.
   peer recovery asks each tab to obtain its own answer. Chrome is the priority
   browser. See the [sync guide](skills/cvx-kit/references/sync.md) for guarantees.
 
+### Fixed
+
+- Sync storage upgrades preserve queued commands and fence older tabs until reload.
+  Retained mutation replies have separate count and byte limits and no longer
+  block admission to an otherwise empty write queue.
+- Sync `canDeliver` reports delivery eligibility, including whether pending work
+  can progress. It can be false while connected when every write is blocked;
+  use `online` for connectivity and `pauseReason` to explain delivery pauses.
+
 ### Breaking changes and migration
 
 - Replace `zodTable`, `zodVariantTable`, `zodContract` and

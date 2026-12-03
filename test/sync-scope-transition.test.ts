@@ -267,7 +267,7 @@ for (const boundary of ['marker', 'deletion'] as const)
 				armed &&
 				(boundary === 'marker'
 					? sql === 'SELECT state FROM cvx_sync_scopes WHERE scope=?'
-					: sql === 'DELETE FROM cvx_sync_writes WHERE scope=?')
+					: sql === 'DELETE FROM cvx_sync_writes_v1 WHERE scope=?')
 			) {
 				armed = false
 				reached.resolve()

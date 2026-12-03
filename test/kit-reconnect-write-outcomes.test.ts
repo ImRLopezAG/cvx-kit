@@ -519,3 +519,26 @@ for (const sdk of ['simple', 'react'] as const)
 			await f.net.client.close()
 		}
 	})
+
+for (const sdk of ['simple', 'react'] as const)
+	for (const state of ['unsent', 'sent', 'scope-replaced'] as const)
+		test(`${sdk}: native close settles retained ${state} caller`, async () => {
+			const f = await setup(sdk)
+			try {
+				if (state !== 'sent') f.net.disconnect()
+				const reply = f.rows.mutations.write({ label: state })
+				const outcome = observe(reply)
+				await reply.stored
+				if (state === 'sent') await expect.poll(() => f.net.mutations().length).toBe(1)
+				await f.kit.setScope(state === 'scope-replaced' ? 'B' : null)
+				await f.net.client.close()
+				await settle()
+				expect(outcome.status).toBe('rejected')
+				expect(outcome.error).toMatchObject({
+					code: state === 'sent' ? 'WRITE_OUTCOME_UNKNOWN' : 'WRITE_STORED_ON_CLOSE',
+				})
+			} finally {
+				await f.kit.close()
+				await f.net.client.close()
+			}
+		})

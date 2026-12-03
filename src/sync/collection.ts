@@ -2441,6 +2441,7 @@ function session(
 	const rowKeys = new Map<string, string>()
 	const queue = deliveryQueue({
 		protectIssuer: true,
+		observeClose: (listener) => subscribeClientClose(client, listener),
 		storage: adapter,
 		scopeEpoch,
 		serverLedger: options.serverLedger,
@@ -2574,7 +2575,6 @@ function session(
 		queue.changed()
 		options.onRetired?.(cause)
 	}
-	const unclientClose = subscribeClientClose(client, () => queue.closeStoredCallers())
 
 	function dormant() {
 		return (
@@ -2603,7 +2603,6 @@ function session(
 			persistence.cancelUnused()
 			unpeer?.()
 			unconnection?.()
-			unclientClose()
 			unplatform()
 			for (const s of sources)
 				s.stop(

@@ -179,6 +179,8 @@ export function deliveryQueue(config: {
 	callerOwner?: object
 	/** Public kit sessions protect live issuing callers; low-level legacy recovery can omit it. */
 	protectIssuer?: boolean
+	/** Terminal native ownership outlives read-session detachment. */
+	observeClose?(listener: () => void): () => void
 	serverLedger?: boolean
 	scope: string
 	scopeEpoch?: Promise<number>
@@ -364,6 +366,7 @@ export function deliveryQueue(config: {
 		snapshot: KitWriteState | undefined,
 		snapshotKey = '',
 		snapshotError: unknown
+	let unnativeClose: (() => void) | undefined
 	const admissions = new Set<Promise<void>>()
 	const revisions = new Map<string, number>()
 	const token = (id: string) => ({ generation, revision: revisions.get(id) ?? 0 })
@@ -614,6 +617,8 @@ export function deliveryQueue(config: {
 		receipts.get(item.entry.id)?.issuer?.()
 		receipts.delete(item.entry.id)
 		if (!items.size) {
+			unnativeClose?.()
+			unnativeClose = undefined
 			unretire?.()
 			unretire = undefined
 		}
@@ -756,6 +761,13 @@ export function deliveryQueue(config: {
 		}
 		terminalSets = [...new Set([config.storage, storageIdentity, callerOwner])].map(terminalScope)
 		items.set(entry.id, item)
+		unnativeClose ??= config.observeClose?.(() => {
+			queue.closeStoredCallers()
+			// No native reply can arrive after irreversible SDK close. Release retained
+			// callers and their observers, without deleting their durable commands.
+			for (const retained of items.values())
+				finish(retained, { error: new WriteOutcomeUnknownError() })
+		})
 		watchRetirement()
 		for (const observers of terminalSets) observers.add(observeTerminal)
 		const activation = definition.activate(
@@ -1448,7 +1460,7 @@ export function deliveryQueue(config: {
 			}
 		}
 	}
-	return {
+	const queue = {
 		hasCallers: () => items.size > 0,
 		/** Bind the raw adapter identity before deferred storage becomes ready. */
 		// oxlint-disable-next-line anti-slop/no-object-parameters -- The owner is an opaque WeakMap identity, never parsed.
@@ -1789,6 +1801,7 @@ export function deliveryQueue(config: {
 			}
 		},
 	}
+	return queue
 }
 export function decodeArgs(value: string): DefaultFunctionArgs {
 	// SAFETY: only Convex mutation args are encoded into outbox argument fields.

@@ -24,9 +24,11 @@ for (const sdk of ['simple', 'react'] as const) {
 			await ready
 			await rows.utils.awaitSync()
 			// SAFETY: this fixture deliberately injects failures into the installed SDK socket.
-			const base = Reflect.get(net.client, sdk === 'simple' ? 'sync' : 'client') as {
-				webSocketManager: { stop(): Promise<void>; tryRestart(): void }
-			}
+			type SocketClient = { webSocketManager: { stop(): Promise<void>; tryRestart(): void } }
+			const native: object = net.client
+			// SAFETY: installed SDK fixtures expose the simple client or React sync field.
+			const internals = native as { client?: SocketClient; sync?: SocketClient }
+			const base = (internals.client ?? internals.sync)!
 			const manager = base.webSocketManager
 			const stop = vi.spyOn(manager, 'stop').mockImplementation(async () => {
 				if (failure !== 'restart') throw new Error('stop failed')

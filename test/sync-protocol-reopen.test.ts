@@ -86,7 +86,7 @@ for (const kind of ['browser', 'node', 'expo'] as const)
 							)
 							.all(),
 					).toEqual([])
-				else expect(await f.indexedDB.databases()).toEqual([])
+				else expect(await f.erased()).toBe(true)
 			} finally {
 				await f.close()
 			}

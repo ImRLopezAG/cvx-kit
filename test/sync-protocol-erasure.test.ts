@@ -54,7 +54,7 @@ for (const kind of ['browser', 'node', 'expo'] as const)
 								.all(),
 						).toEqual([])
 						expect(f.sql.prepare('SELECT kept FROM host_data').get()?.kept).toBe('kept')
-					} else expect(await f.indexedDB.databases()).toEqual([])
+					} else expect(await f.erased()).toBe(true)
 				} finally {
 					registry.close()
 					await f.close()
@@ -93,7 +93,7 @@ for (const kind of ['browser', 'node', 'expo'] as const)
 						)
 						.all(),
 				).toEqual([])
-			else expect(await f.indexedDB.databases()).toEqual([])
+			else expect(await f.erased()).toBe(true)
 		} finally {
 			await kit.close().catch(() => {})
 			await f.close()

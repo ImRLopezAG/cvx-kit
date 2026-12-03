@@ -1,7 +1,7 @@
 import type { openIndexedDbAdapter } from './browser-engine'
 import type { SyncInvalidationChannel } from './channel'
 
-export { PersistenceUnavailableError } from './unavailable'
+export { PersistenceUnavailableError, StorageErasurePendingError } from './unavailable'
 export { createBrowserInvalidationChannel } from './browser-channel'
 export type BrowserPersistenceOptions = {
 	name?: string

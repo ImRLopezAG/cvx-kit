@@ -67,6 +67,26 @@ export async function protocolFixture(kind: 'browser' | 'node' | 'expo') {
 		raw,
 		indexedDB,
 		name,
+		async erased() {
+			if (sql)
+				return (
+					sql
+						.prepare(
+							"SELECT name FROM sqlite_master WHERE name='cvx_sync' OR name GLOB 'cvx_sync_*'",
+						)
+						.all().length === 0
+				)
+			const db = await new Promise<IDBDatabase>((resolve, reject) => {
+				const r = indexedDB.open(name)
+				r.onsuccess = () => resolve(r.result)
+				r.onerror = () => reject(r.error)
+			})
+			try {
+				return db.objectStoreNames.length === 0
+			} finally {
+				db.close()
+			}
+		},
 		async close() {
 			raw?.close()
 			sql?.close()

@@ -11,8 +11,17 @@ export async function eraseOnProtocolMismatch<T>(
 		return await work()
 	} catch (cause) {
 		if (cause instanceof PersistenceUnavailableError && cause.reason === 'unsupported') {
-			const erased = await adapter.eraseIncompatibleStorage?.()
-			if (erased) return erased
+			if (adapter.eraseIncompatibleStorage) {
+				const erased = await adapter.eraseIncompatibleStorage()
+				if (erased) return erased
+				throw Object.assign(
+					new PersistenceUnavailableError(
+						'versionchange',
+						'Storage became compatible; reopen with a fresh adapter and retry scoped privacy cleanup',
+					),
+					{ storageCompatible: true, storageErased: false },
+				)
+			}
 		}
 		throw cause
 	}

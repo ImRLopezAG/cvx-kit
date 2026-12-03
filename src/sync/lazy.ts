@@ -344,6 +344,10 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 		let state: KitState = { status: 'loading', hasMore: false }
 		const stateListeners = new Set<() => void>()
 		const writeListeners = new Set<() => void>()
+		const fallbackWriteStops = new Set<() => void>()
+		const stopFallbackWrites = () => {
+			for (const stop of fallbackWriteStops) stop()
+		}
 		let start:
 			| { params: Parameters<SyncStart>[0]; active: boolean; producer?: Producer }
 			| undefined
@@ -601,6 +605,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				await load()
 			}
 			if (!target) {
+				stopFallbackWrites()
 				if (standalone) earlyEpoch?.stop()
 				released = true
 				if (start) {
@@ -667,10 +672,19 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				}
 				const offConnection = input.client.subscribeToConnectionState?.(changed)
 				const offPlatform = subscribePlatformOnline(changed)
-				return () => {
-					writeListeners.delete(listener)
+				let stopped = false
+				const stop = () => {
+					if (stopped) return
+					stopped = true
+					fallbackWriteStops.delete(stop)
 					offConnection?.()
 					offPlatform()
+				}
+				if (targetUtils || released || closed) stop()
+				else fallbackWriteStops.add(stop)
+				return () => {
+					writeListeners.delete(listener)
+					stop()
 				}
 			},
 			awaitSync: () => {
@@ -889,6 +903,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				notify()
 			},
 			dispose() {
+				stopFallbackWrites()
 				displayRecovery?.guard.release()
 				cancelAdmissions()
 				released = true
@@ -936,6 +951,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				stopDisplayChannel = undefined
 				attached = true
 				targetUtils = { ...target.utils }
+				stopFallbackWrites()
 				mutations = target.mutations
 				queries = target.queries
 				more = target.loadMore

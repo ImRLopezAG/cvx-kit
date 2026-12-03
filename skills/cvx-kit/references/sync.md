@@ -114,7 +114,7 @@ const retryScope = () =>
 
 `KitScope` preserves a matching fresh initial scope while Convex is loading, so its saved rows can render before confirmation. If auth finishes unauthenticated, it sets null and hides those rows. Subsequent opens require `!isLoading && isAuthenticated`; sign-out and unmount set null.
 
-**Sign-out hides rows; it does not erase the device.** `KitScope` sets null on sign-out/unmount, but saved snapshots and queued/failed writes remain until the app explicitly purges them. Put `await kit.purge()` in the sign-out action **before** changing scope to null or redirecting to WorkOS's full-page sign-out. Purging after null would target the pending session, not the departing viewer. Purge cannot undo a native mutation already handed to Convex.
+**Sign-out hides rows; it does not erase the device.** `KitScope` sets null on sign-out/unmount, but saved snapshots and queued/failed writes remain until the app explicitly purges them. Put `await kit.purge()` in the sign-out action **before** changing scope to null or redirecting to WorkOS's full-page sign-out. Purging after null would target the pending session, not the departing viewer. Before purging, check the relevant collections’ `getWriteState().pendingCount` and warn the user if any queued changes remain: `kit.purge()` rejects their pending replies with `WRITES_PURGED` and deletes them. Purge cannot undo a native mutation already handed to Convex.
 
 ```ts
 async function signOut() {
@@ -468,6 +468,14 @@ create: {
 ```
 
 The temporary row and real row swap atomically in either subscription/result arrival order, across loaded pages and declared `tx.in` targets. `utils.getRowKey(row)` preserves the same-session display identity. Before a temporary create's result key arrives, correlation hides **at most one** previously unseen matching server row per pending insert. By default every field set on the predicted row must equal the server row's field, ignoring the temporary identity; same-write patches are included. Other rows appear immediately, even while the write is unresolved or uncertain. Optional `matches: (serverRow, predictedRow) => serverRow.clientKey === predictedRow.clientKey` can use an app-supplied unique correlation field. It is synchronous and must be pure; for `tx.in` targets use fields shared by their projections. Two users creating identical rows can still be miscorrelated by the default. This includes predicted `createdAt`/`updatedAt`: if the server stamps different timestamps, `key` alone cannot correlate the row before the result arrives, so both identities can briefly appear. Fields absent from mutation args are still compared: predictions may intentionally derive business fields, so dropping those comparisons would be ambiguous. If the server changes predicted fields, both identities can appear until the result key arrives; provide correlation or use stable app keys to avoid that ambiguity. Existing rows continue updating. The `key` callback must be pure and return the actual key used by `getKey` (normally `_id`).
+
+### Rebuilding queued changes after reload
+
+A collection with queued writes needs an `optimistic` callback to show its unsent changes after an offline reload. Persisting a command alone does not describe how its arguments change a row. The callback receives the mutation arguments and a `KitEditor` transaction; it runs again against restored saved rows before subscribers receive them. Keep it synchronous and free of side effects.
+
+When arguments contain an id, use `tx.update(args.id, ...)`. When they do not (for example, a mutation that updates the current viewer’s profile), select the intended row from the collection’s restored `toArray`, obtain its key with `collection.utils.getRowKey(row)`, and pass that key to `tx.update`. The editor has no lookup method and cannot infer which row the server will select. For several rows, use a stable application selector; do not pick the first row unless the query is a single-record query. Cross-collection changes use `tx.in(otherCollection)` and require that collection to be declared as well.
+
+The returned reply’s `.stored` promise confirms durable local admission in the current page. The promise itself does not survive reload. Subscribe to `getWriteState()` / `subscribeWrites` and use `pendingCount` plus the pending entries for a “saved on this device, waiting to send” indicator after reload. The main reply reports the server outcome, which is a separate event.
 
 ## Failed payload retention and write state
 

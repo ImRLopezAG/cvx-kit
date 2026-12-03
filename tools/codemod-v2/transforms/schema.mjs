@@ -110,6 +110,7 @@ function optionsMap(argument, allowed) {
 }
 
 const REPORTED_FACTORIES = new Map([
+	['intersection', 'intersection'],
 	['lazy', 'recursive'],
 	['file', 'file'],
 	['templateLiteral', 'template-literal'],
@@ -182,6 +183,7 @@ const METHOD_RENAMES = new Map([
 const TERMINAL_METHODS = new Set(['parse', 'safeParse', 'parseAsync', 'safeParseAsync'])
 
 const REPORTED_METHODS = new Map([
+	['and', 'intersection'],
 	['catchall', 'catchall'],
 	['superRefine', 'super-refine'],
 	['meta', 'meta'],

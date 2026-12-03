@@ -574,6 +574,7 @@ These are not supported in 2.0. `cvx-kit/zod` does not help: it converts `k` to 
 | Construct                                                              | What to do                                                                                                                                                                                                                                           |
 | ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `.catchall(x)`                                                         | Convex stored these as closed objects and rejected the extra keys on write. Use `.loose()` when parse should keep extra keys unchecked, a strict `k.object` with every field declared, or a `k.record(k.string(), value)` field for open-ended keys. |
+| `.and()`, `z.intersection(a, b)` | Compose objects or use the table row schema; see [Intersections](#intersections). |
 | `z.lazy` (recursive schemas)                                           | Restructure: store a bounded depth explicitly (nested objects to a fixed depth), store children as separate rows linked by `k.id`, or store the tree as `k.json()` and check it with `.check(...)`.                                                  |
 | tuples with optional or void positions                                 | Use required positions or change the data model explicitly.                                                                                                                                                                                          |
 | `z.instanceof`                                                         | Use the closest structural schema plus `.refine(...)`, or `k.custom<T>(guard)`. Convex values cannot be class instances except `ArrayBuffer` (`k.bytes()`).                                                                                          |
@@ -588,6 +589,12 @@ These are not supported in 2.0. `cvx-kit/zod` does not help: it converts `k` to 
 | String formats without a matching `k` helper (for example `cuid`, `ulid`, `hostname`) | `k.string().regex(pattern, message)`.                                                                                                                                                                                                                |
 
 App code that parses external data with Zod (JWT claims, webhook payloads, third-party API responses) is the app's own. It may keep importing `zod`; mark the file with the codemod keep marker. Keep such modules out of the import graph of Convex function modules where possible, because Zod in any imported module puts Zod back into that function's bundle.
+
+### Intersections
+
+There is no direct `k` equivalent of `.and()` or `z.intersection(a, b)`. For objects with disjoint fields, compose their fields with `.extend(...)` or `k.object({ ...a.shape, ...b.shape })`. Review overlapping keys, refinements and transforms explicitly: extending an object replaces overlapping fields, whereas a Zod intersection validates both sides. Preserve both sides' checks by hand where needed; the codemod reports `intersection` instead of guessing.
+
+For a complete table row, use `<table>.schema`, which already includes `_id` and `_creationTime`. For example, replace `z.array(eventSchema.and(z.object({ _id: zid('events'), _creationTime: z.number() })))` with `k.array(events.schema)` when `events` is that table boundary.
 
 ### Schemas shared with Zod libraries
 

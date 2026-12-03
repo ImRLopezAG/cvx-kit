@@ -44,3 +44,13 @@ it('proves migrated contract schemas and table DTO chains across files on both r
 		expect(second.summary.rewritten).toBe(0)
 	})
 })
+
+it.each(['z.object({ a: z.string() }).and(z.object({ b: z.string() }))', 'z.intersection(z.object({ a: z.string() }), z.object({ b: z.string() }))'])(
+	'reports an intersection with actionable guide advice: %s', (expression) => {
+		migrate({ 'schema.ts': `import { z } from 'zod'\nexport const schema = ${expression}` }, (root) => {
+			const { report } = run(['.'], root)
+			expect(report.files[0].skipped).toContainEqual(expect.objectContaining({ line: 2, code: 'intersection' }))
+			expect(report.codes.intersection).toContain('#intersections')
+		})
+	},
+)

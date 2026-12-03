@@ -34,6 +34,8 @@ function random(seed: number) {
 		return (state >>> 0) % max
 	}
 }
+// The 2,048-seed memory case takes 22–24s; keep the complete model and
+// give its adapter runs headroom on loaded release machines.
 for (const kind of storageKinds)
 	test(`${kind}: seeded delivery model`, async () => {
 		const storage = await testStorage(kind),
@@ -722,7 +724,7 @@ for (const kind of storageKinds)
 		console.log(
 			`delivery model ${kind}: seeds 1..${count}, post-sent/ack/reject commit pauses + 24 random events + bounded open-session progress per seed`,
 		)
-	}, 30000)
+	}, 90000)
 
 // Keep these same-process logical-command schedules separate from the original
 // foreign-owner model above. Presentation can disappear while its caller lives.

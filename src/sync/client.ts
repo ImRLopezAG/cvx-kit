@@ -189,7 +189,7 @@ const publications = new WeakMap<KitClient, () => boolean>()
 const admissions = new WeakMap<KitClient, () => boolean>()
 const admissionIdentities = new WeakMap<KitClient, () => number | undefined>()
 const identityFacts = new WeakMap<KitClient, () => { applied: number; version: number }>()
-const appliedIdentities = new WeakMap<object, { applied: number }>()
+const appliedIdentities = new WeakMap<object, { applied: number; listeners: Set<() => void> }>()
 /** Monotonic applied-token history also survives SDK version resets on reconnect. */
 export const admissionFacts = (client: KitClient) => identityFacts.get(client)?.()
 /** Offline admission may retain a confirmed identity, but never bless an applied new token. */
@@ -293,7 +293,7 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 	let closed = 'closed' in client && client.closed === true
 	let sync = native && !closed ? nativeSync(client) : undefined
 	if (sync && !appliedIdentities.has(sync.state)) {
-		const history = { applied: sync.state.hasAuth?.() ? 1 : 0 }
+		const history = { applied: sync.state.hasAuth?.() ? 1 : 0, listeners: new Set<() => void>() }
 		appliedIdentities.set(sync.state, history)
 		for (const name of ['setAuth', 'setAdminAuth', 'clearAuth'] as const) {
 			const apply = sync.state[name]
@@ -301,6 +301,14 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 			sync.state[name] = function (this: NativeSync['state'], ...args: never[]) {
 				const result = apply.apply(this, args)
 				++history.applied
+				// oxlint-disable-next-line unicorn/no-useless-spread -- A callback may register another observer during dispatch.
+				for (const listener of [...history.listeners]) {
+					try {
+						listener()
+					} catch {
+						/* Observers cannot prevent native authentication. */
+					}
+				}
 				return result
 			}
 		}
@@ -309,7 +317,8 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 	let notifyingSafe = true,
 		notifyingVisible = true
 	const closers = new Set<() => void>(),
-		rechecks = new Set<() => void>()
+		rechecks = new Set<() => void>(),
+		authListeners = new Set<() => void>()
 	const closedError = () => new LocalClientError('The query owner or Convex client is closed')
 	const unsupportedError = () =>
 		new LocalClientError('The installed Convex SDK is unsupported for fresh reads')
@@ -363,6 +372,20 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 		canEnqueue()
 		for (const check of rechecks) check()
 	}
+	const authChanged = () => {
+		if (closed) return
+		recheck()
+		// oxlint-disable-next-line unicorn/no-useless-spread -- Dispatch only to observers present when authentication changed.
+		for (const listener of [...authListeners]) {
+			try {
+				listener()
+			} catch {
+				/* One observer cannot hide authentication changes from another. */
+			}
+		}
+	}
+	const authHistory = sync && appliedIdentities.get(sync.state)
+	authHistory?.listeners.add(authChanged)
 	let releaseConnection: (() => void) | undefined, releaseTransitions: (() => void) | undefined
 	if (!closed) {
 		try {
@@ -378,6 +401,8 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 		client.close = function (this: unknown, ...args: unknown[]) {
 			if (!closed) {
 				closed = true
+				authHistory?.listeners.delete(authChanged)
+				authListeners.clear()
 				const dispose = [releaseConnection, releaseTransitions, ...closers]
 				closers.clear()
 				rechecks.clear()
@@ -658,8 +683,23 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 	if (auth) acknowledgements.set(client, canAccept)
 	acknowledgements.set(boundary, canAccept)
 	if (client.subscribeToConnectionState)
-		boundary.subscribeToConnectionState = (listener) =>
-			closed ? () => {} : client.subscribeToConnectionState!(listener)
+		boundary.subscribeToConnectionState = (listener) => {
+			if (closed) return () => {}
+			const release = client.subscribeToConnectionState!(listener)
+			const notifyAuth = () => {
+				// SAFETY: only validated native SDK auth mutators emit this notification.
+				const state = client.connectionState!() as Parameters<typeof listener>[0]
+				listener(state)
+			}
+			authListeners.add(notifyAuth)
+			const stop = () => {
+				authListeners.delete(notifyAuth)
+				closers.delete(stop)
+				release()
+			}
+			closers.add(stop)
+			return stop
+		}
 	let modes = boundaries.get(client)
 	if (!modes) boundaries.set(client, (modes = new Map()))
 	modes.set(auth, boundary)

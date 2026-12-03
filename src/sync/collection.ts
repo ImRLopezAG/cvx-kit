@@ -833,11 +833,13 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 				}
 			else if (detached || disposed) {
 				if (
+					switchingWrites.online !== state.online ||
 					switchingWrites.storageUnavailable !== state.storageUnavailable ||
 					switchingWrites.error !== state.error
 				)
 					switchingWrites = {
 						...switchingWrites,
+						online: state.online,
 						pauseReason: !disposed && state.storageUnavailable ? 'storage' : 'scope',
 						storageUnavailable: state.storageUnavailable,
 						error: state.error,
@@ -2140,8 +2142,8 @@ function collectionForSession<
 		connection() {
 			if (deferredSnapshot !== undefined && !mutationsInFlight(client))
 				persistSnapshot(deferredSnapshot)
-			if (status === 'live' && !runtime.online()) {
-				status = 'stale'
+			if (status === 'live' && (!runtime.online() || !canAdmit(client))) {
+				status = runtime.online() ? 'historical' : 'stale'
 				state.notify()
 			}
 		},

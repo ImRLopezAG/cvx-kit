@@ -28,6 +28,7 @@ import {
 	denyClientQueryReceipts,
 } from './client'
 import { cursorPages } from './pages'
+import { platformOnline } from './connectivity'
 import { queryRows } from './query-result'
 import { refusalIdentity, queryRefusal, restoredRefusalError } from './refusal'
 import { rejectedDeliveryReply, type DeliveryReply } from './receipt'
@@ -647,7 +648,11 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				}
 			},
 			getWriteState: () => {
-				const value = targetUtils?.getWriteState() ?? emptyWrites
+				const value = targetUtils?.getWriteState() ?? {
+					...emptyWrites,
+					online:
+						platformOnline() && (input.client.connectionState?.().isWebSocketConnected ?? true),
+				}
 				const key = writeKey(value)
 				if (key !== writeSnapshotKey || !Object.is(writeSnapshot.error, value.error)) {
 					writeSnapshot = value

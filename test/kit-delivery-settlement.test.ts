@@ -247,3 +247,141 @@ for (const kind of storageKinds)
 			await storage.cleanup()
 		}
 	})
+
+for (const kind of storageKinds)
+	for (const outcome of ['ack', 'reject', 'discard'] as const)
+		test(`${kind}: ${outcome} during an earlier preparation cannot reactivate a terminal record`, async () => {
+			const storage = await testStorage(kind)
+			const entry = (id: string) => ({
+				id,
+				name: `p:${id}`,
+				args: '{}',
+				fingerprint: id,
+				collectionId: id,
+				targets: [id],
+				delivery: 'queued' as const,
+				createdAt: 1,
+				clientKey: `sync:local:${id}`,
+			})
+			await storage.store.outbox!('A', (state) => {
+				state.entries.push(entry('one'), entry('two'))
+			})
+			const gate = deferred<void>()
+			const activated: string[] = []
+			const common = {
+				storage: storage.store,
+				scope: 'A',
+				ledger: <T>(action: () => Promise<T>) => action(),
+				retryMs: 100000,
+			}
+			const observer = deliveryQueue({ ...common, online: () => false, execute: async () => null })
+			const peer = deliveryQueue({
+				...common,
+				online: () => true,
+				execute: async () => {
+					if (outcome === 'reject') throw new Error('peer rejected')
+					return null
+				},
+			})
+			try {
+				for (const id of ['one', 'two'])
+					observer.register(id, {
+						targets: new Set([id]),
+						optimistic: true,
+						activate: (_args, _id, answer) => {
+							activated.push(id)
+							return {
+								prepared: id === 'one' ? gate.promise : Promise.resolve(),
+								presentation: answer(),
+							}
+						},
+						landed: async () => false,
+						confirmed() {},
+					})
+				await expect.poll(() => activated).toEqual(['one'])
+				if (outcome === 'discard') await observer.discardWrite('two')
+				else {
+					peer.register(
+						'two',
+						definition(async () => false),
+					)
+					await peer.flush()
+				}
+				expect(
+					await storage.store.outbox!('A', (state) => state.entries.map((row) => row.id)),
+				).toEqual(['one'])
+				gate.resolve()
+				await observer.prepare()
+				await observer.flush()
+				expect(activated).toEqual(['one'])
+				expect(observer.state().pending.map((row) => row.id)).toEqual(['one'])
+			} finally {
+				gate.resolve()
+				await observer.close()
+				await peer.close()
+				await storage.cleanup()
+			}
+		})
+
+for (const kind of storageKinds)
+	for (const outcome of ['ack', 'reject', 'discard'] as const)
+		test(`${kind}: ${outcome} invalidates an activation still waiting to predict`, async () => {
+			const storage = await testStorage(kind)
+			const gate = deferred<void>(),
+				native = deferred<string>()
+			let pending!: () => boolean,
+				sends = 0,
+				predictions = 0
+			const queue = deliveryQueue({
+				storage: storage.store,
+				scope: 'A',
+				online: () => true,
+				ledger: (action) => action(),
+				retryMs: 100000,
+				execute: () => {
+					sends++
+					return native.promise
+				},
+			})
+			queue.register('rows\nwrite', {
+				targets: new Set(['rows']),
+				optimistic: true,
+				activate: (_args, _id, answer, _retry, _error, _targets, isPending) => {
+					pending = isPending
+					return {
+						prepared: gate.promise,
+						presentation: gate.promise.then(() => {
+							if (pending()) predictions++
+							return answer()
+						}),
+					}
+				},
+				landed: async () => false,
+				confirmed() {},
+			})
+			try {
+				const reply = queue.enqueue('rows\nwrite', 'x:write', {})
+				void reply.catch(() => {})
+				await reply.stored
+				await expect.poll(() => sends).toBe(1)
+				expect(pending()).toBe(true)
+				if (outcome === 'discard') {
+					const id = await storage.store.outbox!('A', (state) => state.entries[0].id)
+					await queue.discardWrite(id)
+				} else if (outcome === 'ack') native.resolve('real-result')
+				else native.reject(new Error('native rejected'))
+				if (outcome === 'ack') await expect(reply).resolves.toBe('real-result')
+				else await expect(reply).rejects.toBeInstanceOf(Error)
+				expect(pending()).toBe(false)
+				gate.resolve()
+				native.resolve('late-result')
+				await queue.flush()
+				expect(predictions).toBe(0)
+				expect(sends).toBe(1)
+			} finally {
+				gate.resolve()
+				native.resolve('cleanup')
+				await queue.close()
+				await storage.cleanup()
+			}
+		})

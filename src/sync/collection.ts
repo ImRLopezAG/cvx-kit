@@ -1971,7 +1971,16 @@ function collectionForSession<
 			runtime.queue.register(registration, {
 				targets,
 				optimistic: !!config.optimistic,
-				activate(input, localId, answer, retry, predictionError, restoredTargets, request) {
+				activate(
+					input,
+					localId,
+					answer,
+					retry,
+					predictionError,
+					restoredTargets,
+					pending,
+					request,
+				) {
 					const prepared = deferred<void>()
 					const retained: { unsubscribe(): void }[] = []
 					const release = () => {
@@ -1979,6 +1988,10 @@ function collectionForSession<
 					}
 					const run = () => {
 						try {
+							if (!pending()) {
+								prepared.resolve()
+								return answer()
+							}
 							if (scopeDetached || (stopped && !refused) || runtime.closed)
 								throw new LocalClientError('Collection scope changed')
 							const presentation = runtime.journal.run(

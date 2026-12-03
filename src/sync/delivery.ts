@@ -119,6 +119,7 @@ export type DeliveryDefinition = {
 		retry: (error: unknown) => Promise<void>,
 		predictionError: (error: unknown) => void,
 		targets: readonly string[],
+		pending: () => boolean,
 		request?: AdmissionRequest,
 	):
 		| Promise<Value | typeof acknowledgedWithoutResult>
@@ -777,6 +778,14 @@ export function deliveryQueue(config: {
 				notify()
 			},
 			entry.targets,
+			() =>
+				items.get(entry.id) === item &&
+				!item.terminal &&
+				!item.queueRetired &&
+				!(item.outcome && 'result' in item.outcome) &&
+				!item.removed &&
+				!closed &&
+				!purging,
 			receipt.admission,
 		)
 		if ('presentation' in activation) {
@@ -787,6 +796,8 @@ export function deliveryQueue(config: {
 		return item
 	}
 	function observeTerminal(removed: ReadonlySet<string>, failures: readonly SyncFailedWrite[]) {
+		// A peer can retire a later record before preparation has activated it.
+		if (removed.size) cached.entries = cached.entries.filter((entry) => !removed.has(entry.id))
 		for (const item of items.values()) {
 			if (item.purged) {
 				settlePurged(item)
@@ -1388,12 +1399,21 @@ export function deliveryQueue(config: {
 	}
 	async function prepare() {
 		await ready
-		for (const entry of cached.entries.filter(isDelivery)) {
+		for (const captured of cached.entries.filter(isDelivery)) {
 			if (closed || purging) return
+			// An earlier activation can await its saved base while this record settles.
+			const entry = cached.entries.find((row) => row.id === captured.id)
+			if (!entry || !isDelivery(entry)) continue
 			if (config.canPrepare?.(entry.targets) === false) continue
 			// Preparation follows durable issue order, even if a cross-collection
 			// proposal has to wait for another source's restored base.
-			await activate(entry)?.prepared
+			const item = activate(entry)
+			try {
+				await item?.prepared
+			} catch (cause) {
+				// Settlement cancels an unfinished prediction, not the remaining replay.
+				if (items.get(entry.id) === item && !item?.terminal && !item?.removed) throw cause
+			}
 		}
 	}
 	return {

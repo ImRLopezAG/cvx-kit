@@ -5,6 +5,7 @@ import { createKit } from '../../src/sync'
 import { nativeClient } from './native-client'
 import { testStorage } from './stores'
 import type { SyncPersistence } from '../../src/sync/persistence'
+import { deliveryQueue, type DeliveryWrite } from '../../src/sync/delivery'
 
 type Row = { _id: string; name: string }
 const list = makeFunctionReference<'query', {}, Row[]>('atomic:list')
@@ -31,6 +32,7 @@ export async function probeLazyCrossRestore(
 	producerReady: boolean,
 	kind: Parameters<typeof testStorage>[0],
 	hold: () => () => void,
+	terminal?: 'ack' | 'reject' | 'discard',
 ) {
 	const storage = await testStorage(kind)
 	const first = nativeClient(sdk)
@@ -85,6 +87,7 @@ export async function probeLazyCrossRestore(
 	let next: ReturnType<typeof nativeClient> | undefined
 	let dependent: { cleanup(): Promise<void> } | undefined
 	const stops: (() => void)[] = []
+	let peer: ReturnType<typeof deliveryQueue> | undefined
 	try {
 		void cold.rows.preload().catch(() => {})
 		if (producerReady) void cold.primary.preload().catch(() => {})
@@ -122,8 +125,21 @@ export async function probeLazyCrossRestore(
 		})
 		assert.deepEqual(admittedTargets, producerReady ? ['commands', 'rows'] : ['commands'])
 		await until(() => cold.rows.toArray[0]?.name === 'unsent')
-		await cold.kit.close()
-		await storage.reopen()
+		let terminalEntry: DeliveryWrite | undefined
+		if (terminal) {
+			const second = cold.primary.mutations.rename({ name: 'settled' })
+			void second.catch(() => {})
+			await second.stored
+			await until(() => cold.rows.toArray[0]?.name === 'settled')
+			// SAFETY: the last entry is the delivery write just admitted through rename.stored.
+			terminalEntry = await storage.store.outbox!(
+				'A',
+				(state) => structuredClone(state.entries.at(-1)) as DeliveryWrite,
+			)
+		} else {
+			await cold.kit.close()
+			await storage.reopen()
+		}
 		restore = true
 		next = nativeClient(sdk)
 		const releaseEngine = hold()
@@ -146,6 +162,34 @@ export async function probeLazyCrossRestore(
 		for (let turn = 0; turn < 20; turn++) await tick()
 		assert.deepEqual(rows.toArray, [], 'held shell cannot publish saved target')
 		assert.equal(frames.length, 0, 'held subscribers cannot see saved target')
+		if (terminalEntry) {
+			if (terminal === 'discard') await cold.rows.utils.discardWrite(terminalEntry.id)
+			else {
+				peer = deliveryQueue({
+					storage: {
+						...storage.store,
+						outbox: (scope, change) =>
+							storage.store.outbox!(scope, change, { ids: [terminalEntry!.id], failed: true }),
+					},
+					scope: 'A',
+					online: () => true,
+					ledger: (action) => action(),
+					retryMs: 100000,
+					execute: async () => {
+						if (terminal === 'reject') throw new Error('peer rejected')
+						return null
+					},
+				})
+				peer.register(terminalEntry.fingerprint, {
+					targets: new Set(['commands']),
+					activate: (_args, _id, answer) => answer(),
+					landed: async () => false,
+					confirmed() {},
+				})
+				await peer.flush()
+			}
+			assert.equal(await storage.store.outbox!('A', (state) => state.entries.length), 1)
+		}
 		releaseEngine()
 		await until(() => enteredOutbox)
 		await ready
@@ -164,11 +208,15 @@ export async function probeLazyCrossRestore(
 		)
 		assert.equal(rows.utils.getState().status, 'historical')
 		assert.equal(rows.utils.getWriteState().pendingCount, 1)
+		assert.ok(frames.every((frame) => !frame.names.includes('settled')))
 		assert.deepEqual(next.mutations(), [])
 	} finally {
 		for (const stop of stops) stop()
 		await dependent?.cleanup()
-		await warm?.kit.close()
+		await warm?.kit.close().catch((cause) => {
+			if (!terminal) throw cause
+		})
+		await peer?.close()
 		if (next) {
 			const closing = next.client.close()
 			try {
@@ -176,7 +224,9 @@ export async function probeLazyCrossRestore(
 			} catch {}
 			await closing
 		}
-		await cold.kit.close()
+		await cold.kit.close().catch((cause) => {
+			if (!terminal) throw cause
+		})
 		const closing = first.client.close()
 		try {
 			first.open()

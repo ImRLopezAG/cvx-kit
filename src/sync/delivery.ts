@@ -457,8 +457,11 @@ export function deliveryQueue(config: {
 			if (
 				row.settled.unknown &&
 				own &&
-				('result' in own ||
-					('sentBy' in row && row.sentBy === own.sender && row.sentAttempt === own.attempt))
+				(('result' in own && !own.resultUnavailable) ||
+					('error' in own &&
+						'sentBy' in row &&
+						row.sentBy === own.sender &&
+						row.sentAttempt === own.attempt))
 			) {
 				retire(item, own)
 				continue

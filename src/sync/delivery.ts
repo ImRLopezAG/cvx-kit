@@ -1,3 +1,4 @@
+import type { StorageErasureResult } from './persistence'
 import { normalizeError, SyncError } from './errors'
 import { checkAdmission, type AdmissionRequest } from './admission'
 import { ScopeRetiredError } from './opened-scopes'
@@ -1927,23 +1928,26 @@ export function deliveryQueue(config: {
 			)
 		},
 		beginPurge,
-		async purge() {
+		async purge(erased?: StorageErasureResult) {
 			beginPurge()
-			await transact((state) => {
-				for (const item of items.values()) {
-					const row = state.entries.find((row) => row.id === item.entry.id)
-					// A missing admitted row may already have been sent and removed by a peer.
-					item.purgeMayHaveSent = row
-						? isDelivery(row) &&
-							row.delivery === 'sent' &&
-							!(row.sentBy === owner && prepared.has(row.id))
-						: item.admitted
-				}
-				state.entries = []
-				state.failed = []
-				state.held = false
-				delete state.holdCause
-			})
+			if (erased) {
+				for (const item of items.values()) item.purgeMayHaveSent = item.admitted
+			} else
+				await transact((state) => {
+					for (const item of items.values()) {
+						const row = state.entries.find((row) => row.id === item.entry.id)
+						// A missing admitted row may already have been sent and removed by a peer.
+						item.purgeMayHaveSent = row
+							? isDelivery(row) &&
+								row.delivery === 'sent' &&
+								!(row.sentBy === owner && prepared.has(row.id))
+							: item.admitted
+					}
+					state.entries = []
+					state.failed = []
+					state.held = false
+					delete state.holdCause
+				})
 			held = false
 			purging = false
 			uncertain.clear()

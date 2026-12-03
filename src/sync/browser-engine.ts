@@ -1,4 +1,9 @@
-import { assertStorageProtocol, storageProtocol } from './storage-protocol'
+import {
+	assertStorageProtocol,
+	storageProtocol,
+	storageErased,
+	eraseOnProtocolMismatch,
+} from './storage-protocol'
 import { SyncError } from './errors'
 import { ScopeRetiredError } from './opened-scopes'
 import {
@@ -540,6 +545,59 @@ export async function openIndexedDbAdapter(options: BrowserPersistenceOptions): 
 		})
 	}
 
+	async function eraseIncompatibleStorage() {
+		// Read only the protocol marker; erasure never decodes snapshot or command records.
+		const version = await new Promise<unknown>((resolve, reject) => {
+			try {
+				const tx = database.transaction('scopes', 'readonly')
+				const request = tx.objectStore('scopes').get(['storage-protocol'])
+				request.onsuccess = () => resolve(request.result)
+				request.onerror = () =>
+					reject(
+						new PersistenceUnavailableError('unavailable', 'Cannot check storage before erasure', {
+							cause: request.error,
+						}),
+					)
+			} catch (cause) {
+				reject(cause)
+			}
+		})
+		if (version === storageProtocol) return
+		closed = true
+		terminal = new PersistenceUnavailableError(
+			'deleted',
+			'Incompatible sync storage was erased; reload before reopening',
+		)
+		connectionGeneration++
+		notifyReplacement()
+		database.close()
+		await new Promise<void>((resolve, reject) => {
+			const request = factory.deleteDatabase(name)
+			const timer = setTimeout(
+				() =>
+					reject(
+						new PersistenceUnavailableError(
+							'blocked',
+							'Sync storage erasure is blocked by another connection',
+						),
+					),
+				operationTimeoutMs,
+			)
+			request.onsuccess = () => {
+				clearTimeout(timer)
+				resolve()
+			}
+			request.onerror = () => {
+				clearTimeout(timer)
+				reject(
+					new PersistenceUnavailableError('unavailable', 'Sync storage erasure failed', {
+						cause: request.error,
+					}),
+				)
+			}
+		})
+		return storageErased
+	}
 	let localChannel: ReturnType<typeof createBrowserInvalidationChannel> | undefined
 	let channel: SyncInvalidationChannel
 	try {
@@ -561,11 +619,21 @@ export async function openIndexedDbAdapter(options: BrowserPersistenceOptions): 
 	}
 	return {
 		...driver,
+		eraseIncompatibleStorage,
+		purge: (scope) =>
+			eraseOnProtocolMismatch({ eraseIncompatibleStorage }, () => driver.purge(scope)),
 		withScopeEpoch(scope: string, epoch: number): SyncPersistence {
 			boundEpochs.set(scope, Math.max(boundEpochs.get(scope) ?? 0, epoch))
 			const bound = { scope, epoch, generation: connectionGeneration }
 			return {
 				...transactionalPersistence({ run: (target, change) => run(target, change, bound) }),
+				eraseIncompatibleStorage,
+				purge: (scope) =>
+					eraseOnProtocolMismatch({ eraseIncompatibleStorage }, () =>
+						transactionalPersistence({ run: (target, change) => run(target, change, bound) }).purge(
+							scope,
+						),
+					),
 				outbox: (target, change, select) => outbox(target, change, select, undefined, bound),
 				channel,
 				async reopen() {
@@ -578,8 +646,15 @@ export async function openIndexedDbAdapter(options: BrowserPersistenceOptions): 
 		scopeRegistry: {
 			async transition(scope, kind, expectedEpoch) {
 				const operation: ScopeTransitionOperation = { kind, expectedEpoch }
-				await outbox(scope, () => {}, undefined, operation)
-				return operation.result
+				const work = async () => {
+					await outbox(scope, () => {}, undefined, operation)
+					return operation.result
+				}
+				const result =
+					kind === 'retire'
+						? await eraseOnProtocolMismatch({ eraseIncompatibleStorage }, work)
+						: await work()
+				return result && 'storageErased' in result ? { epoch: 0, ...result } : result
 			},
 			epoch: (scope) => run(['scope-epoch', scope], (state) => state.epoch ?? 0),
 			advanceEpoch: (scope) =>

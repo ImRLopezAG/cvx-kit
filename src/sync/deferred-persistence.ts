@@ -64,6 +64,8 @@ export function deferredPersistence(
 			return driver?.durability
 		},
 		channel: invalidations,
+		eraseIncompatibleStorage: () =>
+			Promise.resolve(input).then((value) => value.eraseIncompatibleStorage?.()),
 		get handoff() {
 			return driver?.handoff
 		},

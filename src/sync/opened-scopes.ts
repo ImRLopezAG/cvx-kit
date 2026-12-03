@@ -1,3 +1,4 @@
+import { eraseOnProtocolMismatch } from './storage-protocol'
 import { SyncError } from './errors'
 import type { SyncPersistence } from './persistence'
 import type { SyncInvalidationChannel } from './channel'
@@ -38,6 +39,8 @@ const localChannels = new WeakMap<SyncPersistence, SyncInvalidationChannel>()
 export interface ScopeCleanupResult {
 	purged: string[]
 	superseded: string[]
+	code?: 'STORAGE_ERASED'
+	storageErased?: true
 }
 
 /** A retired session stays fenced; explicit activation starts a fresh lifetime. */
@@ -325,18 +328,23 @@ function resolvedScopeRegistry(options: OpenedScopeOptions & { adapter: SyncPers
 				throw new SyncError('Destructive cleanup requires a nonempty confirmed scope to keep')
 			const retained = new Set(ids)
 			const receipt: ScopeCleanupResult = { purged: [], superseded: [] }
-			await Promise.all(registrations.values())
-			for (const scope of await registry.list(deployment)) {
-				if (retained.has(scope)) continue
-				retired.add(scope)
-				const expectedEpoch = await registry.epoch(scope)
-				const result = await registry.transition(scope, 'retire', expectedEpoch)
-				if (result) {
-					receipt.purged.push(scope)
-					channel.publish({ scope, identity: null, kind: 'retire', origin, epoch: result.epoch })
-				} else receipt.superseded.push(scope)
-			}
-			return receipt
+			const result = await eraseOnProtocolMismatch(adapter, async () => {
+				await Promise.all(registrations.values())
+				for (const scope of await registry.list(deployment)) {
+					if (retained.has(scope)) continue
+					retired.add(scope)
+					const expectedEpoch = await registry.epoch(scope)
+					const result = await registry.transition(scope, 'retire', expectedEpoch)
+					if (result?.storageErased)
+						return { ...receipt, code: result.code, storageErased: true as const }
+					if (result) {
+						receipt.purged.push(scope)
+						channel.publish({ scope, identity: null, kind: 'retire', origin, epoch: result.epoch })
+					} else receipt.superseded.push(scope)
+				}
+				return receipt
+			})
+			return { ...receipt, ...result }
 		},
 	}
 }

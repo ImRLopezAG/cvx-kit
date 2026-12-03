@@ -1,5 +1,10 @@
 import {
 	assertStorageProtocol,
+	storageProtocol,
+	storageErased,
+	eraseOnProtocolMismatch,
+	kitSchemaRead,
+	dropKitSchema,
 	protocolDDL,
 	protocolInit,
 	protocolRead,
@@ -71,10 +76,26 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 	await database.execAsync(
 		'CREATE TABLE IF NOT EXISTS cvx_sync_epochs (scope TEXT PRIMARY KEY, epoch INTEGER NOT NULL)',
 	)
+	async function readProtocol(tx: SQLiteTransaction) {
+		const exists = await tx.getFirstAsync(
+			"SELECT 1 FROM sqlite_master WHERE name='cvx_sync_protocol' AND type='table'",
+		)
+		return exists ? (await tx.getFirstAsync<{ version: number }>(protocolRead))?.version : undefined
+	}
+	async function eraseIncompatibleStorage() {
+		let result
+		await database.withExclusiveTransactionAsync(async (tx) => {
+			if ((await readProtocol(tx)) === storageProtocol) return
+			const schema = await tx.getFirstAsync<{ objects: string }>(kitSchemaRead)
+			await tx.execAsync(dropKitSchema(schema!.objects))
+			result = storageErased
+		})
+		return result
+	}
 	async function transaction<T>(work: (tx: SQLiteTransaction) => Promise<T>): Promise<T> {
 		let result!: T
 		await database.withExclusiveTransactionAsync(async (tx) => {
-			assertStorageProtocol((await tx.getFirstAsync<{ version: number }>(protocolRead))?.version)
+			assertStorageProtocol(await readProtocol(tx))
 			result = await work(tx)
 		})
 		return result
@@ -121,56 +142,66 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 		})
 		return {
 			...snapshots,
+			eraseIncompatibleStorage,
+			purge: (scope) =>
+				eraseOnProtocolMismatch({ eraseIncompatibleStorage }, () => snapshots.purge(scope)),
 			withScopeEpoch: (scope, epoch) => makeAdapter({ scope, epoch }),
 			scopeRegistry: {
 				async transition(scope, kind, expectedEpoch) {
-					let result: ScopeTransitionResult | undefined
-					await transaction(async (tx) => {
-						const epoch =
-							(
-								await tx.getFirstAsync<{ epoch: number }>(
-									'SELECT epoch FROM cvx_sync_epochs WHERE scope=?',
-									scope,
-								)
-							)?.epoch ?? 0
-						if (expectedEpoch !== undefined && epoch !== expectedEpoch) return
-						const row = await tx.getFirstAsync<{ state: string }>(
-							'SELECT state FROM cvx_sync_scopes WHERE scope=?',
-							scope,
-						)
-						const state: SnapshotState = row ? JSON.parse(row.state) : emptySnapshotState()
-						const queue = await tx.getFirstAsync<{ state: string }>(
-							protocolSQL('SELECT state FROM cvx_sync_queue_meta WHERE scope=?'),
-							scope,
-						)
-						const meta: OutboxMeta = queue ? JSON.parse(queue.state) : emptyOutboxMeta()
-						const plan = planScopeTransition(
-							epoch,
-							kind,
-							state.markers.some((m) => m.key === null),
-							meta,
-						)
-						if (plan.purge) {
-							state.rows = []
-							state.markers = state.markers.filter((m) => m.key !== null)
-							if (kind === 'retire')
-								state.markers.push({ key: null, generation: crypto.randomUUID() })
-							await tx.runAsync(
-								'INSERT INTO cvx_sync_scopes(scope,state) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET state=excluded.state',
+					const work = async () => {
+						let result: ScopeTransitionResult | undefined
+						await transaction(async (tx) => {
+							const epoch =
+								(
+									await tx.getFirstAsync<{ epoch: number }>(
+										'SELECT epoch FROM cvx_sync_epochs WHERE scope=?',
+										scope,
+									)
+								)?.epoch ?? 0
+							if (expectedEpoch !== undefined && epoch !== expectedEpoch) return
+							const row = await tx.getFirstAsync<{ state: string }>(
+								'SELECT state FROM cvx_sync_scopes WHERE scope=?',
 								scope,
-								JSON.stringify(state),
 							)
-							await tx.runAsync(protocolSQL('DELETE FROM cvx_sync_writes WHERE scope=?'), scope)
-							await tx.runAsync(protocolSQL(putOutboxMeta), scope, JSON.stringify(meta))
-						}
-						await tx.runAsync(
-							'INSERT INTO cvx_sync_epochs(scope,epoch) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET epoch=excluded.epoch',
-							scope,
-							plan.epoch,
-						)
-						result = { epoch: plan.epoch, retirementEpoch: plan.retirementEpoch }
-					})
-					return result
+							const state: SnapshotState = row ? JSON.parse(row.state) : emptySnapshotState()
+							const queue = await tx.getFirstAsync<{ state: string }>(
+								protocolSQL('SELECT state FROM cvx_sync_queue_meta WHERE scope=?'),
+								scope,
+							)
+							const meta: OutboxMeta = queue ? JSON.parse(queue.state) : emptyOutboxMeta()
+							const plan = planScopeTransition(
+								epoch,
+								kind,
+								state.markers.some((m) => m.key === null),
+								meta,
+							)
+							if (plan.purge) {
+								state.rows = []
+								state.markers = state.markers.filter((m) => m.key !== null)
+								if (kind === 'retire')
+									state.markers.push({ key: null, generation: crypto.randomUUID() })
+								await tx.runAsync(
+									'INSERT INTO cvx_sync_scopes(scope,state) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET state=excluded.state',
+									scope,
+									JSON.stringify(state),
+								)
+								await tx.runAsync(protocolSQL('DELETE FROM cvx_sync_writes WHERE scope=?'), scope)
+								await tx.runAsync(protocolSQL(putOutboxMeta), scope, JSON.stringify(meta))
+							}
+							await tx.runAsync(
+								'INSERT INTO cvx_sync_epochs(scope,epoch) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET epoch=excluded.epoch',
+								scope,
+								plan.epoch,
+							)
+							result = { epoch: plan.epoch, retirementEpoch: plan.retirementEpoch }
+						})
+						return result
+					}
+					const result =
+						kind === 'retire'
+							? await eraseOnProtocolMismatch({ eraseIncompatibleStorage }, work)
+							: await work()
+					return result && 'storageErased' in result ? { epoch: 0, ...result } : result
 				},
 				async epoch(scope) {
 					return transaction(

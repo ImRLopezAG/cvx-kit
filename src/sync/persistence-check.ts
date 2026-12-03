@@ -257,7 +257,9 @@ export async function runPersistenceCheck(
 						state.held = false
 					})
 				})
-			await attempt(target, 'purge', () => driver.purge(target))
+			await attempt(target, 'purge', async () => {
+				await driver.purge(target)
+			})
 		}
 		cleanup.status = cleanup.failures.length ? 'failed' : 'passed'
 		observe(cleanup)

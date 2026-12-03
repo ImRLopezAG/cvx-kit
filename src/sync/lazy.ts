@@ -598,7 +598,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				return target!
 			})
 		}
-		const action = (invoke: (utils: KitUtils) => Promise<void>) => {
+		const action = <T>(invoke: (utils: KitUtils) => Promise<T>) => {
 			if (retired) return Promise.reject(state.error)
 			if (targetUtils && !released && !closed) return invoke(targetUtils)
 			return ready().then(() => {

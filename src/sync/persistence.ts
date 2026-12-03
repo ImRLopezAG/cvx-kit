@@ -24,6 +24,9 @@ import { refusalForStorage } from './refusal'
  * acknowledges them. Session recovery must not acknowledge them as completed deletions.
  */
 export interface SyncPersistence {
+	/** Privacy cleanup only: erase the entire backing store if its protocol is unknown.
+	 * Does not inspect payloads. Ordinary operations must still refuse that protocol. */
+	eraseIncompatibleStorage?(): Promise<StorageErasureResult | undefined>
 	/** Explicitly recover an unavailable connection before starting a new session.
 	 * No failed operation is replayed. Healthy connections may leave this as a no-op;
 	 * an adapter explicitly closed by its owner may reject. */
@@ -54,7 +57,7 @@ export interface SyncPersistence {
 	read(scope: string, key: string, policy?: RestorePolicy): Promise<string | undefined>
 	write(scope: string, key: string, snapshot: string, policy?: RetentionPolicy): Promise<Admission>
 	remove(scope: string, key: string): Promise<void>
-	purge(scope: string): Promise<void>
+	purge(scope: string): Promise<void | StorageErasureResult>
 	entries(scope: string): Promise<SnapshotEntry[]>
 	mark(scope: string, ...keys: (string | null)[]): Promise<void | MarkerVersion[]>
 	markerVersions(scope: string): Promise<MarkerVersion[]>
@@ -75,7 +78,13 @@ export interface ScopeRegistryPersistence {
 	register(deployment: string, scope: string): Promise<void>
 	list(deployment: string): Promise<string[]>
 }
-export type ScopeTransitionResult = { epoch: number; retirementEpoch?: number }
+export type StorageErasureResult = { code: 'STORAGE_ERASED'; storageErased: true }
+export type ScopeTransitionResult = {
+	epoch: number
+	retirementEpoch?: number
+	code?: 'STORAGE_ERASED'
+	storageErased?: true
+}
 
 /** Shared transition policy; adapters apply the plan inside their storage transaction. */
 export function planScopeTransition(

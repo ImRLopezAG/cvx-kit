@@ -44,9 +44,6 @@ test('IndexedDB refuses a future protocol on open and before reading the outbox'
 			}),
 		).rejects.toMatchObject({ code: 'STORAGE_UNAVAILABLE', reason: 'unsupported' })
 		expect(read).toBe(false)
-		await expect(adapter.scopeRegistry!.transition('A', 'retire')).rejects.toMatchObject({
-			code: 'STORAGE_UNAVAILABLE',
-		})
 		await expect(indexedDbAdapter({ indexedDB, name })).rejects.toMatchObject({
 			code: 'STORAGE_UNAVAILABLE',
 			reason: 'unsupported',
@@ -114,9 +111,6 @@ for (const kind of ['node', 'expo'] as const)
 				}),
 			).rejects.toMatchObject({ code: 'STORAGE_UNAVAILABLE', reason: 'unsupported' })
 			expect(read).toBe(false)
-			await expect(adapter.scopeRegistry!.transition('A', 'retire')).rejects.toMatchObject({
-				code: 'STORAGE_UNAVAILABLE',
-			})
 			if (kind === 'node') expect(() => nodeAdapter(path)).toThrow(/protocol/i)
 			else await expect(expoAdapter(handle!)).rejects.toMatchObject({ code: 'STORAGE_UNAVAILABLE' })
 			raw.exec('UPDATE cvx_sync_protocol SET version=1 WHERE id=1')

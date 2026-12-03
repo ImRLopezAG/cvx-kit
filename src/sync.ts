@@ -9,6 +9,7 @@ export type {
 	Admission,
 	MarkerVersion,
 	PersistenceCleanup,
+	StorageErasureResult,
 } from './sync/persistence'
 export { createMemoryInvalidationChannel } from './sync/channel'
 export type { SyncInvalidation, SyncInvalidationChannel } from './sync/channel'

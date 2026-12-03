@@ -1,5 +1,10 @@
 import {
 	assertStorageProtocol,
+	storageProtocol,
+	storageErased,
+	eraseOnProtocolMismatch,
+	kitSchemaRead,
+	dropKitSchema,
 	protocolDDL,
 	protocolInit,
 	protocolRead,
@@ -33,7 +38,10 @@ import {
 export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<void> } {
 	const database = new DatabaseSync(path)
 	function assertProtocol() {
-		const version = database.prepare(protocolRead).get()?.version
+		const exists = database
+			.prepare("SELECT 1 FROM sqlite_master WHERE name='cvx_sync_protocol' AND type='table'")
+			.get()
+		const version = exists ? database.prepare(protocolRead).get()?.version : undefined
 		// SAFETY: the INTEGER column is validated by strict equality inside assertStorageProtocol;
 		// missing or malformed SQLite values cannot equal the supported numeric protocol.
 		assertStorageProtocol(version as number | undefined)
@@ -125,6 +133,24 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 			throw error
 		}
 	}
+	async function eraseIncompatibleStorage() {
+		database.exec('BEGIN EXCLUSIVE')
+		try {
+			const exists = database
+				.prepare("SELECT 1 FROM sqlite_master WHERE name='cvx_sync_protocol' AND type='table'")
+				.get()
+			if (exists && database.prepare(protocolRead).get()?.version === storageProtocol) {
+				database.exec('COMMIT')
+				return
+			}
+			database.exec(dropKitSchema(String(database.prepare(kitSchemaRead).get()!.objects)))
+			database.exec('COMMIT')
+			return storageErased
+		} catch (cause) {
+			if (database.isTransaction) database.exec('ROLLBACK')
+			throw cause
+		}
+	}
 	function makeAdapter(bound?: {
 		scope: string
 		epoch: number
@@ -147,49 +173,58 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 			work()
 		}
 		return {
+			eraseIncompatibleStorage,
 			withScopeEpoch: (scope, epoch) => makeAdapter({ scope, epoch }),
 			durability: path === ':memory:' ? 'memory' : 'persistent',
 			scopeRegistry: {
 				async transition(scope, kind, expectedEpoch) {
-					return transaction(() => {
-						const epoch = Number(
-							database.prepare('SELECT epoch FROM cvx_sync_epochs WHERE scope=?').get(scope)
-								?.epoch ?? 0,
-						)
-						if (expectedEpoch !== undefined && epoch !== expectedEpoch) {
-							return
-						}
-						const row = database
-							.prepare(protocolSQL('SELECT state FROM cvx_sync_queue_meta WHERE scope=?'))
-							.get(scope)
-						const meta: OutboxMeta = row ? JSON.parse(String(row.state)) : emptyOutboxMeta()
-						const marked = !!database
-							.prepare('SELECT identity FROM cvx_sync_pending WHERE scope=? AND identity=?')
-							.get(scope, 'null')
-						const plan = planScopeTransition(epoch, kind, marked, meta)
-						if (plan.purge) {
-							purge.run(scope)
-							database.prepare(protocolSQL('DELETE FROM cvx_sync_writes WHERE scope=?')).run(scope)
-							database.prepare(protocolSQL(putOutboxMeta)).run(scope, JSON.stringify(meta))
-							if (kind === 'retire')
-								database
-									.prepare(
-										'INSERT INTO cvx_sync_pending(scope,identity,generation) VALUES(?,?,?) ON CONFLICT(scope,identity) DO UPDATE SET generation=excluded.generation',
-									)
-									.run(scope, 'null', crypto.randomUUID())
-							else
-								database
-									.prepare('DELETE FROM cvx_sync_pending WHERE scope=? AND identity=?')
-									.run(scope, 'null')
-						}
-						database
-							.prepare(
-								'INSERT INTO cvx_sync_epochs(scope,epoch) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET epoch=excluded.epoch',
+					const work = async () =>
+						transaction(() => {
+							const epoch = Number(
+								database.prepare('SELECT epoch FROM cvx_sync_epochs WHERE scope=?').get(scope)
+									?.epoch ?? 0,
 							)
-							.run(scope, plan.epoch)
+							if (expectedEpoch !== undefined && epoch !== expectedEpoch) {
+								return
+							}
+							const row = database
+								.prepare(protocolSQL('SELECT state FROM cvx_sync_queue_meta WHERE scope=?'))
+								.get(scope)
+							const meta: OutboxMeta = row ? JSON.parse(String(row.state)) : emptyOutboxMeta()
+							const marked = !!database
+								.prepare('SELECT identity FROM cvx_sync_pending WHERE scope=? AND identity=?')
+								.get(scope, 'null')
+							const plan = planScopeTransition(epoch, kind, marked, meta)
+							if (plan.purge) {
+								purge.run(scope)
+								database
+									.prepare(protocolSQL('DELETE FROM cvx_sync_writes WHERE scope=?'))
+									.run(scope)
+								database.prepare(protocolSQL(putOutboxMeta)).run(scope, JSON.stringify(meta))
+								if (kind === 'retire')
+									database
+										.prepare(
+											'INSERT INTO cvx_sync_pending(scope,identity,generation) VALUES(?,?,?) ON CONFLICT(scope,identity) DO UPDATE SET generation=excluded.generation',
+										)
+										.run(scope, 'null', crypto.randomUUID())
+								else
+									database
+										.prepare('DELETE FROM cvx_sync_pending WHERE scope=? AND identity=?')
+										.run(scope, 'null')
+							}
+							database
+								.prepare(
+									'INSERT INTO cvx_sync_epochs(scope,epoch) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET epoch=excluded.epoch',
+								)
+								.run(scope, plan.epoch)
 
-						return { epoch: plan.epoch, retirementEpoch: plan.retirementEpoch }
-					})
+							return { epoch: plan.epoch, retirementEpoch: plan.retirementEpoch }
+						})
+					const result =
+						kind === 'retire'
+							? await eraseOnProtocolMismatch({ eraseIncompatibleStorage }, work)
+							: await work()
+					return result && 'storageErased' in result ? { epoch: 0, ...result } : result
 				},
 				async epoch(scope) {
 					return transaction(() => {
@@ -325,11 +360,13 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 				})
 			},
 			async purge(scope) {
-				return transaction(() => {
-					mutate(scope, () => {
-						purge.run(scope)
-					})
-				})
+				return eraseOnProtocolMismatch({ eraseIncompatibleStorage }, async () =>
+					transaction(() => {
+						mutate(scope, () => {
+							purge.run(scope)
+						})
+					}),
+				)
 			},
 			async entries(scope) {
 				return transaction(() => {

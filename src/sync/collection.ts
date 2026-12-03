@@ -1,4 +1,6 @@
 import { SyncError } from './errors'
+import { eraseOnProtocolMismatch } from './storage-protocol'
+import type { StorageErasureResult } from './persistence'
 import {
 	captureAdmission,
 	checkAdmission,
@@ -158,7 +160,7 @@ export interface KitUtils extends UtilsRecord {
 	awaitSync: () => Promise<void>
 	refresh: () => Promise<void>
 	retryPersistence: () => Promise<void>
-	purge: () => Promise<void>
+	purge: () => Promise<void | StorageErasureResult>
 	close: () => Promise<void>
 	release: () => Promise<void>
 	getWriteState: () => KitWriteState
@@ -2590,13 +2592,21 @@ function session(
 		for (const s of sources) s.stop(new SyncError('Collection scope purged'), false, publish)
 		const marking = ledger.run('purge-mark', 'purge', undefined, () => store.mark([null], false))
 		if (publish) broadcast(null)
-		await enqueue('purge', 'purge', async () => {
-			await marking
-			await store.purge(false)
-			await queue.purge()
+		const result = await eraseOnProtocolMismatch(persistence.adapter, () =>
+			enqueue('purge', 'purge', async () => {
+				await marking
+				await store.purge(false)
+				await queue.purge()
+				fence.clear()
+				acks.clear()
+			}),
+		)
+		if (result?.storageErased) {
+			await queue.purge(result)
 			fence.clear()
 			acks.clear()
-		})
+		}
+		return result
 	}
 	async function close(retirement?: ScopeRetiredError) {
 		if (!closed) {

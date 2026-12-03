@@ -103,7 +103,7 @@ const clientRechecks = new WeakMap<KitClient, () => void>()
 export const recheckClient = (client: KitClient) => clientRechecks.get(client)?.()
 /** One attempt per refused query, shared by lazy display and attached engines. */
 const recoveries = new WeakMap<KitClient, Map<string, ReturnType<typeof recoveryGuard>>>()
-export function refusalRecovery(client: KitClient, identity: string) {
+export function refusalRecovery(client: KitClient, identity: string, retry?: () => void) {
 	let queries = recoveries.get(client)
 	if (!queries) recoveries.set(client, (queries = new Map()))
 	const entries = queries
@@ -115,15 +115,23 @@ export function refusalRecovery(client: KitClient, identity: string) {
 	}
 	const current = recovery
 	current.owners++
+	const onRetry = retry ? () => retry() : undefined
+	if (onRetry) current.retries.add(onRetry)
 	let released = false
 	return {
 		refuse: current.refuse,
 		accept: current.accept,
 		request: current.request,
+		failed: current.failed,
+		attempt: current.attempt,
 		release() {
 			if (released) return
 			released = true
-			if (--current.owners === 0 && entries.get(identity) === current) entries.delete(identity)
+			if (onRetry) current.retries.delete(onRetry)
+			if (--current.owners === 0) {
+				current.accept()
+				if (entries.get(identity) === current) entries.delete(identity)
+			}
 		},
 	}
 }
@@ -616,7 +624,7 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 			restarting.add(base)
 			// This socket refreshes every refused query, including ones whose peers
 			// announce recovery later while their own answers are still pending.
-			for (const recovery of recoveries.get(client)?.values() ?? []) recovery.request()
+			for (const recovery of recoveries.get(client)?.values() ?? []) recovery.attempt()
 			// A new socket discards RemoteQuerySet, reauthenticates and reissues all queries,
 			// including queries kept subscribed by a consumer outside this kit.
 			void manager
@@ -678,20 +686,62 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 /** Shared attempt state is retained only while a collection owns it. */
 function recoveryGuard() {
 	let refused = false,
-		requested = false
+		requested = false,
+		started = false,
+		automatic = false,
+		attempts = 0
+	let timer: ReturnType<typeof setTimeout> | undefined
+	const retries = new Set<() => void>()
+	const cancel = () => {
+		if (timer) clearTimeout(timer)
+		timer = undefined
+	}
 	return {
 		owners: 0,
+		retries,
 		refuse() {
 			if (!refused) requested = false
 			refused = true
 		},
 		accept() {
 			refused = false
+			requested = false
+			started = automatic = false
+			attempts = 0
+			cancel()
 		},
 		request() {
 			if (!refused || requested) return false
 			requested = true
 			return true
+		},
+		/** One socket refresh consumes the attempt for every refused query on it. */
+		attempt() {
+			if (!refused) return
+			requested = true
+			attempts++
+			cancel()
+		},
+		failed(cause: unknown) {
+			if (!refused) return
+			if (cause !== null && typeof cause === 'object' && 'data' in cause) {
+				started = true
+				automatic = false
+				cancel()
+				return
+			}
+			if (!started) {
+				started = automatic = true
+			}
+			const delay = [1000, 5000, 30000][attempts]
+			if (!automatic || timer || delay === undefined) return
+			timer = setTimeout(() => {
+				timer = undefined
+				if (!refused || !automatic) return
+				requested = false
+				for (const retry of retries) retry()
+			}, delay)
+			timer.unref?.()
 		},
 	}
 }

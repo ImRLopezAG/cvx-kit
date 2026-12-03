@@ -473,6 +473,12 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 			confirming ||
 			(sameScope && retirement instanceof ScopeRetiredError && retirement.storageReplaced)
 		const previous = completion
+		// Same-scope confirmation replaces the engine, not the refusal cycle.
+		const recoveryHandoff = preserve
+			? [...retiring.sources].map((source) =>
+					refusalRecovery(clientBoundary(inputOptions.client, inputOptions.auth), source.refusal),
+				)
+			: []
 		const cancelled = deferred<void>()
 		if (confirming) cancelConfirmation = () => cancelled.resolve()
 		const detach = () => {
@@ -531,24 +537,30 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 			if (!displayOpening) for (const binding of collections.values()) binding.reopen(options)
 			switching = false
 			failed = false
-		})().catch((cause) => {
-			if (cause instanceof ScopeRetiredError && (closed || epoch !== generation)) return
-			if (epoch === generation) {
-				failed = true
-				initialScope = null
-				if (
-					confirming &&
-					(hookRejected || !('close' in inputOptions.client) || cause instanceof ScopeRetiredError)
-				) {
-					for (const binding of collections.values()) binding.detach()
-					void retiring.close().catch(() => {})
+		})()
+			.catch((cause) => {
+				if (cause instanceof ScopeRetiredError && (closed || epoch !== generation)) return
+				if (epoch === generation) {
+					failed = true
+					initialScope = null
+					if (
+						confirming &&
+						(hookRejected ||
+							!('close' in inputOptions.client) ||
+							cause instanceof ScopeRetiredError)
+					) {
+						for (const binding of collections.values()) binding.detach()
+						void retiring.close().catch(() => {})
+					}
+					if (hookRejected || (confirming && cause instanceof ScopeRetiredError))
+						for (const listener of scopeErrors)
+							listener(cause instanceof Error ? cause : new Error(String(cause)))
 				}
-				if (hookRejected || (confirming && cause instanceof ScopeRetiredError))
-					for (const listener of scopeErrors)
-						listener(cause instanceof Error ? cause : new Error(String(cause)))
-			}
-			throw cause
-		})
+				throw cause
+			})
+			.finally(() => {
+				for (const recovery of recoveryHandoff) recovery.release()
+			})
 		return completion
 	}
 	return {
@@ -1110,7 +1122,7 @@ function collectionForSession<
 		// SAFETY: a session id binds its first declaration; repeated callers share that collection.
 		return existing.collection as KitCollection<R, M, P>
 	}
-	let recovery = refusalRecovery(client, refusal)
+	let recovery = refusalRecovery(client, refusal, recover)
 	type RefusalReceipt = { evidence: object | undefined; denied: boolean }
 	const refusedSubscriptions = new Map<DefaultFunctionArgs, RefusalReceipt>()
 	const admitResult = (args: DefaultFunctionArgs) => {
@@ -1431,8 +1443,9 @@ function collectionForSession<
 					if (bindUtils && !terminal()) return () => {}
 					throw new Error('Collection is closed')
 				}
-				recovery.release()
-				recovery = refusalRecovery(client, refusal)
+				const previousRecovery = recovery
+				recovery = refusalRecovery(client, refusal, recover)
+				previousRecovery.release()
 				if (refused) recovery.refuse()
 				runtime.start()
 				first = deferred<void>()
@@ -1628,8 +1641,13 @@ function collectionForSession<
 	function fail(cause: unknown) {
 		if (stopped || runtime.closed) return
 		publicationGeneration++
-		if (options.isRefusal?.(cause) ?? queryRefusal(cause)) runtime.deny(refusal, cause)
-		else {
+		if (options.isRefusal?.(cause) ?? queryRefusal(cause)) {
+			// A retry's repeated plain failure extends this local refusal. Broadcasting
+			// it again would revoke peers that already obtained their own newer answer.
+			const publish = !refused || (cause !== null && typeof cause === 'object' && 'data' in cause)
+			runtime.deny(refusal, cause, publish)
+			if (!options.pending) recovery.failed(cause)
+		} else {
 			error = stateError(cause)
 			status = 'stale'
 			first.reject(cause)
@@ -1739,7 +1757,7 @@ function collectionForSession<
 			collectionDeclarations.set(collection, declaration(nextArgs))
 			recovery.release()
 			refusal = refusalIdentity(scope, name, nextArgs)
-			recovery = refusalRecovery(client, refusal)
+			recovery = refusalRecovery(client, refusal, recover)
 			key = JSON.stringify([
 				1,
 				scope,
@@ -2137,6 +2155,16 @@ function collectionForSession<
 		]),
 	) as Functions<P>
 
+	function recover() {
+		if (options.pending || stopped || !refused || !refusedSubscriptions.size || !recovery.request())
+			return
+		if (restartClientQueries(client)) return
+		recovery.attempt()
+		paginated?.stop()
+		for (const page of pages) page.release()
+		pages.length = 0
+		open(initialArgs, null)
+	}
 	runtime.sources.add({
 		get lifetimeEnded() {
 			return lifetimeEnded.promise
@@ -2153,14 +2181,7 @@ function collectionForSession<
 		refusal,
 		key,
 		notify: notifyState,
-		recover() {
-			if (stopped || !refused || !refusedSubscriptions.size || !recovery.request()) return
-			if (restartClientQueries(client)) return
-			paginated?.stop()
-			for (const page of pages) page.release()
-			pages.length = 0
-			open(initialArgs, null)
-		},
+		recover,
 		evict() {
 			evicted = true
 		},

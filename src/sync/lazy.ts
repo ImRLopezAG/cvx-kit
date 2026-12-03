@@ -386,7 +386,11 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				displayRecovery?.guard.release()
 				displayRecovery = {
 					identity,
-					guard: refusalRecovery(clientBoundary(input.client, input.auth), identity),
+					guard: refusalRecovery(clientBoundary(input.client, input.auth), identity, () => {
+						if (target || !displayRefused || !displayEligible()) return
+						if (recoveryFor(identity).request())
+							restartClientQueries(clientBoundary(input.client, input.auth))
+					}),
 				}
 			}
 			return displayRecovery.guard
@@ -484,6 +488,8 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			if (input.isRefusal?.(cause) ?? queryRefusal(cause)) {
 				denyDisplayReceipts()
 				clearDisplay()
+				const identity = displayIdentity()
+				if (identity) recoveryFor(identity).failed(cause)
 			}
 			state = { status: 'error', error: stateError(cause), hasMore: false }
 			notify()
@@ -872,6 +878,8 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			},
 			invalidateDisplay() {
 				cancelAdmissions(new ScopeRetiredError())
+				displayRecovery?.guard.release()
+				displayRecovery = undefined
 				if (target) return
 				subscriptions.hold()
 				stopDisplay?.()

@@ -216,6 +216,10 @@ Queries may return an object, null, an array of objects, or a native Convex page
 
 Keep a collection consumer above a Suspense boundary when it must subscribe while that boundary's child loads. In controlled same-component comparisons, both plain Convex hooks and a paginated collection consumed through `useLiveQuery` register the first page before a separately suspended or effect-loaded editor resolves; suspending the whole panel defers both. Creating the collection with `useMemo` does not itself start an unused subscription. Route arguments must already be available at the consumer's first render to join that initial batch.
 
+Plain server query errors without `ConvexError` data still hide rows and set the durable refusal fence. The kit requests up to three fresh answers, waiting 1 second, then 5 seconds, then 30 seconds between attempts. An outstanding peer recovery counts toward that budget; repeated failures do not replenish it. Structured app errors with `.data` are not retried, and a later structured error stops remaining retries. Success, release, scope change and close cancel the old cycle. Repeated plain failures in the same local refusal cycle do not announce another refusal to peers that have already obtained their own newer answer. A later refusal after local recovery starts a new cycle.
+
+Native retries restart the shared socket, reauthenticate and resubscribe every active query because re-subscribing one deduplicated SDK query cannot force a new answer while another consumer retains it. Outstanding mutations retain the SDK's request IDs. Several refused queries on one client share each restart. This adds server work during overload, and separate tabs each have their own bounded budget. Custom transports reopen the affected subscription and must deliver a genuinely new answer. No retry or peer notification alone reveals rows or clears a refusal.
+
 ## Adapters and saved rows
 
 | Entry                  | Constructor                        | Runtime                                                                                                                   |

@@ -12,6 +12,20 @@ are this file's matching section.
 
 ## [Unreleased]
 
+## [2.0.0-rc.20]
+
+Fixes what one application found on rc.19. All changes are in the experimental sync module.
+
+### Fixed (experimental sync)
+
+- A collection opened again while its query was still refused (`setScope(null)` then the same scope, a new kit on the same client, or a reload) stayed in `loading` without end. It now reads `error` with the code `QUERY_REFUSED`, and `awaitSync()` rejects. The server's original message is not kept across reopening; the message says the collection is waiting for a new answer from the server.
+- When a refusal ended in one tab, the same viewer's other tabs stayed empty until the server happened to send them a new answer for that query, which might not come. The tab whose refusal ended now asks the others to fetch their own answer. A tab shows rows only from its own answer from the server for its own confirmed viewer; another tab's message never brings rows back.
+
+### Changed (experimental sync)
+
+- To fetch that new answer on the native Convex client, the kit reconnects the client's socket, once per refusal. Every query on that client is asked again and requests in flight are sent again with their original ids, as on any reconnect. A custom transport is resubscribed instead and must deliver a new answer, not a remembered one.
+- A refusal seen through another tab has the code `QUERY_REFUSED`. It was `QUERY_FAILED`.
+
 ## [2.0.0-rc.19]
 
 Fixes what one application found on rc.17 and a privacy defect present in every earlier release candidate. All changes are in the experimental sync module.

@@ -33,15 +33,6 @@ migration when declarations preserve the same fields and indexes.
   peer recovery asks each tab to obtain its own answer. Chrome is the priority
   browser. See the [sync guide](skills/cvx-kit/references/sync.md) for guarantees.
 
-### Fixed
-
-- Sync storage upgrades preserve queued commands and fence older tabs until reload.
-  Retained mutation replies have separate count and byte limits and no longer
-  block admission to an otherwise empty write queue.
-- Sync `canDeliver` reports delivery eligibility, including whether pending work
-  can progress. It can be false while connected when every write is blocked;
-  use `online` for connectivity and `pauseReason` to explain delivery pauses.
-
 ### Breaking changes and migration
 
 - Replace `zodTable`, `zodVariantTable`, `zodContract` and
@@ -75,6 +66,30 @@ migration when declarations preserve the same fields and indexes.
   `cvx-kit/zod/classic` still install methods on import. The explicit Mini
   installer is available at `cvx-kit/zod/install`. The `k` namespace retains its
   validator factories together.
+
+## [2.0.0-rc.22]
+
+Fixes what one application found on rc.20 with several tabs open and writes made around a reconnect. All changes are in the sync module. **Reload every open tab after upgrading:** this release changes the stored format, and a tab still running an earlier release candidate stops syncing (its collections read `stale`, storage unavailable) until it is reloaded.
+
+### Fixed (sync)
+
+- A write could be reported as failed although the server had applied it. With two or more tabs of the same viewer open, another tab could deliver a write stored by the first; the first tab then found its record gone and rejected the caller with “Write retired without a local native result”. The tab that delivers a write now stores the mutation's real result, or the server's rejection, and the tab that made the write settles its caller with it. Any tab can still deliver any stored write.
+- A write made in the moment after a reconnect, while the same viewer was being confirmed again, was rejected with `VIEWER_UNCONFIRMED` and not sent. It is now stored and sent once the viewer is confirmed, like a write made offline. A cleared sign-in or a different viewer is still rejected.
+- A write that was acknowledged, rejected or discarded while saved rows were being prepared could have its predicted change applied again.
+- A caller could wait without end when the Convex client was closed. It now rejects with `WRITE_STORED_ON_CLOSE` when the write is stored and unsent, or `WRITE_OUTCOME_UNKNOWN` when it was sent and no result exists.
+- Every rejection the kit creates has a `code`. A write whose result cannot be recovered rejects with `WRITE_OUTCOME_UNKNOWN`; the kit never reports it as a server failure.
+
+### Added (sync)
+
+- After a query fails with a plain server error (no `ConvexError` data), the kit asks the server again by itself: after 1 s, 5 s and 30 s, at most three times per refusal. Rows stay hidden until the server answers that query successfully. A structured `ConvexError` is not retried. On the native client each attempt reconnects the socket, so every query on that client is asked again.
+- A stored format number. A tab that finds a format newer than it understands stops reading and writing the store and reports storage as unavailable. Sign-out cleanup (`kit.purge`, `purgeOtherScopes`, scope retirement) still erases: if it cannot read the format it erases the whole store and returns `STORAGE_ERASED`, or `STORAGE_ERASURE_PENDING` while another tab keeps the store open.
+
+### Changed (sync)
+
+- `canDeliver` means a write can be sent now. It is `false` while connected when every waiting write is blocked. Use `online` for the connection. An app that takes its offline path on `canDeliver === false` now also takes it in that case.
+- Results kept for another tab have their own limits: 100 results and 1 MiB per scope, 64 KiB each, removed after five minutes, oldest first. A tab whose result was removed gets `WRITE_OUTCOME_UNKNOWN`.
+- A repeated plain failure in one tab no longer clears the rows of another tab that has its own successful answer.
+- A tab running rc.21 or earlier cannot erase the store after it has been upgraded; run sign-out cleanup from a reloaded tab.
 
 ## [2.0.0-rc.21]
 

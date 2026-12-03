@@ -3,12 +3,10 @@
 All notable changes to cvx-kit are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-**Semver contract (from 0.1.0):** while on 0.x, breaking changes land only on
-minor bumps; patches are additive or fixes. The breaking window formally
-closes at the follow-up consolidation release (package-name decision + full
-export-name API audit) — until then, the six 0.1.0 helper surfaces may still
-be renamed in a minor. Every release tag gets a GitHub Release whose notes
-are this file's matching section.
+**Semver contract (2.x):** breaking changes land only in major releases.
+This applies to every public entry, including sync. Minor releases add
+compatible features; patches contain compatible fixes. Every release tag
+gets a GitHub Release whose notes are this file's matching section.
 
 ## [Unreleased]
 

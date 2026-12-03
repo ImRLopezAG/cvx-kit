@@ -269,6 +269,15 @@ function rewrite(path, source, program, options) {
 				(property) => !unit.foreignProperties?.has(property),
 			)
 	const left = decideComponents(ctx, units)
+	for (const unit of units)
+		walk(unit.node, (node) => {
+			if (node.type !== 'CallExpression' || node.callee.type !== 'Identifier') return
+			if (ctx.kit.get(node.callee.name)?.imported !== 'zodContract') return
+			if (isShadowed(node.callee, node.callee.name, ctx.parents)) return
+			const argument = node.arguments[0]
+			if (argument && (left.has(unit) || !isSchemaExpression(ctx, argument)))
+				addManual(ctx, unit, argument, 'contract-schema-unproven')
+		})
 	if (ctx.kConflict && units.some((unit) => unit.edits.length > 0)) {
 		const skipped = [{ ...siteAt(ctx, ctx.kConflict), code: 'k-conflict' }]
 		return result(path, source, 'untouched', { skipped })

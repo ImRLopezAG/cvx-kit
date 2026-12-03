@@ -1,0 +1,31 @@
+// @vitest-environment node
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { expect, it } from 'vite-plus/test'
+import { run } from '../index.mjs'
+
+function migrate(files, body) {
+	const root = mkdtempSync(join(tmpdir(), 'cvx-migration-dry-run-'))
+	try {
+		for (const [path, source] of Object.entries(files)) {
+			mkdirSync(join(root, path, '..'), { recursive: true })
+			writeFileSync(join(root, path), source)
+		}
+		return body(root)
+	} finally {
+		rmSync(root, { recursive: true, force: true })
+	}
+}
+
+it('reports a renamed contract whose imported schema remains Zod', () => {
+	migrate({
+		'validators.ts': "import { z } from 'zod'\nexport const dateRange = z.object({}).superRefine(() => {})",
+		'contracts.ts': "import { zodContract } from 'cvx-kit/contracts'\nimport { dateRange } from './validators'\nexport const reportInput = zodContract(dateRange)",
+	}, (root) => {
+		const { report } = run(['.', '--write'], root)
+		const file = report.files.find(({ path }) => path === 'contracts.ts')
+		expect(file.skipped).toContainEqual(expect.objectContaining({ line: 3, text: 'dateRange', code: 'contract-schema-unproven' }))
+		expect(report.codes['contract-schema-unproven']).toContain('kContract')
+	})
+})

@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
+import { ConvexError } from 'convex/values'
 import { createKit, memoryAdapter, type KitClient, type SyncPersistence } from '../src/sync'
 import { createMemoryInvalidationChannel } from '../src/sync/channel'
 import { nativeClient } from './fixture-sync/native-client'
@@ -118,7 +119,7 @@ for (const copies of [1, 2])
 			await expect.poll(() => callbacks.length).toBe(copies)
 			for (const callback of callbacks) callback.success([{ _id: 'old' }])
 			await rows.utils.awaitSync()
-			callbacks[0]!.error(new Error('Access refused'))
+			callbacks[0]!.error(new ConvexError({ code: 'DENIED', message: 'Access refused' }))
 			await expect(rows.utils.awaitSync()).rejects.toThrow('Access refused')
 			const identity = 'refusal:' + JSON.stringify(['A', 'peer:rows', {}])
 			channel.publish({ scope: 'B', origin: 'peer', kind: 'recover', identity })

@@ -9,7 +9,7 @@ import {
 	makeFunctionReference,
 	paginationOptsValidator,
 } from 'convex/server'
-import { v } from 'convex/values'
+import { ConvexError, v } from 'convex/values'
 import { createLiveQueryCollection, eq } from '@tanstack/db'
 import { type KitClient, kitCollection, memoryAdapter } from '../src/sync'
 import { transport } from './fixture-sync/transport'
@@ -21,7 +21,8 @@ const schema = defineSchema({
 export const list = queryGeneric({
 	args: {},
 	handler: async (ctx) => {
-		if (!(await ctx.auth.getUserIdentity())) throw new Error('Access refused')
+		if (!(await ctx.auth.getUserIdentity()))
+			throw new ConvexError({ code: 'DENIED', message: 'Access refused' })
 		return ctx.db.query('contacts').collect()
 	},
 })

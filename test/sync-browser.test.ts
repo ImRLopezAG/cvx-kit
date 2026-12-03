@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { IDBFactory } from 'fake-indexeddb'
+import { ConvexError } from 'convex/values'
 import { expect, test, vi } from 'vite-plus/test'
 import { checkPersistence } from '../src/sync'
 import { indexedDbAdapter } from '../src/sync/browser'
@@ -162,6 +163,7 @@ test('a timed-out refusal marker remains failed in the session ledger until reco
 		})
 		const blocker = other.transaction('scopes', 'readwrite')
 		let hold = true
+		let firstCloseError: unknown
 		const keep = () => {
 			const read = blocker.objectStore('scopes').get('s')
 			read.onsuccess = () => {
@@ -170,8 +172,15 @@ test('a timed-out refusal marker remains failed in the session ledger until reco
 		}
 		keep()
 		try {
-			fail(new Error('Access refused'))
-			const closed = expect(rows.utils.close()).rejects.toMatchObject({ reason: 'timeout' })
+			fail(new ConvexError({ code: 'DENIED', message: 'Access refused' }))
+			const closing = rows.utils.close().catch((error) => {
+				firstCloseError = error
+				throw error
+			})
+			const closed = expect(closing).rejects.toMatchObject({
+				code: 'STORAGE_UNAVAILABLE',
+				reason: 'timeout',
+			})
 			await vi.advanceTimersByTimeAsync(21)
 			await closed
 			expect(rows.toArray).toEqual([])
@@ -183,7 +192,11 @@ test('a timed-out refusal marker remains failed in the session ledger until reco
 			})
 			other.close()
 			await rows.utils.retryPersistence()
-			await rows.utils.close()
+			expect(rows.utils.getState().persistenceError).toBeUndefined()
+			expect(await driver.entries('s')).toEqual([])
+			expect(await driver.pending('s')).toContain('refusal:' + JSON.stringify(['s', 'tasks:list', {}]))
+			// Persistence recovers independently; close retains its original outcome.
+			await expect(rows.utils.close()).rejects.toBe(firstCloseError)
 			await driver.close()
 		}
 	} finally {

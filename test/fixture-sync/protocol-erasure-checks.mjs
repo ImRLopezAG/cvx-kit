@@ -12,6 +12,14 @@ export async function protocolErasureChecks({context,ready,saveEvidence}) {
   await peer.evaluate(async name=>{globalThis.erasurePeer=await syncTest.registryRecoveryBrowser({name});await erasurePeer.live();await erasurePeer.raw.write('B','private','previous-user');globalThis.erasureOld=erasurePeer.raw.withScopeEpoch('A',await erasurePeer.raw.scopeRegistry.epoch('A'))},name)
   const receipt=await eraser.evaluate(async({name,protocol,method})=>{
    const a=await syncTest.indexedDbAdapter({name}),registry=syncTest.openedScopeRegistry({adapter:a,deployment:'test'})
+   globalThis.erasureCleanupFailures=[]
+   const closeIncompatible=async(owner,label)=>{
+    try{await owner.close()}
+    catch(error){
+     if(!(error instanceof syncTest.PersistenceUnavailableError)||error.code!=='STORAGE_UNAVAILABLE'||error.reason!=='unsupported')throw error
+     erasureCleanupFailures.push({owner:label,code:error.code,reason:error.reason})
+    }
+   }
    await a.outbox('B',s=>s.entries.push({id:'private-write',name:'x:write',args:'{"private":true}',fingerprint:'rows\nwrite',createdAt:Date.now()}))
    const r=indexedDB.open(name),raw=await new Promise((yes,no)=>{r.onsuccess=()=>yes(r.result);r.onerror=()=>no(r.error)})
    await new Promise((yes,no)=>{const tx=raw.transaction('scopes','readwrite');const s=tx.objectStore('scopes');protocol===null?s.delete(['storage-protocol']):s.put(protocol,['storage-protocol']);tx.oncomplete=yes;tx.onabort=()=>no(tx.error)})
@@ -19,14 +27,16 @@ export async function protocolErasureChecks({context,ready,saveEvidence}) {
    try {
     if(method.startsWith('fresh')) {
      const input=syncTest.indexedDbAdapter({name}),fresh=syncTest.openedScopeRegistry({adapter:input,deployment:'test'})
-     if(method==='freshOtherScopes')try{return await fresh.purgeOtherScopes({keep:'B'})}finally{fresh.close()}
+     if(method==='freshOtherScopes')try{return await fresh.purgeOtherScopes({keep:'B'})}finally{await closeIncompatible(fresh,'fresh-registry')}
      const kit=syncTest.createKit({adapter:fresh.adapter,scope:'A',client:{onUpdate(){const stop=()=>{};return Object.assign(stop,{unsubscribe:stop,getCurrentValue:()=>[]})},mutation:async()=>null}})
-     try{return await kit.purge()}finally{await kit.close().catch(()=>{});fresh.close()}
+     try{return await kit.purge()}finally{try{await closeIncompatible(kit,'fresh-kit')}finally{await closeIncompatible(fresh,'fresh-registry')}}
     }
     return method==='purge'?await a.eraseIncompatibleStorage():method==='retire'?await a.scopeRegistry.transition('A','retire'):await registry.purgeOtherScopes({keep:'B'})}
-   finally{registry.close();await a.close()}
+   finally{await registry.close();await a.close()}
   },{name,protocol,method})
   assert.equal(receipt.code,'STORAGE_ERASED');assert.equal(receipt.storageErased,true)
+  const cleanupFailures=await eraser.evaluate(()=>erasureCleanupFailures)
+  assert.deepEqual(cleanupFailures.filter(failure=>failure.owner==='fresh-registry'),method.startsWith('fresh')?[{owner:'fresh-registry',code:'STORAGE_UNAVAILABLE',reason:'unsupported'}]:[])
   const result=await peer.evaluate(async name=>{
    const f=erasurePeer
    try {
@@ -48,7 +58,7 @@ export async function protocolErasureChecks({context,ready,saveEvidence}) {
     try{return await new Promise((yes,no)=>{const tx=db.transaction(['scopes','outbox'],'readonly'),out=tx.objectStore('outbox').getAll(),rows=tx.objectStore('scopes').getAll();tx.oncomplete=()=>yes(out.result.length===0&&!JSON.stringify(rows.result).includes('previous-user'));tx.onabort=()=>no(tx.error)})}finally{db.close()}
    }finally{await a.close();await new Promise((yes,no)=>{const r=indexedDB.deleteDatabase(name);r.onsuccess=yes;r.onerror=()=>no(r.error)})}
   },name)
-  assert.equal(rawEmpty,true);observations.push({protocol,method,receipt,...result,rawEmpty})
+  assert.equal(rawEmpty,true);observations.push({protocol,method,receipt,...result,rawEmpty,cleanupFailures})
  }
  assert.deepEqual(errors,[]);saveEvidence('phase27e-protocol-erasure',observations);return true
  }finally{await peer.close();await eraser.close()}

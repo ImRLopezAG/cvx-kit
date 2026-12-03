@@ -293,7 +293,9 @@ for (const kind of storageKinds)
 						await pump()
 					}
 					expect(issued[0].outcome).toEqual(
-						phase === 'reject' ? { error: 'server-rejection:1' } : { result: 'result:1' },
+						phase === 'reject'
+							? { error: 'server-rejection:1', code: 'WRITE_FAILED' }
+							: { result: 'result:1' },
 					)
 					if (seed % 4 === 1) {
 						// Transfer the claim while the original caller stays alive, then
@@ -412,13 +414,14 @@ for (const kind of storageKinds)
 							coverage.doubleTakeovers++
 							coverage.peerRejections++
 						} else {
-							// A peer terminal decision must interrupt A's wait without settling
-							// A's native transport. Require progress before releasing that transport.
+							// A peer terminal decision frees queue progress, but the original
+							// caller still owns its pending native result. Do not settle it early.
 							await peer.q.discardWrite(writeId)
 							spawn(primary.q.retry())
 							enqueue(0, 'a')
 							const later = issued.at(-1)!
-							await until(() => !!origin.outcome && native.some((c) => c.id === later.id))
+							await until(() => native.some((c) => c.id === later.id))
+							expect(origin.outcome).toBeUndefined()
 							resolveCall(
 								native.findIndex((c) => c.id === later.id),
 								true,
@@ -432,7 +435,13 @@ for (const kind of storageKinds)
 							)
 							await until(() => flushed)
 							expect(native[originalCall].done).toBe(false)
+							expect(origin.outcome).toBeUndefined()
 							resolveCall(originalCall, false)
+							await until(() => !!origin.outcome)
+							expect(origin.outcome).toEqual({
+								error: `server-rejection:${origin.id}`,
+								code: 'WRITE_FAILED',
+							})
 							coverage.retiredWaits++
 						}
 					}
@@ -584,6 +593,8 @@ for (const kind of storageKinds)
 						for (let turn = 0; turn < (kind === 'indexeddb' ? 12 : 2); turn++) await pump()
 						expect(violations).toEqual([])
 						for (const item of issued) {
+							if (item.outcome && 'error' in item.outcome)
+								expect(item.outcome.code).toEqual(expect.any(String))
 							expect(effects.get(item.id) ?? 0).toBeLessThanOrEqual(1)
 							if (item.outcome && 'error' in item.outcome && item.outcome.code === 'WRITES_PURGED')
 								expect(

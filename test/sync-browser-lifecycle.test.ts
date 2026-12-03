@@ -34,7 +34,7 @@ for (const hostChannel of [false, true])
 			try {
 				if (event === 'delete') await completed(indexedDB.deleteDatabase(name))
 				else if (event === 'close') forceCloseDatabase(open.mock.results[0].value.result)
-				else upgraded = await completed(indexedDB.open(name, 3))
+				else upgraded = await completed(indexedDB.open(name, 4))
 				await expect.poll(() => notices.length).toBe(1)
 				expect(notices[0]).toMatchObject({ kind: 'retire', scope: 'A', storageReplaced: true })
 				// Connection fencing must not send a synthetic epoch to a recovered peer.

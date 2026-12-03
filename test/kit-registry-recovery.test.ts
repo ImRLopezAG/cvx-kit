@@ -70,7 +70,7 @@ for (const mode of ['upgrade', 'delete'] as const)
 					// Capture a real obsolete session binding through its storage capability.
 					const old = raw.withScopeEpoch!('A', await raw.scopeRegistry!.epoch('A'))
 					if (mode === 'upgrade') {
-						const request = indexedDB.open(name, 3)
+						const request = indexedDB.open(name, 4)
 						request.onupgradeneeded = () => request.result.createObjectStore('future')
 						upgraded = await completed(request)
 					} else await completed(indexedDB.deleteDatabase(name))

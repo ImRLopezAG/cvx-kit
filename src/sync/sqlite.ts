@@ -1,4 +1,13 @@
 import {
+	assertStorageProtocol,
+	protocolDDL,
+	protocolInit,
+	protocolRead,
+	protocolSQL,
+	legacyOutboxTables,
+	legacyOutboxBarrier,
+} from './storage-protocol'
+import {
 	outboxDDL,
 	outboxWhere,
 	planOutbox,
@@ -35,10 +44,27 @@ export interface SQLiteHandle extends SQLiteTransaction {
 }
 /** Uses the supplied connection only. The host owns encryption, deadlines and closing. */
 export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersistence> {
+	await database.withExclusiveTransactionAsync(async (tx) => {
+		await tx.execAsync(protocolDDL)
+		await tx.execAsync(protocolInit)
+		assertStorageProtocol((await tx.getFirstAsync<{ version: number }>(protocolRead))?.version)
+		for (const table of legacyOutboxTables) {
+			if (
+				(
+					await tx.getFirstAsync<{ type: string }>(
+						'SELECT type FROM sqlite_master WHERE name=?',
+						table,
+					)
+				)?.type === 'table'
+			)
+				await tx.execAsync(`ALTER TABLE ${table} RENAME TO ${protocolSQL(table)}`)
+		}
+		for (const sql of outboxDDL) await tx.execAsync(protocolSQL(sql))
+		for (const table of legacyOutboxTables) await tx.execAsync(legacyOutboxBarrier(table))
+	})
 	await database.execAsync(
 		'CREATE TABLE IF NOT EXISTS cvx_sync_scopes (scope TEXT PRIMARY KEY NOT NULL, state TEXT NOT NULL)',
 	)
-	for (const sql of outboxDDL) await database.execAsync(sql)
 	await database.execAsync(
 		'CREATE TABLE IF NOT EXISTS cvx_sync_opened (deployment TEXT NOT NULL, scope TEXT NOT NULL, PRIMARY KEY(deployment,scope))',
 	)
@@ -47,6 +73,7 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 	)
 	function makeAdapter(bound?: { scope: string; epoch: number }): SyncPersistence {
 		async function assertEpoch(tx: SQLiteTransaction, scope: string) {
+			assertStorageProtocol((await tx.getFirstAsync<{ version: number }>(protocolRead))?.version)
 			if (
 				bound &&
 				(scope !== bound.scope ||
@@ -63,7 +90,7 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 			async run<T>(scope: string, change: (state: SnapshotState) => T) {
 				let result!: T
 				await database.withExclusiveTransactionAsync(async (tx) => {
-					if (bound) await assertEpoch(tx, scope)
+					await assertEpoch(tx, scope)
 					const row = await tx.getFirstAsync<{ state: string }>(
 						'SELECT state FROM cvx_sync_scopes WHERE scope=?',
 						scope,
@@ -92,6 +119,9 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 				async transition(scope, kind, expectedEpoch) {
 					let result: ScopeTransitionResult | undefined
 					await database.withExclusiveTransactionAsync(async (tx) => {
+						assertStorageProtocol(
+							(await tx.getFirstAsync<{ version: number }>(protocolRead))?.version,
+						)
 						const epoch =
 							(
 								await tx.getFirstAsync<{ epoch: number }>(
@@ -106,7 +136,7 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 						)
 						const state: SnapshotState = row ? JSON.parse(row.state) : emptySnapshotState()
 						const queue = await tx.getFirstAsync<{ state: string }>(
-							'SELECT state FROM cvx_sync_queue_meta WHERE scope=?',
+							protocolSQL('SELECT state FROM cvx_sync_queue_meta WHERE scope=?'),
 							scope,
 						)
 						const meta: OutboxMeta = queue ? JSON.parse(queue.state) : emptyOutboxMeta()
@@ -126,8 +156,8 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 								scope,
 								JSON.stringify(state),
 							)
-							await tx.runAsync('DELETE FROM cvx_sync_writes WHERE scope=?', scope)
-							await tx.runAsync(putOutboxMeta, scope, JSON.stringify(meta))
+							await tx.runAsync(protocolSQL('DELETE FROM cvx_sync_writes WHERE scope=?'), scope)
+							await tx.runAsync(protocolSQL(putOutboxMeta), scope, JSON.stringify(meta))
 						}
 						await tx.runAsync(
 							'INSERT INTO cvx_sync_epochs(scope,epoch) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET epoch=excluded.epoch',
@@ -187,16 +217,18 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 			): Promise<T> {
 				let result!: T
 				await database.withExclusiveTransactionAsync(async (tx) => {
-					if (bound) await assertEpoch(tx, scope)
+					await assertEpoch(tx, scope)
 					const row = await tx.getFirstAsync<{ state: string }>(
-						'SELECT state FROM cvx_sync_queue_meta WHERE scope=?',
+						protocolSQL('SELECT state FROM cvx_sync_queue_meta WHERE scope=?'),
 						scope,
 					)
 					const meta: OutboxMeta = row ? JSON.parse(row.state) : emptyOutboxMeta()
 					const where = outboxWhere(select)
 					const rows = await tx.getFirstAsync<{ records: string }>(
-						'SELECT json_group_array(json(record)) AS records FROM (SELECT record FROM cvx_sync_writes WHERE scope=?' +
-							where.sql +
+						protocolSQL(
+							'SELECT json_group_array(json(record)) AS records FROM (SELECT record FROM cvx_sync_writes WHERE scope=?',
+						) +
+							protocolSQL(where.sql) +
 							' ORDER BY sequence)',
 						scope,
 						...(select?.head ? [scope] : []),
@@ -206,10 +238,14 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 					const records = JSON.parse(rows?.records ?? '[]') as OutboxRecord[]
 					const plan = planOutbox(meta, records, change)
 					for (const id of plan.removed)
-						await tx.runAsync('DELETE FROM cvx_sync_writes WHERE scope=? AND id=?', scope, id)
+						await tx.runAsync(
+							protocolSQL('DELETE FROM cvx_sync_writes WHERE scope=? AND id=?'),
+							scope,
+							id,
+						)
 					for (const record of plan.writes)
-						await tx.runAsync(putOutboxRecord, ...outboxRecordParams(scope, record))
-					await tx.runAsync(putOutboxMeta, scope, JSON.stringify(plan.meta))
+						await tx.runAsync(protocolSQL(putOutboxRecord), ...outboxRecordParams(scope, record))
+					await tx.runAsync(protocolSQL(putOutboxMeta), scope, JSON.stringify(plan.meta))
 					result = plan.result
 				})
 				return result

@@ -100,7 +100,7 @@ test('unexpected connection closure can reopen without erasing committed data', 
 	await expect(driver.reopen()).rejects.toMatchObject({ reason: 'closed' })
 })
 
-test('a compatible version-three upgrade reopens without losing data or downgrading', async () => {
+test('a compatible higher-version upgrade reopens without losing data or downgrading', async () => {
 	const indexedDB = new IDBFactory(),
 		name = crypto.randomUUID()
 	const driver = await indexedDbAdapter({ indexedDB, name })
@@ -108,7 +108,7 @@ test('a compatible version-three upgrade reopens without losing data or downgrad
 	try {
 		await driver.write('s', 'k', 'saved')
 		await driver.scopeRegistry!.register('deployment', 's')
-		const request = indexedDB.open(name, 3)
+		const request = indexedDB.open(name, 4)
 		request.onupgradeneeded = () => request.result.createObjectStore('future')
 		upgraded = await completed(request)
 		expect(await driver.read('s', 'k')).toBe('saved')
@@ -116,7 +116,7 @@ test('a compatible version-three upgrade reopens without losing data or downgrad
 		expect(await driver.outbox!('s', (state) => state.entries)).toEqual([])
 		await driver.write('s', 'fresh', 'new')
 		expect(await driver.read('s', 'fresh')).toBe('new')
-		expect(upgraded.version).toBe(3)
+		expect(upgraded.version).toBe(4)
 		expect(upgraded.objectStoreNames.contains('future')).toBe(true)
 	} finally {
 		upgraded?.close()
@@ -139,7 +139,7 @@ test.each([
 		let upgraded: IDBDatabase | undefined
 		try {
 			await driver.write('s', 'k', 'saved')
-			const request = indexedDB.open(name, 3)
+			const request = indexedDB.open(name, 4)
 			request.onupgradeneeded = () => {
 				if (change === 'missing store') {
 					request.result.deleteObjectStore('outbox')
@@ -160,7 +160,7 @@ test.each([
 				reason: 'unsupported',
 				message: 'IndexedDB schema is incompatible with sync persistence',
 			})
-			expect(upgraded.version).toBe(3)
+			expect(upgraded.version).toBe(4)
 			const stored = await completed(upgraded.transaction('scopes').objectStore('scopes').get('s'))
 			expect(stored.rows).toHaveLength(1)
 		} finally {

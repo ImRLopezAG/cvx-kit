@@ -105,7 +105,7 @@ for (const sdk of ['simple', 'react'] as const)
 				// Retire the real storage connection without a write or setScope call.
 				await act(async () => {
 					if (replacement === 'upgrade') {
-						const request = indexedDB.open(name, 3)
+						const request = indexedDB.open(name, 4)
 						request.onupgradeneeded = () => request.result.createObjectStore('future')
 						upgraded = await completed(request)
 					} else await completed(indexedDB.deleteDatabase(name))

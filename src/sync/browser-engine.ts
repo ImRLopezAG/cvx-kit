@@ -1,3 +1,4 @@
+import { assertStorageProtocol, storageProtocol } from './storage-protocol'
 import { SyncError } from './errors'
 import { ScopeRetiredError } from './opened-scopes'
 import {
@@ -70,7 +71,7 @@ export async function openIndexedDbAdapter(options: BrowserPersistenceOptions): 
 		const outbox = tx.objectStore('outbox')
 		const indexes = {
 			scope: 'scope',
-			head: ['scope', 'kind'],
+			delivery: ['scope', 'kind'],
 			id: ['scope', 'id'],
 			client: ['scope', 'clientKey'],
 			dependency: ['scope', 'dependsOn'],
@@ -88,7 +89,7 @@ export async function openIndexedDbAdapter(options: BrowserPersistenceOptions): 
 	function openDatabase() {
 		return new Promise<IDBDatabase>((resolve, reject) => {
 			let settled = false
-			let request = factory.open(name, 2)
+			let request = factory.open(name, 3)
 			let currentVersion = false
 			const timer = setTimeout(
 				() => fail(new PersistenceUnavailableError('blocked', 'IndexedDB open did not complete')),
@@ -109,10 +110,18 @@ export async function openIndexedDbAdapter(options: BrowserPersistenceOptions): 
 					}
 					if (!request.result.objectStoreNames.contains('scopes'))
 						request.result.createObjectStore('scopes')
-					if (request.result.objectStoreNames.contains('outbox')) return
+					request.transaction!.objectStore('scopes').put(storageProtocol, ['storage-protocol'])
+					if (request.result.objectStoreNames.contains('outbox')) {
+						// Keep queued records in place, but make rc readers fail schema validation on retry.
+						const rows = request.transaction!.objectStore('outbox')
+						if (rows.indexNames.contains('head')) rows.deleteIndex('head')
+						if (!rows.indexNames.contains('delivery'))
+							rows.createIndex('delivery', ['scope', 'kind'])
+						return
+					}
 					const rows = request.result.createObjectStore('outbox')
 					rows.createIndex('scope', 'scope')
-					rows.createIndex('head', ['scope', 'kind'])
+					rows.createIndex('delivery', ['scope', 'kind'])
 					rows.createIndex('id', ['scope', 'id'], { unique: true })
 					rows.createIndex('client', ['scope', 'clientKey'])
 					rows.createIndex('dependency', ['scope', 'dependsOn'])
@@ -164,9 +173,30 @@ export async function openIndexedDbAdapter(options: BrowserPersistenceOptions): 
 						)
 						return
 					}
-					settled = true
-					clearTimeout(timer)
-					resolve(request.result)
+					const connection = request.result
+					const check = connection
+						.transaction('scopes')
+						.objectStore('scopes')
+						.get(['storage-protocol'])
+					check.onsuccess = () => {
+						try {
+							assertStorageProtocol(check.result)
+							if (settled) {
+								connection.close()
+								return
+							}
+							settled = true
+							clearTimeout(timer)
+							resolve(connection)
+						} catch (error) {
+							connection.close()
+							fail(error instanceof Error ? error : new Error(String(error)))
+						}
+					}
+					check.onerror = () => {
+						connection.close()
+						fail(new PersistenceUnavailableError('unavailable', 'Storage protocol read failed'))
+					}
 				}
 			}
 			installHandlers()
@@ -387,6 +417,7 @@ export async function openIndexedDbAdapter(options: BrowserPersistenceOptions): 
 					r.onerror = () => no(r.error)
 				})
 			void (async () => {
+				assertStorageProtocol(await request(store.get(['storage-protocol'])))
 				if (bound) {
 					const state = await request(store.get(['scope-epoch', bound.scope]))
 					if (
@@ -432,9 +463,13 @@ export async function openIndexedDbAdapter(options: BrowserPersistenceOptions): 
 					for (const row of await request(rows.index('scope').getAll(scope))) add(row)
 				} else {
 					if (select.failed)
-						for (const row of await request(rows.index('head').getAll([scope, 'failed']))) add(row)
+						for (const row of await request(rows.index('delivery').getAll([scope, 'failed'])))
+							add(row)
+					if (select.outcomes)
+						for (const row of await request(rows.index('delivery').getAll([scope, 'confirming'])))
+							add(row)
 					if (select.head) {
-						const cursor = await request(rows.index('head').openCursor([scope, 'pending']))
+						const cursor = await request(rows.index('delivery').openCursor([scope, 'pending']))
 						if (cursor) add(cursor.value)
 					}
 					for (const id of select.ids ?? []) add(await request(rows.index('id').get([scope, id])))

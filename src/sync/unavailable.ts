@@ -8,6 +8,7 @@ export type PersistenceUnavailableReason =
 	| 'quota'
 	| 'deleted'
 export class PersistenceUnavailableError extends Error {
+	readonly code = 'STORAGE_UNAVAILABLE'
 	constructor(
 		public readonly reason: PersistenceUnavailableReason,
 		message: string,

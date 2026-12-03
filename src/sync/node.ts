@@ -1,4 +1,13 @@
 import {
+	assertStorageProtocol,
+	protocolDDL,
+	protocolInit,
+	protocolRead,
+	protocolSQL,
+	legacyOutboxTables,
+	legacyOutboxBarrier,
+} from './storage-protocol'
+import {
 	outboxDDL,
 	outboxWhere,
 	planOutbox,
@@ -23,6 +32,31 @@ import {
 /** File-backed snapshots for Node. The caller closes the driver after sync.close(). */
 export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<void> } {
 	const database = new DatabaseSync(path)
+	function assertProtocol() {
+		const version = database.prepare(protocolRead).get()?.version
+		// SAFETY: the INTEGER column is validated by strict equality inside assertStorageProtocol;
+		// missing or malformed SQLite values cannot equal the supported numeric protocol.
+		assertStorageProtocol(version as number | undefined)
+	}
+	try {
+		database.exec('BEGIN IMMEDIATE')
+		database.exec(protocolDDL)
+		database.exec(protocolInit)
+		assertProtocol()
+		for (const table of legacyOutboxTables) {
+			if (
+				database.prepare('SELECT type FROM sqlite_master WHERE name=?').get(table)?.type === 'table'
+			)
+				database.exec(`ALTER TABLE ${table} RENAME TO ${protocolSQL(table)}`)
+		}
+		for (const sql of outboxDDL) database.exec(protocolSQL(sql))
+		for (const table of legacyOutboxTables) database.exec(legacyOutboxBarrier(table))
+		database.exec('COMMIT')
+	} catch (error) {
+		if (database.isTransaction) database.exec('ROLLBACK')
+		database.close()
+		throw error
+	}
 	database.exec(
 		'CREATE TABLE IF NOT EXISTS cvx_sync (scope TEXT NOT NULL, key TEXT NOT NULL, snapshot TEXT NOT NULL, usedAt REAL NOT NULL DEFAULT 0, PRIMARY KEY (scope, key))',
 	)
@@ -57,7 +91,6 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 		return current
 	}
 
-	for (const sql of outboxDDL) database.exec(sql)
 	database.exec(
 		'CREATE TABLE IF NOT EXISTS cvx_sync_opened (deployment TEXT NOT NULL, scope TEXT NOT NULL, PRIMARY KEY(deployment,scope))',
 	)
@@ -85,6 +118,7 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 		epoch: number
 	}): SyncPersistence & { close(): Promise<void> } {
 		function assertEpoch(scope: string) {
+			assertProtocol()
 			if (
 				bound &&
 				(scope !== bound.scope ||
@@ -114,6 +148,7 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 				async transition(scope, kind, expectedEpoch) {
 					database.exec('BEGIN IMMEDIATE')
 					try {
+						assertProtocol()
 						const epoch = Number(
 							database.prepare('SELECT epoch FROM cvx_sync_epochs WHERE scope=?').get(scope)
 								?.epoch ?? 0,
@@ -123,7 +158,7 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 							return
 						}
 						const row = database
-							.prepare('SELECT state FROM cvx_sync_queue_meta WHERE scope=?')
+							.prepare(protocolSQL('SELECT state FROM cvx_sync_queue_meta WHERE scope=?'))
 							.get(scope)
 						const meta: OutboxMeta = row ? JSON.parse(String(row.state)) : emptyOutboxMeta()
 						const marked = !!database
@@ -132,8 +167,8 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 						const plan = planScopeTransition(epoch, kind, marked, meta)
 						if (plan.purge) {
 							purge.run(scope)
-							database.prepare('DELETE FROM cvx_sync_writes WHERE scope=?').run(scope)
-							database.prepare(putOutboxMeta).run(scope, JSON.stringify(meta))
+							database.prepare(protocolSQL('DELETE FROM cvx_sync_writes WHERE scope=?')).run(scope)
+							database.prepare(protocolSQL(putOutboxMeta)).run(scope, JSON.stringify(meta))
 							if (kind === 'retire')
 								database
 									.prepare(
@@ -189,23 +224,27 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 				try {
 					assertEpoch(scope)
 					const row = database
-						.prepare('SELECT state FROM cvx_sync_queue_meta WHERE scope=?')
+						.prepare(protocolSQL('SELECT state FROM cvx_sync_queue_meta WHERE scope=?'))
 						.get(scope)
 					const meta: OutboxMeta = row ? JSON.parse(String(row.state)) : emptyOutboxMeta()
 					const where = outboxWhere(select)
 					const rows = database
 						.prepare(
-							'SELECT record FROM cvx_sync_writes WHERE scope=?' + where.sql + ' ORDER BY sequence',
+							protocolSQL('SELECT record FROM cvx_sync_writes WHERE scope=?') +
+								protocolSQL(where.sql) +
+								' ORDER BY sequence',
 						)
 						.all(scope, ...(select?.head ? [scope] : []), ...where.params)
 					// SAFETY: the private record column is written only with OutboxRecord envelopes.
 					const records = rows.map((row) => JSON.parse(String(row.record)) as OutboxRecord)
 					const plan = planOutbox(meta, records, change)
 					for (const id of plan.removed)
-						database.prepare('DELETE FROM cvx_sync_writes WHERE scope=? AND id=?').run(scope, id)
+						database
+							.prepare(protocolSQL('DELETE FROM cvx_sync_writes WHERE scope=? AND id=?'))
+							.run(scope, id)
 					for (const record of plan.writes)
-						database.prepare(putOutboxRecord).run(...outboxRecordParams(scope, record))
-					database.prepare(putOutboxMeta).run(scope, JSON.stringify(plan.meta))
+						database.prepare(protocolSQL(putOutboxRecord)).run(...outboxRecordParams(scope, record))
+					database.prepare(protocolSQL(putOutboxMeta)).run(scope, JSON.stringify(plan.meta))
 					database.exec('COMMIT')
 					return plan.result
 				} catch (error) {

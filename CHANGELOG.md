@@ -4,15 +4,17 @@ All notable changes to cvx-kit are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 **Semver contract (2.x):** breaking changes land only in major releases.
-This applies to every public entry, including sync. Minor releases add
-compatible features; patches contain compatible fixes. Every release tag
+This applies to every public entry, including sync, with one exception: the
+storage adapter interface for writing your own sync adapter may change in a
+minor release. Minor releases add compatible features; patches contain
+compatible fixes. Every release tag
 gets a GitHub Release whose notes are this file's matching section.
 
 ## [Unreleased]
 
 ### 2.0.1 draft
 
-The first stable 2.x release is planned as **2.0.1**; **2.0.0 is skipped**.
+This is the first stable 2.x release. **2.0.0 is skipped.**
 
 cvx-kit 2 replaces the Zod-based schema layer in 0.1.35 with `k`, built on
 native Convex validators. Read the [2.0 migration guide](skills/cvx-kit/references/migration-v2.md)
@@ -34,6 +36,25 @@ migration when declarations preserve the same fields and indexes.
   fenced across reopening until a fresh answer from the confirmed viewer;
   peer recovery asks each tab to obtain its own answer. Chrome is the priority
   browser. See the [sync guide](skills/cvx-kit/references/sync.md) for guarantees.
+
+### Sync: read before relying on it
+
+- Use `serverLedger` for any write that must not be applied twice. Without it,
+  a queued write can be applied twice on the first reconnect after a late
+  `setAuth`, because the Convex client then resends without its handshake.
+- The ledger keeps the results of a client's last 8 writes (up to 8192 bytes
+  each) for 60 seconds, so a replayed write resolves with the real result.
+  They are bound to the same user, client, scope, function and arguments. Pass
+  `retainResults: false` on a mutation whose result must not be kept.
+- Sync on the native Convex client is verified with Convex 1.46.0 to 1.51.1.
+  The peer range also accepts later 1.x releases; those are not yet verified
+  for sync.
+- The storage adapter interface (for custom adapters) is outside the 2.x
+  compatibility promise; the shipped adapters are covered.
+- Coming from a 2.0.0 release candidate: redeploy your Convex functions (the
+  ledger table changed) and reload every open tab and restart workers, because
+  the stored format changed. A tab still on an older candidate reads storage
+  as unavailable until it is reloaded.
 
 ### Breaking changes and migration
 

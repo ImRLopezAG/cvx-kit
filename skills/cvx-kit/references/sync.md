@@ -1,5 +1,7 @@
 # Local collections with Convex
 
+`cvx-kit/sync` is a supported module. Chrome is the priority browser.
+
 `createKit`, `kit.collection(...)`, `indexedDbAdapter()` and `KitScope` keep synchronous declarations. A collection is a real TanStack DB collection immediately, so existing `useLiveQuery`, joins and `createLiveQueryCollection` consumers keep their imports. In browsers, creating the kit starts loading the sync engine in parallel with Convex connection/authentication; creating the adapter starts loading and opening IndexedDB separately. Neither is awaited on the authentication path. A failed engine load reports collection error state and the scope error channel used by `KitScope onError`.
 
 The engine is deferred; TanStack DB's collection core remains in the declaration entry, and an app's static `useLiveQuery` import retains its query engine too. To defer those dependencies, place the consumer and its imports in an application lazy module. Server imports and unused declarations do not start loading the sync engine; using a collection starts it. Adapter construction may open the database independently of scope selection; pending scopes still perform no scoped storage operations.

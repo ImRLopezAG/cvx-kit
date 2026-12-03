@@ -36,6 +36,7 @@ Read only the guides needed for the task, resolving paths relative to this skill
 | Error contracts, transported failures and React commands                | [client-failures](references/client-failures.md)                                                                               |
 | Reactive lists, error boundaries and search continuation                | [client-list](references/client-list.md)                                                                                       |
 | Conservative optimistic list updates                                    | [client-optimistic](references/client-optimistic.md)                                                                           |
+| Local collections, saved rows, scoped sync and durable queued writes     | [sync](references/sync.md)                                                                                                     |
 | Contracts and domain API integration                                    | [domain-contracts](references/domain-contracts.md), [domain-operations](references/domain-operations.md)                       |
 | Request-local registry context                                          | [command-context](references/command-context.md)                                                                               |
 | Timestamps and database lifecycle rules                                 | [triggers](references/triggers.md)                                                                                             |

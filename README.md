@@ -36,7 +36,8 @@ To upgrade from cvx-kit 0.1.x (Zod), follow the
 
 Full docs live on [GitHub](https://github.com/ImRLopezAG/cvx-kit/tree/main/skills/cvx-kit/references)
 and are bundled with the repository's [agent skill](https://github.com/ImRLopezAG/cvx-kit/tree/main/skills/cvx-kit).
-The npm package includes this README; full docs and skills are installed separately.
+The npm package includes this README and the Markdown references. Install the
+full agent skill separately.
 
 If you use a coding agent, install the cvx-kit skill from your application directory:
 
@@ -79,6 +80,14 @@ Guides:
 - [`maintainability.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/maintainability.md) — keeping a Convex app maintainable long-term
 - [`migration.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/migration.md) — restructuring an existing raw Convex project into this architecture
 - [`llms.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/llms.md) — optional condensed reference for coding agents
+
+## Local collections and queued writes
+
+`cvx-kit/sync` is a supported module for local collections, saved rows and
+durable queued writes with Convex. Use `KitScope` from `cvx-kit/react` to bind
+collections to the authenticated viewer. Chrome is the priority browser.
+Read the [sync guide](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/sync.md)
+for scope isolation, refusal recovery, storage adapters and write guarantees.
 
 ## Tree-shaking
 

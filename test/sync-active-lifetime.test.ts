@@ -34,6 +34,13 @@ import { createKit } from './lazy.ts'
 import { memoryAdapter, openedScopeRegistry } from ${JSON.stringify(resolve('src/sync.ts'))}
 import { nativeClient } from ${JSON.stringify(resolve('test/fixture-sync/native-client.ts'))}
 const tick = () => new Promise(resolve => setTimeout(resolve, 20))
+const until = async (predicate, message) => {
+ const deadline = Date.now() + 3000
+ while (!predicate()) {
+  assert.ok(Date.now() < deadline, message)
+  await tick()
+ }
+}
 let load, prepare
 // The held loader affects engine execution, never query subscription startup.
 globalThis.engineGate = new Promise(resolve => { load = resolve })
@@ -59,16 +66,17 @@ net.open()
 if (${JSON.stringify(engine)} === 'loaded') { load(); await tick() }
 net.client.setAuth(async () => 'token', () => {})
 await tick()
-if (${JSON.stringify(retired)} === 'peer-after-open') {
- const peer = openedScopeRegistry({ adapter: raw, deployment: 'active-test', channel })
- await peer.purgeOtherScopes({ keep: 'B' }); peer.close()
- assert.ok(queued.length > 0, 'retirement notification is queued')
-}
 if (${JSON.stringify(retired)} === 'peer-after-open' || ${JSON.stringify(engine)} === 'held')
- assert.ok(net.adds().length > 0, 'query registers independently of preparation')
+ await until(() => net.adds().length > 0, 'query registers independently of preparation')
 if (net.adds().length) net.transition(net.adds().at(-1).queryId, 'success', [{ _id: 'retired-A' }])
 await tick(); await tick()
 if (${JSON.stringify(retired)} === 'peer-after-open') {
+ // Prove the current lifetime opened before retiring it. Fixed ticks can let
+ // asynchronous epoch capture observe the purge instead under machine load.
+ await until(() => rows.toArray.some(row => row._id === 'retired-A'), 'scope opens before peer retirement')
+ const peer = openedScopeRegistry({ adapter: raw, deployment: 'active-test', channel })
+ await peer.purgeOtherScopes({ keep: 'B' }); peer.close()
+ assert.ok(queued.length > 0, 'retirement notification is queued')
  assert.deepEqual(rows.toArray.map(row => row._id), ['retired-A'], 'successful open authority remains valid until notification')
  assert.equal(net.mutations().length, 0, 'no outbound handoff during held preparation')
  for (const message of queued) for (const listener of listeners) listener(message)

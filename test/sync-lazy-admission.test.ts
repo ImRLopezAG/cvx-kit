@@ -26,7 +26,7 @@ for (const seed of [1, 7, 19, 43])
 							"loading = globalThis.engineGate.then(() => import('./collection'))",
 						)
 						.replace(
-							/(['"])(\.\/[^'"]+)\1/g,
+						/(['"])(\.{1,2}\/[^'"]+)\1/g,
 							(_match, quote, name) => quote + resolve('src/sync', name) + quote,
 						)
 						.replace(

@@ -16,7 +16,7 @@ for (const sdk of ['simple', 'react'] as const) {
 						"loading = globalThis.engineGate.then(() => import('./collection'))",
 					)
 					.replace(
-						/(['"])(\.\/[^'"]+)\1/g,
+						/(['"])(\.{1,2}\/[^'"]+)\1/g,
 						(_match, quote, name) => quote + resolve('src/sync', name) + quote,
 					)
 					.replace(

@@ -131,7 +131,7 @@ jobs:
 
   packed-consumers:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.group == 'querying' && 45 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -142,8 +142,12 @@ jobs:
             suites: auth effect
           - group: ids-oxlint
             suites: ids oxlint
-          - group: querying-variants
-            suites: querying variant-querying variants
+          - group: querying
+            suites: querying
+          - group: variant-querying
+            suites: variant-querying
+          - group: variants
+            suites: variants
     name: Packed consumers (${{ matrix.group }})
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0

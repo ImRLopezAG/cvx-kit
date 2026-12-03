@@ -89,6 +89,7 @@ export async function multitabWriteBrowser({ sdk, name, tab, serverLedger, predi
 	})
 	globalThis.phase27b = {
 		state,
+		setScope: (scope) => kit.setScope(scope),
 		setOnline(value) {
 			online = value
 			for (const socket of sockets.values()) {

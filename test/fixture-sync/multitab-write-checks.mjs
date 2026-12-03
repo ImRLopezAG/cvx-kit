@@ -27,7 +27,7 @@ export async function multitabWriteChecks({
 				),
 			),
 		)
-	for (const options of cases) {
+	const runCase = async (options) => {
 		const context = await browser.newContext(),
 			pages = [],
 			connections = new Map(),
@@ -243,12 +243,9 @@ export async function multitabWriteChecks({
 				await openTab(1)
 				await until(async () => {
 					const peer = await pages[0].evaluate(() => phase27b.state())
-					return (
-						peer.canDeliver &&
-						(options.prediction === false
-							? peer.pending.some((entry) => entry.status === 'uncertain')
-							: peer.pendingCount === 0)
-					)
+					return options.prediction === false
+						? !peer.canDeliver && peer.pauseReason === 'preparing' && peer.pending.some((entry) => entry.status === 'uncertain')
+						: peer.canDeliver && peer.pendingCount === 0
 				}, 'peer must recover applied owner write or explicitly hold unknown fallback')
 			} else if (lifecycle === 'peer-opens') {
 				await pages[1].evaluate(() => phase27b.issue(0))
@@ -277,31 +274,27 @@ export async function multitabWriteChecks({
 					async () => (await pages[1].evaluate(() => phase27b.snapshot())).stored.length === 1,
 					'offline/confirming write must store',
 				)
-				// A newly opened peer reads the queued write before owner loss; this
-				// isolates issuer availability from discovery by an otherwise idle peer.
-				await openTab(1)
-				await until(async () => {
-					const peer = await pages[0].evaluate(() => phase27b.state())
-					return peer.canDeliver && peer.pendingCount === 1
-				}, 'peer must observe the live issuer queued write')
-				await pause(2500)
-				event('held-owner-observation', {
-					lifecycle,
-					mutationSends: events.filter(
-						(event) => event.type === 'wire-send' && event.message === 'Mutation',
-					).length,
-					writer: await pages[1].evaluate(() => phase27b.snapshot()),
-				})
+				if (lifecycle === 'owner-detached') await pages[1].evaluate(() => phase27b.setScope(null))
+				if (lifecycle !== 'owner-closes') {
+					await openTab(1)
+					await until(() => applications.length === 1, 'healthy peer must deliver while issuer cannot')
+					event('peer-delivered-before-issuer-return', { lifecycle })
+				}
 				if (lifecycle === 'owner-closes') {
 					departedWriter = await pages[1].evaluate(() => phase27b.snapshot())
 					await pages[1].close()
 					event('owner-document-closed')
+					assert.equal(applications.length, 0, 'queued write has not applied before issuer departure')
+					await openTab(1)
 					await until(
 						async () =>
 							applications.length === 1 &&
 							(await pages[0].evaluate(() => phase27b.state())).pendingCount === 0,
 						'peer must recover after owner document closes',
 					)
+				} else if (lifecycle === 'owner-detached') {
+					await pages[1].evaluate(() => phase27b.setScope('A'))
+					await pages[1].evaluate(() => phase27b.setOnline(true))
 				} else if (lifecycle === 'owner-confirming') {
 					heldTabs.delete(2)
 					for (const connection of connections.values())
@@ -352,7 +345,7 @@ export async function multitabWriteChecks({
 			for (const timer of timers) clearTimeout(timer)
 			await context.close()
 		}
-		const result = observations.at(-1)
+		const result = observations.find((row) => row.name === name)
 		result.writes = Array.from({ length: lifecycle ? 1 : 14 }, (_, index) => ({
 			index,
 			issuingTab: 2,
@@ -382,6 +375,9 @@ export async function multitabWriteChecks({
 			}),
 		)
 	}
+	for (let first = 0; first < cases.length; first += 4)
+		await Promise.all(cases.slice(first, first + 4).map(runCase))
+
 	// Assert after preserving the complete matrix, including failures.
 	for (const result of observations) {
 		const label = JSON.stringify({
@@ -400,13 +396,6 @@ export async function multitabWriteChecks({
 		)
 		if (result.lifecycle) {
 			assert.equal(result.applications.length, 1, label + ' lifecycle applied once')
-			const held = result.events.find((event) => event.type === 'held-owner-observation')
-			if (held)
-				assert.equal(
-					held.mutationSends,
-					0,
-					label + ' no peer sends while owner is offline/confirming',
-				)
 			if (result.lifecycle === 'owner-closes-applied') {
 				assert.equal(result.applications[0].sendingTab, 2, label + ' original owner applied once')
 				assert(result.tabs[1].documentClosed, label + ' original caller realm departed')
@@ -420,6 +409,8 @@ export async function multitabWriteChecks({
 						result.tabs[0].state.pending.some((entry) => entry.status === 'uncertain'),
 						label + ' fallback unknown remains explicit',
 					)
+					assert.equal(result.tabs[0].state.canDeliver, false, label + ' uncertainty blocks delivery')
+					assert.equal(result.tabs[0].state.pauseReason, 'preparing', label + ' blocked delivery is visible')
 					assert.equal(
 						result.events.filter(
 							(event) => event.type === 'wire-send' && event.message === 'Mutation',
@@ -436,7 +427,7 @@ export async function multitabWriteChecks({
 				)
 				assert(result.tabs[1].documentClosed, label + ' original caller realm departed')
 			} else {
-				assert.equal(result.applications[0].sendingTab, 2, label + ' live owner retains issuance')
+				if (result.lifecycle !== 'peer-opens') assert.equal(result.applications[0].sendingTab, 1, label + ' healthy peer delivers before issuer returns')
 				assert.deepEqual(
 					result.tabs[1].outcomes.map((outcome) => ({
 						success: outcome.success,
@@ -455,10 +446,6 @@ export async function multitabWriteChecks({
 				)
 			continue
 		}
-		assert(
-			result.applications.every((entry) => entry.sendingTab === 2),
-			label + ' live issuer owns every handoff',
-		)
 		assert.equal(result.applications.length, 14, label + ' exactly fourteen applications')
 		for (let index = 0; index < 14; index++)
 			assert.equal(
@@ -496,7 +483,7 @@ export async function multitabWriteChecks({
 export async function multitabLifecycleChecks(options) {
 	const cases = ['simple', 'react'].flatMap((sdk) =>
 		[false, true].flatMap((serverLedger) =>
-			['peer-opens', 'owner-closes', 'owner-offline', 'owner-confirming'].map((lifecycle) => ({
+			['peer-opens', 'owner-closes', 'owner-offline', 'owner-confirming', 'owner-detached'].map((lifecycle) => ({
 				sdk,
 				documents: 2,
 				serverLedger,

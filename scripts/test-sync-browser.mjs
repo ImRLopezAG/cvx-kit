@@ -385,7 +385,7 @@ try {
 				let state
 				do {
 					state = await freshOffline.inspect()
-					if (state.sent === 1 && state.stored.length === 0) return
+					if (state.sent === 1 && state.stored.length === 0 && state.outcomes.some((entry) => entry.settled.result === 'null')) return
 					await new Promise((resolve) => setTimeout(resolve, 16))
 				} while (performance.now() < deadline)
 				throw Error('Automatic delivery did not settle: ' + JSON.stringify(state))
@@ -395,6 +395,9 @@ try {
 			return delivered.status === 'live' &&
 				delivered.rows[0]?.name === 'edited-offline' &&
 				delivered.stored.length === 0 &&
+				delivered.failed.length === 0 &&
+				delivered.outcomes.length === 1 &&
+				delivered.outcomes.every((entry) => entry.settled.result === 'null' && !entry.settled.error && !entry.settled.unknown) &&
 				delivered.sent === 1
 				? true
 				: { stage: 'online delivery', ...delivered }
@@ -862,8 +865,18 @@ try {
   const store=await indexedDbAdapter({name:crypto.randomUUID()});let keys=0,reads=0
   const c=kitCollection({id:'rows',scope:'review21-ack',adapter:store,serverLedger:true,query:makeFunctionReference('review21:list'),client:{onUpdate(_r,_a,yes){queueMicrotask(()=>yes([]));return()=>{}},query:async()=>{reads++;return [{_id:'server',name:'mine'}]},mutation:async(_r,args)=>{throw new ConvexError({_sync:'already-applied',...args._sync})}},mutations:{create:{mutation:makeFunctionReference('review21:create'),key:result=>{keys++;return result.id},optimistic:(_args,tx)=>tx.insert({_id:tx.localId(),name:'mine'})}}})
   await c.preload();await c.utils.awaitSync();let unavailable=false
-  try{await c.mutations.create({})}catch(error){unavailable=String(error).includes('result is unavailable')}
-  await c.utils.flushWrites()
+  const reply=c.mutations.create({});void reply.catch(()=>{})
+  const deadline=performance.now()+2500
+  while(!reads&&performance.now()<deadline) await new Promise(resolve=>setTimeout(resolve,5))
+  if(!reads) throw Error('Ledger acknowledgement did not refresh rows')
+  // A duplicate acknowledgement can precede a peer's delayed real result. Exercise
+  // the bounded missing-result deadline without spending five real minutes here.
+  const now=Date.now
+  Date.now=()=>now()+5*60000+1
+  try {
+   await c.utils.flushWrites()
+   try{await reply}catch(error){unavailable=error.code==='WRITE_OUTCOME_UNKNOWN'&&String(error).includes('result is unavailable')}
+  } finally {Date.now=now}
   const ok=unavailable&&keys===0&&reads>0&&c.toArray.length===1&&c.has('server')
   await c.utils.close();await store.close();return ok
  }))
@@ -1181,7 +1194,7 @@ try {
 	  await c.utils.close();await adapter.close();return good
 	 })
 	})
-	await proof('sent owner stays protected while alive and uncertain after its tab closes', async () => {
+	await proof('sent write without recoverable result stays uncertain across owner departure', async () => {
   const ownerTab = await context.newPage()
   await ready(ownerTab)
   await page.evaluate(async () => {
@@ -1202,9 +1215,9 @@ try {
   const held=await page.evaluate(async()=>{
    await liveDriver.outbox('Alice',s=>{for(const e of s.entries)e.leaseUntil=0})
    await peerCollection.utils.flushWrites()
-   return peerCalls===0 && peerCollection.utils.getWriteState().pending[0]?.status==='sent'
+   return peerCalls===0 && peerCollection.utils.getWriteState().pending[0]?.status==='uncertain'
   })
-  assert.equal(held,true,'expiry without tab death must hold the sent write')
+  assert.equal(held,true,'expiry without a recoverable result must mark uncertainty without resending')
   await ownerTab.close() // Closing a tab does not prove its accepted server call cannot commit.
   return page.evaluate(async()=>{
    await peerCollection.utils.flushWrites()

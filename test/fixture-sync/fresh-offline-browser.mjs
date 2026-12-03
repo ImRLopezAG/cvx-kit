@@ -277,15 +277,22 @@ export async function freshOfflineBrowser({
 			return reply.stored
 		},
 		async inspect() {
+			const durable = await (await raw).outbox('A', (state) => ({
+				stored: state.entries.filter((entry) => !entry.settled),
+				outcomes: [...state.entries, ...state.failed].filter((entry) => entry.settled),
+				failed: state.failed,
+			}))
 			return {
 				...this.snapshot(),
 				caller,
 				callerError,
 				writes: rows.utils.getWriteState(),
-				stored: (await (await raw).outbox('A', (state) => state.entries)).map((entry) => ({
+				stored: durable.stored.map((entry) => ({
 					id: entry.id,
 					delivery: entry.delivery,
 				})),
+				outcomes: durable.outcomes,
+				failed: durable.failed,
 				sent: Number(localStorage.getItem(name + ':sent') ?? 0),
 			}
 		},

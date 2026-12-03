@@ -11,9 +11,9 @@ const boot = (page, options) =>
 	page.evaluate(async (options) => {
 		globalThis.autonomous = await syncTest.autonomousOfflineBrowser(options)
 	}, options)
-const wait = async (page, test, timeout = 5000) => {
+const wait = async (page, test, timeout = 5000, argument) => {
 	const until = Date.now() + timeout
-	while (!(await page.evaluate(test))) {
+	while (!(await page.evaluate(test, argument))) {
 		if (Date.now() > until) throw Error('Condition timed out after ' + timeout + 'ms')
 		await new Promise((resolve) => setTimeout(resolve, 10))
 	}
@@ -69,21 +69,26 @@ export async function autonomousReconnectChecks({ context, ready, saveEvidence }
 			}
 			await wait(
 				page,
-				async () => {
+				async (restored) => {
 					const s = await autonomous.inspect()
 					return (
 						s.sent === 1 &&
 						s.stored.length === 0 &&
 						s.writes.pending.length === 0 &&
+						(!restored || s.outcomes.some((entry) => entry.settled.result === 'null')) &&
 						s.status === 'live'
 					)
 				},
 				retrySockets ? 30000 : 5000,
+				restored,
 			)
 			const result = await page.evaluate(() => autonomous.inspect())
 			assert.equal(result.sent, 1)
 			assert.equal(result.rows[0]?.name, 'queued-edit')
 			assert.deepEqual(result.errors, [])
+			assert.deepEqual(result.failed, [])
+			assert(result.outcomes.every((entry) => entry.settled.result === 'null' && !entry.settled.error && !entry.settled.unknown))
+			if (restored) assert.equal(result.outcomes.length, 1)
 			if (!restored) assert.equal(result.caller, 'resolved')
 			observations.push({ i, options, restored, allowAfter, refreshOverlap, pass: true, result })
 		} catch (error) {

@@ -69,6 +69,32 @@ migration when declarations preserve the same fields and indexes.
   installer is available at `cvx-kit/zod/install`. The `k` namespace retains its
   validator factories together.
 
+## [2.0.0-rc.23]
+
+Fixes what two applications and a whole-module read found on rc.22. **If you use the server ledger, deploy your Convex functions again:** the ledger keeps a write's result for a short time, and its table has one new optional field.
+
+### Fixed (sync)
+
+- A write could leave its caller waiting without end. It needed the server ledger, a write on the wire when the socket closed, and the first reconnect after the page loaded: the server had applied the write, the Convex client sent it again, and the ledger answered that it was already applied. The kit then neither settled the caller nor removed its stored record, while `pendingCount` read 0. The ledger now keeps the result of each of a client's last eight writes for 60 seconds (up to 8 KB each) and returns it to the same function called with the same arguments, so the caller resolves with the mutation's real result. When no result is kept, the caller rejects with `WRITE_OUTCOME_UNKNOWN` at once. Records left by rc.22 are removed when the store opens. Set `retainResults: false` on the ledger wrapper to turn result keeping off for a mutation whose result is sensitive.
+- A plain server error on a query in one tab (for example a function timeout) blanked the same viewer's other tabs until the server happened to send them a new answer. They now ask for their own answer at once. Rows the server refused still leave memory and the device in the tab that was refused, and stay away after a reload, for every kind of server error.
+- After the three automatic retries a query that had failed with a plain server error stayed in `error` until a reload. The kit now tries again, three times at most, when the page becomes visible, the network returns or the socket reconnects, at most once a minute.
+- After a reconnect a write could wait for replies to unrelated requests before it was sent.
+- When the kit reconnected the Convex socket and stopping it failed, the socket was not started again and nothing was reported. It is always started again, and a failure is reported with the code `SOCKET_RESTART_FAILED`.
+- Errors thrown while closing a collection, a scope or a subscription were lost. They now reach `onError` or the collection's state.
+- A reply the Convex client had received but not delivered to its caller is now delivered. This is a fault in the Convex client that also affects mutations called without the kit.
+
+### Added (sync)
+
+- `createWriteTrace()` lists the writes whose callers are still waiting, with their stored state and the Convex request they map to. It records no arguments, results or function names, and costs nothing until it is called.
+- The sync reference opens with a numbered list of what the module guarantees, each with the test that proves it.
+
+### Changed
+
+- Without the server ledger a write can be applied twice. It happens when sign-in is applied after the socket opens and the socket closes with a write on the wire before the first reconnect; the Convex client then sends the write again and the server cannot tell it is a repeat. This is how the Convex client behaves for any mutation. Use the server ledger where a write must not repeat.
+- Native sync is verified with Convex 1.46.0 to 1.51.1. Later versions are not verified.
+- The types for writing a storage adapter are documented as outside the 2.x compatibility promise.
+- Codemod: reports a contract whose schema it did not convert, reports intersections and `safeParse().error` reads, no longer reports code that is already migrated, and reports nothing on a second run. The migration guide covers test directories and files that keep Zod.
+
 ## [2.0.0-rc.22]
 
 Fixes what one application found on rc.20 with several tabs open and writes made around a reconnect. All changes are in the sync module. **Reload every open tab after upgrading:** this release changes the stored format, and a tab still running an earlier release candidate stops syncing (its collections read `stale`, storage unavailable) until it is reloaded.

@@ -12,6 +12,63 @@ are this file's matching section.
 
 ## [Unreleased]
 
+### 2.0.0 draft
+
+cvx-kit 2 replaces the Zod-based schema layer in 0.1.35 with `k`, built on
+native Convex validators. Read the [2.0 migration guide](skills/cvx-kit/references/migration-v2.md)
+before upgrading; migrate the Convex project together and run the supplied
+`cvx-kit-codemod-v2` codemod first. Existing stored table shapes need no data
+migration when declarations preserve the same fields and indexes.
+
+### Added
+
+- `k` schemas for parsing, validation, transforms, refinements, dates and typed
+  ids, with JSON Schema and optional Zod conversion.
+- `kTable` boundaries from plain field objects and `kVariantTable` boundaries
+  from variant schemas, plus native-validator function registration helpers.
+- Reactive paginated lists with range-aware updates, browser-safe filters,
+  and native-ID relations.
+- Supported local sync collections with saved rows, durable queued writes,
+  optimistic predictions and viewer-scoped React integration. Storage adapters
+  cover memory, IndexedDB, SQLite and Expo. Refusals clear saved rows and remain
+  fenced across reopening until a fresh answer from the confirmed viewer;
+  peer recovery asks each tab to obtain its own answer. Chrome is the priority
+  browser. See the [sync guide](skills/cvx-kit/references/sync.md) for guarantees.
+
+### Breaking changes and migration
+
+- Replace `zodTable`, `zodVariantTable`, `zodContract` and
+  `effectZodApiBuilder` with `kTable`, `kVariantTable`, `kContract` and
+  `effectApiBuilder`. The `cvx-kit/zod-table` entry is removed; table helpers
+  live in `cvx-kit/table`. Replace `zid` with `k.id`.
+- Table declarations take plain field objects. Function inputs and returns
+  use `k` schemas or native Convex validators. Argument validation defaults to
+  `KValidationError`; parsing is synchronous. Review the migration guide's
+  unknown-key, transform, number, date, record and patch-default changes.
+- Handler return values use native output validation: refinements and
+  transforms do not run, and extra fields are rejected rather than stripped.
+  Project DTOs explicitly in handlers.
+- Cursor sealing and opening are asynchronous. Configure cursor keys, await
+  `seal` and `open`, and restart pagination and jobs holding old-format cursors.
+- Use `usePaginatedList` from `cvx-kit/react` for kit-engine pagination;
+  native Convex `usePaginatedQuery` remains appropriate for endpoints using
+  native `.paginate()`.
+- Upgrade peers to Convex `^1.46.0` and convex-helpers `>=0.1.130 <0.2.0`.
+  Effect APIs use optional Effect `>=4.0.1 <5`. Zod is optional (`^4.6.7`)
+  and is needed only for interop. The package is ESM-only.
+
+### Bundle size
+
+- Unused named exports can be discarded by production ESM bundlers. Small
+  trigger imports no longer retain unrelated validator construction. The
+  package marks its import-time registrations accurately.
+- `cvx-kit/zod/core` and `cvx-kit/zod/classic/core` expose conversion without
+  installing prototype methods; a registry-only import is about 62 bytes
+  minified with peers external. Existing `cvx-kit/zod` and
+  `cvx-kit/zod/classic` still install methods on import. The explicit Mini
+  installer is available at `cvx-kit/zod/install`. The `k` namespace retains its
+  validator factories together.
+
 ## [2.0.0-rc.20]
 
 Fixes what one application found on rc.19. All changes are in the experimental sync module.

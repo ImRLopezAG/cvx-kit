@@ -24,6 +24,8 @@ import {
 	clearDeniedQueryReceipts,
 	clientBoundary,
 	subscribeClientClose,
+	subscribeClientError,
+	clientError,
 	ownedQuery,
 	mutationsInFlight,
 	canAcknowledge,
@@ -1256,8 +1258,8 @@ function collectionForSession<
 		accept(result: unknown): void
 	}[] = []
 	const state = observableSnapshot<KitState>(() => ({
-		status,
-		error,
+		status: runtime.clientError() ? 'error' : status,
+		error: runtime.clientError() ?? error,
 		hasMore,
 		persistenceError: runtime.ledger.error(),
 	}))
@@ -2561,6 +2563,9 @@ function session(
 	}
 	const unconnection = client.subscribeToConnectionState?.(connectionChanged)
 	const unplatform = subscribePlatformOnline(connectionChanged)
+	const unclientError = subscribeClientError(client, () => {
+		for (const source of sources) source.notify()
+	})
 	ledger.subscribe(() => {
 		const cause = ledger.error()
 		if (cause instanceof ScopeRetiredError) retireSession(cause)
@@ -2617,6 +2622,7 @@ function session(
 			unpeer?.()
 			unconnection?.()
 			unplatform()
+			unclientError()
 			for (const s of sources)
 				s.stop(
 					retirement ?? new SyncError('Collection is closed'),
@@ -2638,6 +2644,7 @@ function session(
 		onClose()
 	}
 	return {
+		clientError: () => clientError(client),
 		checkActive,
 		confirm: confirmPreparation,
 		// The journal enforces each edited collection's refusal permit separately.

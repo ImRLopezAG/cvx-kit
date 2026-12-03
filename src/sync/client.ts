@@ -24,6 +24,19 @@ export function stateError(cause: unknown): Error & { code: string } {
 }
 const closeListeners = new WeakMap<KitClient, Set<() => void>>()
 const closedClients = new WeakSet<KitClient>()
+const clientErrors = new WeakMap<
+	KitClient,
+	{ error?: LocalClientError; listeners: Set<() => void> }
+>()
+/** Shared socket failures are observable independently of any one query's refusal. */
+export function subscribeClientError(client: KitClient, listener: () => void) {
+	const state = clientErrors.get(client)!
+	state.listeners.add(listener)
+	return () => {
+		state.listeners.delete(listener)
+	}
+}
+export const clientError = (client: KitClient) => clientErrors.get(client)?.error
 /** Observe terminal SDK ownership, independently of connection/reconnect state. */
 export function subscribeClientClose(client: KitClient, listener: () => void): () => void {
 	if (closedClients.has(client)) {
@@ -267,6 +280,11 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 	if (boundaryClients.has(client)) return client
 	const previous = boundaries.get(client)?.get(auth)
 	if (previous) return previous
+	const failures = clientErrors.get(client) ?? {
+		error: undefined,
+		listeners: new Set<() => void>(),
+	}
+	clientErrors.set(client, failures)
 	const native = 'close' in client && typeof client.close === 'function'
 	let closed = 'closed' in client && client.closed === true
 	let sync = native && !closed ? nativeSync(client) : undefined
@@ -674,13 +692,35 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 			for (const recovery of recoveries.get(client)?.values() ?? []) recovery.attempt()
 			// A new socket discards RemoteQuerySet, reauthenticates and reissues all queries,
 			// including queries kept subscribed by a consumer outside this kit.
-			void manager
-				.stop()
-				.then(() => {
+			void (async () => {
+				const errors: unknown[] = []
+				try {
+					await manager.stop()
+				} catch (cause) {
+					errors.push(cause)
+				}
+				try {
 					if (!closed) manager.tryRestart()
-				})
-				.catch(() => {})
-				.finally(() => restarting.delete(base))
+				} catch (cause) {
+					errors.push(cause)
+				} finally {
+					restarting.delete(base)
+				}
+				failures.error = errors.length
+					? new LocalClientError(
+							'Failed to refresh the shared Convex socket',
+							'SOCKET_RESTART_FAILED',
+							{ cause: new AggregateError(errors) },
+						)
+					: undefined
+				for (const listener of failures.listeners) {
+					try {
+						listener()
+					} catch {
+						/* A host observer cannot hide the failure from other owners. */
+					}
+				}
+			})()
 		}
 		queryRestarts.set(client, restart)
 		queryRestarts.set(boundary, restart)
@@ -725,6 +765,7 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 	if (!modes) boundaries.set(client, (modes = new Map()))
 	modes.set(auth, boundary)
 	boundaryClients.add(boundary)
+	clientErrors.set(boundary, failures)
 	clientRechecks.set(client, recheck)
 	clientRechecks.set(boundary, recheck)
 	return boundary

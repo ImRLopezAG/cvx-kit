@@ -1600,8 +1600,14 @@ for (const sdk of ['simple', 'react'] as const)
 							await new Promise((resolve) => setTimeout(resolve, 20))
 							if (deniedAt === server) {
 								expect(rows.toArray, `seed=${seed} step=${step} event=${event}`).toEqual([])
-								expect(await storage.store.entries(scope)).toEqual([])
-								expect(await storage.store.pending(scope)).toContain(marker)
+								// Memory is cleared synchronously; the disk clear is queued behind the marker
+								// write, so a loaded machine may need longer than the settle delay above.
+								await expect
+									.poll(() => storage.store.pending(scope), { timeout: 10_000 })
+									.toContain(marker)
+								await expect
+									.poll(() => storage.store.entries(scope), { timeout: 10_000 })
+									.toEqual([])
 							}
 						}
 					} finally {

@@ -13,9 +13,11 @@ export type BrowserPersistenceOptions = {
 }
 
 /** IndexedDB snapshots. Client calls start opening storage alongside the sync engine. */
-export function indexedDbAdapter(
-	options: BrowserPersistenceOptions = {},
-): ReturnType<typeof openIndexedDbAdapter> {
+export function indexedDbAdapter(options: BrowserPersistenceOptions = {}): ReturnType<
+	typeof openIndexedDbAdapter
+> & {
+	eraseIncompatibleStorage: () => ReturnType<typeof eraseIndexedDbStorage>
+} {
 	let pending: ReturnType<typeof openIndexedDbAdapter> | undefined
 	const start = () => {
 		if (!pending) {
@@ -28,10 +30,15 @@ export function indexedDbAdapter(
 	// Server rendering may declare an adapter without accessing host storage.
 	if (globalThis.window) start()
 	return {
+		eraseIncompatibleStorage: () => eraseIndexedDbStorage(options),
 		// oxlint-disable-next-line unicorn/no-thenable -- Preserve synchronous declarations and Promise-compatible consumption on the server.
 		then: (resolve, reject) => start().then(resolve, reject),
 		catch: (reject) => start().catch(reject),
 		finally: (done) => start().finally(done),
 		[Symbol.toStringTag]: 'Promise',
 	}
+}
+
+export async function eraseIndexedDbStorage(options: BrowserPersistenceOptions = {}) {
+	return (await import('./browser-engine')).eraseIndexedDbStorage(options)
 }

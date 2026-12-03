@@ -23,6 +23,13 @@ export async function protocolFixture(kind: 'browser' | 'node' | 'expo') {
 				? nodeAdapter(path)
 				: await expoAdapter(handle!)
 	const sql = kind === 'browser' ? undefined : new DatabaseSync(path)
+	const hasIncarnation = sql
+		?.prepare('PRAGMA table_info(cvx_sync_protocol)')
+		.all()
+		.some((c) => c.name === 'incarnation')
+	const incarnation = hasIncarnation
+		? sql?.prepare('SELECT incarnation FROM cvx_sync_protocol WHERE id=1').get()?.incarnation
+		: undefined
 	const raw =
 		kind === 'browser'
 			? await new Promise<IDBDatabase>((resolve, reject) => {
@@ -35,6 +42,10 @@ export async function protocolFixture(kind: 'browser' | 'node' | 'expo') {
 	async function marker(value: number | string | undefined) {
 		if (sql) {
 			if (value === undefined) sql.exec('DELETE FROM cvx_sync_protocol')
+			else if (hasIncarnation)
+				sql
+					.prepare('INSERT OR REPLACE INTO cvx_sync_protocol(id,version,incarnation) VALUES(1,?,?)')
+					.run(value, incarnation!)
 			else
 				sql.prepare('INSERT OR REPLACE INTO cvx_sync_protocol(id,version) VALUES(1,?)').run(value)
 		} else
@@ -49,6 +60,8 @@ export async function protocolFixture(kind: 'browser' | 'node' | 'expo') {
 	}
 	return {
 		adapter,
+		path,
+		handle,
 		marker,
 		sql,
 		raw,

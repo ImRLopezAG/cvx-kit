@@ -6,6 +6,8 @@ import {
 	kitSchemaRead,
 	dropKitSchema,
 	protocolDDL,
+	protocolColumnsRead,
+	incarnationRead,
 	protocolInit,
 	protocolRead,
 	protocolSQL,
@@ -48,11 +50,41 @@ export interface SQLiteHandle extends SQLiteTransaction {
 	): Promise<void>
 }
 /** Uses the supplied connection only. The host owns encryption, deadlines and closing. */
-export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersistence> {
+export async function eraseSQLiteStorage(database: SQLiteHandle) {
+	let result
 	await database.withExclusiveTransactionAsync(async (tx) => {
+		if ((await readSQLiteProtocol(tx)) === storageProtocol) return
+		const schema = await tx.getFirstAsync<{ objects: string }>(kitSchemaRead)
+		await tx.execAsync(dropKitSchema(schema!.objects))
+		result = storageErased
+	})
+	return result
+}
+
+export function sqliteAdapter(database: SQLiteHandle) {
+	return Object.assign(openSQLiteAdapter(database), {
+		eraseIncompatibleStorage: () => eraseSQLiteStorage(database),
+	})
+}
+
+async function openSQLiteAdapter(database: SQLiteHandle): Promise<SyncPersistence> {
+	let incarnation: string | undefined
+	await database.withExclusiveTransactionAsync(async (tx) => {
+		const existed = await tx.getFirstAsync(
+			"SELECT 1 FROM sqlite_master WHERE name='cvx_sync_protocol'",
+		)
 		await tx.execAsync(protocolDDL)
-		await tx.execAsync(protocolInit)
-		assertStorageProtocol((await tx.getFirstAsync<{ version: number }>(protocolRead))?.version)
+		if (!existed) await tx.execAsync(protocolInit)
+		assertStorageProtocol(await readSQLiteProtocol(tx))
+		const columns = await tx.getFirstAsync<{ n: number }>(
+			"SELECT COUNT(*) AS n FROM pragma_table_info('cvx_sync_protocol') WHERE name='incarnation'",
+		)
+		if (!columns?.n) await tx.execAsync('ALTER TABLE cvx_sync_protocol ADD COLUMN incarnation TEXT')
+		await tx.runAsync(
+			'UPDATE cvx_sync_protocol SET incarnation=? WHERE id=1 AND incarnation IS NULL',
+			crypto.randomUUID(),
+		)
+		incarnation = (await tx.getFirstAsync<{ incarnation: string }>(incarnationRead))!.incarnation
 		for (const table of legacyOutboxTables) {
 			if (
 				(
@@ -76,26 +108,16 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 	await database.execAsync(
 		'CREATE TABLE IF NOT EXISTS cvx_sync_epochs (scope TEXT PRIMARY KEY, epoch INTEGER NOT NULL)',
 	)
-	async function readProtocol(tx: SQLiteTransaction) {
-		const exists = await tx.getFirstAsync(
-			"SELECT 1 FROM sqlite_master WHERE name='cvx_sync_protocol' AND type='table'",
-		)
-		return exists ? (await tx.getFirstAsync<{ version: number }>(protocolRead))?.version : undefined
-	}
-	async function eraseIncompatibleStorage() {
-		let result
-		await database.withExclusiveTransactionAsync(async (tx) => {
-			if ((await readProtocol(tx)) === storageProtocol) return
-			const schema = await tx.getFirstAsync<{ objects: string }>(kitSchemaRead)
-			await tx.execAsync(dropKitSchema(schema!.objects))
-			result = storageErased
-		})
-		return result
-	}
+	const eraseIncompatibleStorage = () => eraseSQLiteStorage(database)
 	async function transaction<T>(work: (tx: SQLiteTransaction) => Promise<T>): Promise<T> {
 		let result!: T
 		await database.withExclusiveTransactionAsync(async (tx) => {
-			assertStorageProtocol(await readProtocol(tx))
+			assertStorageProtocol(await readSQLiteProtocol(tx))
+			if (
+				(await tx.getFirstAsync<{ incarnation: string }>(incarnationRead))?.incarnation !==
+				incarnation
+			)
+				assertStorageProtocol(undefined)
 			result = await work(tx)
 		})
 		return result
@@ -291,4 +313,10 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 		}
 	}
 	return makeAdapter()
+}
+
+async function readSQLiteProtocol(tx: SQLiteTransaction) {
+	return (await tx.getFirstAsync(protocolColumnsRead))
+		? (await tx.getFirstAsync<{ version: number }>(protocolRead))?.version
+		: undefined
 }

@@ -1,4 +1,4 @@
-import { eraseOnProtocolMismatch } from './storage-protocol'
+import { eraseOnProtocolMismatch, eraseFrom } from './storage-protocol'
 import { SyncError } from './errors'
 import type { SyncPersistence } from './persistence'
 import type { SyncInvalidationChannel } from './channel'
@@ -58,7 +58,7 @@ type OpenedScopeOptions = {
 }
 type OpenedScopeRegistry = ReturnType<typeof resolvedScopeRegistry>
 type PromisedScopeRegistry = Omit<OpenedScopeRegistry, 'adapter'> & {
-	adapter: Promise<SyncPersistence>
+	adapter: Promise<SyncPersistence> & Pick<SyncPersistence, 'eraseIncompatibleStorage'>
 }
 
 /** Track every opened scope, including viewers whose logout cleanup never ran.
@@ -92,6 +92,7 @@ export function openedScopeRegistry(
 	const driver = () => (adapter ??= start().then((registry) => registry.adapter))
 	return {
 		adapter: {
+			eraseIncompatibleStorage: () => eraseFrom(input),
 			// oxlint-disable-next-line unicorn/no-thenable -- Preserve declaration-time SSR laziness, matching indexedDbAdapter.
 			then: (resolve, reject) => driver().then(resolve, reject),
 			catch: (reject) => driver().catch(reject),
@@ -101,7 +102,14 @@ export function openedScopeRegistry(
 		register: (scope) => start().then((registry) => registry.register(scope)),
 		activate: (scope) => start().then((registry) => registry.activate(scope)),
 		scopes: () => start().then((registry) => registry.scopes()),
-		purgeOtherScopes: (keep) => start().then((registry) => registry.purgeOtherScopes(keep)),
+		purgeOtherScopes: async (keep) => {
+			cleanupScopeIds(keep)
+			const result = await eraseOnProtocolMismatch(
+				{ eraseIncompatibleStorage: () => eraseFrom(input) },
+				() => start().then((registry) => registry.purgeOtherScopes(keep)),
+			)
+			return 'storageErased' in result ? { purged: [], superseded: [], ...result } : result
+		},
 		close() {
 			closed = true
 			if (pending) void pending.then((registry) => registry.close()).catch(() => {})
@@ -321,11 +329,7 @@ function resolvedScopeRegistry(options: OpenedScopeOptions & { adapter: SyncPers
 		async purgeOtherScopes(options: {
 			keep: string | readonly [string, ...string[]]
 		}): Promise<ScopeCleanupResult> {
-			const keep = options?.keep
-			// oxlint-disable-next-line anti-slop/no-runtime-typeof -- Normalize the public single-ID or nonempty ID-list option.
-			const ids = typeof keep === 'string' ? [keep] : keep
-			if (!ids?.length || ids.some((id) => !id.trim()))
-				throw new SyncError('Destructive cleanup requires a nonempty confirmed scope to keep')
+			const ids = cleanupScopeIds(options)
 			const retained = new Set(ids)
 			const receipt: ScopeCleanupResult = { purged: [], superseded: [] }
 			const result = await eraseOnProtocolMismatch(adapter, async () => {
@@ -347,4 +351,13 @@ function resolvedScopeRegistry(options: OpenedScopeOptions & { adapter: SyncPers
 			return { ...receipt, ...result }
 		},
 	}
+}
+
+function cleanupScopeIds(options: { keep: string | readonly [string, ...string[]] }) {
+	const keep = options?.keep
+	// oxlint-disable-next-line anti-slop/no-runtime-typeof -- Normalize the public confirmed-scope option before any destructive fallback.
+	const ids = typeof keep === 'string' ? [keep] : keep
+	if (!ids?.length || ids.some((id) => !id.trim()))
+		throw new SyncError('Destructive cleanup requires a nonempty confirmed scope to keep')
+	return ids
 }

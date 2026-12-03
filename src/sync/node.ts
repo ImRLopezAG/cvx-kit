@@ -6,6 +6,8 @@ import {
 	kitSchemaRead,
 	dropKitSchema,
 	protocolDDL,
+	protocolColumnsRead,
+	incarnationRead,
 	protocolInit,
 	protocolRead,
 	protocolSQL,
@@ -37,20 +39,37 @@ import {
 /** File-backed snapshots for Node. The caller closes the driver after sync.close(). */
 export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<void> } {
 	const database = new DatabaseSync(path)
+	let incarnation: string | undefined
 	function assertProtocol() {
-		const exists = database
-			.prepare("SELECT 1 FROM sqlite_master WHERE name='cvx_sync_protocol' AND type='table'")
-			.get()
-		const version = exists ? database.prepare(protocolRead).get()?.version : undefined
+		const version = readNodeProtocol(database)
 		// SAFETY: the INTEGER column is validated by strict equality inside assertStorageProtocol;
 		// missing or malformed SQLite values cannot equal the supported numeric protocol.
 		assertStorageProtocol(version as number | undefined)
+		if (
+			incarnation !== undefined &&
+			database.prepare(incarnationRead).get()?.incarnation !== incarnation
+		)
+			assertStorageProtocol(undefined)
 	}
 	try {
 		database.exec('BEGIN IMMEDIATE')
+		const existed = database
+			.prepare("SELECT 1 FROM sqlite_master WHERE name='cvx_sync_protocol'")
+			.get()
 		database.exec(protocolDDL)
-		database.exec(protocolInit)
+		if (!existed) database.exec(protocolInit)
 		assertProtocol()
+		if (
+			!database
+				.prepare('PRAGMA table_info(cvx_sync_protocol)')
+				.all()
+				.some((c) => c.name === 'incarnation')
+		)
+			database.exec('ALTER TABLE cvx_sync_protocol ADD COLUMN incarnation TEXT')
+		database
+			.prepare('UPDATE cvx_sync_protocol SET incarnation=? WHERE id=1 AND incarnation IS NULL')
+			.run(crypto.randomUUID())
+		incarnation = String(database.prepare(incarnationRead).get()!.incarnation)
 		for (const table of legacyOutboxTables) {
 			if (
 				database.prepare('SELECT type FROM sqlite_master WHERE name=?').get(table)?.type === 'table'
@@ -133,24 +152,7 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 			throw error
 		}
 	}
-	async function eraseIncompatibleStorage() {
-		database.exec('BEGIN EXCLUSIVE')
-		try {
-			const exists = database
-				.prepare("SELECT 1 FROM sqlite_master WHERE name='cvx_sync_protocol' AND type='table'")
-				.get()
-			if (exists && database.prepare(protocolRead).get()?.version === storageProtocol) {
-				database.exec('COMMIT')
-				return
-			}
-			database.exec(dropKitSchema(String(database.prepare(kitSchemaRead).get()!.objects)))
-			database.exec('COMMIT')
-			return storageErased
-		} catch (cause) {
-			if (database.isTransaction) database.exec('ROLLBACK')
-			throw cause
-		}
-	}
+	const eraseIncompatibleStorage = async () => eraseNodeDatabase(database)
 	function makeAdapter(bound?: {
 		scope: string
 		epoch: number
@@ -444,4 +446,35 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 		}
 	}
 	return makeAdapter()
+}
+
+export async function eraseNodeStorage(path: string) {
+	const database = new DatabaseSync(path)
+	try {
+		return eraseNodeDatabase(database)
+	} finally {
+		database.close()
+	}
+}
+
+function eraseNodeDatabase(database: DatabaseSync) {
+	database.exec('BEGIN EXCLUSIVE')
+	try {
+		if (readNodeProtocol(database) === storageProtocol) {
+			database.exec('COMMIT')
+			return
+		}
+		database.exec(dropKitSchema(String(database.prepare(kitSchemaRead).get()!.objects)))
+		database.exec('COMMIT')
+		return storageErased
+	} catch (cause) {
+		if (database.isTransaction) database.exec('ROLLBACK')
+		throw cause
+	}
+}
+
+function readNodeProtocol(database: DatabaseSync) {
+	return database.prepare(protocolColumnsRead).get()
+		? database.prepare(protocolRead).get()?.version
+		: undefined
 }

@@ -6,7 +6,7 @@ export async function protocolErasureChecks({context,ready,saveEvidence}) {
  const errors=[]
  peer.on('pageerror',e=>errors.push(e.message));eraser.on('pageerror',e=>errors.push(e.message))
  try {
- for(const protocol of [999,null,'future']) for(const method of ['purge','retire','otherScopes']) {
+ for(const protocol of [999,null,'future']) for(const method of ['purge','retire','otherScopes','freshPurge','freshOtherScopes']) {
   await ready(peer);await ready(eraser)
   const name='protocol-erasure-'+crypto.randomUUID()
   await peer.evaluate(async name=>{globalThis.erasurePeer=await syncTest.registryRecoveryBrowser({name});await erasurePeer.live();await erasurePeer.raw.write('B','private','previous-user');globalThis.erasureOld=erasurePeer.raw.withScopeEpoch('A',await erasurePeer.raw.scopeRegistry.epoch('A'))},name)
@@ -16,7 +16,14 @@ export async function protocolErasureChecks({context,ready,saveEvidence}) {
    const r=indexedDB.open(name),raw=await new Promise((yes,no)=>{r.onsuccess=()=>yes(r.result);r.onerror=()=>no(r.error)})
    await new Promise((yes,no)=>{const tx=raw.transaction('scopes','readwrite');const s=tx.objectStore('scopes');protocol===null?s.delete(['storage-protocol']):s.put(protocol,['storage-protocol']);tx.oncomplete=yes;tx.onabort=()=>no(tx.error)})
    raw.close()
-   try {return method==='purge'?await a.purge('A'):method==='retire'?await a.scopeRegistry.transition('A','retire'):await registry.purgeOtherScopes({keep:'B'})}
+   try {
+    if(method.startsWith('fresh')) {
+     const input=syncTest.indexedDbAdapter({name}),fresh=syncTest.openedScopeRegistry({adapter:input,deployment:'test'})
+     if(method==='freshOtherScopes')try{return await fresh.purgeOtherScopes({keep:'B'})}finally{fresh.close()}
+     const kit=syncTest.createKit({adapter:fresh.adapter,scope:'A',client:{onUpdate(){const stop=()=>{};return Object.assign(stop,{unsubscribe:stop,getCurrentValue:()=>[]})},mutation:async()=>null}})
+     try{return await kit.purge()}finally{await kit.close().catch(()=>{});fresh.close()}
+    }
+    return method==='purge'?await a.purge('A'):method==='retire'?await a.scopeRegistry.transition('A','retire'):await registry.purgeOtherScopes({keep:'B'})}
    finally{registry.close();await a.close()}
   },{name,protocol,method})
   assert.equal(receipt.code,'STORAGE_ERASED');assert.equal(receipt.storageErased,true)

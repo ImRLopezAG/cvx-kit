@@ -545,59 +545,17 @@ export async function openIndexedDbAdapter(options: BrowserPersistenceOptions): 
 		})
 	}
 
-	async function eraseIncompatibleStorage() {
-		// Read only the protocol marker; erasure never decodes snapshot or command records.
-		const version = await new Promise<unknown>((resolve, reject) => {
-			try {
-				const tx = database.transaction('scopes', 'readonly')
-				const request = tx.objectStore('scopes').get(['storage-protocol'])
-				request.onsuccess = () => resolve(request.result)
-				request.onerror = () =>
-					reject(
-						new PersistenceUnavailableError('unavailable', 'Cannot check storage before erasure', {
-							cause: request.error,
-						}),
-					)
-			} catch (cause) {
-				reject(cause)
-			}
-		})
-		if (version === storageProtocol) return
-		closed = true
-		terminal = new PersistenceUnavailableError(
-			'deleted',
-			'Incompatible sync storage was erased; reload before reopening',
-		)
-		connectionGeneration++
-		notifyReplacement()
-		database.close()
-		await new Promise<void>((resolve, reject) => {
-			const request = factory.deleteDatabase(name)
-			const timer = setTimeout(
-				() =>
-					reject(
-						new PersistenceUnavailableError(
-							'blocked',
-							'Sync storage erasure is blocked by another connection',
-						),
-					),
-				operationTimeoutMs,
+	const eraseIncompatibleStorage = () =>
+		eraseIndexedDbStorage(options, () => {
+			closed = true
+			terminal = new PersistenceUnavailableError(
+				'deleted',
+				'Incompatible sync storage was erased; reload before reopening',
 			)
-			request.onsuccess = () => {
-				clearTimeout(timer)
-				resolve()
-			}
-			request.onerror = () => {
-				clearTimeout(timer)
-				reject(
-					new PersistenceUnavailableError('unavailable', 'Sync storage erasure failed', {
-						cause: request.error,
-					}),
-				)
-			}
+			connectionGeneration++
+			notifyReplacement()
+			database.close()
 		})
-		return storageErased
-	}
 	let localChannel: ReturnType<typeof createBrowserInvalidationChannel> | undefined
 	let channel: SyncInvalidationChannel
 	try {
@@ -678,4 +636,104 @@ export async function openIndexedDbAdapter(options: BrowserPersistenceOptions): 
 			connectionListeners.clear()
 		},
 	}
+}
+
+/** Cleanup opens no ordinary adapter and never creates or migrates a schema. */
+export async function eraseIndexedDbStorage(
+	options: BrowserPersistenceOptions = {},
+	beforeErase?: () => void,
+) {
+	const factory = options.indexedDB ?? globalThis.indexedDB
+	if (!factory) throw new PersistenceUnavailableError('unsupported', 'IndexedDB is unavailable')
+	const name = options.name ?? 'cvx-kit-sync',
+		deadline = options.operationTimeoutMs ?? 5000
+	const connection = await new Promise<IDBDatabase | undefined>((resolve, reject) => {
+		const r = factory.open(name)
+		let absent = false,
+			expired = false
+		const timer = setTimeout(() => {
+			expired = true
+			reject(new PersistenceUnavailableError('blocked', 'Cannot open sync storage for erasure'))
+		}, deadline)
+		r.onupgradeneeded = () => {
+			absent = true
+			r.transaction!.abort()
+		}
+		r.onsuccess = () => {
+			clearTimeout(timer)
+			if (expired) r.result.close()
+			else resolve(r.result)
+		}
+		r.onerror = () => {
+			clearTimeout(timer)
+			if (absent) resolve(undefined)
+			else
+				reject(
+					new PersistenceUnavailableError('unavailable', 'Cannot open sync storage for erasure', {
+						cause: r.error,
+					}),
+				)
+		}
+		// Close a late successful connection after the deadline as well.
+	})
+	let version: unknown
+	try {
+		if (connection?.objectStoreNames.contains('scopes'))
+			version = await new Promise((resolve, reject) => {
+				const tx = connection.transaction('scopes', 'readonly'),
+					r = tx.objectStore('scopes').get(['storage-protocol'])
+				const timer = setTimeout(() => {
+					try {
+						tx.abort()
+					} catch {}
+					reject(
+						new PersistenceUnavailableError('timeout', 'Cannot check sync storage for erasure'),
+					)
+				}, deadline)
+				tx.oncomplete = () => {
+					clearTimeout(timer)
+					resolve(r.result)
+				}
+				tx.onabort = () => {
+					clearTimeout(timer)
+					reject(
+						new PersistenceUnavailableError(
+							'unavailable',
+							'Cannot check sync storage for erasure',
+							{ cause: tx.error },
+						),
+					)
+				}
+			})
+	} finally {
+		connection?.close()
+	}
+	if (version === storageProtocol) return
+	beforeErase?.()
+	await new Promise<void>((resolve, reject) => {
+		const r = factory.deleteDatabase(name),
+			timer = setTimeout(
+				() =>
+					reject(
+						new PersistenceUnavailableError(
+							'blocked',
+							'Sync storage erasure is blocked by another connection',
+						),
+					),
+				deadline,
+			)
+		r.onsuccess = () => {
+			clearTimeout(timer)
+			resolve()
+		}
+		r.onerror = () => {
+			clearTimeout(timer)
+			reject(
+				new PersistenceUnavailableError('unavailable', 'Sync storage erasure failed', {
+					cause: r.error,
+				}),
+			)
+		}
+	})
+	return storageErased
 }

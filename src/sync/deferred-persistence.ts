@@ -1,3 +1,4 @@
+import { eraseFrom } from './storage-protocol'
 import { SyncError } from './errors'
 import type { SyncPersistence } from './persistence'
 import type { SyncInvalidationChannel } from './channel'
@@ -64,8 +65,7 @@ export function deferredPersistence(
 			return driver?.durability
 		},
 		channel: invalidations,
-		eraseIncompatibleStorage: () =>
-			Promise.resolve(input).then((value) => value.eraseIncompatibleStorage?.()),
+		eraseIncompatibleStorage: () => eraseFrom(input),
 		get handoff() {
 			return driver?.handoff
 		},

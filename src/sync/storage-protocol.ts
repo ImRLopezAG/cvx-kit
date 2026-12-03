@@ -33,6 +33,9 @@ export function dropKitSchema(objects: string): string {
 export const storageProtocol = 1
 export const protocolDDL =
 	'CREATE TABLE IF NOT EXISTS cvx_sync_protocol (id INTEGER PRIMARY KEY, version INTEGER NOT NULL)'
+export const protocolColumnsRead =
+	"SELECT 1 FROM sqlite_master WHERE name='cvx_sync_protocol' AND type='table' AND (SELECT COUNT(*) FROM pragma_table_info('cvx_sync_protocol') WHERE name IN ('id','version'))=2"
+export const incarnationRead = 'SELECT incarnation FROM cvx_sync_protocol WHERE id=1'
 export const protocolRead = 'SELECT version FROM cvx_sync_protocol WHERE id=1'
 export const protocolInit = 'INSERT OR IGNORE INTO cvx_sync_protocol(id,version) VALUES(1,1)'
 /** Map only SQL identifiers in our static statements, never values or host SQL. */
@@ -51,4 +54,11 @@ export function assertStorageProtocol(version: number | undefined) {
 			'unsupported',
 			'Sync storage protocol is incompatible; reload with the current version',
 		)
+}
+
+/** A lazy opener may reject ordinary access while retaining this privacy-only capability. */
+export function eraseFrom(input: SyncPersistence | PromiseLike<SyncPersistence>) {
+	return 'eraseIncompatibleStorage' in input && input.eraseIncompatibleStorage
+		? input.eraseIncompatibleStorage()
+		: Promise.resolve(input).then((value) => value.eraseIncompatibleStorage?.())
 }

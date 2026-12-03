@@ -1,5 +1,6 @@
 import type { StorageErasureResult } from './persistence'
-import { normalizeError, SyncError } from './errors'
+import { SyncError } from './errors'
+import { normalizeError } from '../normalize-error'
 import { checkAdmission, type AdmissionRequest } from './admission'
 import { ScopeRetiredError } from './opened-scopes'
 import { validInvalidation } from './channel'
@@ -506,6 +507,11 @@ export function deliveryQueue(config: {
 	const renewals = new Set<() => void>()
 	const interruptions = new Set<() => void>()
 	const presentations = new Set<() => void>()
+	const repairs = new Map<string, Set<() => void>>()
+	function stopRepairs(id?: string) {
+		for (const [key, stops] of repairs)
+			if (id === undefined || key === id) for (const stop of stops) stop()
+	}
 	const prepared = new Map<string, number>()
 	// Only records observed while opening/recovering this session bypass an old
 	// claim. Sent fallback records still cannot hand off without positive evidence
@@ -549,6 +555,7 @@ export function deliveryQueue(config: {
 		held = false,
 		holdCause: SyncOutboxState['holdCause'],
 		error: unknown,
+		outcomeObserverError: Error | undefined,
 		sequence = 0
 	let timer: ReturnType<typeof setTimeout> | undefined,
 		timerAt = 0,
@@ -578,6 +585,7 @@ export function deliveryQueue(config: {
 	function beginPurge() {
 		if (purging) return
 		purging = true
+		stopRepairs()
 		admissionGeneration++
 		invalidate()
 	}
@@ -862,6 +870,7 @@ export function deliveryQueue(config: {
 	}
 	function finish(item: RegistryItem, outcome: NativeOutcome) {
 		if (items.get(item.entry.id) !== item) return
+		stopRepairs(item.entry.id)
 		retire(item, outcome)
 		items.delete(item.entry.id)
 		if (!items.size) for (const observers of terminalSets) observers.delete(observeTerminal)
@@ -1343,15 +1352,27 @@ export function deliveryQueue(config: {
 			if (receipt && calls.get(entry.id)?.includes(call)) {
 				if (!receipt.outcome || !('result' in receipt.outcome))
 					receipt.outcome = { ...value, sender: call.sender, attempt: call.attempt }
-				for (const listener of outcomeListeners) if (listener !== nativeChanged) listener()
 			}
 			if ('error' in value && value.error instanceof WriteOutcomeUnknownError) {
 				receipt?.reply.reject(value.error)
 			}
 			if ('result' in value && receipt) {
 				if (value.resultUnavailable) {
-					if (!receipt.issuedBy) receipt.reply.reject(unavailableResult())
+					// An acknowledgement carries no typed result. Only an actual pending
+					// native attempt can still provide one to this caller.
+					if (!calls.get(entry.id)?.some((other) => other.status === 'pending'))
+						receipt.reply.reject(unavailableResult())
 				} else receipt.reply.resolve(value.result)
+			}
+			if (receipt && calls.get(entry.id)?.includes(call)) {
+				for (const listener of outcomeListeners) {
+					if (listener === nativeChanged) continue
+					try {
+						listener()
+					} catch (cause) {
+						outcomeObserverError = normalizeError(cause, 'SYNC_FAILED')
+					}
+				}
 			}
 			if (item && items.get(entry.id) === item && calls.get(entry.id)?.includes(call)) {
 				if (!item.outcome || !('result' in item.outcome))
@@ -1413,19 +1434,32 @@ export function deliveryQueue(config: {
 							},
 							{ ids: [entry.id] },
 						)
-					let retries = 0
+					let retries = 0,
+						stopped = false,
+						repairTimer: ReturnType<typeof setTimeout> | undefined
+					const stops = repairs.get(entry.id) ?? new Set<() => void>()
+					repairs.set(entry.id, stops)
+					const stop = () => {
+						if (stopped) return
+						stopped = true
+						if (repairTimer) clearTimeout(repairTimer)
+						stops.delete(stop)
+						if (!stops.size) repairs.delete(entry.id)
+					}
+					stops.add(stop)
 					const retry = () => {
-						if (!items.has(entry.id)) return
-						void repair().catch((cause) => {
+						if (stopped || items.get(entry.id) !== item) return
+						void repair().then(stop, (cause) => {
+							if (stopped || items.get(entry.id) !== item) return
 							if (cause instanceof ScopeRetiredError) {
 								finish(item, value)
 								return
 							}
-							const timer = setTimeout(
+							repairTimer = setTimeout(
 								retry,
 								Math.min(30000, (config.retryMs ?? 250) * 2 ** Math.min(retries++, 7)),
 							)
-							timer.unref?.()
+							repairTimer.unref?.()
 						})
 					}
 					retry()
@@ -1999,6 +2033,7 @@ export function deliveryQueue(config: {
 		},
 		async close(cause?: Error) {
 			closed = true
+			stopRepairs()
 			if (!items.size) unqueue?.()
 			retirement ??= cause
 			if (retirement) {
@@ -2048,7 +2083,7 @@ export function deliveryQueue(config: {
 						status: item.owner === 'saving' ? 'saving' : 'confirming',
 					})
 			const storageError = config.admissionError?.()
-			const failure = error ?? storageError
+			const failure = error ?? storageError ?? outcomeObserverError
 			const online = config.transportOnline?.() ?? config.online()
 			const storageUnavailable =
 				(storageError !== undefined &&

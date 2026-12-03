@@ -464,13 +464,7 @@ for (const sdk of ['simple', 'react'] as const)
 			const sdkState = (internals.sync ?? internals.client) as {
 				requestManager: { inflightRequests: Map<number, { status: { status: string } }> }
 			}
-			console.log({
-				sdk,
-				requestStatus: sdkState.requestManager.inflightRequests.get(ids[0]!)?.status.status,
-				caller: { ...caller },
-				plain: { ...plain },
-				writeState: rows.utils.getWriteState(),
-			})
+			expect(sdkState.requestManager.inflightRequests.has(ids[0]!)).toBe(false)
 			expect(
 				{ ...caller },
 				JSON.stringify({ plain, writeState: rows.utils.getWriteState() }),

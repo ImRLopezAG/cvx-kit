@@ -654,6 +654,20 @@ function collectSchemaPaths(ctx, expression, path, selected = [], seen = new Set
 		if (selected.length === 0) ctx.schemaPaths.add(path)
 		return
 	}
+	if (node.type === 'CallExpression' && node.callee.type === 'Identifier') {
+		const imported = ctx.imported.get(node.callee.name)
+		if (
+			['kContract', 'zodContract'].includes(imported?.imported) &&
+			['cvx-kit', 'cvx-kit/contracts'].includes(imported.source) &&
+			!isShadowed(node.callee, node.callee.name, ctx.parents)
+		) {
+			if (selected.length === 0)
+				collectSchemaPaths(ctx, node.arguments[0], `${path}.schema`, [], seen)
+			else if (selected[0] === 'schema')
+				collectSchemaPaths(ctx, node.arguments[0], path, selected.slice(1), seen)
+			return
+		}
+	}
 	if (node.type === 'CallExpression' && isDomainContractCallee(ctx, node.callee)) {
 		collectSchemaPaths(ctx, contractDefinition(node.arguments[0]), path, selected, seen)
 		return

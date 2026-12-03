@@ -29,3 +29,18 @@ it('reports a renamed contract whose imported schema remains Zod', () => {
 		expect(report.codes['contract-schema-unproven']).toContain('kContract')
 	})
 })
+
+it('proves migrated contract schemas and table DTO chains across files on both runs', () => {
+	migrate({
+		'contracts.ts': "import { z } from 'zod'\nimport { zodContract } from 'cvx-kit/contracts'\nexport const input = zodContract(z.object({ name: z.string() }))",
+		'tables.ts': "import { z } from 'zod'\nimport { zodTable } from 'cvx-kit/zod-table'\nexport const tasks = zodTable('tasks', { name: z.string() })",
+		'use.ts': "import { input } from './contracts'\nimport { tasks } from './tables'\nimport { query } from './functions'\nconst taskDto = tasks.dto({ _id: true }).nullable().optional()\nexport const get = query({ args: input.schema, returns: taskDto, handler })",
+	}, (root) => {
+		const first = run(['.', '--write'], root).report
+		expect(first.totals).toEqual({})
+		const second = run(['.', '--write'], root).report
+		expect(second.totals).toEqual({})
+		expect(second.info).toEqual({})
+		expect(second.summary.rewritten).toBe(0)
+	})
+})

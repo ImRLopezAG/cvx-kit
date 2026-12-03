@@ -1,5 +1,6 @@
 import { eraseOnProtocolMismatch, eraseFrom } from './storage-protocol'
 import { SyncError } from './errors'
+import { normalizeError } from '../normalize-error'
 import type { SyncPersistence } from './persistence'
 import type { SyncInvalidationChannel } from './channel'
 import { createMemoryInvalidationChannel, validInvalidation } from './channel'
@@ -57,8 +58,9 @@ type OpenedScopeOptions = {
 	channel?: SyncInvalidationChannel
 }
 type OpenedScopeRegistry = ReturnType<typeof resolvedScopeRegistry>
-type PromisedScopeRegistry = Omit<OpenedScopeRegistry, 'adapter'> & {
+type PromisedScopeRegistry = Omit<OpenedScopeRegistry, 'adapter' | 'close'> & {
 	adapter: Promise<SyncPersistence> & Pick<SyncPersistence, 'eraseIncompatibleStorage'>
+	close(): Promise<void>
 }
 
 /** Track every opened scope, including viewers whose logout cleanup never ran.
@@ -82,10 +84,16 @@ export function openedScopeRegistry(
 	if (input instanceof Promise) void input.catch(() => {})
 	let pending: Promise<OpenedScopeRegistry> | undefined
 	let closed = false
+	let stopped = false
+	const stop = (registry: OpenedScopeRegistry) => {
+		if (stopped) return
+		stopped = true
+		registry.close()
+	}
 	const start = () =>
 		(pending ??= Promise.resolve(input).then((raw) => {
 			const registry = resolvedScopeRegistry({ ...options, adapter: raw })
-			if (closed) registry.close()
+			if (closed) stop(registry)
 			return registry
 		}))
 	let adapter: Promise<SyncPersistence> | undefined
@@ -110,9 +118,13 @@ export function openedScopeRegistry(
 			)
 			return 'storageErased' in result ? { purged: [], superseded: [], ...result } : result
 		},
-		close() {
+		async close() {
 			closed = true
-			if (pending) void pending.then((registry) => registry.close()).catch(() => {})
+			try {
+				if (pending) stop(await pending)
+			} catch (cause) {
+				throw normalizeError(cause, 'SCOPE_REGISTRY_CLOSE_FAILED')
+			}
 		},
 	}
 }

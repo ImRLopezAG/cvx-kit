@@ -1,4 +1,5 @@
 import { SyncError } from './errors'
+import { normalizeError } from '../normalize-error'
 import { eraseOnProtocolMismatch } from './storage-protocol'
 import type { StorageErasureResult } from './persistence'
 import {
@@ -429,6 +430,7 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 	let confirmingScope = false
 	let openingScope = false
 	let closed = false
+	let closing: Promise<void> | undefined
 	let generation = 0
 	let admissionGeneration = 0
 	let completion = Promise.resolve()
@@ -448,7 +450,7 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 			collection: object
 			reopen(options: SessionOptions): void
 			detach(preserve?: boolean): void
-			dispose(): void
+			dispose(): Promise<void>
 		}
 	>()
 	const unavailable = () => closed || switching
@@ -688,21 +690,31 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 			for (const binding of collections.values()) binding.detach()
 			return currentSession().purge()
 		},
-		async close() {
-			if (invokingPreparation) throw reentrant()
-			cancelConfirmation()
-			preparations.clear()
-			closed = true
-			scopeErrors.clear()
-			for (const binding of collections.values()) binding.dispose()
-			++generation
-			try {
-				await currentSession().close()
-			} finally {
-				for (const old of ownedSessions) old.queue.closeStoredCallers()
-				ownedSessions.clear()
-			}
-			await completion
+		close() {
+			if (invokingPreparation) return Promise.reject(reentrant())
+			if (closing) return closing
+			const ending = deferred<void>()
+			closing = ending.promise
+			void (async () => {
+				cancelConfirmation()
+				preparations.clear()
+				closed = true
+				scopeErrors.clear()
+				const disposing = Promise.allSettled(
+					[...collections.values()].map((binding) => binding.dispose()),
+				)
+				++generation
+				try {
+					const results = await Promise.allSettled([currentSession().close()])
+					for (const result of [...results, ...(await disposing)])
+						if (result.status === 'rejected') throw result.reason
+				} finally {
+					for (const old of ownedSessions) old.queue.closeStoredCallers()
+					ownedSessions.clear()
+				}
+				await completion
+			})().then(ending.resolve, ending.reject)
+			return closing
 		},
 	}
 }
@@ -1034,7 +1046,7 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 	install()
 	return {
 		collection,
-		dispose() {
+		async dispose() {
 			disposeAdmissions()
 			subscriptions?.close()
 			offWrites?.()
@@ -1042,7 +1054,15 @@ function switchableCollection<Q extends Query, M extends MutationRefs, P extends
 			if (publication) detachScope.get(collection)?.()
 			publication?.publish()
 			publication = undefined
-			void collection.cleanup({ dependents: true })
+			try {
+				await collection.cleanup({ dependents: true })
+			} catch (cause) {
+				throw new LocalClientError(
+					'Failed to clean up the collection',
+					'COLLECTION_CLEANUP_FAILED',
+					{ cause },
+				)
+			}
 		},
 		detach(preserve = false) {
 			if (preserve) publication ??= collection._deferPublication()
@@ -1199,7 +1219,16 @@ function collectionForSession<
 			.then(() => {
 				if (active) off = attach()
 			})
-			.catch(() => {})
+			.catch((cause) => {
+				if (active)
+					failed(
+						new LocalClientError(
+							'Failed to attach the query subscription',
+							'QUERY_SUBSCRIPTION_FAILED',
+							{ cause },
+						),
+					)
+			})
 		return () => {
 			active = false
 			off()
@@ -2250,7 +2279,18 @@ function collectionForSession<
 			if (!queryDenied) publish = () => {}
 			if (!keepRows) {
 				if (queryDenied || bindUtils) runtime.journal.reset(collection, clear)
-				else void collection.cleanup({ dependents: true })
+				else
+					void runtime.ledger.run('collection-cleanup:' + options.id, 'cleanup', undefined, async () => {
+						try {
+							await collection.cleanup({ dependents: true })
+						} catch (cause) {
+							throw new LocalClientError(
+								'Failed to clean up the collection',
+								'COLLECTION_CLEANUP_FAILED',
+								{ cause },
+							)
+						}
+					})
 			}
 			if (!queryDenied && bindUtils) finishRun()
 			state.notify()
@@ -2392,6 +2432,7 @@ function session(
 		})
 	let verificationError: Error | undefined
 	let evidenceReady = !options.waitForEvidence
+	let closing: Promise<void> | undefined
 	let closed = false,
 		writes = Promise.resolve()
 	const sources = new Set<{
@@ -2617,34 +2658,52 @@ function session(
 		}
 		return result
 	}
-	async function close(retirement?: ScopeRetiredError) {
-		if (!closed) {
-			closed = true
-			journal.cancel(undefined, retirement ?? new SyncError('Collection is closed'))
-			persistence.cancelUnused()
-			unpeer?.()
-			unconnection?.()
-			unplatform()
-			unclientError()
-			for (const s of sources)
+	function close(retirement?: ScopeRetiredError) {
+		if (closing) return closing
+		const ending = deferred<void>()
+		closing = ending.promise
+		closed = true
+		const errors: unknown[] = []
+		const attempt = (action: () => void, code = 'SESSION_CLOSE_FAILED') => {
+			try {
+				action()
+			} catch (cause) {
+				errors.push(normalizeError(cause, code))
+			}
+		}
+		attempt(() => journal.cancel(undefined, retirement ?? new SyncError('Collection is closed')))
+		attempt(() => persistence.cancelUnused())
+		attempt(() => unpeer?.(), 'CHANNEL_UNSUBSCRIBE_FAILED')
+		attempt(() => unconnection?.())
+		attempt(unplatform)
+		attempt(unclientError)
+		for (const s of sources)
+			attempt(() =>
 				s.stop(
 					retirement ?? new SyncError('Collection is closed'),
 					false,
 					false,
 					retirement?.storageReplaced,
-				)
-		}
-		if (persistence.preparationFailed) {
-			// Preparation never crossed the host storage boundary; there is no durability to repair.
-			await queue.close(retirement?.storageReplaced ? undefined : retirement).catch(() => {})
-			onClose()
-			return
-		}
-		await queue.close(retirement?.storageReplaced ? undefined : retirement).catch((cause) => {
-			if (!(cause instanceof ScopeRetiredError)) throw cause
-		})
-		await ledger.wait(undefined, (cause) => cause instanceof ScopeRetiredError)
-		onClose()
+				),
+			)
+		void (async () => {
+			try {
+				await queue.close(retirement?.storageReplaced ? undefined : retirement)
+			} catch (cause) {
+				if (!persistence.preparationFailed && !(cause instanceof ScopeRetiredError))
+					errors.push(normalizeError(cause, 'SESSION_CLOSE_FAILED'))
+			}
+			if (!persistence.preparationFailed) {
+				try {
+					await ledger.wait(undefined, (cause) => cause instanceof ScopeRetiredError)
+				} catch (cause) {
+					errors.push(cause)
+				}
+			}
+			attempt(onClose)
+			if (errors.length) throw errors[0]
+		})().then(ending.resolve, ending.reject)
+		return closing
 	}
 	return {
 		clientError: () => clientError(client),

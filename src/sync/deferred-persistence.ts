@@ -1,7 +1,8 @@
 import { eraseFrom } from './storage-protocol'
 import { SyncError } from './errors'
+import { normalizeError } from '../normalize-error'
 import type { SyncPersistence } from './persistence'
-import type { SyncInvalidationChannel } from './channel'
+import type { SyncInvalidation, SyncInvalidationChannel } from './channel'
 import { ScopeRetiredError, bindScopePersistence } from './opened-scopes'
 
 /** Schedule session recovery at declaration time, but cross the storage boundary only on use. */
@@ -27,10 +28,11 @@ export function deferredPersistence(
 	})
 	void ready.catch(() => {})
 	const subscribers = new Set<(value: SyncPersistence) => void>()
+	const notices: SyncInvalidation[] = []
 	const invalidations: SyncInvalidationChannel = {
 		publish(message) {
 			if (driver) (channel ?? driver.channel)?.publish(message)
-			else void ready.then((value) => (channel ?? value.channel)?.publish(message)).catch(() => {})
+			else if (!cancelled) notices.push(message)
 		},
 		subscribe(receive) {
 			let active = true
@@ -39,15 +41,46 @@ export function deferredPersistence(
 				if (active) {
 					const primary = (channel ?? value.channel)?.subscribe(receive)
 					// A host channel override must not hide a driver's local lifetime fence.
-					const retirement =
-						channel && value.channel !== channel
-							? value.channel?.subscribe((message) => {
-									if (message.kind === 'retire') receive(message)
-								})
-							: undefined
+					let retirement: (() => void) | undefined
+					try {
+						retirement =
+							channel && value.channel !== channel
+								? value.channel?.subscribe((message) => {
+										if (message.kind === 'retire') receive(message)
+									})
+								: undefined
+					} catch (cause) {
+						try {
+							primary?.()
+						} catch (cleanup) {
+							throw normalizeError(
+								new AggregateError([cause, cleanup], 'Channel attachment and rollback failed', {
+									cause,
+								}),
+								'CHANNEL_SUBSCRIBE_FAILED',
+							)
+						}
+						throw normalizeError(cause, 'CHANNEL_SUBSCRIBE_FAILED')
+					}
+					let stopped = false
 					off = () => {
-						primary?.()
-						retirement?.()
+						if (stopped) return
+						stopped = true
+						const failures: unknown[] = []
+						for (const release of [primary, retirement]) {
+							try {
+								release?.()
+							} catch (cause) {
+								failures.push(cause)
+							}
+						}
+						if (failures.length)
+							throw normalizeError(
+								failures.length === 1
+									? failures[0]
+									: new AggregateError(failures, 'Channel cleanup failed'),
+								'CHANNEL_UNSUBSCRIBE_FAILED',
+							)
 					}
 				}
 			}
@@ -103,14 +136,13 @@ export function deferredPersistence(
 			started = true
 			const opening = Promise.resolve(input)
 			// Retirement observation must not wait for confirmed opening hooks.
-			void opening
-				.then((value) => {
-					if (cancelled) return
-					channelDriver = value
-					for (const connect of subscribers) connect(value)
-					subscribers.clear()
-				})
-				.catch(() => {})
+			const connected = opening.then((value) => {
+				if (cancelled) return
+				channelDriver = value
+				for (const connect of subscribers) connect(value)
+				subscribers.clear()
+			})
+			void connected.catch(reject)
 			void Promise.resolve()
 				.then(async () => {
 					try {
@@ -123,13 +155,20 @@ export function deferredPersistence(
 				})
 				.then(() => {
 					if (cancelled) throw new ScopeRetiredError()
-					return opening
+					return connected.then(() => opening)
 				})
 				.then((value) => {
 					try {
 						if (cancelled) return
 						onResolved?.(value)
 						value = scope === undefined ? value : bindScopePersistence(value, scope)
+						try {
+							for (const message of notices) (channel ?? value.channel)?.publish(message)
+						} catch (cause) {
+							throw normalizeError(cause, 'CHANNEL_PUBLISH_FAILED')
+						} finally {
+							notices.length = 0
+						}
 						driver = value
 						resolve(value)
 					} catch (cause) {
@@ -140,6 +179,7 @@ export function deferredPersistence(
 		cancelUnused(cause: unknown = new ScopeRetiredError()) {
 			if (driver || cancelled) return false
 			cancelled = true
+			notices.length = 0
 			reject(cause)
 			return true
 		},

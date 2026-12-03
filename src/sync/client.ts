@@ -1,4 +1,4 @@
-import { normalizeError } from './errors'
+import { normalizeError } from '../normalize-error'
 import { WriteOutcomeUnknownError } from './receipt'
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- The client boundary preserves SDK lifecycle provenance independently of server error text. */
 import type { KitClient } from './collection'

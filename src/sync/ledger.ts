@@ -1,4 +1,4 @@
-import { normalizeError } from './errors'
+import { normalizeError } from '../normalize-error'
 import { ScopeRetiredError } from './opened-scopes'
 
 type Kind = 'load' | 'cache' | 'invalidation' | 'ack' | 'purge' | 'cleanup' | 'retry' | 'queue'

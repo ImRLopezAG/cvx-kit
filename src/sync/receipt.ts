@@ -1,4 +1,4 @@
-import { normalizeError } from './errors'
+import { normalizeError } from '../normalize-error'
 /** Native confirmation with an independent durable-admission receipt. */
 export type DeliveryReply<T> = Promise<T> & { readonly stored: Promise<void> }
 

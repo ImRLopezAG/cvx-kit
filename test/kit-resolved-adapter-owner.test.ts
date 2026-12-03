@@ -153,3 +153,78 @@ test('declaration neither consumes a lazy adapter nor binds its caller identity'
 	expect(consumed).toBe(1)
 	expect(bound).toBe(1)
 })
+
+test('deferred channel subscription failure rejects preparation instead of silently losing retirement fencing', async () => {
+	const failure = new Error('retirement subscription storage failure')
+	const persistence = deferredPersistence(memoryAdapter(), {
+		publish() {},
+		subscribe() {
+			throw failure
+		},
+	})
+	const off = persistence.adapter.channel!.subscribe(() => {})
+	persistence.start()
+	try {
+		await expect(persistence.prepared).rejects.toBe(failure)
+	} finally {
+		off()
+	}
+})
+
+test('publication queued before adapter readiness rejects preparation when the channel fails', async () => {
+	const cause = new Error('queued channel publication failed')
+	const persistence = deferredPersistence(Promise.resolve(memoryAdapter()), {
+		publish() {
+			throw cause
+		},
+		subscribe() {
+			return () => {}
+		},
+	})
+	persistence.adapter.channel!.publish({
+		scope: 'A',
+		origin: 'owner',
+		kind: 'invalidate',
+		identity: null,
+	})
+	persistence.start()
+	await expect(persistence.prepared).rejects.toBe(cause)
+	expect(cause).toMatchObject({ code: 'CHANNEL_PUBLISH_FAILED' })
+})
+
+test('failed deferred retirement attachment releases its acquired primary channel', async () => {
+	const failure = new Error('retirement attachment failed')
+	const primaryOff = vi.fn()
+	const raw = memoryAdapter()
+	const persistence = deferredPersistence(
+		{ ...raw, channel: { publish() {}, subscribe() { throw failure } } },
+		{ publish() {}, subscribe: () => primaryOff },
+	)
+	const off = persistence.adapter.channel!.subscribe(() => {})
+	persistence.start()
+	await expect(persistence.prepared).rejects.toBe(failure)
+	expect(primaryOff).toHaveBeenCalledTimes(1)
+	expect(failure).toMatchObject({ code: 'CHANNEL_SUBSCRIBE_FAILED' })
+	off()
+	expect(primaryOff).toHaveBeenCalledTimes(1)
+})
+
+test('deferred channel cleanup releases both resources once and reports a primary failure', async () => {
+	const failure = new Error('primary unsubscribe failed')
+	const primaryOff = vi.fn(() => { throw failure })
+	const retirementOff = vi.fn()
+	const raw = memoryAdapter()
+	const persistence = deferredPersistence(
+		{ ...raw, channel: { publish() {}, subscribe: () => retirementOff } },
+		{ publish() {}, subscribe: () => primaryOff },
+	)
+	const off = persistence.adapter.channel!.subscribe(() => {})
+	persistence.start()
+	await persistence.prepared
+	expect(off).toThrow(failure)
+	expect(retirementOff).toHaveBeenCalledTimes(1)
+	expect(failure).toMatchObject({ code: 'CHANNEL_UNSUBSCRIBE_FAILED' })
+	expect(off).not.toThrow()
+	expect(primaryOff).toHaveBeenCalledTimes(1)
+	expect(retirementOff).toHaveBeenCalledTimes(1)
+})

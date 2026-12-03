@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef } from 'react'
 import { useConvexAuth } from 'convex/react'
+import { normalizeError } from '../normalize-error'
 
 export type KitScopeProps = {
 	kit: {
@@ -60,7 +61,7 @@ export function KitScope({ kit, scope, identity, onError }: KitScopeProps) {
 			if (current && current.target !== null && !retired) {
 				current.target = null
 				current.operation = undefined
-				void kit.setScope(null).catch(() => {})
+				void kit.setScope(null).catch((cleanup) => reportScopeError(errorHandler.current, cleanup))
 			}
 			reportScopeError(errorHandler.current, cause)
 		})
@@ -193,7 +194,9 @@ function requestScope(
 		// A failed shared open must not leave the previous or partial scope visible.
 		current.target = null
 		current.operation = undefined
-		void kit.setScope(null).catch(() => {})
+		void kit.setScope(null).catch((cleanup) => {
+			for (const owner of current.owners) reportScopeError(owner.errorHandler.current, cleanup)
+		})
 		for (const owner of current.owners) {
 			const reported = owner.reportedOpening
 			if (
@@ -208,6 +211,7 @@ function requestScope(
 }
 
 function reportScopeError(handler: KitScopeProps['onError'], cause: unknown) {
+	cause = normalizeError(cause, 'PERSISTENCE_FAILED', 'Scope storage operation failed')
 	if (handler) handler(cause)
 	else if (process.env.NODE_ENV !== 'production')
 		console.error(

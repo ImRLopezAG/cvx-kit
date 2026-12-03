@@ -1,4 +1,5 @@
 import { SyncError } from './errors'
+import { normalizeError } from '../normalize-error'
 import {
 	captureAdmission,
 	checkAdmission,
@@ -98,6 +99,8 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 	let initialScope = requested !== null && freshClient(input.client) ? requested : null
 	let generation = 0
 	let closed = false
+	let closing: Promise<void> | undefined
+	const earlyReleaseErrors: Error[] = []
 	let engine: Kit | undefined
 	let module: typeof import('./collection') | undefined
 	let loading: Promise<Kit> | undefined
@@ -152,13 +155,33 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 					retire(new ScopeRetiredError(message.storageReplaced === true))
 			}
 			const primary = (input.channel ?? adapter?.channel)?.subscribe(receive)
-			const retirement =
-				input.channel && input.channel !== adapter?.channel
-					? adapter?.channel?.subscribe(receive)
-					: undefined
+			let retirement: (() => void) | undefined
+			try {
+				retirement =
+					input.channel && input.channel !== adapter?.channel
+						? adapter?.channel?.subscribe(receive)
+						: undefined
+			} catch (cause) {
+				try {
+					primary?.()
+				} catch (cleanup) {
+					throw normalizeError(
+						new AggregateError([cause, cleanup], 'Channel attachment and rollback failed', { cause }),
+						'CHANNEL_SUBSCRIBE_FAILED',
+					)
+				}
+				throw normalizeError(cause, 'CHANNEL_SUBSCRIBE_FAILED')
+			}
 			return () => {
-				primary?.()
-				retirement?.()
+				for (const release of [primary, retirement]) {
+					try {
+						release?.()
+					} catch (cause) {
+						const error = normalizeError(cause, 'CHANNEL_UNSUBSCRIBE_FAILED')
+						earlyReleaseErrors.push(error)
+						reportScopeError(error)
+					}
+				}
 			}
 		}
 		let stop = () => {}
@@ -170,16 +193,25 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			refusalsLoaded: !('close' in input.client),
 			check,
 			stop() {
+				if (stopped) return
 				stopped = true
 				stop()
 			},
 		}
 		if (input.adapter && 'then' in input.adapter) {
-			void Promise.resolve(input.adapter)
-				.then((adapter) => {
-					if (!stopped) stop = subscribe(adapter)
-				})
-				.catch(() => {})
+			void Promise.resolve(input.adapter).then(
+				(adapter) => {
+					if (stopped) return
+					try {
+						stop = subscribe(adapter)
+					} catch (cause) {
+						if (!closed && epoch === generation)
+							failed(normalizeError(cause, 'CHANNEL_SUBSCRIBE_FAILED'))
+					}
+				},
+				// Adapter opening failures remain owned by the engine's preparation.
+				() => {},
+			)
 		} else stop = subscribe(input.adapter)
 		if ('close' in input.client)
 			void Promise.resolve(input.adapter)
@@ -191,7 +223,10 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 					for (const binding of bindings.values()) binding.restoreRefusal()
 					recheckClient(clientBoundary(input.client, input.auth))
 				})
-				.catch(() => {})
+				.catch((cause) => {
+					if (!closed && epoch === generation)
+						failed(normalizeError(cause, 'PERSISTENCE_FAILED'))
+				})
 		void check()?.catch(() => {})
 		void promise
 			.then((bound) => {
@@ -260,9 +295,12 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 	const unavailable = () =>
 		new LocalClientError('The kit is closed or switching scope', 'KIT_SCOPE_UNAVAILABLE')
 	function failed(cause: unknown) {
-		failure = cause
 		initialScope = null
 		for (const binding of bindings.values()) observe(() => binding.fail(cause))
+		reportScopeError(cause)
+	}
+	function reportScopeError(cause: unknown) {
+		failure = cause
 		const error = cause instanceof Error ? cause : new SyncError(String(cause))
 		for (const listener of listeners) observe(() => listener(error))
 	}
@@ -912,21 +950,33 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				state = { status: 'error', error: stateError(cause), hasMore: false }
 				notify()
 			},
-			dispose() {
-				stopFallbackWrites()
-				displayRecovery?.guard.release()
-				cancelAdmissions()
+			async dispose() {
 				released = true
-				stopDisplay?.()
-				stopDisplayChannel?.()
-				subscriptions.close()
-				if (start) {
-					start.active = false
-					stopProducer(start.producer)
-				}
-				state = { status: 'closed', hasMore: false }
-				notify()
-				void collection.cleanup({ dependents: true })
+				const results = await Promise.allSettled([
+					stopFallbackWrites,
+					() => displayRecovery?.guard.release(),
+					cancelAdmissions,
+					() => stopDisplay?.(),
+					() => stopDisplayChannel?.(),
+					() => subscriptions.close(),
+					() => {
+						if (start) {
+							start.active = false
+							stopProducer(start.producer)
+						}
+					},
+					() => {
+						state = { status: 'closed', hasMore: false }
+						notify()
+					},
+					() => collection.cleanup({ dependents: true }),
+				].map(async (end) => end()))
+				for (const result of results)
+					if (result.status === 'rejected') {
+						const error = normalizeError(result.reason, 'COLLECTION_CLEANUP_FAILED')
+						reportScopeError(error)
+						throw error
+					}
 			},
 			hydrate(kit: Kit) {
 				if (released) return
@@ -1073,16 +1123,31 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			for (const binding of bindings.values()) binding.invalidateDisplay()
 			return engine ? engine.purge() : load().then((loaded) => loaded.purge())
 		},
-		async close() {
-			if (invokingPreparation) throw reentrant()
-			if (closed) return
+		close() {
+			if (invokingPreparation) return Promise.reject(reentrant())
+			if (closing) return closing
+			const completion = Promise.withResolvers<void>()
+			closing = completion.promise
 			closed = true
-			earlyEpoch?.stop()
 			++generation
-			for (const binding of bindings.values()) binding.dispose()
-			listeners.clear()
-			if (engine) await engine.close()
-			else await loading?.catch(() => {})
+			void (async () => {
+				const errors: unknown[] = []
+				try {
+					earlyEpoch?.stop()
+				} catch (cause) {
+					errors.push(normalizeError(cause, 'CHANNEL_UNSUBSCRIBE_FAILED'))
+				}
+				errors.push(...earlyReleaseErrors)
+				const endings = Array.from(bindings.values(), (binding) => binding.dispose())
+				endings.push(
+					engine ? engine.close() : (loading?.then(() => {}, () => {}) ?? Promise.resolve()),
+				)
+				const results = await Promise.allSettled(endings)
+				for (const result of results) if (result.status === 'rejected') errors.push(result.reason)
+				listeners.clear()
+				if (errors.length) throw errors[0]
+			})().then(completion.resolve, completion.reject)
+			return closing
 		},
 	}
 	clientBoundary(input.client, input.auth)

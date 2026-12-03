@@ -1,4 +1,5 @@
-import { normalizeError, SyncError } from './errors'
+import { SyncError } from './errors'
+import { normalizeError } from '../normalize-error'
 import type { PersistenceCleanup, SyncPersistence } from './persistence'
 import { outboxCharge } from './outbox-records'
 import { refusalIdentity } from './refusal'

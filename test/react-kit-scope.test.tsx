@@ -602,3 +602,59 @@ test.each(['default', 'handler'] as const)(
 		}
 	},
 )
+
+test.each(['opening', 'retirement'] as const)(
+	'KitScope reports a separate cleanup failure after %s failure',
+	async (mode) => {
+		const net = nativeClient('react')
+		// SAFETY: this fixture constructs a React SDK client.
+		const client = net.client as ConvexReactClient
+		const initial = new Error('opening storage failure')
+		const cleanup = new Error('cleanup storage failure')
+		const onError = vi.fn()
+		let report: ((cause: Error) => void) | undefined
+		const kit = {
+			initialScope: 'a',
+			async setScope(scope: string | null) {
+				if (scope === null) throw cleanup
+				if (mode === 'opening') throw initial
+			},
+			subscribeScopeErrors(listener: (cause: Error) => void) {
+				report = listener
+				return () => {}
+			},
+		}
+		const useAuth = () => ({
+			isLoading: true,
+			isAuthenticated: false,
+			fetchAccessToken: async () => null,
+		})
+		const root = createRoot(document.createElement('div'))
+		try {
+			await act(async () => {
+				root.render(
+					createElement(
+						ConvexProviderWithAuth,
+						{ client, useAuth },
+						createElement(KitScope, { kit, scope: 'a', onError }),
+					),
+				)
+				await pause()
+			})
+			if (mode === 'retirement')
+				await act(async () => {
+					report!(initial)
+					await pause()
+				})
+			expect(onError).toHaveBeenCalledWith(initial)
+			expect(onError).toHaveBeenCalledWith(cleanup)
+		} finally {
+			await act(async () => {
+				root.unmount()
+				await pause()
+			})
+			net.open()
+			await client.close()
+		}
+	},
+)

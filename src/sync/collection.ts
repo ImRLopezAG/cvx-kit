@@ -1245,7 +1245,8 @@ function collectionForSession<
 		hasMore,
 		persistenceError: runtime.ledger.error(),
 	}))
-	let publications = 0
+	let publications = 0,
+		publicationGeneration = 0
 	const notifyState = () => {
 		if (!publications) state.notify()
 	}
@@ -1440,6 +1441,7 @@ function collectionForSession<
 				let active = true
 				const valid = () => active && !stopped && !runtime.closed
 				clear = () => {
+					publicationGeneration++
 					baseKeys.delete(collection)
 					params.begin()
 					params.truncate({ markReady: false })
@@ -1449,6 +1451,8 @@ function collectionForSession<
 				const historicalPublications = new Set<() => void>()
 				publish = (rows, historical = false) => {
 					if (!valid() || !(historical ? permit.allows() : runtime.display(permit))) return
+					const generation = ++publicationGeneration
+					const current = () => valid() && generation === publicationGeneration
 					const keys = new Set<Key>()
 					for (const row of rows) {
 						const k = keyOf(row)
@@ -1464,11 +1468,11 @@ function collectionForSession<
 						published = true
 						historicalPublications.delete(releasePublication)
 						publications--
-						if (publications === 0 && valid()) status = nextStatus
+						if (publications === 0 && current()) status = nextStatus
 						publication.publish()
 						if (publications !== 0) return
 						notifyState()
-						if (valid() && (!historical || !runtime.ledger.error())) params.markReady()
+						if (current() && (!historical || !runtime.ledger.error())) params.markReady()
 					}
 					if (historical) historicalPublications.add(releasePublication)
 					const previousKeys = baseKeys.get(collection)
@@ -1491,7 +1495,7 @@ function collectionForSession<
 					// until durable proposals have been rebuilt over it (including offline).
 					accepted = Promise.resolve(result)
 						.then(async () => {
-							if (!valid()) return
+							if (!current()) return
 							baseReady = true
 							base.resolve()
 							if (!historical && 'close' in options.client) {
@@ -1506,6 +1510,7 @@ function collectionForSession<
 					void accepted.catch(() => {})
 				}
 				stop = () => {
+					publicationGeneration++
 					recovery.release()
 					lifetimeEnded.reject(error ?? new LocalClientError('Collection subscription stopped'))
 					readOwner.abort()
@@ -1613,6 +1618,7 @@ function collectionForSession<
 	}
 	function fail(cause: unknown) {
 		if (stopped || runtime.closed) return
+		publicationGeneration++
 		if (options.isRefusal?.(cause) ?? queryRefusal(cause)) runtime.deny(refusal, cause)
 		else {
 			error = stateError(cause)
@@ -2161,6 +2167,7 @@ function collectionForSession<
 			}
 		},
 		stop(cause, queryDenied = false, pending = false, keepRows = false) {
+			publicationGeneration++
 			refused = queryDenied
 			if (queryDenied) recovery.refuse()
 			if (!queryDenied)

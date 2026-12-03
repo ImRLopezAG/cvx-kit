@@ -1650,10 +1650,10 @@ function collectionForSession<
 		if (stopped || runtime.closed) return
 		publicationGeneration++
 		if (options.isRefusal?.(cause) ?? queryRefusal(cause)) {
-			// A retry's repeated plain failure extends this local refusal. Broadcasting
-			// it again would revoke peers that already obtained their own newer answer.
-			const publish = !refused || (cause !== null && typeof cause === 'object' && 'data' in cause)
-			runtime.deny(refusal, cause, publish)
+			// Plain SDK errors include execution failures: hide this client's rows
+			// without revoking peers' independently confirmed answers or shared storage.
+			const structured = cause !== null && typeof cause === 'object' && 'data' in cause
+			runtime.deny(refusal, cause, structured, structured)
 			if (!options.pending) recovery.failed(cause)
 		} else {
 			error = stateError(cause)
@@ -2490,17 +2490,20 @@ function session(
 		...options.writes,
 	})
 
-	function deny(identity: string, error: unknown, publish = true) {
+	function deny(identity: string, error: unknown, publish = true, durable = true) {
 		denyClientQueryReceipts(client, identity)
 		fence.deny(identity)
-		const marking = ledger.run('mark:' + identity, 'invalidation', undefined, () =>
-			store.mark([identity], false),
-		)
+		const marking = durable
+			? ledger.run('mark:' + identity, 'invalidation', undefined, () =>
+					store.mark([identity], false),
+				)
+			: undefined
 		for (const s of sources) if (s.refusal === identity) s.stop(error, true)
 		if (publish) broadcast(identity)
-		void enqueue('refuse:' + identity, 'invalidation', () =>
-			store.finishRefusal(identity, marking),
-		).catch(() => {})
+		if (marking)
+			void enqueue('refuse:' + identity, 'invalidation', () =>
+				store.finishRefusal(identity, marking),
+			).catch(() => {})
 	}
 	const unpeer = channel?.subscribe((message) => {
 		if (!validInvalidation(message, scope) || message.origin === origin) return

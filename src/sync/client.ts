@@ -138,7 +138,7 @@ export function refusalRecovery(client: KitClient, identity: string, retry?: () 
 	const shared = queryRestarts.has(client)
 	let recovery = shared ? entries.get(identity) : undefined
 	if (!recovery) {
-		recovery = recoveryGuard()
+		recovery = recoveryGuard(client)
 		if (shared) entries.set(identity, recovery)
 	}
 	const current = recovery
@@ -158,6 +158,7 @@ export function refusalRecovery(client: KitClient, identity: string, retry?: () 
 			if (onRetry) current.retries.delete(onRetry)
 			if (--current.owners === 0) {
 				current.accept()
+				current.dispose()
 				if (entries.get(identity) === current) entries.delete(identity)
 			}
 		},
@@ -843,21 +844,51 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 }
 
 /** Shared attempt state is retained only while a collection owns it. */
-function recoveryGuard() {
+function recoveryGuard(client: KitClient) {
 	let refused = false,
 		requested = false,
 		started = false,
 		automatic = false,
-		attempts = 0
+		attempts = 0,
+		exhausted = false
 	let timer: ReturnType<typeof setTimeout> | undefined
 	const retries = new Set<() => void>()
 	const cancel = () => {
 		if (timer) clearTimeout(timer)
 		timer = undefined
 	}
+	// Exhaustion has no recurring timer. A real lifecycle signal can start a
+	// new bounded cycle, but ordinary SDK state notifications cannot replenish it.
+	const resume = (retry: boolean) => {
+		if (!refused || !automatic || !exhausted) return
+		exhausted = false
+		attempts = 0
+		requested = false
+		if (retry) for (const callback of retries) callback()
+	}
+	const rearm = () => resume(true)
+	let connected = client.connectionState?.().isWebSocketConnected ?? false
+	const offConnection = client.subscribeToConnectionState?.(() => {
+		const next = client.connectionState?.().isWebSocketConnected ?? false
+		const reconnected = !connected && next
+		connected = next
+		// The SDK already reissues subscriptions on its own reconnect.
+		if (reconnected) resume(false)
+	})
+	const visible = () => {
+		if (document.visibilityState === 'visible') rearm()
+	}
+	globalThis.addEventListener?.('online', rearm)
+	const visibility = typeof document === 'undefined' ? undefined : document
+	visibility?.addEventListener('visibilitychange', visible)
 	return {
 		owners: 0,
 		retries,
+		dispose() {
+			offConnection?.()
+			globalThis.removeEventListener?.('online', rearm)
+			visibility?.removeEventListener('visibilitychange', visible)
+		},
 		refuse() {
 			if (!refused) requested = false
 			refused = true
@@ -867,6 +898,7 @@ function recoveryGuard() {
 			requested = false
 			started = automatic = false
 			attempts = 0
+			exhausted = false
 			cancel()
 		},
 		request() {
@@ -893,6 +925,7 @@ function recoveryGuard() {
 				started = automatic = true
 			}
 			const delay = [1000, 5000, 30000][attempts]
+			if (automatic && delay === undefined) exhausted = true
 			if (!automatic || timer || delay === undefined) return
 			timer = setTimeout(() => {
 				timer = undefined

@@ -1,6 +1,7 @@
 // Fast-load proof: SYNC_BROWSER_FILTER=fast-confirmation; optional SYNC_BROWSER_SOURCE,
 // SYNC_BROWSER_BEFORE=none|sync|async|registry, SYNC_BROWSER_DELAYS=0,1,2,5, SYNC_BROWSER_LOADS=50.
 import assert from 'node:assert/strict'
+import { phase29PlainQueryChecks } from '../test/fixture-sync/phase29-plain-query-checks.mjs'
 import {protocolErasureChecks,exclusiveErasureChecks} from '../test/fixture-sync/protocol-erasure-checks.mjs'
 import { storageUpgradeChecks } from '../test/fixture-sync/storage-upgrade-checks.mjs'
 import { createHash } from 'node:crypto'
@@ -115,6 +116,7 @@ try {
 			observations,
 		}, null, 2))
 	}
+	await proof('phase29 plain query isolation in two and four documents', () => phase29PlainQueryChecks({ browser, ready, saveEvidence }))
 	await proof('phase27f exclusive privacy erasure',()=>exclusiveErasureChecks({context,ready,saveEvidence}))
 	await proof('phase27e incompatible protocol privacy erasure',()=>protocolErasureChecks({context,ready,saveEvidence}))
 	await proof('phase27d actual rc21 storage upgrade barrier', () => storageUpgradeChecks({context,ready,saveEvidence}))

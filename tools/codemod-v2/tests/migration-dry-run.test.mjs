@@ -30,10 +30,11 @@ it('reports a renamed contract whose imported schema remains Zod', () => {
 	})
 })
 
-it('proves migrated contract schemas and table DTO chains across files on both runs', () => {
+it.each(["export const tasks = zodTable('tasks', { name: z.string() })", "const withShared = createTable({ shared: z.string() }); export const tasks = withShared('tasks', { name: z.string() })"])(
+'proves migrated contract schemas and table DTO chains across files on both runs: %s', (table) => {
 	migrate({
 		'contracts.ts': "import { z } from 'zod'\nimport { zodContract } from 'cvx-kit/contracts'\nexport const input = zodContract(z.object({ name: z.string() }))",
-		'tables.ts': "import { z } from 'zod'\nimport { zodTable } from 'cvx-kit/zod-table'\nexport const tasks = zodTable('tasks', { name: z.string() })",
+		'tables.ts': "import { z } from 'zod'\nimport { zodTable, createTable } from 'cvx-kit/zod-table'\n" + table,
 		'use.ts': "import { input } from './contracts'\nimport { tasks } from './tables'\nimport { query } from './functions'\nconst taskDto = tasks.dto({ _id: true }).nullable().optional()\nexport const get = query({ args: input.schema, returns: taskDto, handler })",
 	}, (root) => {
 		const first = run(['.', '--write'], root).report

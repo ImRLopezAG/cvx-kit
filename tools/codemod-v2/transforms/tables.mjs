@@ -21,8 +21,11 @@ export function tableKind(ctx, call) {
 }
 
 export function isCreateTable(ctx, call) {
+	const imported = call.callee.type === 'Identifier' && ctx.imported.get(call.callee.name)
 	return (
-		call.callee.type === 'Identifier' && ctx.kit.get(call.callee.name)?.imported === 'createTable'
+		imported?.imported === 'createTable' &&
+		['cvx-kit', 'cvx-kit/table', 'cvx-kit/zod-table'].includes(imported.source) &&
+		!isShadowed(call.callee, call.callee.name, ctx.parents)
 	)
 }
 

@@ -27,6 +27,8 @@ it('reports a renamed contract whose imported schema remains Zod', () => {
 		const file = report.files.find(({ path }) => path === 'contracts.ts')
 		expect(file.skipped).toContainEqual(expect.objectContaining({ line: 3, text: 'dateRange', code: 'contract-schema-unproven' }))
 		expect(report.codes['contract-schema-unproven']).toContain('kContract')
+		const second = run(['.'], root).report
+		expect(second.files.find(({ path }) => path === 'contracts.ts').skipped).toContainEqual(expect.objectContaining({ code: 'contract-schema-unproven', text: 'dateRange' }))
 	})
 })
 

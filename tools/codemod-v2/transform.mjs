@@ -290,7 +290,12 @@ function rewrite(path, source, program, options) {
 	for (const unit of units)
 		walk(unit.node, (node) => {
 			if (node.type !== 'CallExpression' || node.callee.type !== 'Identifier') return
-			if (ctx.kit.get(node.callee.name)?.imported !== 'zodContract') return
+			const imported = ctx.imported.get(node.callee.name)
+			if (
+				!['kContract', 'zodContract'].includes(imported?.imported) ||
+				!['cvx-kit', 'cvx-kit/contracts'].includes(imported.source)
+			)
+				return
 			if (isShadowed(node.callee, node.callee.name, ctx.parents)) return
 			const argument = node.arguments[0]
 			if (argument && (left.has(unit) || !isSchemaExpression(ctx, argument)))

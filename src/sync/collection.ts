@@ -1247,6 +1247,7 @@ function collectionForSession<
 	}))
 	let publications = 0,
 		publicationGeneration = 0
+	let latestPublication: { state(): void; ready(): void } | undefined
 	const notifyState = () => {
 		if (!publications) state.notify()
 	}
@@ -1461,6 +1462,14 @@ function collectionForSession<
 					}
 					const publication = collection._deferPublication()
 					const nextStatus = historical ? 'historical' : runtime.online() ? 'live' : 'stale'
+					latestPublication = {
+						state() {
+							if (current()) status = nextStatus
+						},
+						ready() {
+							if (current() && (!historical || !runtime.ledger.error())) params.markReady()
+						},
+					}
 					publications++
 					let published = false
 					const releasePublication = () => {
@@ -1468,11 +1477,12 @@ function collectionForSession<
 						published = true
 						historicalPublications.delete(releasePublication)
 						publications--
-						if (publications === 0 && current()) status = nextStatus
+						const latest = latestPublication
+						if (publications === 0) latest?.state()
 						publication.publish()
 						if (publications !== 0) return
 						notifyState()
-						if (current() && (!historical || !runtime.ledger.error())) params.markReady()
+						latest?.ready()
 					}
 					if (historical) historicalPublications.add(releasePublication)
 					const previousKeys = baseKeys.get(collection)

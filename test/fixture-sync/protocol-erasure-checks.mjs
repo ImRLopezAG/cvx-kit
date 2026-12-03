@@ -36,7 +36,8 @@ export async function protocolErasureChecks({context,ready,saveEvidence}) {
   },{name,protocol,method})
   assert.equal(receipt.code,'STORAGE_ERASED');assert.equal(receipt.storageErased,true)
   const cleanupFailures=await eraser.evaluate(()=>erasureCleanupFailures)
-  assert.deepEqual(cleanupFailures.filter(failure=>failure.owner==='fresh-registry'),method.startsWith('fresh')?[{owner:'fresh-registry',code:'STORAGE_UNAVAILABLE',reason:'unsupported'}]:[])
+  // A failed registry open acquired no resources; close preserves the erasure receipt.
+  assert.deepEqual(cleanupFailures.filter(failure=>failure.owner==='fresh-registry'),[])
   const result=await peer.evaluate(async name=>{
    const f=erasurePeer
    try {

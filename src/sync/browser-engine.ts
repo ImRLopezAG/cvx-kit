@@ -578,20 +578,12 @@ export async function openIndexedDbAdapter(options: BrowserPersistenceOptions): 
 	return {
 		...driver,
 		eraseIncompatibleStorage,
-		purge: (scope) =>
-			eraseOnProtocolMismatch({ eraseIncompatibleStorage }, () => driver.purge(scope)),
 		withScopeEpoch(scope: string, epoch: number): SyncPersistence {
 			boundEpochs.set(scope, Math.max(boundEpochs.get(scope) ?? 0, epoch))
 			const bound = { scope, epoch, generation: connectionGeneration }
 			return {
 				...transactionalPersistence({ run: (target, change) => run(target, change, bound) }),
 				eraseIncompatibleStorage,
-				purge: (scope) =>
-					eraseOnProtocolMismatch({ eraseIncompatibleStorage }, () =>
-						transactionalPersistence({ run: (target, change) => run(target, change, bound) }).purge(
-							scope,
-						),
-					),
 				outbox: (target, change, select) => outbox(target, change, select, undefined, bound),
 				channel,
 				async reopen() {

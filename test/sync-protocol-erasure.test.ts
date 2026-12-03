@@ -4,7 +4,7 @@ import { protocolFixture } from './fixture-sync/protocol-fixture'
 import { openedScopeRegistry } from '../src/sync/opened-scopes'
 for (const kind of ['browser', 'node', 'expo'] as const)
 	for (const protocol of [999, undefined, 'future'] as const)
-		for (const method of ['purge', 'retire', 'otherScopes'] as const)
+		for (const method of ['explicit', 'retire', 'otherScopes'] as const)
 			test(`${kind}: ${method} erases every scope under protocol ${String(protocol)}`, async () => {
 				const f = await protocolFixture(kind),
 					a = f.adapter
@@ -29,8 +29,8 @@ for (const kind of ['browser', 'node', 'expo'] as const)
 						)
 					await f.marker(protocol)
 					const result =
-						method === 'purge'
-							? await a.purge('A')
+						method === 'explicit'
+							? await a.eraseIncompatibleStorage!()
 							: method === 'retire'
 								? await a.scopeRegistry!.transition('A', 'retire')
 								: await registry.purgeOtherScopes({ keep: 'B' })

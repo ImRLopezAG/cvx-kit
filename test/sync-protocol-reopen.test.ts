@@ -14,7 +14,7 @@ for (const kind of ['node', 'expo'] as const)
 		let fresh: typeof f.adapter | undefined
 		try {
 			await f.marker(999)
-			await f.adapter.purge('A')
+			await f.adapter.eraseIncompatibleStorage!()
 			fresh = kind === 'node' ? nodeAdapter(f.path) : await expoAdapter(f.handle!)
 			await fresh.write('A', 'new', 'current')
 			for (const old of [f.adapter, bound, peer]) {

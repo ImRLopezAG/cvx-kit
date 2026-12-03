@@ -165,8 +165,6 @@ async function openSQLiteAdapter(database: SQLiteHandle): Promise<SyncPersistenc
 		return {
 			...snapshots,
 			eraseIncompatibleStorage,
-			purge: (scope) =>
-				eraseOnProtocolMismatch({ eraseIncompatibleStorage }, () => snapshots.purge(scope)),
 			withScopeEpoch: (scope, epoch) => makeAdapter({ scope, epoch }),
 			scopeRegistry: {
 				async transition(scope, kind, expectedEpoch) {

@@ -362,13 +362,11 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 				})
 			},
 			async purge(scope) {
-				return eraseOnProtocolMismatch({ eraseIncompatibleStorage }, async () =>
-					transaction(() => {
-						mutate(scope, () => {
-							purge.run(scope)
-						})
-					}),
-				)
+				return transaction(() => {
+					mutate(scope, () => {
+						purge.run(scope)
+					})
+				})
 			},
 			async entries(scope) {
 				return transaction(() => {

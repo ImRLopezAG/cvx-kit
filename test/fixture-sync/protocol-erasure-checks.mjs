@@ -23,7 +23,7 @@ export async function protocolErasureChecks({context,ready,saveEvidence}) {
      const kit=syncTest.createKit({adapter:fresh.adapter,scope:'A',client:{onUpdate(){const stop=()=>{};return Object.assign(stop,{unsubscribe:stop,getCurrentValue:()=>[]})},mutation:async()=>null}})
      try{return await kit.purge()}finally{await kit.close().catch(()=>{});fresh.close()}
     }
-    return method==='purge'?await a.purge('A'):method==='retire'?await a.scopeRegistry.transition('A','retire'):await registry.purgeOtherScopes({keep:'B'})}
+    return method==='purge'?await a.eraseIncompatibleStorage():method==='retire'?await a.scopeRegistry.transition('A','retire'):await registry.purgeOtherScopes({keep:'B'})}
    finally{registry.close();await a.close()}
   },{name,protocol,method})
   assert.equal(receipt.code,'STORAGE_ERASED');assert.equal(receipt.storageErased,true)

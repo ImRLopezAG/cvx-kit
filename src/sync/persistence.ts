@@ -57,7 +57,7 @@ export interface SyncPersistence {
 	read(scope: string, key: string, policy?: RestorePolicy): Promise<string | undefined>
 	write(scope: string, key: string, snapshot: string, policy?: RetentionPolicy): Promise<Admission>
 	remove(scope: string, key: string): Promise<void>
-	purge(scope: string): Promise<void | StorageErasureResult>
+	purge(scope: string): Promise<void>
 	entries(scope: string): Promise<SnapshotEntry[]>
 	mark(scope: string, ...keys: (string | null)[]): Promise<void | MarkerVersion[]>
 	markerVersions(scope: string): Promise<MarkerVersion[]>

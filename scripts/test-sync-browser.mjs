@@ -37,7 +37,7 @@ const bundle = await build({
 		: [],
 	stdin: {
 		contents:
-			"import {atomicRestoreBrowser} from './test/fixture-sync/atomic-restore-browser.mjs'; import {peerRecoveryBrowser} from './test/fixture-sync/peer-recovery-browser.mjs'; import {autonomousOfflineBrowser} from './test/fixture-sync/autonomous-offline-browser.mjs'; import {deliveryPredictionBrowser} from './test/fixture-sync/delivery-prediction-browser.mjs'; import {storageLifecycleBrowser} from './test/fixture-sync/storage-lifecycle-browser.mjs'; import {freshOfflineBrowser} from './test/fixture-sync/fresh-offline-browser.mjs'; import {pendingAuthBrowser} from './test/fixture-sync/pending-auth-browser.mjs'; import {providerLoadBrowser} from './test/fixture-sync/provider-load-browser.mjs'; import {warmMonotonicBrowser} from './test/fixture-sync/warm-monotonic-browser.mjs'; import {registryRecoveryBrowser} from './test/fixture-sync/registry-recovery-browser.mjs'; import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {cursorPages} from './src/sync/pages.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={atomicRestoreBrowser,peerRecoveryBrowser,warmMonotonicBrowser,pendingAuthBrowser,autonomousOfflineBrowser,deliveryPredictionBrowser,storageLifecycleBrowser,freshOfflineBrowser,providerLoadBrowser,registryRecoveryBrowser,cursorPages,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
+			"import {reconnectWriteBrowser} from './test/fixture-sync/reconnect-write-browser.mjs'; import {atomicRestoreBrowser} from './test/fixture-sync/atomic-restore-browser.mjs'; import {peerRecoveryBrowser} from './test/fixture-sync/peer-recovery-browser.mjs'; import {autonomousOfflineBrowser} from './test/fixture-sync/autonomous-offline-browser.mjs'; import {deliveryPredictionBrowser} from './test/fixture-sync/delivery-prediction-browser.mjs'; import {storageLifecycleBrowser} from './test/fixture-sync/storage-lifecycle-browser.mjs'; import {freshOfflineBrowser} from './test/fixture-sync/fresh-offline-browser.mjs'; import {pendingAuthBrowser} from './test/fixture-sync/pending-auth-browser.mjs'; import {providerLoadBrowser} from './test/fixture-sync/provider-load-browser.mjs'; import {warmMonotonicBrowser} from './test/fixture-sync/warm-monotonic-browser.mjs'; import {registryRecoveryBrowser} from './test/fixture-sync/registry-recovery-browser.mjs'; import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {cursorPages} from './src/sync/pages.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={reconnectWriteBrowser,atomicRestoreBrowser,peerRecoveryBrowser,warmMonotonicBrowser,pendingAuthBrowser,autonomousOfflineBrowser,deliveryPredictionBrowser,storageLifecycleBrowser,freshOfflineBrowser,providerLoadBrowser,registryRecoveryBrowser,cursorPages,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
 		resolveDir: process.cwd(),
 	},
 	bundle: true,
@@ -936,6 +936,31 @@ try {
   await q.enqueue('a','x:run',{});await q.flush();await q.close()
   release(null);await storage.close();return calls===2
  }))
+	await proof('phase27 reconnect preserves fourteen alternating kit and native write results', async () => {
+ const observations = []
+ for (const sdk of ['simple', 'react']) {
+  await ready(page)
+  observations.push(await page.evaluate(options => syncTest.reconnectWriteBrowser(options), { sdk, name: 'reconnect-write-' + crypto.randomUUID() }))
+ }
+ saveEvidence('phase27-reconnect-writes', observations)
+ for (const result of observations) {
+  assert.equal(result.outcomes.length, 14, result.sdk + ' settled writes')
+  assert.deepEqual(result.outcomes.filter(outcome => !outcome.success), [], result.sdk + ' applied writes must not reject')
+  for (const outcome of result.outcomes) assert.equal(outcome.result, 'applied-' + outcome.index, result.sdk + ' real server result')
+  assert.equal(result.ledger.length, 14, result.sdk + ' every write reaches server')
+  assert.equal(new Set(result.ledger.map(entry => entry.index)).size, 14, result.sdk + ' no duplicate application under another request ID')
+  assert(result.ledger.every(entry => entry.applications === 1), result.sdk + ' request ID deduplication')
+  assert.equal(result.stored.length, 7)
+  assert(result.stored.every(entry => entry.success), result.sdk + ' every kit write stores')
+  for (const phase of ['offline', 'confirming', 'live']) assert(result.issued.some(entry => entry.kind === 'kit' && entry.phase === phase), result.sdk + ' issuance in ' + phase)
+  assert(result.events.some(event => event.type === 'drop-with-applied-write-outstanding'))
+  assert(result.connections >= 2, result.sdk + ' actual reconnect')
+  assert(result.ledger.some(entry => entry.receives > 1), result.sdk + ' SDK retried an outstanding request')
+  assert.equal(result.final.canDeliver, true)
+  assert.equal(result.final.pendingCount, 0)
+ }
+ return true
+ })
 	await proof(
 		'phase26 native offline reload atomically publishes saved rows and queued predictions',
 		async () => {

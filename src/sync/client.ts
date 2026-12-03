@@ -358,17 +358,24 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 			return false
 		}
 	}
-	let confirmedIdentity: number | undefined
+	let confirmedIdentity: number | undefined, confirmedApplied: number | undefined
+	const confirmAdmission = () => {
+		const base = native && nativeSync(client)
+		if (base && eligible(undefined, {}, false)) {
+			confirmedIdentity = base.state.identityVersion
+			confirmedApplied = appliedIdentities.get(base.state)?.applied
+		}
+	}
+	confirmAdmission()
 	const canEnqueue = () => {
 		if (!native) return !closed
 		const base = nativeSync(client)
 		if (closed || unsupported || !base) return false
-		if (eligible(undefined, {}, false)) confirmedIdentity = base.state.identityVersion
+		const applied = appliedIdentities.get(base.state)?.applied
 		return (
 			(!auth || (base.state.hasAuth?.() === true && base.state.identityVersion > 0)) &&
-			confirmedIdentity !== undefined &&
-			confirmedIdentity === base.state.identityVersion &&
-			confirmedIdentity === base.remoteQuerySet.version.identity
+			confirmedApplied !== undefined &&
+			confirmedApplied === applied
 		)
 	}
 	const recheck = () => {
@@ -393,7 +400,10 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 	if (!closed) {
 		try {
 			releaseConnection = client.subscribeToConnectionState?.(recheck)
-			releaseTransitions = sync?.addOnTransitionHandler(recheck)
+			releaseTransitions = sync?.addOnTransitionHandler(() => {
+				confirmAdmission()
+				recheck()
+			})
 		} catch {
 			unsupported = native
 			sync = undefined

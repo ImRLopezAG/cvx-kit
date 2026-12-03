@@ -149,8 +149,8 @@ for (const sdk of ['simple', 'react'] as const)
 				currentResult.release()
 				await current
 				// Independent queues share durable ordering, but cannot return a peer's native result.
-				await expect(old).rejects.toThrow('Write retired without a local native result')
-				expect(oldCode).toBeUndefined()
+				await expect(old).rejects.toMatchObject({ code: 'WRITE_OUTCOME_UNKNOWN' })
+				expect(oldCode).toBe('WRITE_OUTCOME_UNKNOWN')
 				expect(peerCalls).toBe(1)
 			} finally {
 				peerResult.release()

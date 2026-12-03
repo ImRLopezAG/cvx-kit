@@ -108,7 +108,7 @@ for (const kind of storageKinds) {
 		await b.flush()
 		expect(await storage.store.outbox!('preclose-removal', (state) => state.entries.length)).toBe(0)
 		await a.close()
-		await expect(reply).rejects.toThrow('Write retired without a local native result')
+		await expect(reply).rejects.toMatchObject({ code: 'WRITE_OUTCOME_UNKNOWN' })
 		await b.close()
 		await storage.cleanup()
 	})

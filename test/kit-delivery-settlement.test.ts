@@ -27,7 +27,8 @@ for (const kind of storageKinds) {
 				let calls = 0,
 					landed = false,
 					held = false,
-					result: import('convex/values').Value = 'pending'
+					result: import('convex/values').Value = 'pending',
+					resultCode: string | undefined
 				let a: ReturnType<typeof deliveryQueue>
 				const adapter: SyncPersistence = {
 					...storage.store,
@@ -86,6 +87,7 @@ for (const kind of storageKinds) {
 					},
 					(error) => {
 						result = error.message
+						resultCode = error.code
 					},
 				)
 				await expect.poll(() => calls).toBe(1)
@@ -104,24 +106,19 @@ for (const kind of storageKinds) {
 				try {
 					await expect.poll(() => held).toBe(true)
 					await a.retry() // Observe the peer removal without resuming presentation.
-					await expect
-						.poll(() => result)
-						.toBe(
-							outcome === 'success'
-								? 'own-result'
-								: peer
-									? 'Write retired without a local native result (peer acknowledgement, discard or purge)'
-									: 'own-rejection',
-						)
+					if (peer && outcome === 'rejection') {
+						// This obsolete rejection predates the peer's authoritative retirement.
+						await expect.poll(() => resultCode).toBe('WRITE_OUTCOME_UNKNOWN')
+					} else {
+						await expect
+							.poll(() => result)
+							.toBe(outcome === 'success' ? 'own-result' : 'own-rejection')
+						if (outcome === 'rejection') expect(resultCode).toBe('WRITE_FAILED')
+					}
 					await a.resume()
 					await a.flush()
-					expect(result).toBe(
-						outcome === 'success'
-							? 'own-result'
-							: peer
-								? 'Write retired without a local native result (peer acknowledgement, discard or purge)'
-								: 'own-rejection',
-					)
+					if (peer && outcome === 'rejection') expect(resultCode).toBe('WRITE_OUTCOME_UNKNOWN')
+					else expect(result).toBe(outcome === 'success' ? 'own-result' : 'own-rejection')
 					expect(a.state().pending).toEqual([])
 				} finally {
 					await a.close()
@@ -135,7 +132,8 @@ for (const kind of storageKinds) {
 				native = deferred<string>()
 			let calls = 0,
 				landed = false,
-				result: import('convex/values').Value = 'pending'
+				result: import('convex/values').Value = 'pending',
+				resultCode: string | undefined
 			const config = {
 				storage: storage.store,
 				scope: 'peer-terminal',
@@ -172,6 +170,7 @@ for (const kind of storageKinds) {
 				},
 				(error) => {
 					result = error.message
+					resultCode = error.code
 				},
 			)
 			await expect.poll(() => calls).toBe(1)
@@ -188,11 +187,8 @@ for (const kind of storageKinds) {
 			await a.retry()
 			await a.flush()
 			try {
-				expect(result).toBe(
-					outcome === 'success'
-						? 'original-result'
-						: 'Write retired without a local native result (peer acknowledgement, discard or purge)',
-				)
+				if (outcome === 'success') expect(result).toBe('original-result')
+				else expect(resultCode).toBe('WRITE_OUTCOME_UNKNOWN')
 				expect(a.state().pending).toEqual([])
 				expect(await storage.store.outbox!('peer-terminal', (s) => s.entries)).toEqual([])
 			} finally {

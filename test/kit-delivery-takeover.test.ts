@@ -30,6 +30,7 @@ for (const kind of storageKinds)
 				let online = true,
 					calls = 0,
 					outcome: Value = 'pending',
+					outcomeCode: string | undefined,
 					lastSeq = 0
 				const effects: number[] = [],
 					attempts: number[] = []
@@ -81,6 +82,7 @@ for (const kind of storageKinds)
 					},
 					(error) => {
 						outcome = error.message
+						outcomeCode = error.code
 					},
 				)
 				await expect.poll(() => attempts.length).toBe(1)
@@ -124,7 +126,7 @@ for (const kind of storageKinds)
 					peerCall.resolve(null)
 					await peer
 					await a.retry()
-					expect(String(outcome)).toContain('retired without a local native result')
+					expect(outcomeCode).toBe('WRITE_OUTCOME_UNKNOWN')
 					expect(a.state().failed).toEqual([])
 				}
 				await a.close()
@@ -134,85 +136,99 @@ for (const kind of storageKinds)
 for (const kind of storageKinds)
 	for (const ledger of [false, true])
 		for (const terminal of ['ack', 'discard'] as const)
-			test(`${kind}: ledger=${ledger}: peer ${terminal} interrupts an unresolved old native wait before the next write`, async () => {
-				const storage = await testStorage(kind),
-					oldCall = deferred<Value>()
-				let calls = 0,
-					outcome: Value = 'pending',
-					later: Value = 'pending',
-					retryDone = false,
-					flushDone = false
-				const config = {
-					storage: storage.store,
-					scope: 'retired-wait',
-					serverLedger: ledger,
-					online: () => true,
-					ledger: <T>(f: () => Promise<T>) => f(),
-					retryMs: 100000,
-				}
-				const a = deliveryQueue({
-					...config,
-					execute: async () => (++calls === 1 ? oldCall.promise : 'later'),
+			for (const nativeOutcome of ['success', 'rejection'] as const)
+				test(`${kind}: ledger=${ledger}: peer ${terminal} advances delivery while preserving late native ${nativeOutcome}`, async () => {
+					const storage = await testStorage(kind),
+						oldCall = deferred<Value>()
+					let calls = 0,
+						outcome: Value = 'pending',
+						outcomeCode: string | undefined,
+						later: Value = 'pending',
+						retryDone = false,
+						flushDone = false
+					const config = {
+						storage: storage.store,
+						scope: 'retired-wait',
+						serverLedger: ledger,
+						online: () => true,
+						ledger: <T>(f: () => Promise<T>) => f(),
+						retryMs: 100000,
+					}
+					const a = deliveryQueue({
+						...config,
+						execute: async () => (++calls === 1 ? oldCall.promise : 'later'),
+					})
+					const b = deliveryQueue({ ...config, execute: async () => 'peer' })
+					a.register(
+						'write',
+						definition(async () => true),
+					)
+					b.register(
+						'write',
+						definition(async () => true),
+					)
+					await a.flush()
+					await b.flush()
+					void a.enqueue('write', 'x:write', {}).then(
+						(value) => {
+							outcome = value
+						},
+						(error) => {
+							outcome = error.message
+							outcomeCode = error.code
+						},
+					)
+					await expect.poll(() => calls).toBe(1)
+					const id = a.state().pending[0].id
+					await storage.store.outbox!('retired-wait', (state) => {
+						state.entries[0].leaseUntil = 0
+					})
+					if (terminal === 'ack') await b.retry()
+					else await b.discardWrite(id)
+					void a
+						.retry()
+						.then(() => {
+							retryDone = true
+						})
+						.catch(() => {})
+					void a
+						.enqueue('write', 'x:write', {})
+						.then((value) => {
+							later = value
+						})
+						.catch(() => {})
+					void a
+						.flush()
+						.then(() => {
+							flushDone = true
+						})
+						.catch(() => {})
+					try {
+						await expect.poll(() => later).toBe('later')
+						expect(outcome, 'retired delivery retains its unresolved native caller').toBe('pending')
+						await expect.poll(() => retryDone && flushDone).toBe(true)
+						expect(calls).toBe(2)
+						expect(a.state().pending.map(({ id, status }) => ({ id, status }))).toEqual([
+							{ id, status: 'confirming' },
+						])
+						expect(await storage.store.outbox!('retired-wait', (state) => state.entries)).toEqual(
+							[],
+						)
+						if (nativeOutcome === 'success') oldCall.resolve('late original')
+						else oldCall.reject(new Error('late original rejection'))
+						await expect
+							.poll(() => outcome)
+							.toBe(nativeOutcome === 'success' ? 'late original' : 'late original rejection')
+						if (nativeOutcome === 'rejection') expect(outcomeCode).toBe('WRITE_FAILED')
+						expect(a.state().pending).toEqual([])
+						expect(calls).toBe(2)
+					} finally {
+						oldCall.resolve('late original')
+						await a.close()
+						await b.close()
+						await storage.cleanup()
+					}
 				})
-				const b = deliveryQueue({ ...config, execute: async () => 'peer' })
-				a.register(
-					'write',
-					definition(async () => true),
-				)
-				b.register(
-					'write',
-					definition(async () => true),
-				)
-				await a.flush()
-				await b.flush()
-				void a.enqueue('write', 'x:write', {}).then(
-					(value) => {
-						outcome = value
-					},
-					(error) => {
-						outcome = error.message
-					},
-				)
-				await expect.poll(() => calls).toBe(1)
-				const id = a.state().pending[0].id
-				await storage.store.outbox!('retired-wait', (state) => {
-					state.entries[0].leaseUntil = 0
-				})
-				if (terminal === 'ack') await b.retry()
-				else await b.discardWrite(id)
-				void a
-					.retry()
-					.then(() => {
-						retryDone = true
-					})
-					.catch(() => {})
-				void a
-					.enqueue('write', 'x:write', {})
-					.then((value) => {
-						later = value
-					})
-					.catch(() => {})
-				void a
-					.flush()
-					.then(() => {
-						flushDone = true
-					})
-					.catch(() => {})
-				try {
-					await expect
-						.poll(() => String(outcome))
-						.toContain('retired without a local native result')
-					await expect.poll(() => later).toBe('later')
-					await expect.poll(() => retryDone && flushDone).toBe(true)
-					expect(calls).toBe(2)
-					expect(a.state().pending).toEqual([])
-				} finally {
-					oldCall.resolve('late original')
-					await a.close()
-					await b.close()
-					await storage.cleanup()
-				}
-			})
 for (const kind of storageKinds)
 	for (const ledger of [false, true])
 		test(`${kind}: ledger=${ledger}: an ambiguous offline rejection stays logical-pending until safely retried`, async () => {
@@ -384,7 +400,14 @@ for (const kind of storageKinds)
 		pause = true
 		const reply = q.enqueue('write', 'x:write', {})
 		let outcome = 'pending'
-		void reply.then((value) => { outcome = String(value) }, (e) => { outcome = e.message })
+		void reply.then(
+			(value) => {
+				outcome = String(value)
+			},
+			(e) => {
+				outcome = e.message
+			},
+		)
 		await entered.promise
 		const closing = q.close()
 		release.resolve()
@@ -400,9 +423,15 @@ for (const kind of storageKinds)
 			scope: 'close-admission',
 			online: () => true,
 			ledger: (f) => f(),
-			execute: async () => { calls++; return 'native-result' },
+			execute: async () => {
+				calls++
+				return 'native-result'
+			},
 		})
-		reopened.register('write', definition(async () => false))
+		reopened.register(
+			'write',
+			definition(async () => false),
+		)
 		await reopened.flush()
 		expect(await reply).toBe('native-result')
 		expect(calls).toBe(1)
@@ -416,25 +445,51 @@ for (const kind of storageKinds)
 		for (const success of [false, true])
 			for (const reopen of [false, true])
 				test(`${kind}: ledger=${serverLedger} native success=${success} survives close reopen=${reopen}`, async () => {
-					const storage = await testStorage(kind), native = deferred<Value>(), callerOwner = {}
-					let calls = 0, outcome = 'pending', presented = 0
+					const storage = await testStorage(kind),
+						native = deferred<Value>(),
+						callerOwner = {}
+					let calls = 0,
+						outcome = 'pending',
+						presented = 0
 					const config = {
-						storage: storage.store, callerOwner, scope: 'native-close', serverLedger,
-						online: () => true, ledger: <T>(f: () => Promise<T>) => f(),
-						execute: async () => { calls++; return native.promise },
+						storage: storage.store,
+						callerOwner,
+						scope: 'native-close',
+						serverLedger,
+						online: () => true,
+						ledger: <T>(f: () => Promise<T>) => f(),
+						execute: async () => {
+							calls++
+							return native.promise
+						},
 					}
 					const first = deliveryQueue(config)
-					first.register('write', { ...definition(async () => false), confirmed() { presented++ } })
+					first.register('write', {
+						...definition(async () => false),
+						confirmed() {
+							presented++
+						},
+					})
 					await first.flush()
 					const reply = first.enqueue('write', 'x:write', {})
-					void reply.then((value) => { outcome = String(value) }, (cause) => { outcome = String(cause) })
+					void reply.then(
+						(value) => {
+							outcome = String(value)
+						},
+						(cause) => {
+							outcome = String(cause)
+						},
+					)
 					await expect.poll(() => calls).toBe(1)
 					await first.close()
 					expect(outcome).toBe('pending')
 					let replacement: ReturnType<typeof deliveryQueue> | undefined
 					if (reopen) {
 						replacement = deliveryQueue(config)
-						replacement.register('write', definition(async () => false))
+						replacement.register(
+							'write',
+							definition(async () => false),
+						)
 						await replacement.prepare()
 						await new Promise<void>((resolve) => setTimeout(resolve, 20))
 						expect(calls).toBe(1)
@@ -448,7 +503,9 @@ for (const kind of storageKinds)
 					await replacement?.flush()
 					expect(calls).toBe(1)
 					expect(presented).toBe(0)
-					expect(await storage.store.outbox!('native-close', (state) => state.entries)).toHaveLength(0)
+					expect(
+						await storage.store.outbox!('native-close', (state) => state.entries),
+					).toHaveLength(0)
 					await replacement?.close()
 					await storage.cleanup()
 				})

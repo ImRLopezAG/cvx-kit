@@ -61,7 +61,12 @@ import type { SyncPersistence } from './persistence'
 import type { SyncQueuedWrite, SyncFailedWrite, SyncOutboxState } from './outbox-state'
 import { isSyncEngineAcknowledgement } from './protocol'
 
-import { rejectedDeliveryReply, WritesPurgedError, WriteOutcomeUnknownError } from './receipt'
+import {
+	rejectedDeliveryReply,
+	writeError,
+	WritesPurgedError,
+	WriteOutcomeUnknownError,
+} from './receipt'
 // oxlint-disable-next-line cvx/no-internal-reexports -- Existing engine consumers share the public receipt constructors across the lazy boundary.
 export { rejectedDeliveryReply, WritesPurgedError, WriteOutcomeUnknownError } from './receipt'
 // oxlint-disable-next-line cvx/no-internal-reexports -- Keep the engine's existing receipt type import path source-compatible.
@@ -146,6 +151,7 @@ const logicalOwners = new WeakMap<object, Map<string, LogicalScope>>()
 type TerminalObserver = (removed: ReadonlySet<string>, failures: readonly SyncFailedWrite[]) => void
 const terminalObservers = new WeakMap<object, Map<string, Set<TerminalObserver>>>()
 type RegistryItem = {
+	queueRetired?: boolean
 	purged?: boolean
 	purgeMayHaveSent?: boolean
 	admitted: boolean
@@ -647,6 +653,20 @@ export function deliveryQueue(config: {
 					}
 					const failure = failures.find((row) => row.id === item.entry.id)
 					const own = item.outcome
+					// Durable retirement can precede this SDK's delayed reply. The SDK still
+					// owns the request and its reconnect replay; keep the caller attached.
+					if (
+						!failure &&
+						!discarding.has(item.entry.id) &&
+						(!own || !('result' in own)) &&
+						calls.get(item.entry.id)?.some((call) => call.status === 'pending')
+					) {
+						if (!item.queueRetired) {
+							item.queueRetired = true
+							interruptWrite(item.entry.id)
+						}
+						continue
+					}
 					retire(
 						item,
 						own && 'result' in own
@@ -659,13 +679,11 @@ export function deliveryQueue(config: {
 									}
 								: own &&
 									  ('result' in own ||
+											item.queueRetired ||
 											(failure?.sentBy === own.sender && failure?.sentAttempt === own.attempt))
 									? own
 									: {
-											error: new Error(
-												failure?.message ??
-													'Write retired without a local native result (peer acknowledgement, discard or purge)',
-											),
+											error: failure ? writeError(failure.message) : unavailableResult(),
 										},
 					)
 				}
@@ -774,17 +792,23 @@ export function deliveryQueue(config: {
 			if (!closed || !item.admitted || !item.removed) continue
 			const { failure } = item.removed
 			const own = item.outcome ?? receipts.get(item.entry.id)?.outcome
+			if (
+				!failure &&
+				(!own || !('result' in own)) &&
+				calls.get(item.entry.id)?.some((call) => call.status === 'pending')
+			) {
+				item.queueRetired = true
+				continue
+			}
 			finish(
 				item,
 				own &&
 					('result' in own ||
+						item.queueRetired ||
 						(failure?.sentBy === own.sender && failure?.sentAttempt === own.attempt))
 					? own
 					: {
-							error: new Error(
-								failure?.message ??
-									'Write retired without a local native result (peer acknowledgement, discard or purge)',
-							),
+							error: failure ? writeError(failure.message) : unavailableResult(),
 						},
 			)
 		}
@@ -1696,12 +1720,14 @@ function deferred<T>() {
 	let resolve!: (value: T | PromiseLike<T>) => void, reject!: (error: unknown) => void
 	const promise = new Promise<T>((yes, no) => {
 		resolve = yes
-		reject = no
+		reject = (cause) => no(writeError(cause))
 	})
 	void promise.catch(() => {})
 	return { promise, resolve, reject }
 }
 
 function unavailableResult() {
-	return new Error('Write was already applied; its original result is unavailable')
+	return new WriteOutcomeUnknownError(
+		'Write was already retired; its original native result is unavailable',
+	)
 }

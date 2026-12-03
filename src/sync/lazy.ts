@@ -15,6 +15,7 @@ import {
 	clientBoundary,
 	recheckClient,
 	restartClientQueries,
+	refusalRecovery,
 	checkedPublication,
 	publicationCheck,
 	warnUnconfirmedScope,
@@ -333,6 +334,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 		let retired = false
 		let displayKeys = new Set<string | number>()
 		let liveObserved = false
+		let displayRefused = false
 		let displayGeneration = generation
 		let displayScope = requested
 		let stopDisplay: (() => void) | undefined
@@ -373,6 +375,17 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 			requested === null
 				? undefined
 				: refusalIdentity(requested, getFunctionName(declaration.query), initialArgs)
+		let displayRecovery: { identity: string; guard: ReturnType<typeof refusalRecovery> } | undefined
+		const recoveryFor = (identity: string) => {
+			if (displayRecovery?.identity !== identity) {
+				displayRecovery?.guard.release()
+				displayRecovery = {
+					identity,
+					guard: refusalRecovery(clientBoundary(input.client, input.auth), identity),
+				}
+			}
+			return displayRecovery.guard
+		}
 		const captureDisplayReceipt = (args: DefaultFunctionArgs) => {
 			const client = clientBoundary(input.client, input.auth)
 			// SAFETY: native query arguments are Convex records validated by the serializer.
@@ -397,6 +410,8 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 		const denyDisplayReceipts = () => {
 			const identity = displayIdentity()
 			if (!identity) return
+			displayRefused = true
+			recoveryFor(identity).refuse()
 			denyClientQueryReceipts(clientBoundary(input.client, input.auth), identity)
 			earlyEpoch?.refusals?.add(identity)
 			displayPages?.invalidate()
@@ -452,6 +467,9 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				params.write({ type: displayKeys.has(keyOf(row)) ? 'update' : 'insert', value: row })
 			displayKeys = keys
 			params.commit()
+			displayRefused = false
+			const identity = displayIdentity()
+			if (identity) recoveryFor(identity).accept()
 			state = { status: 'live', hasMore: more }
 			params.markReady()
 			notify()
@@ -532,8 +550,10 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 						if (target || requested === null || !validInvalidation(message, requested)) return
 						if (message.kind === 'recover') {
 							if (
+								displayRefused &&
 								message.identity === displayIdentity() &&
-								earlyEpoch?.refusals.has(message.identity)
+								earlyEpoch?.refusals.has(message.identity) &&
+								recoveryFor(message.identity).request()
 							)
 								restartClientQueries(clientBoundary(input.client, input.auth))
 							return
@@ -818,6 +838,8 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				const identity = displayIdentity()
 				if (target || released || retired || !identity || !earlyEpoch?.refusals.has(identity))
 					return
+				displayRefused = true
+				recoveryFor(identity).refuse()
 				clearDisplay()
 				state = { status: 'error', error: restoredRefusalError(), hasMore: false }
 				notify()
@@ -834,6 +856,8 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				clearDisplay()
 			},
 			fence() {
+				displayRecovery?.guard.release()
+				displayRecovery = undefined
 				subscriptions.close()
 			},
 			clearRetirement() {
@@ -853,6 +877,7 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 				notify()
 			},
 			dispose() {
+				displayRecovery?.guard.release()
 				cancelAdmissions()
 				released = true
 				stopDisplay?.()
@@ -891,6 +916,8 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 							) as Shell)
 						: (kit.collection(engineDeclaration) as Shell)
 				if (target !== collection) throw new Error('Collection already belongs to another kit')
+				displayRecovery?.guard.release()
+				displayRecovery = undefined
 				if (!displayPages) stopDisplay?.()
 				stopDisplay = undefined
 				stopDisplayChannel?.()

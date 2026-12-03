@@ -84,55 +84,62 @@ for (const sdk of ['simple', 'react'] as const)
 		})
 	}
 
-test('custom transport: peer recovery resubscribes without publishing or acknowledging', async () => {
-	const channel = createMemoryInvalidationChannel(),
-		adapter = memoryAdapter()
-	const callbacks: {
-		success: (value: { _id: string }[]) => void
-		error: (cause: Error) => void
-		active: boolean
-	}[] = []
-	const client: KitClient = {
-		onUpdate(_ref, _args, success, error) {
-			// SAFETY: this controlled transport emits only this test's declared row result.
-			const record = {
-				success: success as (value: { _id: string }[]) => void,
-				error: error!,
-				active: true,
+for (const copies of [1, 2])
+	test(`custom transport: ${copies} independent sources recover`, async () => {
+		const channel = createMemoryInvalidationChannel(),
+			adapter = memoryAdapter()
+		const callbacks: {
+			success: (value: { _id: string }[]) => void
+			error: (cause: Error) => void
+			active: boolean
+		}[] = []
+		const client: KitClient = {
+			onUpdate(_ref, _args, success, error) {
+				// SAFETY: this controlled transport emits only this test's declared row result.
+				const record = {
+					success: success as (value: { _id: string }[]) => void,
+					error: error!,
+					active: true,
+				}
+				callbacks.push(record)
+				const stop = () => {
+					record.active = false
+				}
+				return Object.assign(stop, { unsubscribe: stop, getCurrentValue: () => undefined })
+			},
+		}
+		const kit = createKit({ client, adapter, channel, scope: 'A' })
+		const sources = Array.from({ length: copies }, (_, i) =>
+			kit.collection({ id: 'rows' + i, query }),
+		)
+		const rows = sources[0]!
+		try {
+			for (const source of sources) void source.preload()
+			await expect.poll(() => callbacks.length).toBe(copies)
+			for (const callback of callbacks) callback.success([{ _id: 'old' }])
+			await rows.utils.awaitSync()
+			callbacks[0]!.error(new Error('Access refused'))
+			await expect(rows.utils.awaitSync()).rejects.toThrow('Access refused')
+			const identity = 'refusal:' + JSON.stringify(['A', 'peer:rows', {}])
+			channel.publish({ scope: 'B', origin: 'peer', kind: 'recover', identity })
+			expect(callbacks).toHaveLength(copies)
+			channel.publish({ scope: 'A', origin: 'peer', kind: 'recover', identity })
+			expect(callbacks).toHaveLength(copies * 2)
+			expect(callbacks[0]!.active).toBe(false)
+			expect(rows.toArray).toEqual([])
+			expect(rows.utils.getState().status).toBe('error')
+			await expect(rows.utils.awaitSync()).rejects.toThrow('Access refused')
+			expect(await adapter.pending('A')).toContain(identity)
+			for (const callback of callbacks.slice(copies)) callback.success([{ _id: 'own' }])
+			await rows.utils.awaitSync()
+			for (const source of sources) {
+				await source.utils.awaitSync()
+				expect(source.toArray.map((row) => row._id)).toEqual(['own'])
 			}
-			callbacks.push(record)
-			const stop = () => {
-				record.active = false
-			}
-			return Object.assign(stop, { unsubscribe: stop, getCurrentValue: () => undefined })
-		},
-	}
-	const kit = createKit({ client, adapter, channel, scope: 'A' })
-	const rows = kit.collection({ id: 'rows', query })
-	try {
-		void rows.preload()
-		await expect.poll(() => callbacks.length).toBe(1)
-		callbacks[0]!.success([{ _id: 'old' }])
-		await rows.utils.awaitSync()
-		callbacks[0]!.error(new Error('Access refused'))
-		await expect(rows.utils.awaitSync()).rejects.toThrow('Access refused')
-		const identity = 'refusal:' + JSON.stringify(['A', 'peer:rows', {}])
-		channel.publish({ scope: 'B', origin: 'peer', kind: 'recover', identity })
-		expect(callbacks).toHaveLength(1)
-		channel.publish({ scope: 'A', origin: 'peer', kind: 'recover', identity })
-		expect(callbacks).toHaveLength(2)
-		expect(callbacks[0]!.active).toBe(false)
-		expect(rows.toArray).toEqual([])
-		expect(rows.utils.getState().status).toBe('error')
-		await expect(rows.utils.awaitSync()).rejects.toThrow('Access refused')
-		expect(await adapter.pending('A')).toContain(identity)
-		callbacks[1]!.success([{ _id: 'own' }])
-		await rows.utils.awaitSync()
-		expect(rows.toArray.map((row) => row._id)).toEqual(['own'])
-	} finally {
-		await kit.close()
-	}
-})
+		} finally {
+			await kit.close()
+		}
+	})
 
 for (const sdk of ['simple', 'react'] as const)
 	for (const superseded of [false, true])

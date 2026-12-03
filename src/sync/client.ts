@@ -149,6 +149,33 @@ const boundaryClients = new WeakSet<KitClient>()
 const clientRechecks = new WeakMap<KitClient, () => void>()
 /** Retry cached delivery after a collection's durable refusal metadata loads. */
 export const recheckClient = (client: KitClient) => clientRechecks.get(client)?.()
+/** One attempt per refused query, shared by lazy display and attached engines. */
+const recoveries = new WeakMap<KitClient, Map<string, ReturnType<typeof recoveryGuard>>>()
+export function refusalRecovery(client: KitClient, identity: string) {
+	let queries = recoveries.get(client)
+	if (!queries) recoveries.set(client, (queries = new Map()))
+	const entries = queries
+	const shared = queryRestarts.has(client)
+	let recovery = shared ? entries.get(identity) : undefined
+	if (!recovery) {
+		recovery = recoveryGuard()
+		if (shared) entries.set(identity, recovery)
+	}
+	const current = recovery
+	current.owners++
+	let released = false
+	return {
+		refuse: current.refuse,
+		accept: current.accept,
+		request: current.request,
+		release() {
+			if (released) return
+			released = true
+			if (--current.owners === 0 && entries.get(identity) === current) entries.delete(identity)
+		},
+	}
+}
+
 const queryRestarts = new WeakMap<KitClient, () => void>()
 const restarting = new WeakSet<object>()
 /** Reconnect deduplicated native queries without trusting their cached results. */
@@ -570,6 +597,9 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 		reads.set(boundary, read)
 	}
 	deniedQueryReceipts.set(boundary, denied)
+	const recovery = recoveries.get(client) ?? new Map()
+	recoveries.set(client, recovery)
+	recoveries.set(boundary, recovery)
 	if (client.mutation) boundary.mutation = client.mutation.bind(client)
 	if (native) {
 		const evidence = (ref: FunctionReference<'query'>, args: DefaultFunctionArgs) => {
@@ -594,6 +624,9 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 			)
 				return
 			restarting.add(base)
+			// This socket refreshes every refused query, including ones whose peers
+			// announce recovery later while their own answers are still pending.
+			for (const recovery of recoveries.get(client)?.values() ?? []) recovery.request()
 			// A new socket discards RemoteQuerySet, reauthenticates and reissues all queries,
 			// including queries kept subscribed by a consumer outside this kit.
 			void manager
@@ -636,6 +669,26 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 	return boundary
 }
 
+/** Shared attempt state is retained only while a collection owns it. */
+function recoveryGuard() {
+	let refused = false,
+		requested = false
+	return {
+		owners: 0,
+		refuse() {
+			if (!refused) requested = false
+			refused = true
+		},
+		accept() {
+			refused = false
+		},
+		request() {
+			if (!refused || requested) return false
+			requested = true
+			return true
+		},
+	}
+}
 /** Fail closed if the installed SDK no longer exposes the evidence protocol. */
 function nativeSync(client: KitClient): NativeSync | undefined {
 	try {

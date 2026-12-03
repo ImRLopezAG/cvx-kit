@@ -27,6 +27,7 @@ import {
 	canAdmit,
 	recheckClient,
 	restartClientQueries,
+	refusalRecovery,
 	checkedPublication,
 	publicationCheck,
 	warnUnconfirmedScope,
@@ -1106,6 +1107,7 @@ function collectionForSession<
 		// SAFETY: a session id binds its first declaration; repeated callers share that collection.
 		return existing.collection as KitCollection<R, M, P>
 	}
+	let recovery = refusalRecovery(client, refusal)
 	type RefusalReceipt = { evidence: object | undefined; denied: boolean }
 	const refusedSubscriptions = new Map<DefaultFunctionArgs, RefusalReceipt>()
 	const admitResult = (args: DefaultFunctionArgs) => {
@@ -1218,7 +1220,6 @@ function collectionForSession<
 	let finishRun = () => {}
 	let stop = () => {},
 		publish: (rows: R[], historical?: boolean) => void = () => {}
-	let recovering = false
 	let first = deferred<void>(),
 		refreshEpoch = 0
 	let accepted = Promise.resolve(),
@@ -1368,6 +1369,7 @@ function collectionForSession<
 				throw new Error('Finish or discard pending session writes before releasing a collection')
 			if (stopped) return
 			stopped = true
+			recovery.release()
 			readOwner.abort()
 			queryOwner.abort()
 			status = 'closed'
@@ -1424,6 +1426,9 @@ function collectionForSession<
 					if (bindUtils && !terminal()) return () => {}
 					throw new Error('Collection is closed')
 				}
+				recovery.release()
+				recovery = refusalRecovery(client, refusal)
+				if (refused) recovery.refuse()
 				runtime.start()
 				first = deferred<void>()
 				lifetimeEnded = deferred<never>()
@@ -1472,6 +1477,7 @@ function collectionForSession<
 					baseKeys.set(collection, keys)
 					error = undefined
 					refused = false
+					if (!historical) recovery.accept()
 					const result = whenSyncAccepted(
 						runtime.journal.publish(collection, () => params.commit()),
 					)
@@ -1489,6 +1495,7 @@ function collectionForSession<
 					void accepted.catch(() => {})
 				}
 				stop = () => {
+					recovery.release()
 					lifetimeEnded.reject(error ?? new LocalClientError('Collection subscription stopped'))
 					readOwner.abort()
 					queryOwner.abort()
@@ -1509,6 +1516,7 @@ function collectionForSession<
 							if (valid() && runtime.fence.has(refusal) && !refused) {
 								// Restore diagnostics without moving the subscription's freshness boundary.
 								refused = true
+								recovery.refuse()
 								error = restoredRefusalError()
 								status = 'error'
 								first.reject(error)
@@ -1644,7 +1652,6 @@ function collectionForSession<
 					throw new Error(
 						'kitCollection query must return objects, an object, null or a native page',
 					)
-				recovering = false
 				received = true
 				runtime.grant(permit)
 				// SAFETY: native query rows passed structural validation above; Q supplies their projection.
@@ -1704,7 +1711,9 @@ function collectionForSession<
 			runtime.journal.cancel(collection, new Error('Collection arguments changed'))
 			initialArgs = nextArgs
 			collectionDeclarations.set(collection, declaration(nextArgs))
+			recovery.release()
 			refusal = refusalIdentity(scope, name, nextArgs)
+			recovery = refusalRecovery(client, refusal)
 			key = JSON.stringify([
 				1,
 				scope,
@@ -2118,8 +2127,7 @@ function collectionForSession<
 		key,
 		notify: notifyState,
 		recover() {
-			if (stopped || !refused || !refusedSubscriptions.size || recovering) return
-			recovering = true
+			if (stopped || !refused || !refusedSubscriptions.size || !recovery.request()) return
 			if (restartClientQueries(client)) return
 			paginated?.stop()
 			for (const page of pages) page.release()
@@ -2138,8 +2146,8 @@ function collectionForSession<
 			}
 		},
 		stop(cause, queryDenied = false, pending = false, keepRows = false) {
-			recovering = false
 			refused = queryDenied
+			if (queryDenied) recovery.refuse()
 			if (!queryDenied)
 				runtime.journal.cancel(
 					collection,
@@ -2155,7 +2163,10 @@ function collectionForSession<
 				for (const page of pages) page.rows = []
 				first.reject(cause)
 				first = deferred<void>()
-			} else stopped = true
+			} else {
+				stopped = true
+				recovery.release()
+			}
 			readOwner.abort()
 			queryOwner.abort()
 			if (!queryDenied) runtime.collections.delete(options.id)
@@ -2182,6 +2193,7 @@ function collectionForSession<
 		} else retainedPageRanges.delete(collection)
 		scopeDetached = true
 		stopped = true
+		recovery.release()
 		if (!preserve) {
 			// oxlint-disable-next-line anti-slop/no-known-value-widening -- Shared error slot also holds opaque server failures.
 			error = new LocalClientError('Collection scope changed')

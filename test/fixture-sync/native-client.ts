@@ -7,6 +7,7 @@ import { convexToJson, type Value } from 'convex/values'
 export function nativeClient(kind: 'simple' | 'react') {
 	let socket!: Socket
 	let disconnected: Socket | undefined
+	let connections = 0
 	type Add = {
 		type: string
 		queryId: number
@@ -28,6 +29,7 @@ export function nativeClient(kind: 'simple' | 'react') {
 		readyState = 1
 		sent: Message[] = []
 		constructor() {
+			connections++
 			socket = this
 		}
 		send(value: string) {
@@ -52,6 +54,7 @@ export function nativeClient(kind: 'simple' | 'react') {
 	let tick = 0
 	return {
 		client,
+		connections: () => connections,
 		open: () => socket?.onopen?.(),
 		disconnect() {
 			disconnected = socket
@@ -71,8 +74,10 @@ export function nativeClient(kind: 'simple' | 'react') {
 				.flatMap((m) => m.modifications)
 				.filter((m) => m.type === 'Add'),
 		mutations: () => socket.sent.filter((m) => m.type === 'Mutation'),
-		resolveMutation() {
-			const message = socket.sent.filter((m) => m.type === 'Mutation').at(-1)!
+		resolveMutation(requestId?: number) {
+			const message = socket.sent
+				.filter((m) => m.type === 'Mutation')
+				.findLast((m) => requestId === undefined || m.requestId === requestId)!
 			socket.onmessage?.({
 				data: JSON.stringify({
 					type: 'MutationResponse',

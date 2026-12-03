@@ -373,7 +373,10 @@ export function deliveryQueue(config: {
 		return { at: Date.now(), error }
 	}
 	function diagnosticMessage(message: string) {
-		return outcomeBytes(message) <= 4096 ? message : message.slice(0, 1024) + '…'
+		if (outcomeBytes(message) <= 4096) return message
+		const prefix = message.slice(0, 1024),
+			last = prefix.charCodeAt(prefix.length - 1)
+		return (last >= 0xd800 && last <= 0xdbff ? prefix.slice(0, -1) : prefix) + '…'
 	}
 	function diagnosticOutcome(failure: SyncFailedWrite | undefined, id: string) {
 		// Diagnostics are not a native reply. Issued callers require the full outcome.

@@ -452,3 +452,70 @@ for (const sdk of ['simple', 'react'] as const)
 					await storage.cleanup()
 				}
 			})
+
+for (const sdk of ['simple', 'react'] as const)
+	for (const terminal of ['native', 'kit'] as const)
+		for (const retirement of ['none', 'unobserved', 'observed'] as const)
+			test(`${sdk}: ${terminal} close settles a sent caller after ${retirement} retirement`, async () => {
+				const f = await setup(sdk)
+				try {
+					const reply = f.rows.mutations.write({ label: 'terminal' })
+					const outcome = observe(reply)
+					await reply.stored
+					await expect.poll(() => f.net.mutations().length).toBe(1)
+					f.apply()
+					if (retirement !== 'none') {
+						await f.adapter.outbox!('A', (state) => {
+							state.entries = []
+						})
+						if (retirement === 'observed') {
+							void f.rows.utils.flushWrites().catch(() => {})
+							await settle()
+						}
+					}
+					expect(outcome.status).toBe('pending')
+					if (terminal === 'native') await f.net.client.close()
+					else await f.kit.close()
+					await expect.poll(() => outcome.status).toBe('rejected')
+					expect(outcome.error).toMatchObject({ code: 'WRITE_OUTCOME_UNKNOWN' })
+					expect([...f.applied.values()]).toEqual([1])
+				} finally {
+					await f.kit.close()
+					await f.net.client.close()
+				}
+			})
+
+for (const sdk of ['simple', 'react'] as const)
+	test(`${sdk}: public kit close settles an unsent stored caller`, async () => {
+		const f = await setup(sdk)
+		try {
+			f.net.disconnect()
+			const reply = f.rows.mutations.write({ label: 'offline' })
+			const outcome = observe(reply)
+			await reply.stored
+			await f.kit.close()
+			await expect.poll(() => outcome.status).toBe('rejected')
+			expect(outcome.error).toMatchObject({ code: 'WRITE_STORED_ON_CLOSE' })
+			expect(await f.adapter.outbox!('A', (state) => state.entries.length)).toBe(1)
+		} finally {
+			await f.kit.close()
+			await f.net.client.close()
+		}
+	})
+
+for (const sdk of ['simple', 'react'] as const)
+	test(`${sdk}: native close settles an offline stored caller`, async () => {
+		const f = await setup(sdk)
+		try {
+			f.net.disconnect()
+			const reply = f.rows.mutations.write({ label: 'offline' })
+			const outcome = observe(reply)
+			await reply.stored
+			await f.net.client.close()
+			await expect.poll(() => outcome.status).toBe('rejected')
+			expect(outcome.error).toMatchObject({ code: 'WRITE_STORED_ON_CLOSE' })
+		} finally {
+			await f.kit.close()
+			await f.net.client.close()
+		}
+	})

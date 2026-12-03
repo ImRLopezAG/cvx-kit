@@ -136,7 +136,7 @@ for (const serverLedger of [false, true])
 for (const serverLedger of [false, true])
 	for (const kind of storageKinds)
 		for (const outcome of ['success', 'rejection'] as const) {
-			test(`${kind} ledger=${serverLedger}: closed native ${outcome} survives one acknowledgement failure without reopen`, async () => {
+			test(`${kind} ledger=${serverLedger}: detached native ${outcome} survives one acknowledgement failure without reopen`, async () => {
 				const fixture = await testStorage(kind),
 					net = transport()
 				const disk = oneShotFailure(fixture.store),
@@ -154,7 +154,7 @@ for (const serverLedger of [false, true])
 					await rows.preload()
 					const result = observe(rows.mutations.write({}))
 					await expect.poll(net.calls).toBe(1)
-					await kit.close()
+					await kit.setScope(null)
 					disk.arm()
 					if (outcome === 'success') net.resolve('own-result')
 					else net.reject(new Error('definitive-native-rejection'))
@@ -317,7 +317,7 @@ for (const sdk of ['simple', 'react'] as const)
 for (const sdk of ['simple', 'react'] as const)
 	for (const serverLedger of [false, true])
 		for (const kind of storageKinds) {
-			test(`${sdk} ${kind} ledger=${serverLedger}: native definitive rejection after close repairs failed acknowledgement without reopen`, async () => {
+			test(`${sdk} ${kind} ledger=${serverLedger}: native definitive rejection after detachment repairs failed acknowledgement without reopen`, async () => {
 				const fixture = await testStorage(kind),
 					net = nativeClient(sdk)
 				const disk = oneShotFailure(fixture.store),
@@ -340,7 +340,7 @@ for (const sdk of ['simple', 'react'] as const)
 					await loading
 					const result = observe(rows.mutations.write({}))
 					await expect.poll(() => net.mutations().length).toBe(1)
-					await kit.close()
+					await kit.setScope(null)
 					disk.arm()
 					net.rejectMutation()
 					await expect.poll(() => result().status, { timeout: 1000 }).toBe('error')
@@ -381,7 +381,7 @@ for (const kind of storageKinds)
 			await rows.preload()
 			const result = observe(rows.mutations.write({}))
 			await expect.poll(net.calls).toBe(1)
-			await first.close()
+			await first.setScope(null)
 			disk.arm()
 			net.resolve('own-result')
 			await expect

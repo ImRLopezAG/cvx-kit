@@ -216,7 +216,7 @@ for (const sdk of ['simple', 'react'] as const) {
 			}
 		})
 
-	test(`${sdk}: native in-flight caller follows its native result after kit close`, async () => {
+	test(`${sdk}: native in-flight caller follows its native result after scope detachment`, async () => {
 		const net = nativeClient(sdk),
 			adapter = memoryAdapter()
 		const kit = createKit({ client: net.client, adapter, scope: 'A' })
@@ -234,7 +234,7 @@ for (const sdk of ['simple', 'react'] as const) {
 			await rows.utils.awaitSync()
 			const result = outcome(rows.mutations.write({ marker: 'already-handed-off' }))
 			await expect.poll(() => net.mutations().length).toBe(1)
-			await kit.close()
+			await kit.setScope(null)
 			await pause()
 			expect.soft(result.value).toBe('pending')
 			net.rejectMutation()

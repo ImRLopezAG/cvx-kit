@@ -1,4 +1,5 @@
 import { normalizeError } from './errors'
+import { WriteOutcomeUnknownError } from './receipt'
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- The client boundary preserves SDK lifecycle provenance independently of server error text. */
 import type { KitClient } from './collection'
 import { getFunctionName, type FunctionReference, type DefaultFunctionArgs } from 'convex/server'
@@ -20,6 +21,20 @@ export class LocalClientError extends Error {
 /** Normalize query failures while preserving typed lifecycle provenance. */
 export function stateError(cause: unknown): Error & { code: string } {
 	return normalizeError(cause)
+}
+const closeListeners = new WeakMap<KitClient, Set<() => void>>()
+const closedClients = new WeakSet<KitClient>()
+/** Observe terminal SDK ownership, independently of connection/reconnect state. */
+export function subscribeClientClose(client: KitClient, listener: () => void): () => void {
+	if (closedClients.has(client)) {
+		queueMicrotask(listener)
+		return () => {}
+	}
+	const listeners = closeListeners.get(client)
+	listeners?.add(listener)
+	return () => {
+		listeners?.delete(listener)
+	}
 }
 const queryEvidenceReaders = new WeakMap<
 	KitClient,
@@ -374,6 +389,8 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 		client.close = function (this: unknown, ...args: unknown[]) {
 			if (!closed) {
 				closed = true
+				closedClients.add(client)
+				closedClients.add(boundary)
 				authHistory?.listeners.delete(authChanged)
 				authListeners.clear()
 				const dispose = [releaseConnection, releaseTransitions, ...closers]
@@ -598,7 +615,37 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 	const recovery = recoveries.get(client) ?? new Map()
 	recoveries.set(client, recovery)
 	recoveries.set(boundary, recovery)
-	if (client.mutation) boundary.mutation = client.mutation.bind(client)
+	closeListeners.set(client, closers)
+	closeListeners.set(boundary, closers)
+	if (closed) {
+		closedClients.add(client)
+		closedClients.add(boundary)
+	}
+	if (client.mutation) {
+		const mutation = client.mutation.bind(client)
+		boundary.mutation = (ref, args) =>
+			new Promise((resolve, reject) => {
+				const cancel = () =>
+					reject(
+						new WriteOutcomeUnknownError(
+							'The Convex client closed before its mutation result arrived; the server outcome is unknown',
+						),
+					)
+				if (closed) {
+					cancel()
+					return
+				}
+				closers.add(cancel)
+				try {
+					mutation(ref, args)
+						.then(resolve, reject)
+						.finally(() => closers.delete(cancel))
+				} catch (cause) {
+					closers.delete(cancel)
+					reject(cause)
+				}
+			})
+	}
 	if (native) {
 		const evidence = (ref: FunctionReference<'query'>, args: DefaultFunctionArgs) => {
 			const base = nativeSync(client)

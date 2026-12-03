@@ -21,6 +21,7 @@ import {
 	denyClientQueryReceipts,
 	clearDeniedQueryReceipts,
 	clientBoundary,
+	subscribeClientClose,
 	ownedQuery,
 	mutationsInFlight,
 	canAcknowledge,
@@ -2572,6 +2573,8 @@ function session(
 		queue.changed()
 		options.onRetired?.(cause)
 	}
+	const unclientClose = subscribeClientClose(client, () => queue.closeStoredCallers())
+
 	function dormant() {
 		return (
 			options.deferRetired?.() &&
@@ -2599,6 +2602,7 @@ function session(
 			persistence.cancelUnused()
 			unpeer?.()
 			unconnection?.()
+			unclientClose()
 			unplatform()
 			for (const s of sources)
 				s.stop(

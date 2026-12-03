@@ -1032,6 +1032,8 @@ export function deliveryQueue(config: {
 					receipt.outcome = { ...value, sender: call.sender, attempt: call.attempt }
 				for (const listener of outcomeListeners) if (listener !== nativeChanged) listener()
 			}
+			if ('error' in value && value.error instanceof WriteOutcomeUnknownError)
+				receipt?.reply.reject(value.error)
 			if ('result' in value && receipt) {
 				if (value.resultUnavailable) receipt.reply.reject(unavailableResult())
 				else receipt.reply.resolve(value.result)
@@ -1634,7 +1636,16 @@ export function deliveryQueue(config: {
 		/** Terminal host close settles unsent callers without cancelling durable commands. */
 		closeStoredCallers() {
 			for (const item of items.values()) {
-				if (calls.get(item.entry.id)?.length) continue
+				if (calls.get(item.entry.id)?.length || item.entry.delivery === 'sent') {
+					item.reply.reject(
+						item.outcome && 'result' in item.outcome
+							? unavailableResult()
+							: new WriteOutcomeUnknownError(
+									'The kit closed before its mutation result arrived; the server outcome is unknown',
+								),
+					)
+					continue
+				}
 				const error = Object.assign(
 					new SyncError(
 						'The kit is closed; this write is still stored and will be sent on the next open',

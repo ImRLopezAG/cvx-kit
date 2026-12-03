@@ -532,7 +532,7 @@ On one consumer app's pre-migration source the codemod now rewrites 96.7% of dec
 
 ### Fixed
 
-Regressions in beta.7, found by the Accord and one-office trials:
+Regressions in beta.7, found by trials in two production applications:
 
 - `k.enum(values)` infers again when `values` is a type parameter of the calling function. The conditional return type added with the object form stayed deferred there, so the enum was not assignable to a schema.
 - A converted schema works with `z.toJSONSchema` again: an `.optional()` field made it throw, and a field with a refinement or a normaliser lost its type in output mode.
@@ -550,7 +550,7 @@ Also fixed:
 
 ## [2.0.0-beta.7]
 
-Closes the defects the Accord and one-office trials found on beta.6, and the findings of an independent review of beta.4–beta.6.
+Closes the defects trials in two production applications found on beta.6, and the findings of an independent review of beta.4–beta.6.
 
 ### Breaking for an app on beta.6
 

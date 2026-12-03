@@ -276,10 +276,14 @@ foreign keys use its own generated IDs. See [auth](auth.md).
 
 ## Lint configuration
 
-Load `cvx-kit/oxlint` using the configuration in [oxlint](oxlint.md). For Accord,
-use `convexDir: 'src'` when cwd is `apps/convex` (or its full repo-relative path
-when lint runs from the monorepo root). Remove the component schema rule-off
-override. Ordinary `components/<name>` needs no additional option.
+Load `cvx-kit/oxlint` using the configuration in [oxlint](oxlint.md). For an
+`apps/convex/src` layout, use `convexDir: 'src'` when lint runs from
+`apps/convex`, or `convexDir: 'apps/convex/src'` from the monorepo root.
+The path is relative to the lint working directory. Ordinary
+`components/<name>` needs no additional option.
+
+The following example allows one extra public helper in a hypothetical
+`notifications` domain; choose an allowlist only for your application's public API.
 
 ```json
 {
@@ -288,7 +292,7 @@ override. Ordinary `components/<name>` needs no additional option.
 		{
 			"convexDir": "src",
 			"domainPublicFiles": {
-				"communication": ["helpers/delivery"]
+				"notifications": ["helpers/dispatch"]
 			}
 		}
 	],

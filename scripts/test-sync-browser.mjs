@@ -1442,7 +1442,8 @@ try {
 	const cdp = await context.newCDPSession(page)
 	await cdp.send('Storage.overrideQuotaForOrigin', {
 		origin: 'https://quota.test',
-		quotaSize: 1024,
+		// Leave room for schema/protocol setup; the 16 MiB payload must still fail.
+		quotaSize: 1024 * 1024,
 	})
 	await page.addScriptTag({ content: bundle.outputFiles[0].text })
 	await proof('real quota failure aborts payload and metadata atomically', () =>

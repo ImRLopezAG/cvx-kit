@@ -1488,7 +1488,7 @@ function collectionForSession<
 							if (!valid()) return
 							baseReady = true
 							base.resolve()
-							if ('close' in options.client) releasePublication()
+							if (!historical && 'close' in options.client) releasePublication()
 							await runtime.queue.prepare()
 						})
 						.finally(releasePublication)

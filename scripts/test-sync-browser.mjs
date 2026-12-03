@@ -37,7 +37,7 @@ const bundle = await build({
 		: [],
 	stdin: {
 		contents:
-			"import {peerRecoveryBrowser} from './test/fixture-sync/peer-recovery-browser.mjs'; import {autonomousOfflineBrowser} from './test/fixture-sync/autonomous-offline-browser.mjs'; import {deliveryPredictionBrowser} from './test/fixture-sync/delivery-prediction-browser.mjs'; import {storageLifecycleBrowser} from './test/fixture-sync/storage-lifecycle-browser.mjs'; import {freshOfflineBrowser} from './test/fixture-sync/fresh-offline-browser.mjs'; import {pendingAuthBrowser} from './test/fixture-sync/pending-auth-browser.mjs'; import {providerLoadBrowser} from './test/fixture-sync/provider-load-browser.mjs'; import {warmMonotonicBrowser} from './test/fixture-sync/warm-monotonic-browser.mjs'; import {registryRecoveryBrowser} from './test/fixture-sync/registry-recovery-browser.mjs'; import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {cursorPages} from './src/sync/pages.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={peerRecoveryBrowser,warmMonotonicBrowser,pendingAuthBrowser,autonomousOfflineBrowser,deliveryPredictionBrowser,storageLifecycleBrowser,freshOfflineBrowser,providerLoadBrowser,registryRecoveryBrowser,cursorPages,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
+			"import {atomicRestoreBrowser} from './test/fixture-sync/atomic-restore-browser.mjs'; import {peerRecoveryBrowser} from './test/fixture-sync/peer-recovery-browser.mjs'; import {autonomousOfflineBrowser} from './test/fixture-sync/autonomous-offline-browser.mjs'; import {deliveryPredictionBrowser} from './test/fixture-sync/delivery-prediction-browser.mjs'; import {storageLifecycleBrowser} from './test/fixture-sync/storage-lifecycle-browser.mjs'; import {freshOfflineBrowser} from './test/fixture-sync/fresh-offline-browser.mjs'; import {pendingAuthBrowser} from './test/fixture-sync/pending-auth-browser.mjs'; import {providerLoadBrowser} from './test/fixture-sync/provider-load-browser.mjs'; import {warmMonotonicBrowser} from './test/fixture-sync/warm-monotonic-browser.mjs'; import {registryRecoveryBrowser} from './test/fixture-sync/registry-recovery-browser.mjs'; import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {cursorPages} from './src/sync/pages.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={atomicRestoreBrowser,peerRecoveryBrowser,warmMonotonicBrowser,pendingAuthBrowser,autonomousOfflineBrowser,deliveryPredictionBrowser,storageLifecycleBrowser,freshOfflineBrowser,providerLoadBrowser,registryRecoveryBrowser,cursorPages,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
 		resolveDir: process.cwd(),
 	},
 	bundle: true,
@@ -936,6 +936,56 @@ try {
   await q.enqueue('a','x:run',{});await q.flush();await q.close()
   release(null);await storage.close();return calls===2
  }))
+	await proof(
+		'phase26 native offline reload atomically publishes saved rows and queued predictions',
+		async () => {
+			const observations = []
+			for (const sdk of ['simple', 'react'])
+				for (const resultKind of ['array', 'object', 'page']) {
+					const options = { name: 'atomic-restore-' + crypto.randomUUID(), sdk, resultKind }
+					await ready(page)
+					const seed = await page.evaluate(async (options) => {
+						const fixture = await syncTest.atomicRestoreBrowser(options)
+						try {
+							return await fixture.seed()
+						} finally {
+							await fixture.close()
+						}
+					}, options)
+					assert.equal(seed.rows[0], 'predicted')
+					await ready(page)
+					const restored = await page.evaluate(async (options) => {
+						const fixture = await syncTest.atomicRestoreBrowser({ ...options, offline: true })
+						try {
+							return await fixture.restored()
+						} finally {
+							await fixture.close()
+						}
+					}, options)
+					observations.push({ sdk, resultKind, seed, ...restored })
+				}
+			saveEvidence('phase26-atomic-restore', observations)
+			for (const result of observations) {
+				const label = result.sdk + '/' + result.resultKind
+				assert.equal(result.pending, 1, 'restored durable write ' + label)
+				for (const seam of ['source', 'dependent', 'rendered']) {
+					const emitted = result.events.filter((event) => event[seam].length)
+					assert(emitted.length > 0, 'no observations at ' + seam + ' ' + label)
+					assert(
+						emitted.every((event) => event[seam][0] === 'predicted'),
+						'unpredicted saved row at ' + seam + ' ' + label + ' ' + JSON.stringify(emitted),
+					)
+				}
+				assert.equal(result.dom, 'predicted', 'rendered restored row value ' + label)
+				assert.equal(
+					result.firstFormValue,
+					'predicted',
+					'form keeps its first restored value ' + label,
+				)
+			}
+			return true
+		},
+	)
 	await proof('offline reload rebuilds queued prediction before first row event', async () => {
 		await page.evaluate(
 			async ({ id }) => {

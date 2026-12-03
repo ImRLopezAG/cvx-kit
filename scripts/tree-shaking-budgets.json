@@ -1,0 +1,3315 @@
+{
+	"schemaVersion": 1,
+	"baseline": "baa902750f0b91fb822a92526eb883c3e05dcd3d built dist; manifest includes zod-classic sideEffects",
+	"measurement": "ESM production; declared dependencies/peers and Node builtins external. Aggregate output includes dynamic imports; separate static graph checks permit deferred engines. Browser free globals instrumented only in server cases. Ceilings = ceil(measured * 1.05 + 256 min / 128 gzip). Budget changes require explicit measurement review; checker never updates this file.",
+	"versions": {
+		"esbuild": "0.28.2",
+		"rollup": "4.69.3"
+	},
+	"cases": {
+		"./agent-tools[]#bindOperationExecutor": {
+			"esbuild": {
+				"baselineMin": 664,
+				"baselineGzip": 405,
+				"maxMin": 954,
+				"maxGzip": 554
+			},
+			"rollup": {
+				"baselineMin": 604,
+				"baselineGzip": 373,
+				"maxMin": 891,
+				"maxGzip": 520
+			}
+		},
+		"./agent-tools[]#createAgentTools": {
+			"esbuild": {
+				"baselineMin": 37217,
+				"baselineGzip": 11679,
+				"maxMin": 39334,
+				"maxGzip": 12391
+			},
+			"rollup": {
+				"baselineMin": 36973,
+				"baselineGzip": 11615,
+				"maxMin": 39078,
+				"maxGzip": 12324
+			}
+		},
+		"./agent-tools[]#createOperationTools": {
+			"esbuild": {
+				"baselineMin": 3848,
+				"baselineGzip": 1467,
+				"maxMin": 4297,
+				"maxGzip": 1669
+			},
+			"rollup": {
+				"baselineMin": 3852,
+				"baselineGzip": 1466,
+				"maxMin": 4301,
+				"maxGzip": 1668
+			}
+		},
+		"./agent-tools[]#operationToolDialect": {
+			"esbuild": {
+				"baselineMin": 435,
+				"baselineGzip": 279,
+				"maxMin": 713,
+				"maxGzip": 421
+			},
+			"rollup": {
+				"baselineMin": 369,
+				"baselineGzip": 244,
+				"maxMin": 644,
+				"maxGzip": 385
+			}
+		},
+		"./agent-tools[]#selectOperation": {
+			"esbuild": {
+				"baselineMin": 647,
+				"baselineGzip": 412,
+				"maxMin": 936,
+				"maxGzip": 561
+			},
+			"rollup": {
+				"baselineMin": 587,
+				"baselineGzip": 381,
+				"maxMin": 873,
+				"maxGzip": 529
+			}
+		},
+		"./auth[]#createAuthFunctions": {
+			"esbuild": {
+				"baselineMin": 63021,
+				"baselineGzip": 19963,
+				"maxMin": 66429,
+				"maxGzip": 21090
+			},
+			"rollup": {
+				"baselineMin": 62973,
+				"baselineGzip": 19940,
+				"maxMin": 66378,
+				"maxGzip": 21065
+			}
+		},
+		"./auth[]#createAuthReaders": {
+			"esbuild": {
+				"baselineMin": 62097,
+				"baselineGzip": 19732,
+				"maxMin": 65458,
+				"maxGzip": 20847
+			},
+			"rollup": {
+				"baselineMin": 62049,
+				"baselineGzip": 19715,
+				"maxMin": 65408,
+				"maxGzip": 20829
+			}
+		},
+		"./auth[]#createInclude": {
+			"esbuild": {
+				"baselineMin": 909,
+				"baselineGzip": 501,
+				"maxMin": 1211,
+				"maxGzip": 655
+			},
+			"rollup": {
+				"baselineMin": 915,
+				"baselineGzip": 502,
+				"maxMin": 1217,
+				"maxGzip": 656
+			}
+		},
+		"./auth[]#defaultRoleMap": {
+			"esbuild": {
+				"baselineMin": 136,
+				"baselineGzip": 128,
+				"maxMin": 399,
+				"maxGzip": 263
+			},
+			"rollup": {
+				"baselineMin": 136,
+				"baselineGzip": 128,
+				"maxMin": 399,
+				"maxGzip": 263
+			}
+		},
+		"./components/approvals/convex.config.js[]#default": {
+			"esbuild": {
+				"baselineMin": 238,
+				"baselineGzip": 174,
+				"maxMin": 506,
+				"maxGzip": 311
+			},
+			"rollup": {
+				"baselineMin": 240,
+				"baselineGzip": 174,
+				"maxMin": 508,
+				"maxGzip": 311
+			}
+		},
+		"./components/approvals/convex.config[]#default": {
+			"esbuild": {
+				"baselineMin": 238,
+				"baselineGzip": 174,
+				"maxMin": 506,
+				"maxGzip": 311
+			},
+			"rollup": {
+				"baselineMin": 240,
+				"baselineGzip": 174,
+				"maxMin": 508,
+				"maxGzip": 311
+			}
+		},
+		"./components/approvals[]#Approvals": {
+			"esbuild": {
+				"baselineMin": 42389,
+				"baselineGzip": 13060,
+				"maxMin": 44765,
+				"maxGzip": 13841
+			},
+			"rollup": {
+				"baselineMin": 42363,
+				"baselineGzip": 13047,
+				"maxMin": 44738,
+				"maxGzip": 13828
+			}
+		},
+		"./components/approvals[]#ConfiguredApprovalWorkflow": {
+			"esbuild": {
+				"baselineMin": 41306,
+				"baselineGzip": 12851,
+				"maxMin": 43628,
+				"maxGzip": 13622
+			},
+			"rollup": {
+				"baselineMin": 41280,
+				"baselineGzip": 12837,
+				"maxMin": 43600,
+				"maxGzip": 13607
+			}
+		},
+		"./components/approvals[]#approvalCallbackArgs": {
+			"esbuild": {
+				"baselineMin": 39455,
+				"baselineGzip": 12383,
+				"maxMin": 41684,
+				"maxGzip": 13131
+			},
+			"rollup": {
+				"baselineMin": 39426,
+				"baselineGzip": 12370,
+				"maxMin": 41654,
+				"maxGzip": 13117
+			}
+		},
+		"./components/approvals[]#approvalCallbackInput": {
+			"esbuild": {
+				"baselineMin": 39455,
+				"baselineGzip": 12382,
+				"maxMin": 41684,
+				"maxGzip": 13130
+			},
+			"rollup": {
+				"baselineMin": 39429,
+				"baselineGzip": 12370,
+				"maxMin": 41657,
+				"maxGzip": 13117
+			}
+		},
+		"./components/foundation/convex.config.js[]#default": {
+			"esbuild": {
+				"baselineMin": 86,
+				"baselineGzip": 99,
+				"maxMin": 347,
+				"maxGzip": 232
+			},
+			"rollup": {
+				"baselineMin": 86,
+				"baselineGzip": 99,
+				"maxMin": 347,
+				"maxGzip": 232
+			}
+		},
+		"./components/foundation/convex.config[]#default": {
+			"esbuild": {
+				"baselineMin": 86,
+				"baselineGzip": 99,
+				"maxMin": 347,
+				"maxGzip": 232
+			},
+			"rollup": {
+				"baselineMin": 86,
+				"baselineGzip": 99,
+				"maxMin": 347,
+				"maxGzip": 232
+			}
+		},
+		"./components/foundation[]#Foundation": {
+			"esbuild": {
+				"baselineMin": 7839,
+				"baselineGzip": 2885,
+				"maxMin": 8487,
+				"maxGzip": 3158
+			},
+			"rollup": {
+				"baselineMin": 7843,
+				"baselineGzip": 2913,
+				"maxMin": 8492,
+				"maxGzip": 3187
+			}
+		},
+		"./contracts[]#componentResult": {
+			"esbuild": {
+				"baselineMin": 16760,
+				"baselineGzip": 5757,
+				"maxMin": 17854,
+				"maxGzip": 6173
+			},
+			"rollup": {
+				"baselineMin": 16620,
+				"baselineGzip": 5691,
+				"maxMin": 17707,
+				"maxGzip": 6104
+			}
+		},
+		"./contracts[]#convexContract": {
+			"esbuild": {
+				"baselineMin": 220,
+				"baselineGzip": 178,
+				"maxMin": 487,
+				"maxGzip": 315
+			},
+			"rollup": {
+				"baselineMin": 220,
+				"baselineGzip": 173,
+				"maxMin": 487,
+				"maxGzip": 310
+			}
+		},
+		"./contracts[]#decodeContract": {
+			"esbuild": {
+				"baselineMin": 342,
+				"baselineGzip": 227,
+				"maxMin": 616,
+				"maxGzip": 367
+			},
+			"rollup": {
+				"baselineMin": 342,
+				"baselineGzip": 225,
+				"maxMin": 616,
+				"maxGzip": 365
+			}
+		},
+		"./contracts[]#defineDomainContract": {
+			"esbuild": {
+				"baselineMin": 1533,
+				"baselineGzip": 644,
+				"maxMin": 1866,
+				"maxGzip": 805
+			},
+			"rollup": {
+				"baselineMin": 1535,
+				"baselineGzip": 644,
+				"maxMin": 1868,
+				"maxGzip": 805
+			}
+		},
+		"./contracts[]#kContract": {
+			"esbuild": {
+				"baselineMin": 164,
+				"baselineGzip": 152,
+				"maxMin": 429,
+				"maxGzip": 288
+			},
+			"rollup": {
+				"baselineMin": 164,
+				"baselineGzip": 152,
+				"maxMin": 429,
+				"maxGzip": 288
+			}
+		},
+		"./contracts[]#operationContract": {
+			"esbuild": {
+				"baselineMin": 39,
+				"baselineGzip": 59,
+				"maxMin": 297,
+				"maxGzip": 190
+			},
+			"rollup": {
+				"baselineMin": 39,
+				"baselineGzip": 59,
+				"maxMin": 297,
+				"maxGzip": 190
+			}
+		},
+		"./contracts[]#standardContract": {
+			"esbuild": {
+				"baselineMin": 100,
+				"baselineGzip": 113,
+				"maxMin": 361,
+				"maxGzip": 247
+			},
+			"rollup": {
+				"baselineMin": 100,
+				"baselineGzip": 113,
+				"maxMin": 361,
+				"maxGzip": 247
+			}
+		},
+		"./crud[]#createCrudCommands": {
+			"esbuild": {
+				"baselineMin": 37621,
+				"baselineGzip": 11815,
+				"maxMin": 39759,
+				"maxGzip": 12534
+			},
+			"rollup": {
+				"baselineMin": 37643,
+				"baselineGzip": 11804,
+				"maxMin": 39782,
+				"maxGzip": 12523
+			}
+		},
+		"./effect[]#ActionAuditWriterError": {
+			"esbuild": {
+				"baselineMin": 208,
+				"baselineGzip": 181,
+				"maxMin": 475,
+				"maxGzip": 319
+			},
+			"rollup": {
+				"baselineMin": 208,
+				"baselineGzip": 181,
+				"maxMin": 475,
+				"maxGzip": 319
+			}
+		},
+		"./effect[]#ContractValidationError": {
+			"esbuild": {
+				"baselineMin": 141,
+				"baselineGzip": 136,
+				"maxMin": 405,
+				"maxGzip": 271
+			},
+			"rollup": {
+				"baselineMin": 112,
+				"baselineGzip": 118,
+				"maxMin": 374,
+				"maxGzip": 252
+			}
+		},
+		"./effect[]#applySyncEngineEffect": {
+			"esbuild": {
+				"baselineMin": 1325,
+				"baselineGzip": 750,
+				"maxMin": 3072,
+				"maxGzip": 1536
+			},
+			"rollup": {
+				"baselineMin": 1327,
+				"baselineGzip": 747,
+				"maxMin": 3072,
+				"maxGzip": 1536
+			}
+		},
+		"./effect[]#bindOperationExecutor": {
+			"esbuild": {
+				"baselineMin": 664,
+				"baselineGzip": 405,
+				"maxMin": 954,
+				"maxGzip": 554
+			},
+			"rollup": {
+				"baselineMin": 604,
+				"baselineGzip": 373,
+				"maxMin": 891,
+				"maxGzip": 520
+			}
+		},
+		"./effect[]#createEffectAuthFunctions": {
+			"esbuild": {
+				"baselineMin": 66854,
+				"baselineGzip": 21167,
+				"maxMin": 70453,
+				"maxGzip": 22354
+			},
+			"rollup": {
+				"baselineMin": 66560,
+				"baselineGzip": 21102,
+				"maxMin": 70144,
+				"maxGzip": 22286
+			}
+		},
+		"./effect[]#createEffectCrud": {
+			"esbuild": {
+				"baselineMin": 41751,
+				"baselineGzip": 13095,
+				"maxMin": 44095,
+				"maxGzip": 13878
+			},
+			"rollup": {
+				"baselineMin": 41296,
+				"baselineGzip": 12931,
+				"maxMin": 43617,
+				"maxGzip": 13706
+			}
+		},
+		"./effect[]#createEffectFoundation": {
+			"esbuild": {
+				"baselineMin": 20649,
+				"baselineGzip": 7325,
+				"maxMin": 21938,
+				"maxGzip": 7820
+			},
+			"rollup": {
+				"baselineMin": 20138,
+				"baselineGzip": 7171,
+				"maxMin": 21401,
+				"maxGzip": 7658
+			}
+		},
+		"./effect[]#createOperationTools": {
+			"esbuild": {
+				"baselineMin": 3848,
+				"baselineGzip": 1466,
+				"maxMin": 4297,
+				"maxGzip": 1668
+			},
+			"rollup": {
+				"baselineMin": 3852,
+				"baselineGzip": 1466,
+				"maxMin": 4301,
+				"maxGzip": 1668
+			}
+		},
+		"./effect[]#decodeEffectContract": {
+			"esbuild": {
+				"baselineMin": 994,
+				"baselineGzip": 541,
+				"maxMin": 1300,
+				"maxGzip": 697
+			},
+			"rollup": {
+				"baselineMin": 959,
+				"baselineGzip": 515,
+				"maxMin": 1263,
+				"maxGzip": 669
+			}
+		},
+		"./effect[]#effectApiBuilder": {
+			"esbuild": {
+				"baselineMin": 43652,
+				"baselineGzip": 14036,
+				"maxMin": 46091,
+				"maxGzip": 14866
+			},
+			"rollup": {
+				"baselineMin": 43077,
+				"baselineGzip": 13897,
+				"maxMin": 45487,
+				"maxGzip": 14720
+			}
+		},
+		"./effect[]#effectContract": {
+			"esbuild": {
+				"baselineMin": 114,
+				"baselineGzip": 119,
+				"maxMin": 376,
+				"maxGzip": 253
+			},
+			"rollup": {
+				"baselineMin": 85,
+				"baselineGzip": 96,
+				"maxMin": 346,
+				"maxGzip": 229
+			}
+		},
+		"./effect[]#effectErrors": {
+			"esbuild": {
+				"baselineMin": 784,
+				"baselineGzip": 487,
+				"maxMin": 1080,
+				"maxGzip": 640
+			},
+			"rollup": {
+				"baselineMin": 670,
+				"baselineGzip": 424,
+				"maxMin": 960,
+				"maxGzip": 574
+			}
+		},
+		"./effect[]#effectOperationFactory": {
+			"esbuild": {
+				"baselineMin": 136,
+				"baselineGzip": 105,
+				"maxMin": 399,
+				"maxGzip": 239
+			},
+			"rollup": {
+				"baselineMin": 136,
+				"baselineGzip": 105,
+				"maxMin": 399,
+				"maxGzip": 239
+			}
+		},
+		"./effect[]#effectReceiptWorkflowMutation": {
+			"esbuild": {
+				"baselineMin": 4729,
+				"baselineGzip": 2033,
+				"maxMin": 5222,
+				"maxGzip": 2263
+			},
+			"rollup": {
+				"baselineMin": 4604,
+				"baselineGzip": 1979,
+				"maxMin": 5091,
+				"maxGzip": 2206
+			}
+		},
+		"./effect[]#effectSchema": {
+			"esbuild": {
+				"baselineMin": 201,
+				"baselineGzip": 156,
+				"maxMin": 468,
+				"maxGzip": 292
+			},
+			"rollup": {
+				"baselineMin": 189,
+				"baselineGzip": 150,
+				"maxMin": 455,
+				"maxGzip": 286
+			}
+		},
+		"./effect[]#effectStandardSchema": {
+			"esbuild": {
+				"baselineMin": 105,
+				"baselineGzip": 112,
+				"maxMin": 367,
+				"maxGzip": 246
+			},
+			"rollup": {
+				"baselineMin": 93,
+				"baselineGzip": 104,
+				"maxMin": 354,
+				"maxGzip": 238
+			}
+		},
+		"./effect[]#effectTerminalWorkflowAttempt": {
+			"esbuild": {
+				"baselineMin": 4984,
+				"baselineGzip": 2110,
+				"maxMin": 5490,
+				"maxGzip": 2344
+			},
+			"rollup": {
+				"baselineMin": 4859,
+				"baselineGzip": 2056,
+				"maxMin": 5358,
+				"maxGzip": 2287
+			}
+		},
+		"./effect[]#effectTransactionalIdempotency": {
+			"esbuild": {
+				"baselineMin": 2528,
+				"baselineGzip": 1134,
+				"maxMin": 2911,
+				"maxGzip": 1319
+			},
+			"rollup": {
+				"baselineMin": 2462,
+				"baselineGzip": 1104,
+				"maxMin": 2842,
+				"maxGzip": 1288
+			}
+		},
+		"./effect[]#effectWorkflowAttempt": {
+			"esbuild": {
+				"baselineMin": 3583,
+				"baselineGzip": 1570,
+				"maxMin": 4019,
+				"maxGzip": 1777
+			},
+			"rollup": {
+				"baselineMin": 3552,
+				"baselineGzip": 1555,
+				"maxMin": 3986,
+				"maxGzip": 1761
+			}
+		},
+		"./effect[]#effectWorkflowStatusBindings": {
+			"esbuild": {
+				"baselineMin": 2298,
+				"baselineGzip": 866,
+				"maxMin": 2669,
+				"maxGzip": 1038
+			},
+			"rollup": {
+				"baselineMin": 2255,
+				"baselineGzip": 846,
+				"maxMin": 2624,
+				"maxGzip": 1017
+			}
+		},
+		"./effect[]#operationToolDialect": {
+			"esbuild": {
+				"baselineMin": 435,
+				"baselineGzip": 279,
+				"maxMin": 713,
+				"maxGzip": 421
+			},
+			"rollup": {
+				"baselineMin": 369,
+				"baselineGzip": 244,
+				"maxMin": 644,
+				"maxGzip": 385
+			}
+		},
+		"./effect[]#projectErrorCause": {
+			"esbuild": {
+				"baselineMin": 350,
+				"baselineGzip": 249,
+				"maxMin": 624,
+				"maxGzip": 390
+			},
+			"rollup": {
+				"baselineMin": 344,
+				"baselineGzip": 244,
+				"maxMin": 618,
+				"maxGzip": 385
+			}
+		},
+		"./effect[]#selectOperation": {
+			"esbuild": {
+				"baselineMin": 647,
+				"baselineGzip": 412,
+				"maxMin": 936,
+				"maxGzip": 561
+			},
+			"rollup": {
+				"baselineMin": 587,
+				"baselineGzip": 381,
+				"maxMin": 873,
+				"maxGzip": 529
+			}
+		},
+		"./errors[]#ARGUMENT_ISSUE_LIMITS": {
+			"esbuild": {
+				"baselineMin": 231,
+				"baselineGzip": 199,
+				"maxMin": 499,
+				"maxGzip": 337
+			},
+			"rollup": {
+				"baselineMin": 156,
+				"baselineGzip": 151,
+				"maxMin": 420,
+				"maxGzip": 287
+			}
+		},
+		"./errors[]#KitError": {
+			"esbuild": {
+				"baselineMin": 127,
+				"baselineGzip": 123,
+				"maxMin": 390,
+				"maxGzip": 258
+			},
+			"rollup": {
+				"baselineMin": 127,
+				"baselineGzip": 123,
+				"maxMin": 390,
+				"maxGzip": 258
+			}
+		},
+		"./errors[]#argumentErrors": {
+			"esbuild": {
+				"baselineMin": 2934,
+				"baselineGzip": 1212,
+				"maxMin": 3337,
+				"maxGzip": 1401
+			},
+			"rollup": {
+				"baselineMin": 2934,
+				"baselineGzip": 1211,
+				"maxMin": 3337,
+				"maxGzip": 1400
+			}
+		},
+		"./errors[]#combineErrorContracts": {
+			"esbuild": {
+				"baselineMin": 704,
+				"baselineGzip": 402,
+				"maxMin": 996,
+				"maxGzip": 551
+			},
+			"rollup": {
+				"baselineMin": 590,
+				"baselineGzip": 336,
+				"maxMin": 876,
+				"maxGzip": 481
+			}
+		},
+		"./errors[]#decodeFailure": {
+			"esbuild": {
+				"baselineMin": 431,
+				"baselineGzip": 315,
+				"maxMin": 709,
+				"maxGzip": 459
+			},
+			"rollup": {
+				"baselineMin": 317,
+				"baselineGzip": 253,
+				"maxMin": 589,
+				"maxGzip": 394
+			}
+		},
+		"./errors[]#defaultErrors": {
+			"esbuild": {
+				"baselineMin": 156,
+				"baselineGzip": 141,
+				"maxMin": 420,
+				"maxGzip": 277
+			},
+			"rollup": {
+				"baselineMin": 162,
+				"baselineGzip": 140,
+				"maxMin": 427,
+				"maxGzip": 275
+			}
+		},
+		"./errors[]#defineErrorContract": {
+			"esbuild": {
+				"baselineMin": 2299,
+				"baselineGzip": 1016,
+				"maxMin": 2670,
+				"maxGzip": 1195
+			},
+			"rollup": {
+				"baselineMin": 2185,
+				"baselineGzip": 954,
+				"maxMin": 2551,
+				"maxGzip": 1130
+			}
+		},
+		"./errors[]#failureOf": {
+			"esbuild": {
+				"baselineMin": 524,
+				"baselineGzip": 365,
+				"maxMin": 807,
+				"maxGzip": 512
+			},
+			"rollup": {
+				"baselineMin": 410,
+				"baselineGzip": 300,
+				"maxMin": 687,
+				"maxGzip": 443
+			}
+		},
+		"./errors[]#isFailure": {
+			"esbuild": {
+				"baselineMin": 573,
+				"baselineGzip": 381,
+				"maxMin": 858,
+				"maxGzip": 529
+			},
+			"rollup": {
+				"baselineMin": 459,
+				"baselineGzip": 317,
+				"maxMin": 738,
+				"maxGzip": 461
+			}
+		},
+		"./errors[]#matchFailure": {
+			"esbuild": {
+				"baselineMin": 586,
+				"baselineGzip": 397,
+				"maxMin": 872,
+				"maxGzip": 545
+			},
+			"rollup": {
+				"baselineMin": 472,
+				"baselineGzip": 335,
+				"maxMin": 752,
+				"maxGzip": 480
+			}
+		},
+		"./errors[]#queryErrors": {
+			"esbuild": {
+				"baselineMin": 2964,
+				"baselineGzip": 1260,
+				"maxMin": 3369,
+				"maxGzip": 1451
+			},
+			"rollup": {
+				"baselineMin": 2856,
+				"baselineGzip": 1199,
+				"maxMin": 3255,
+				"maxGzip": 1387
+			}
+		},
+		"./errors[]#sanitizeArgumentIssues": {
+			"esbuild": {
+				"baselineMin": 808,
+				"baselineGzip": 494,
+				"maxMin": 1105,
+				"maxGzip": 647
+			},
+			"rollup": {
+				"baselineMin": 733,
+				"baselineGzip": 451,
+				"maxMin": 1026,
+				"maxGzip": 602
+			}
+		},
+		"./filters[]#defineFilterContract": {
+			"esbuild": {
+				"baselineMin": 45809,
+				"baselineGzip": 14453,
+				"maxMin": 48356,
+				"maxGzip": 15304
+			},
+			"rollup": {
+				"baselineMin": 44472,
+				"baselineGzip": 14043,
+				"maxMin": 46952,
+				"maxGzip": 14874
+			}
+		},
+		"./filters[]#evaluateFilter": {
+			"esbuild": {
+				"baselineMin": 1018,
+				"baselineGzip": 494,
+				"maxMin": 1325,
+				"maxGzip": 647
+			},
+			"rollup": {
+				"baselineMin": 1018,
+				"baselineGzip": 494,
+				"maxMin": 1325,
+				"maxGzip": 647
+			}
+		},
+		"./idempotency[]#IdempotencyError": {
+			"esbuild": {
+				"baselineMin": 203,
+				"baselineGzip": 167,
+				"maxMin": 470,
+				"maxGzip": 304
+			},
+			"rollup": {
+				"baselineMin": 178,
+				"baselineGzip": 152,
+				"maxMin": 443,
+				"maxGzip": 288
+			}
+		},
+		"./idempotency[]#canonicalConvexBytes": {
+			"esbuild": {
+				"baselineMin": 2174,
+				"baselineGzip": 1022,
+				"maxMin": 2539,
+				"maxGzip": 1202
+			},
+			"rollup": {
+				"baselineMin": 2180,
+				"baselineGzip": 1023,
+				"maxMin": 2545,
+				"maxGzip": 1203
+			}
+		},
+		"./idempotency[]#captureIdempotencyInvocation": {
+			"esbuild": {
+				"baselineMin": 3144,
+				"baselineGzip": 1381,
+				"maxMin": 3558,
+				"maxGzip": 1579
+			},
+			"rollup": {
+				"baselineMin": 3152,
+				"baselineGzip": 1383,
+				"maxMin": 3566,
+				"maxGzip": 1581
+			}
+		},
+		"./idempotency[]#transactionalIdempotency": {
+			"esbuild": {
+				"baselineMin": 2071,
+				"baselineGzip": 931,
+				"maxMin": 2431,
+				"maxGzip": 1106
+			},
+			"rollup": {
+				"baselineMin": 2048,
+				"baselineGzip": 916,
+				"maxMin": 2407,
+				"maxGzip": 1090
+			}
+		},
+		"./json-schema[]#toJsonSchema": {
+			"esbuild": {
+				"baselineMin": 8152,
+				"baselineGzip": 3148,
+				"maxMin": 8816,
+				"maxGzip": 3434
+			},
+			"rollup": {
+				"baselineMin": 7494,
+				"baselineGzip": 2840,
+				"maxMin": 8125,
+				"maxGzip": 3110
+			}
+		},
+		"./k[]#KValidationError": {
+			"esbuild": {
+				"baselineMin": 287,
+				"baselineGzip": 229,
+				"maxMin": 558,
+				"maxGzip": 369
+			},
+			"rollup": {
+				"baselineMin": 264,
+				"baselineGzip": 209,
+				"maxMin": 534,
+				"maxGzip": 348
+			}
+		},
+		"./k[]#k": {
+			"esbuild": {
+				"baselineMin": 35756,
+				"baselineGzip": 11152,
+				"maxMin": 37800,
+				"maxGzip": 11838
+			},
+			"rollup": {
+				"baselineMin": 35745,
+				"baselineGzip": 11139,
+				"maxMin": 37789,
+				"maxGzip": 11824
+			}
+		},
+		"./middleware[]#rateLimit": {
+			"esbuild": {
+				"baselineMin": 36478,
+				"baselineGzip": 11468,
+				"maxMin": 38558,
+				"maxGzip": 12170
+			},
+			"rollup": {
+				"baselineMin": 36475,
+				"baselineGzip": 11456,
+				"maxMin": 38555,
+				"maxGzip": 12157
+			}
+		},
+		"./oxlint[]#checkArchitecture": {
+			"esbuild": {
+				"baselineMin": 89738,
+				"baselineGzip": 26934,
+				"maxMin": 94481,
+				"maxGzip": 28409
+			},
+			"rollup": {
+				"baselineMin": 89066,
+				"baselineGzip": 26706,
+				"maxMin": 93776,
+				"maxGzip": 28170
+			}
+		},
+		"./oxlint[]#default": {
+			"esbuild": {
+				"baselineMin": 89582,
+				"baselineGzip": 26869,
+				"maxMin": 94318,
+				"maxGzip": 28341
+			},
+			"rollup": {
+				"baselineMin": 88911,
+				"baselineGzip": 26656,
+				"maxMin": 93613,
+				"maxGzip": 28117
+			}
+		},
+		"./oxlint[]#rules": {
+			"esbuild": {
+				"baselineMin": 89550,
+				"baselineGzip": 26852,
+				"maxMin": 94284,
+				"maxGzip": 28323
+			},
+			"rollup": {
+				"baselineMin": 88879,
+				"baselineGzip": 26640,
+				"maxMin": 93579,
+				"maxGzip": 28100
+			}
+		},
+		"./querying[]#CursorError": {
+			"esbuild": {
+				"baselineMin": 355,
+				"baselineGzip": 273,
+				"maxMin": 629,
+				"maxGzip": 415
+			},
+			"rollup": {
+				"baselineMin": 221,
+				"baselineGzip": 180,
+				"maxMin": 489,
+				"maxGzip": 317
+			}
+		},
+		"./querying[]#FieldGroupError": {
+			"esbuild": {
+				"baselineMin": 140,
+				"baselineGzip": 134,
+				"maxMin": 403,
+				"maxGzip": 269
+			},
+			"rollup": {
+				"baselineMin": 140,
+				"baselineGzip": 134,
+				"maxMin": 403,
+				"maxGzip": 269
+			}
+		},
+		"./querying[]#SearchError": {
+			"esbuild": {
+				"baselineMin": 109,
+				"baselineGzip": 112,
+				"maxMin": 371,
+				"maxGzip": 246
+			},
+			"rollup": {
+				"baselineMin": 109,
+				"baselineGzip": 112,
+				"maxMin": 371,
+				"maxGzip": 246
+			}
+		},
+		"./querying[]#createQueryEngine": {
+			"esbuild": {
+				"baselineMin": 98829,
+				"baselineGzip": 31595,
+				"maxMin": 104027,
+				"maxGzip": 33303
+			},
+			"rollup": {
+				"baselineMin": 98285,
+				"baselineGzip": 31452,
+				"maxMin": 103456,
+				"maxGzip": 33153
+			}
+		},
+		"./querying[]#queryFailureContract": {
+			"esbuild": {
+				"baselineMin": 3992,
+				"baselineGzip": 1607,
+				"maxMin": 4448,
+				"maxGzip": 1816
+			},
+			"rollup": {
+				"baselineMin": 3652,
+				"baselineGzip": 1441,
+				"maxMin": 4091,
+				"maxGzip": 1642
+			}
+		},
+		"./querying[]#registerQueryReader": {
+			"esbuild": {
+				"baselineMin": 1283,
+				"baselineGzip": 599,
+				"maxMin": 1604,
+				"maxGzip": 757
+			},
+			"rollup": {
+				"baselineMin": 1093,
+				"baselineGzip": 483,
+				"maxMin": 1404,
+				"maxGzip": 636
+			}
+		},
+		"./react[]#KitScope": {
+			"esbuild": {
+				"baselineMin": 2561,
+				"baselineGzip": 1124,
+				"maxMin": 4096,
+				"maxGzip": 1600
+			},
+			"rollup": {
+				"baselineMin": 2563,
+				"baselineGzip": 1127,
+				"maxMin": 4096,
+				"maxGzip": 1600
+			}
+		},
+		"./react[]#combineErrorContracts": {
+			"esbuild": {
+				"baselineMin": 704,
+				"baselineGzip": 402,
+				"maxMin": 996,
+				"maxGzip": 551
+			},
+			"rollup": {
+				"baselineMin": 590,
+				"baselineGzip": 336,
+				"maxMin": 876,
+				"maxGzip": 481
+			}
+		},
+		"./react[]#decodeFailure": {
+			"esbuild": {
+				"baselineMin": 431,
+				"baselineGzip": 315,
+				"maxMin": 709,
+				"maxGzip": 459
+			},
+			"rollup": {
+				"baselineMin": 317,
+				"baselineGzip": 253,
+				"maxMin": 589,
+				"maxGzip": 394
+			}
+		},
+		"./react[]#defineOptimisticList": {
+			"esbuild": {
+				"baselineMin": 3705,
+				"baselineGzip": 1651,
+				"maxMin": 4147,
+				"maxGzip": 1862
+			},
+			"rollup": {
+				"baselineMin": 3659,
+				"baselineGzip": 1640,
+				"maxMin": 4098,
+				"maxGzip": 1850
+			}
+		},
+		"./react[]#failureOf": {
+			"esbuild": {
+				"baselineMin": 524,
+				"baselineGzip": 365,
+				"maxMin": 807,
+				"maxGzip": 512
+			},
+			"rollup": {
+				"baselineMin": 410,
+				"baselineGzip": 300,
+				"maxMin": 687,
+				"maxGzip": 443
+			}
+		},
+		"./react[]#isFailure": {
+			"esbuild": {
+				"baselineMin": 573,
+				"baselineGzip": 381,
+				"maxMin": 858,
+				"maxGzip": 529
+			},
+			"rollup": {
+				"baselineMin": 459,
+				"baselineGzip": 317,
+				"maxMin": 738,
+				"maxGzip": 461
+			}
+		},
+		"./react[]#matchFailure": {
+			"esbuild": {
+				"baselineMin": 586,
+				"baselineGzip": 397,
+				"maxMin": 872,
+				"maxGzip": 545
+			},
+			"rollup": {
+				"baselineMin": 472,
+				"baselineGzip": 335,
+				"maxMin": 752,
+				"maxGzip": 480
+			}
+		},
+		"./react[]#queryErrors": {
+			"esbuild": {
+				"baselineMin": 2964,
+				"baselineGzip": 1260,
+				"maxMin": 3369,
+				"maxGzip": 1451
+			},
+			"rollup": {
+				"baselineMin": 2856,
+				"baselineGzip": 1199,
+				"maxMin": 3255,
+				"maxGzip": 1387
+			}
+		},
+		"./react[]#useCommand": {
+			"esbuild": {
+				"baselineMin": 926,
+				"baselineGzip": 586,
+				"maxMin": 1229,
+				"maxGzip": 744
+			},
+			"rollup": {
+				"baselineMin": 812,
+				"baselineGzip": 522,
+				"maxMin": 1109,
+				"maxGzip": 677
+			}
+		},
+		"./react[]#usePaginatedList": {
+			"esbuild": {
+				"baselineMin": 6662,
+				"baselineGzip": 2694,
+				"maxMin": 7252,
+				"maxGzip": 2957
+			},
+			"rollup": {
+				"baselineMin": 6527,
+				"baselineGzip": 2623,
+				"maxMin": 7110,
+				"maxGzip": 2883
+			}
+		},
+		"./registration[]#kCustomAction": {
+			"esbuild": {
+				"baselineMin": 40579,
+				"baselineGzip": 12996,
+				"maxMin": 42864,
+				"maxGzip": 13774
+			},
+			"rollup": {
+				"baselineMin": 40250,
+				"baselineGzip": 12899,
+				"maxMin": 42519,
+				"maxGzip": 13672
+			}
+		},
+		"./registration[]#kCustomFunctions": {
+			"esbuild": {
+				"baselineMin": 44600,
+				"baselineGzip": 14212,
+				"maxMin": 47086,
+				"maxGzip": 15051
+			},
+			"rollup": {
+				"baselineMin": 44306,
+				"baselineGzip": 14151,
+				"maxMin": 46778,
+				"maxGzip": 14987
+			}
+		},
+		"./registration[]#kCustomMutation": {
+			"esbuild": {
+				"baselineMin": 40579,
+				"baselineGzip": 12996,
+				"maxMin": 42864,
+				"maxGzip": 13774
+			},
+			"rollup": {
+				"baselineMin": 40250,
+				"baselineGzip": 12899,
+				"maxMin": 42519,
+				"maxGzip": 13672
+			}
+		},
+		"./registration[]#kCustomQuery": {
+			"esbuild": {
+				"baselineMin": 40579,
+				"baselineGzip": 12996,
+				"maxMin": 42864,
+				"maxGzip": 13774
+			},
+			"rollup": {
+				"baselineMin": 40250,
+				"baselineGzip": 12899,
+				"maxMin": 42519,
+				"maxGzip": 13672
+			}
+		},
+		"./registration[]#rawFunctionArgs": {
+			"esbuild": {
+				"baselineMin": 280,
+				"baselineGzip": 189,
+				"maxMin": 550,
+				"maxGzip": 327
+			},
+			"rollup": {
+				"baselineMin": 195,
+				"baselineGzip": 143,
+				"maxMin": 461,
+				"maxGzip": 279
+			}
+		},
+		"./relations[]#defineRelations": {
+			"esbuild": {
+				"baselineMin": 68204,
+				"baselineGzip": 21178,
+				"maxMin": 71871,
+				"maxGzip": 22365
+			},
+			"rollup": {
+				"baselineMin": 68007,
+				"baselineGzip": 21075,
+				"maxMin": 71664,
+				"maxGzip": 22257
+			}
+		},
+		"./relations[]#verifyRelations": {
+			"esbuild": {
+				"baselineMin": 708,
+				"baselineGzip": 421,
+				"maxMin": 1000,
+				"maxGzip": 571
+			},
+			"rollup": {
+				"baselineMin": 606,
+				"baselineGzip": 356,
+				"maxMin": 893,
+				"maxGzip": 502
+			}
+		},
+		"./relations[]#withFieldGroups": {
+			"esbuild": {
+				"baselineMin": 1037,
+				"baselineGzip": 544,
+				"maxMin": 1345,
+				"maxGzip": 700
+			},
+			"rollup": {
+				"baselineMin": 935,
+				"baselineGzip": 484,
+				"maxMin": 1238,
+				"maxGzip": 637
+			}
+		},
+		"./state-machine[]#createStateMachine": {
+			"esbuild": {
+				"baselineMin": 444,
+				"baselineGzip": 328,
+				"maxMin": 723,
+				"maxGzip": 473
+			},
+			"rollup": {
+				"baselineMin": 450,
+				"baselineGzip": 330,
+				"maxMin": 729,
+				"maxGzip": 475
+			}
+		},
+		"./sync/auto[browser]#PersistenceUnavailableError": {
+			"esbuild": {
+				"baselineMin": 253,
+				"baselineGzip": 204,
+				"maxMin": 522,
+				"maxGzip": 343
+			},
+			"rollup": {
+				"baselineMin": 135,
+				"baselineGzip": 129,
+				"maxMin": 398,
+				"maxGzip": 264
+			}
+		},
+		"./sync/auto[browser]#autoAdapter": {
+			"esbuild": {
+				"baselineMin": 18016,
+				"baselineGzip": 6530,
+				"maxMin": 22016,
+				"maxGzip": 7680
+			},
+			"rollup": {
+				"baselineMin": 17507,
+				"baselineGzip": 6339,
+				"maxMin": 21504,
+				"maxGzip": 7488
+			}
+		},
+		"./sync/auto[default]#PersistenceUnavailableError": {
+			"esbuild": {
+				"baselineMin": 135,
+				"baselineGzip": 129,
+				"maxMin": 398,
+				"maxGzip": 264
+			},
+			"rollup": {
+				"baselineMin": 135,
+				"baselineGzip": 129,
+				"maxMin": 398,
+				"maxGzip": 264
+			}
+		},
+		"./sync/auto[default]#autoAdapter": {
+			"esbuild": {
+				"baselineMin": 7276,
+				"baselineGzip": 2891,
+				"maxMin": 7896,
+				"maxGzip": 3164
+			},
+			"rollup": {
+				"baselineMin": 7107,
+				"baselineGzip": 2806,
+				"maxMin": 7719,
+				"maxGzip": 3075
+			}
+		},
+		"./sync/auto[node]#PersistenceUnavailableError": {
+			"esbuild": {
+				"baselineMin": 135,
+				"baselineGzip": 129,
+				"maxMin": 398,
+				"maxGzip": 264
+			},
+			"rollup": {
+				"baselineMin": 135,
+				"baselineGzip": 129,
+				"maxMin": 398,
+				"maxGzip": 264
+			}
+		},
+		"./sync/auto[node]#autoAdapter": {
+			"esbuild": {
+				"baselineMin": 16012,
+				"baselineGzip": 5130,
+				"maxMin": 19200,
+				"maxGzip": 6272
+			},
+			"rollup": {
+				"baselineMin": 15679,
+				"baselineGzip": 4959,
+				"maxMin": 18688,
+				"maxGzip": 6080
+			}
+		},
+		"./sync/auto[react-native]#PersistenceUnavailableError": {
+			"esbuild": {
+				"baselineMin": 135,
+				"baselineGzip": 129,
+				"maxMin": 398,
+				"maxGzip": 264
+			},
+			"rollup": {
+				"baselineMin": 135,
+				"baselineGzip": 129,
+				"maxMin": 398,
+				"maxGzip": 264
+			}
+		},
+		"./sync/auto[react-native]#autoAdapter": {
+			"esbuild": {
+				"baselineMin": 13927,
+				"baselineGzip": 4678,
+				"maxMin": 17408,
+				"maxGzip": 5824
+			},
+			"rollup": {
+				"baselineMin": 13752,
+				"baselineGzip": 4592,
+				"maxMin": 17152,
+				"maxGzip": 5760
+			}
+		},
+		"./sync/browser[]#PersistenceUnavailableError": {
+			"esbuild": {
+				"baselineMin": 253,
+				"baselineGzip": 204,
+				"maxMin": 522,
+				"maxGzip": 343
+			},
+			"rollup": {
+				"baselineMin": 135,
+				"baselineGzip": 129,
+				"maxMin": 398,
+				"maxGzip": 264
+			}
+		},
+		"./sync/browser[]#createBrowserInvalidationChannel": {
+			"esbuild": {
+				"baselineMin": 1674,
+				"baselineGzip": 823,
+				"maxMin": 2014,
+				"maxGzip": 993
+			},
+			"rollup": {
+				"baselineMin": 1492,
+				"baselineGzip": 744,
+				"maxMin": 1823,
+				"maxGzip": 910
+			}
+		},
+		"./sync/browser[]#indexedDbAdapter": {
+			"esbuild": {
+				"baselineMin": 13493,
+				"baselineGzip": 5166,
+				"maxMin": 17408,
+				"maxGzip": 6272
+			},
+			"rollup": {
+				"baselineMin": 13005,
+				"baselineGzip": 4982,
+				"maxMin": 16640,
+				"maxGzip": 6080
+			}
+		},
+		"./sync/expo[]#expoAdapter": {
+			"esbuild": {
+				"baselineMin": 9183,
+				"baselineGzip": 3249,
+				"maxMin": 12544,
+				"maxGzip": 4416
+			},
+			"rollup": {
+				"baselineMin": 9018,
+				"baselineGzip": 3158,
+				"maxMin": 12288,
+				"maxGzip": 4352
+			}
+		},
+		"./sync/node[]#nodeAdapter": {
+			"esbuild": {
+				"baselineMin": 11096,
+				"baselineGzip": 3581,
+				"maxMin": 14080,
+				"maxGzip": 4672
+			},
+			"rollup": {
+				"baselineMin": 10931,
+				"baselineGzip": 3493,
+				"maxMin": 13824,
+				"maxGzip": 4608
+			}
+		},
+		"./sync/server[]#SYNC_ENGINE_TABLE": {
+			"esbuild": {
+				"baselineMin": 364,
+				"baselineGzip": 241,
+				"maxMin": 639,
+				"maxGzip": 382
+			},
+			"rollup": {
+				"baselineMin": 203,
+				"baselineGzip": 167,
+				"maxMin": 470,
+				"maxGzip": 304
+			}
+		},
+		"./sync/server[]#applySyncEngine": {
+			"esbuild": {
+				"baselineMin": 1548,
+				"baselineGzip": 842,
+				"maxMin": 3328,
+				"maxGzip": 1600
+			},
+			"rollup": {
+				"baselineMin": 1404,
+				"baselineGzip": 776,
+				"maxMin": 3072,
+				"maxGzip": 1536
+			}
+		},
+		"./sync/server[]#cleanupSyncEngine": {
+			"esbuild": {
+				"baselineMin": 1208,
+				"baselineGzip": 675,
+				"maxMin": 1525,
+				"maxGzip": 837
+			},
+			"rollup": {
+				"baselineMin": 1053,
+				"baselineGzip": 604,
+				"maxMin": 1362,
+				"maxGzip": 763
+			}
+		},
+		"./sync/server[]#syncEngineArgs": {
+			"esbuild": {
+				"baselineMin": 296,
+				"baselineGzip": 213,
+				"maxMin": 567,
+				"maxGzip": 352
+			},
+			"rollup": {
+				"baselineMin": 193,
+				"baselineGzip": 160,
+				"maxMin": 459,
+				"maxGzip": 296
+			}
+		},
+		"./sync/server[]#syncEngineKTable": {
+			"esbuild": {
+				"baselineMin": 50741,
+				"baselineGzip": 15919,
+				"maxMin": 53535,
+				"maxGzip": 16843
+			},
+			"rollup": {
+				"baselineMin": 50426,
+				"baselineGzip": 15770,
+				"maxMin": 53204,
+				"maxGzip": 16687
+			}
+		},
+		"./sync/server[]#syncEngineMutation": {
+			"esbuild": {
+				"baselineMin": 48357,
+				"baselineGzip": 15429,
+				"maxMin": 51031,
+				"maxGzip": 16329
+			},
+			"rollup": {
+				"baselineMin": 48119,
+				"baselineGzip": 15374,
+				"maxMin": 50781,
+				"maxGzip": 16271
+			}
+		},
+		"./sync/server[]#syncEngineRules": {
+			"esbuild": {
+				"baselineMin": 556,
+				"baselineGzip": 358,
+				"maxMin": 840,
+				"maxGzip": 504
+			},
+			"rollup": {
+				"baselineMin": 413,
+				"baselineGzip": 296,
+				"maxMin": 690,
+				"maxGzip": 439
+			}
+		},
+		"./sync/server[]#syncEngineTable": {
+			"esbuild": {
+				"baselineMin": 956,
+				"baselineGzip": 514,
+				"maxMin": 1260,
+				"maxGzip": 668
+			},
+			"rollup": {
+				"baselineMin": 817,
+				"baselineGzip": 454,
+				"maxMin": 1114,
+				"maxGzip": 605
+			}
+		},
+		"./sync/sqlite[]#sqliteAdapter": {
+			"esbuild": {
+				"baselineMin": 9151,
+				"baselineGzip": 3239,
+				"maxMin": 12544,
+				"maxGzip": 4416
+			},
+			"rollup": {
+				"baselineMin": 8986,
+				"baselineGzip": 3148,
+				"maxMin": 12288,
+				"maxGzip": 4352
+			}
+		},
+		"./sync/testing[]#testKit": {
+			"esbuild": {
+				"baselineMin": 88550,
+				"baselineGzip": 30957,
+				"maxMin": 112384,
+				"maxGzip": 38976
+			},
+			"rollup": {
+				"baselineMin": 87868,
+				"baselineGzip": 30759,
+				"maxMin": 111360,
+				"maxGzip": 38592
+			}
+		},
+		"./sync[]#ScopeRetiredError": {
+			"esbuild": {
+				"baselineMin": 348,
+				"baselineGzip": 269,
+				"maxMin": 622,
+				"maxGzip": 411
+			},
+			"rollup": {
+				"baselineMin": 230,
+				"baselineGzip": 190,
+				"maxMin": 498,
+				"maxGzip": 328
+			}
+		},
+		"./sync[]#WriteOutcomeUnknownError": {
+			"esbuild": {
+				"baselineMin": 317,
+				"baselineGzip": 257,
+				"maxMin": 589,
+				"maxGzip": 398
+			},
+			"rollup": {
+				"baselineMin": 199,
+				"baselineGzip": 179,
+				"maxMin": 465,
+				"maxGzip": 316
+			}
+		},
+		"./sync[]#WritesPurgedError": {
+			"esbuild": {
+				"baselineMin": 250,
+				"baselineGzip": 213,
+				"maxMin": 519,
+				"maxGzip": 352
+			},
+			"rollup": {
+				"baselineMin": 132,
+				"baselineGzip": 135,
+				"maxMin": 395,
+				"maxGzip": 270
+			}
+		},
+		"./sync[]#checkPersistence": {
+			"esbuild": {
+				"baselineMin": 8212,
+				"baselineGzip": 2563,
+				"maxMin": 9728,
+				"maxGzip": 3008
+			},
+			"rollup": {
+				"baselineMin": 7929,
+				"baselineGzip": 2420,
+				"maxMin": 9472,
+				"maxGzip": 2880
+			}
+		},
+		"./sync[]#checkPersistenceReport": {
+			"esbuild": {
+				"baselineMin": 8780,
+				"baselineGzip": 2782,
+				"maxMin": 10240,
+				"maxGzip": 3264
+			},
+			"rollup": {
+				"baselineMin": 8505,
+				"baselineGzip": 2651,
+				"maxMin": 9984,
+				"maxGzip": 3136
+			}
+		},
+		"./sync[]#createKit": {
+			"esbuild": {
+				"baselineMin": 99928,
+				"baselineGzip": 34385,
+				"maxMin": 126976,
+				"maxGzip": 43584
+			},
+			"rollup": {
+				"baselineMin": 97956,
+				"baselineGzip": 34347,
+				"maxMin": 124672,
+				"maxGzip": 43264
+			}
+		},
+		"./sync[]#createMemoryInvalidationChannel": {
+			"esbuild": {
+				"baselineMin": 255,
+				"baselineGzip": 204,
+				"maxMin": 524,
+				"maxGzip": 343
+			},
+			"rollup": {
+				"baselineMin": 135,
+				"baselineGzip": 130,
+				"maxMin": 398,
+				"maxGzip": 265
+			}
+		},
+		"./sync[]#kitCollection": {
+			"esbuild": {
+				"baselineMin": 99942,
+				"baselineGzip": 34389,
+				"maxMin": 126976,
+				"maxGzip": 43584
+			},
+			"rollup": {
+				"baselineMin": 98288,
+				"baselineGzip": 34457,
+				"maxMin": 124928,
+				"maxGzip": 43328
+			}
+		},
+		"./sync[]#lastKnownScope": {
+			"esbuild": {
+				"baselineMin": 262,
+				"baselineGzip": 209,
+				"maxMin": 532,
+				"maxGzip": 348
+			},
+			"rollup": {
+				"baselineMin": 262,
+				"baselineGzip": 209,
+				"maxMin": 532,
+				"maxGzip": 348
+			}
+		},
+		"./sync[]#memoryAdapter": {
+			"esbuild": {
+				"baselineMin": 6765,
+				"baselineGzip": 2651,
+				"maxMin": 7360,
+				"maxGzip": 2912
+			},
+			"rollup": {
+				"baselineMin": 6534,
+				"baselineGzip": 2538,
+				"maxMin": 7117,
+				"maxGzip": 2793
+			}
+		},
+		"./sync[]#openedScopeRegistry": {
+			"esbuild": {
+				"baselineMin": 5296,
+				"baselineGzip": 2233,
+				"maxMin": 8448,
+				"maxGzip": 3328
+			},
+			"rollup": {
+				"baselineMin": 5152,
+				"baselineGzip": 2165,
+				"maxMin": 8192,
+				"maxGzip": 3264
+			}
+		},
+		"./sync[]#snapshotRefusalIdentity": {
+			"esbuild": {
+				"baselineMin": 376,
+				"baselineGzip": 289,
+				"maxMin": 651,
+				"maxGzip": 432
+			},
+			"rollup": {
+				"baselineMin": 233,
+				"baselineGzip": 203,
+				"maxMin": 501,
+				"maxGzip": 342
+			}
+		},
+		"./table[]#TIMESTAMP_FIELDS": {
+			"esbuild": {
+				"baselineMin": 201,
+				"baselineGzip": 162,
+				"maxMin": 468,
+				"maxGzip": 299
+			},
+			"rollup": {
+				"baselineMin": 85,
+				"baselineGzip": 91,
+				"maxMin": 346,
+				"maxGzip": 224
+			}
+		},
+		"./table[]#convexPaginationOptions": {
+			"esbuild": {
+				"baselineMin": 36813,
+				"baselineGzip": 11515,
+				"maxMin": 38910,
+				"maxGzip": 12219
+			},
+			"rollup": {
+				"baselineMin": 36570,
+				"baselineGzip": 11405,
+				"maxMin": 38655,
+				"maxGzip": 12104
+			}
+		},
+		"./table[]#createModule": {
+			"esbuild": {
+				"baselineMin": 560,
+				"baselineGzip": 358,
+				"maxMin": 844,
+				"maxGzip": 504
+			},
+			"rollup": {
+				"baselineMin": 399,
+				"baselineGzip": 272,
+				"maxMin": 675,
+				"maxGzip": 414
+			}
+		},
+		"./table[]#createTable": {
+			"esbuild": {
+				"baselineMin": 49941,
+				"baselineGzip": 15628,
+				"maxMin": 52695,
+				"maxGzip": 16538
+			},
+			"rollup": {
+				"baselineMin": 49855,
+				"baselineGzip": 15556,
+				"maxMin": 52604,
+				"maxGzip": 16462
+			}
+		},
+		"./table[]#kTable": {
+			"esbuild": {
+				"baselineMin": 49762,
+				"baselineGzip": 15562,
+				"maxMin": 52507,
+				"maxGzip": 16469
+			},
+			"rollup": {
+				"baselineMin": 49676,
+				"baselineGzip": 15482,
+				"maxMin": 52416,
+				"maxGzip": 16385
+			}
+		},
+		"./table[]#kVariantTable": {
+			"esbuild": {
+				"baselineMin": 45280,
+				"baselineGzip": 14050,
+				"maxMin": 47800,
+				"maxGzip": 14881
+			},
+			"rollup": {
+				"baselineMin": 45253,
+				"baselineGzip": 14023,
+				"maxMin": 47772,
+				"maxGzip": 14853
+			}
+		},
+		"./table[]#memberName": {
+			"esbuild": {
+				"baselineMin": 418,
+				"baselineGzip": 288,
+				"maxMin": 695,
+				"maxGzip": 431
+			},
+			"rollup": {
+				"baselineMin": 255,
+				"baselineGzip": 199,
+				"maxMin": 524,
+				"maxGzip": 337
+			}
+		},
+		"./table[]#namespace": {
+			"esbuild": {
+				"baselineMin": 1121,
+				"baselineGzip": 613,
+				"maxMin": 1434,
+				"maxGzip": 772
+			},
+			"rollup": {
+				"baselineMin": 960,
+				"baselineGzip": 533,
+				"maxMin": 1264,
+				"maxGzip": 688
+			}
+		},
+		"./table[]#namespaceIndex": {
+			"esbuild": {
+				"baselineMin": 1260,
+				"baselineGzip": 644,
+				"maxMin": 1579,
+				"maxGzip": 805
+			},
+			"rollup": {
+				"baselineMin": 1099,
+				"baselineGzip": 561,
+				"maxMin": 1410,
+				"maxGzip": 718
+			}
+		},
+		"./table[]#namespaceName": {
+			"esbuild": {
+				"baselineMin": 302,
+				"baselineGzip": 220,
+				"maxMin": 574,
+				"maxGzip": 359
+			},
+			"rollup": {
+				"baselineMin": 141,
+				"baselineGzip": 133,
+				"maxMin": 405,
+				"maxGzip": 268
+			}
+		},
+		"./table[]#namespacePrefix": {
+			"esbuild": {
+				"baselineMin": 249,
+				"baselineGzip": 196,
+				"maxMin": 518,
+				"maxGzip": 334
+			},
+			"rollup": {
+				"baselineMin": 86,
+				"baselineGzip": 102,
+				"maxMin": 347,
+				"maxGzip": 236
+			}
+		},
+		"./table[]#paginated": {
+			"esbuild": {
+				"baselineMin": 37255,
+				"baselineGzip": 11673,
+				"maxMin": 39374,
+				"maxGzip": 12385
+			},
+			"rollup": {
+				"baselineMin": 36820,
+				"baselineGzip": 11515,
+				"maxMin": 38917,
+				"maxGzip": 12219
+			}
+		},
+		"./table[]#tablesOf": {
+			"esbuild": {
+				"baselineMin": 304,
+				"baselineGzip": 221,
+				"maxMin": 576,
+				"maxGzip": 361
+			},
+			"rollup": {
+				"baselineMin": 143,
+				"baselineGzip": 134,
+				"maxMin": 407,
+				"maxGzip": 269
+			}
+		},
+		"./table[]#tenantTable": {
+			"esbuild": {
+				"baselineMin": 49876,
+				"baselineGzip": 15614,
+				"maxMin": 52626,
+				"maxGzip": 16523
+			},
+			"rollup": {
+				"baselineMin": 49794,
+				"baselineGzip": 15533,
+				"maxMin": 52540,
+				"maxGzip": 16438
+			}
+		},
+		"./tenancy[]#TENANT_FIELD": {
+			"esbuild": {
+				"baselineMin": 131,
+				"baselineGzip": 128,
+				"maxMin": 394,
+				"maxGzip": 263
+			},
+			"rollup": {
+				"baselineMin": 80,
+				"baselineGzip": 96,
+				"maxMin": 340,
+				"maxGzip": 229
+			}
+		},
+		"./tenancy[]#assertTenantOwned": {
+			"esbuild": {
+				"baselineMin": 388,
+				"baselineGzip": 292,
+				"maxMin": 664,
+				"maxGzip": 435
+			},
+			"rollup": {
+				"baselineMin": 341,
+				"baselineGzip": 262,
+				"maxMin": 615,
+				"maxGzip": 404
+			}
+		},
+		"./tenancy[]#composeRules": {
+			"esbuild": {
+				"baselineMin": 573,
+				"baselineGzip": 298,
+				"maxMin": 858,
+				"maxGzip": 441
+			},
+			"rollup": {
+				"baselineMin": 520,
+				"baselineGzip": 270,
+				"maxMin": 802,
+				"maxGzip": 412
+			}
+		},
+		"./tenancy[]#createTenantRules": {
+			"esbuild": {
+				"baselineMin": 269,
+				"baselineGzip": 200,
+				"maxMin": 539,
+				"maxGzip": 338
+			},
+			"rollup": {
+				"baselineMin": 218,
+				"baselineGzip": 169,
+				"maxMin": 485,
+				"maxGzip": 306
+			}
+		},
+		"./tenancy[]#requireTenantReference": {
+			"esbuild": {
+				"baselineMin": 405,
+				"baselineGzip": 306,
+				"maxMin": 682,
+				"maxGzip": 450
+			},
+			"rollup": {
+				"baselineMin": 358,
+				"baselineGzip": 278,
+				"maxMin": 632,
+				"maxGzip": 420
+			}
+		},
+		"./tenancy[]#wrapDatabaseReader": {
+			"esbuild": {
+				"baselineMin": 116,
+				"baselineGzip": 119,
+				"maxMin": 378,
+				"maxGzip": 253
+			},
+			"rollup": {
+				"baselineMin": 92,
+				"baselineGzip": 109,
+				"maxMin": 353,
+				"maxGzip": 243
+			}
+		},
+		"./tenancy[]#wrapDatabaseWriter": {
+			"esbuild": {
+				"baselineMin": 116,
+				"baselineGzip": 119,
+				"maxMin": 378,
+				"maxGzip": 253
+			},
+			"rollup": {
+				"baselineMin": 92,
+				"baselineGzip": 109,
+				"maxMin": 353,
+				"maxGzip": 243
+			}
+		},
+		"./triggers[]#Triggers": {
+			"esbuild": {
+				"baselineMin": 140,
+				"baselineGzip": 116,
+				"maxMin": 403,
+				"maxGzip": 250
+			},
+			"rollup": {
+				"baselineMin": 120,
+				"baselineGzip": 109,
+				"maxMin": 382,
+				"maxGzip": 243
+			}
+		},
+		"./triggers[]#appendOnly": {
+			"esbuild": {
+				"baselineMin": 263,
+				"baselineGzip": 199,
+				"maxMin": 533,
+				"maxGzip": 337
+			},
+			"rollup": {
+				"baselineMin": 224,
+				"baselineGzip": 179,
+				"maxMin": 492,
+				"maxGzip": 316
+			}
+		},
+		"./triggers[]#createTriggers": {
+			"esbuild": {
+				"baselineMin": 166,
+				"baselineGzip": 132,
+				"maxMin": 431,
+				"maxGzip": 267
+			},
+			"rollup": {
+				"baselineMin": 146,
+				"baselineGzip": 125,
+				"maxMin": 410,
+				"maxGzip": 260
+			}
+		},
+		"./triggers[]#noDelete": {
+			"esbuild": {
+				"baselineMin": 271,
+				"baselineGzip": 201,
+				"maxMin": 541,
+				"maxGzip": 340
+			},
+			"rollup": {
+				"baselineMin": 232,
+				"baselineGzip": 182,
+				"maxMin": 500,
+				"maxGzip": 320
+			}
+		},
+		"./triggers[]#tenantOwnership": {
+			"esbuild": {
+				"baselineMin": 36243,
+				"baselineGzip": 11361,
+				"maxMin": 38312,
+				"maxGzip": 12058
+			},
+			"rollup": {
+				"baselineMin": 36193,
+				"baselineGzip": 11337,
+				"maxMin": 38259,
+				"maxGzip": 12032
+			}
+		},
+		"./triggers[]#timestamps": {
+			"esbuild": {
+				"baselineMin": 460,
+				"baselineGzip": 275,
+				"maxMin": 739,
+				"maxGzip": 417
+			},
+			"rollup": {
+				"baselineMin": 421,
+				"baselineGzip": 254,
+				"maxMin": 699,
+				"maxGzip": 395
+			}
+		},
+		"./triggers[]#triggerContext": {
+			"esbuild": {
+				"baselineMin": 189,
+				"baselineGzip": 151,
+				"maxMin": 455,
+				"maxGzip": 287
+			},
+			"rollup": {
+				"baselineMin": 170,
+				"baselineGzip": 145,
+				"maxMin": 435,
+				"maxGzip": 281
+			}
+		},
+		"./webhooks[]#createWebhookBoundary": {
+			"esbuild": {
+				"baselineMin": 527,
+				"baselineGzip": 372,
+				"maxMin": 810,
+				"maxGzip": 519
+			},
+			"rollup": {
+				"baselineMin": 533,
+				"baselineGzip": 373,
+				"maxMin": 816,
+				"maxGzip": 520
+			}
+		},
+		"./webhooks[]#recordWebhookEvent": {
+			"esbuild": {
+				"baselineMin": 274,
+				"baselineGzip": 215,
+				"maxMin": 544,
+				"maxGzip": 354
+			},
+			"rollup": {
+				"baselineMin": 274,
+				"baselineGzip": 216,
+				"maxMin": 544,
+				"maxGzip": 355
+			}
+		},
+		"./webhooks[]#webhookEventsTable": {
+			"esbuild": {
+				"baselineMin": 49865,
+				"baselineGzip": 15602,
+				"maxMin": 52615,
+				"maxGzip": 16511
+			},
+			"rollup": {
+				"baselineMin": 49779,
+				"baselineGzip": 15525,
+				"maxMin": 52524,
+				"maxGzip": 16430
+			}
+		},
+		"./workflow[]#WorkflowBindingError": {
+			"esbuild": {
+				"baselineMin": 129,
+				"baselineGzip": 119,
+				"maxMin": 392,
+				"maxGzip": 253
+			},
+			"rollup": {
+				"baselineMin": 129,
+				"baselineGzip": 120,
+				"maxMin": 392,
+				"maxGzip": 254
+			}
+		},
+		"./workflow[]#receiptWorkflowMutation": {
+			"esbuild": {
+				"baselineMin": 4208,
+				"baselineGzip": 1815,
+				"maxMin": 4675,
+				"maxGzip": 2034
+			},
+			"rollup": {
+				"baselineMin": 4170,
+				"baselineGzip": 1798,
+				"maxMin": 4635,
+				"maxGzip": 2016
+			}
+		},
+		"./workflow[]#runWorkflowStep": {
+			"esbuild": {
+				"baselineMin": 3926,
+				"baselineGzip": 1644,
+				"maxMin": 4379,
+				"maxGzip": 1855
+			},
+			"rollup": {
+				"baselineMin": 3938,
+				"baselineGzip": 1644,
+				"maxMin": 4391,
+				"maxGzip": 1855
+			}
+		},
+		"./workflow[]#terminalWorkflowAttempt": {
+			"esbuild": {
+				"baselineMin": 4275,
+				"baselineGzip": 1831,
+				"maxMin": 4745,
+				"maxGzip": 2051
+			},
+			"rollup": {
+				"baselineMin": 4237,
+				"baselineGzip": 1812,
+				"maxMin": 4705,
+				"maxGzip": 2031
+			}
+		},
+		"./workflow[]#workflowAttempt": {
+			"esbuild": {
+				"baselineMin": 3176,
+				"baselineGzip": 1392,
+				"maxMin": 3591,
+				"maxGzip": 1590
+			},
+			"rollup": {
+				"baselineMin": 3188,
+				"baselineGzip": 1394,
+				"maxMin": 3604,
+				"maxGzip": 1592
+			}
+		},
+		"./workflow[]#workflowBinding": {
+			"esbuild": {
+				"baselineMin": 173,
+				"baselineGzip": 140,
+				"maxMin": 438,
+				"maxGzip": 275
+			},
+			"rollup": {
+				"baselineMin": 173,
+				"baselineGzip": 140,
+				"maxMin": 438,
+				"maxGzip": 275
+			}
+		},
+		"./workflow[]#workflowCancel": {
+			"esbuild": {
+				"baselineMin": 373,
+				"baselineGzip": 262,
+				"maxMin": 648,
+				"maxGzip": 404
+			},
+			"rollup": {
+				"baselineMin": 373,
+				"baselineGzip": 263,
+				"maxMin": 648,
+				"maxGzip": 405
+			}
+		},
+		"./workflow[]#workflowExecution": {
+			"esbuild": {
+				"baselineMin": 3088,
+				"baselineGzip": 1348,
+				"maxMin": 3499,
+				"maxGzip": 1544
+			},
+			"rollup": {
+				"baselineMin": 3100,
+				"baselineGzip": 1349,
+				"maxMin": 3511,
+				"maxGzip": 1545
+			}
+		},
+		"./workflow[]#workflowReceiptInvocation": {
+			"esbuild": {
+				"baselineMin": 4411,
+				"baselineGzip": 1795,
+				"maxMin": 4888,
+				"maxGzip": 2013
+			},
+			"rollup": {
+				"baselineMin": 4425,
+				"baselineGzip": 1801,
+				"maxMin": 4903,
+				"maxGzip": 2020
+			}
+		},
+		"./workflow[]#workflowRestart": {
+			"esbuild": {
+				"baselineMin": 411,
+				"baselineGzip": 271,
+				"maxMin": 688,
+				"maxGzip": 413
+			},
+			"rollup": {
+				"baselineMin": 411,
+				"baselineGzip": 270,
+				"maxMin": 688,
+				"maxGzip": 412
+			}
+		},
+		"./workflow[]#workflowStatusBindings": {
+			"esbuild": {
+				"baselineMin": 1702,
+				"baselineGzip": 642,
+				"maxMin": 2044,
+				"maxGzip": 803
+			},
+			"rollup": {
+				"baselineMin": 1702,
+				"baselineGzip": 644,
+				"maxMin": 2044,
+				"maxGzip": 805
+			}
+		},
+		"./workflow[]#workflowTransition": {
+			"esbuild": {
+				"baselineMin": 659,
+				"baselineGzip": 363,
+				"maxMin": 948,
+				"maxGzip": 510
+			},
+			"rollup": {
+				"baselineMin": 659,
+				"baselineGzip": 362,
+				"maxMin": 948,
+				"maxGzip": 509
+			}
+		},
+		"./zod/classic[]#toZod": {
+			"esbuild": {
+				"baselineMin": 32587,
+				"baselineGzip": 10648,
+				"maxMin": 34473,
+				"maxGzip": 11309
+			},
+			"rollup": {
+				"baselineMin": 32432,
+				"baselineGzip": 10601,
+				"maxMin": 34310,
+				"maxGzip": 11260
+			}
+		},
+		"./zod[]#kZodIds": {
+			"esbuild": {
+				"baselineMin": 31414,
+				"baselineGzip": 10214,
+				"maxMin": 33241,
+				"maxGzip": 10853
+			},
+			"rollup": {
+				"baselineMin": 31248,
+				"baselineGzip": 10135,
+				"maxMin": 33067,
+				"maxGzip": 10770
+			}
+		},
+		"./zod[]#toZod": {
+			"esbuild": {
+				"baselineMin": 31414,
+				"baselineGzip": 10216,
+				"maxMin": 33241,
+				"maxGzip": 10855
+			},
+			"rollup": {
+				"baselineMin": 31265,
+				"baselineGzip": 10141,
+				"maxMin": 33085,
+				"maxGzip": 10777
+			}
+		},
+		"./zod[]#toZodWithFactory": {
+			"esbuild": {
+				"baselineMin": 31443,
+				"baselineGzip": 10212,
+				"maxMin": 33272,
+				"maxGzip": 10851
+			},
+			"rollup": {
+				"baselineMin": 31279,
+				"baselineGzip": 10143,
+				"maxMin": 33099,
+				"maxGzip": 10779
+			}
+		},
+		".[]#Foundation": {
+			"esbuild": {
+				"baselineMin": 7839,
+				"baselineGzip": 2884,
+				"maxMin": 8487,
+				"maxGzip": 3157
+			},
+			"rollup": {
+				"baselineMin": 7843,
+				"baselineGzip": 2913,
+				"maxMin": 8492,
+				"maxGzip": 3187
+			}
+		},
+		".[]#KitError": {
+			"esbuild": {
+				"baselineMin": 127,
+				"baselineGzip": 123,
+				"maxMin": 390,
+				"maxGzip": 258
+			},
+			"rollup": {
+				"baselineMin": 127,
+				"baselineGzip": 123,
+				"maxMin": 390,
+				"maxGzip": 258
+			}
+		},
+		".[]#TENANT_FIELD": {
+			"esbuild": {
+				"baselineMin": 131,
+				"baselineGzip": 128,
+				"maxMin": 394,
+				"maxGzip": 263
+			},
+			"rollup": {
+				"baselineMin": 80,
+				"baselineGzip": 96,
+				"maxMin": 340,
+				"maxGzip": 229
+			}
+		},
+		".[]#TIMESTAMP_FIELDS": {
+			"esbuild": {
+				"baselineMin": 201,
+				"baselineGzip": 161,
+				"maxMin": 468,
+				"maxGzip": 298
+			},
+			"rollup": {
+				"baselineMin": 85,
+				"baselineGzip": 91,
+				"maxMin": 346,
+				"maxGzip": 224
+			}
+		},
+		".[]#Triggers": {
+			"esbuild": {
+				"baselineMin": 140,
+				"baselineGzip": 116,
+				"maxMin": 403,
+				"maxGzip": 250
+			},
+			"rollup": {
+				"baselineMin": 120,
+				"baselineGzip": 109,
+				"maxMin": 382,
+				"maxGzip": 243
+			}
+		},
+		".[]#appendOnly": {
+			"esbuild": {
+				"baselineMin": 263,
+				"baselineGzip": 199,
+				"maxMin": 533,
+				"maxGzip": 337
+			},
+			"rollup": {
+				"baselineMin": 224,
+				"baselineGzip": 179,
+				"maxMin": 492,
+				"maxGzip": 316
+			}
+		},
+		".[]#assertTenantOwned": {
+			"esbuild": {
+				"baselineMin": 388,
+				"baselineGzip": 292,
+				"maxMin": 664,
+				"maxGzip": 435
+			},
+			"rollup": {
+				"baselineMin": 341,
+				"baselineGzip": 262,
+				"maxMin": 615,
+				"maxGzip": 404
+			}
+		},
+		".[]#composeRules": {
+			"esbuild": {
+				"baselineMin": 573,
+				"baselineGzip": 299,
+				"maxMin": 858,
+				"maxGzip": 442
+			},
+			"rollup": {
+				"baselineMin": 520,
+				"baselineGzip": 270,
+				"maxMin": 802,
+				"maxGzip": 412
+			}
+		},
+		".[]#convexPaginationOptions": {
+			"esbuild": {
+				"baselineMin": 36622,
+				"baselineGzip": 11429,
+				"maxMin": 38710,
+				"maxGzip": 12129
+			},
+			"rollup": {
+				"baselineMin": 36570,
+				"baselineGzip": 11405,
+				"maxMin": 38655,
+				"maxGzip": 12104
+			}
+		},
+		".[]#createAgentTools": {
+			"esbuild": {
+				"baselineMin": 37217,
+				"baselineGzip": 11676,
+				"maxMin": 39334,
+				"maxGzip": 12388
+			},
+			"rollup": {
+				"baselineMin": 36973,
+				"baselineGzip": 11615,
+				"maxMin": 39078,
+				"maxGzip": 12324
+			}
+		},
+		".[]#createAuthFunctions": {
+			"esbuild": {
+				"baselineMin": 63026,
+				"baselineGzip": 19986,
+				"maxMin": 66434,
+				"maxGzip": 21114
+			},
+			"rollup": {
+				"baselineMin": 62985,
+				"baselineGzip": 19971,
+				"maxMin": 66391,
+				"maxGzip": 21098
+			}
+		},
+		".[]#createCrudCommands": {
+			"esbuild": {
+				"baselineMin": 37621,
+				"baselineGzip": 11809,
+				"maxMin": 39759,
+				"maxGzip": 12528
+			},
+			"rollup": {
+				"baselineMin": 37643,
+				"baselineGzip": 11799,
+				"maxMin": 39782,
+				"maxGzip": 12517
+			}
+		},
+		".[]#createFoundation": {
+			"esbuild": {
+				"baselineMin": 8395,
+				"baselineGzip": 3387,
+				"maxMin": 9071,
+				"maxGzip": 3685
+			},
+			"rollup": {
+				"baselineMin": 8297,
+				"baselineGzip": 3351,
+				"maxMin": 8968,
+				"maxGzip": 3647
+			}
+		},
+		".[]#createInclude": {
+			"esbuild": {
+				"baselineMin": 909,
+				"baselineGzip": 500,
+				"maxMin": 1211,
+				"maxGzip": 653
+			},
+			"rollup": {
+				"baselineMin": 915,
+				"baselineGzip": 502,
+				"maxMin": 1217,
+				"maxGzip": 656
+			}
+		},
+		".[]#createModule": {
+			"esbuild": {
+				"baselineMin": 375,
+				"baselineGzip": 259,
+				"maxMin": 650,
+				"maxGzip": 400
+			},
+			"rollup": {
+				"baselineMin": 377,
+				"baselineGzip": 258,
+				"maxMin": 652,
+				"maxGzip": 399
+			}
+		},
+		".[]#createQueryEngine": {
+			"esbuild": {
+				"baselineMin": 98829,
+				"baselineGzip": 31613,
+				"maxMin": 104027,
+				"maxGzip": 33322
+			},
+			"rollup": {
+				"baselineMin": 98285,
+				"baselineGzip": 31478,
+				"maxMin": 103456,
+				"maxGzip": 33180
+			}
+		},
+		".[]#createStateMachine": {
+			"esbuild": {
+				"baselineMin": 444,
+				"baselineGzip": 328,
+				"maxMin": 723,
+				"maxGzip": 473
+			},
+			"rollup": {
+				"baselineMin": 450,
+				"baselineGzip": 330,
+				"maxMin": 729,
+				"maxGzip": 475
+			}
+		},
+		".[]#createTable": {
+			"esbuild": {
+				"baselineMin": 49941,
+				"baselineGzip": 15634,
+				"maxMin": 52695,
+				"maxGzip": 16544
+			},
+			"rollup": {
+				"baselineMin": 49849,
+				"baselineGzip": 15565,
+				"maxMin": 52598,
+				"maxGzip": 16472
+			}
+		},
+		".[]#createTenantRules": {
+			"esbuild": {
+				"baselineMin": 269,
+				"baselineGzip": 199,
+				"maxMin": 539,
+				"maxGzip": 337
+			},
+			"rollup": {
+				"baselineMin": 218,
+				"baselineGzip": 169,
+				"maxMin": 485,
+				"maxGzip": 306
+			}
+		},
+		".[]#createTriggers": {
+			"esbuild": {
+				"baselineMin": 166,
+				"baselineGzip": 132,
+				"maxMin": 431,
+				"maxGzip": 267
+			},
+			"rollup": {
+				"baselineMin": 146,
+				"baselineGzip": 125,
+				"maxMin": 410,
+				"maxGzip": 260
+			}
+		},
+		".[]#createWebhookBoundary": {
+			"esbuild": {
+				"baselineMin": 527,
+				"baselineGzip": 372,
+				"maxMin": 810,
+				"maxGzip": 519
+			},
+			"rollup": {
+				"baselineMin": 533,
+				"baselineGzip": 373,
+				"maxMin": 816,
+				"maxGzip": 520
+			}
+		},
+		".[]#defaultErrors": {
+			"esbuild": {
+				"baselineMin": 156,
+				"baselineGzip": 141,
+				"maxMin": 420,
+				"maxGzip": 277
+			},
+			"rollup": {
+				"baselineMin": 162,
+				"baselineGzip": 140,
+				"maxMin": 427,
+				"maxGzip": 275
+			}
+		},
+		".[]#defaultRoleMap": {
+			"esbuild": {
+				"baselineMin": 136,
+				"baselineGzip": 128,
+				"maxMin": 399,
+				"maxGzip": 263
+			},
+			"rollup": {
+				"baselineMin": 136,
+				"baselineGzip": 128,
+				"maxMin": 399,
+				"maxGzip": 263
+			}
+		},
+		".[]#defineRelations": {
+			"esbuild": {
+				"baselineMin": 68204,
+				"baselineGzip": 21182,
+				"maxMin": 71871,
+				"maxGzip": 22370
+			},
+			"rollup": {
+				"baselineMin": 68007,
+				"baselineGzip": 21077,
+				"maxMin": 71664,
+				"maxGzip": 22259
+			}
+		},
+		".[]#k": {
+			"esbuild": {
+				"baselineMin": 35756,
+				"baselineGzip": 11153,
+				"maxMin": 37800,
+				"maxGzip": 11839
+			},
+			"rollup": {
+				"baselineMin": 35745,
+				"baselineGzip": 11139,
+				"maxMin": 37789,
+				"maxGzip": 11824
+			}
+		},
+		".[]#kTable": {
+			"esbuild": {
+				"baselineMin": 49762,
+				"baselineGzip": 15566,
+				"maxMin": 52507,
+				"maxGzip": 16473
+			},
+			"rollup": {
+				"baselineMin": 49670,
+				"baselineGzip": 15491,
+				"maxMin": 52410,
+				"maxGzip": 16394
+			}
+		},
+		".[]#kVariantTable": {
+			"esbuild": {
+				"baselineMin": 45280,
+				"baselineGzip": 14044,
+				"maxMin": 47800,
+				"maxGzip": 14875
+			},
+			"rollup": {
+				"baselineMin": 45253,
+				"baselineGzip": 14023,
+				"maxMin": 47772,
+				"maxGzip": 14853
+			}
+		},
+		".[]#memberName": {
+			"esbuild": {
+				"baselineMin": 233,
+				"baselineGzip": 182,
+				"maxMin": 501,
+				"maxGzip": 320
+			},
+			"rollup": {
+				"baselineMin": 233,
+				"baselineGzip": 182,
+				"maxMin": 501,
+				"maxGzip": 320
+			}
+		},
+		".[]#namespace": {
+			"esbuild": {
+				"baselineMin": 936,
+				"baselineGzip": 517,
+				"maxMin": 1239,
+				"maxGzip": 671
+			},
+			"rollup": {
+				"baselineMin": 938,
+				"baselineGzip": 518,
+				"maxMin": 1241,
+				"maxGzip": 672
+			}
+		},
+		".[]#namespaceIndex": {
+			"esbuild": {
+				"baselineMin": 1075,
+				"baselineGzip": 545,
+				"maxMin": 1385,
+				"maxGzip": 701
+			},
+			"rollup": {
+				"baselineMin": 1077,
+				"baselineGzip": 545,
+				"maxMin": 1387,
+				"maxGzip": 701
+			}
+		},
+		".[]#namespaceName": {
+			"esbuild": {
+				"baselineMin": 117,
+				"baselineGzip": 115,
+				"maxMin": 379,
+				"maxGzip": 249
+			},
+			"rollup": {
+				"baselineMin": 119,
+				"baselineGzip": 120,
+				"maxMin": 381,
+				"maxGzip": 254
+			}
+		},
+		".[]#namespacePrefix": {
+			"esbuild": {
+				"baselineMin": 64,
+				"baselineGzip": 84,
+				"maxMin": 324,
+				"maxGzip": 217
+			},
+			"rollup": {
+				"baselineMin": 64,
+				"baselineGzip": 84,
+				"maxMin": 324,
+				"maxGzip": 217
+			}
+		},
+		".[]#noDelete": {
+			"esbuild": {
+				"baselineMin": 271,
+				"baselineGzip": 201,
+				"maxMin": 541,
+				"maxGzip": 340
+			},
+			"rollup": {
+				"baselineMin": 232,
+				"baselineGzip": 182,
+				"maxMin": 500,
+				"maxGzip": 320
+			}
+		},
+		".[]#paginated": {
+			"esbuild": {
+				"baselineMin": 37255,
+				"baselineGzip": 11681,
+				"maxMin": 39374,
+				"maxGzip": 12394
+			},
+			"rollup": {
+				"baselineMin": 36820,
+				"baselineGzip": 11515,
+				"maxMin": 38917,
+				"maxGzip": 12219
+			}
+		},
+		".[]#rateLimit": {
+			"esbuild": {
+				"baselineMin": 36478,
+				"baselineGzip": 11470,
+				"maxMin": 38558,
+				"maxGzip": 12172
+			},
+			"rollup": {
+				"baselineMin": 36475,
+				"baselineGzip": 11456,
+				"maxMin": 38555,
+				"maxGzip": 12157
+			}
+		},
+		".[]#recordWebhookEvent": {
+			"esbuild": {
+				"baselineMin": 274,
+				"baselineGzip": 216,
+				"maxMin": 544,
+				"maxGzip": 355
+			},
+			"rollup": {
+				"baselineMin": 274,
+				"baselineGzip": 216,
+				"maxMin": 544,
+				"maxGzip": 355
+			}
+		},
+		".[]#requireTenantReference": {
+			"esbuild": {
+				"baselineMin": 405,
+				"baselineGzip": 306,
+				"maxMin": 682,
+				"maxGzip": 450
+			},
+			"rollup": {
+				"baselineMin": 358,
+				"baselineGzip": 278,
+				"maxMin": 632,
+				"maxGzip": 420
+			}
+		},
+		".[]#tablesOf": {
+			"esbuild": {
+				"baselineMin": 119,
+				"baselineGzip": 117,
+				"maxMin": 381,
+				"maxGzip": 251
+			},
+			"rollup": {
+				"baselineMin": 121,
+				"baselineGzip": 121,
+				"maxMin": 384,
+				"maxGzip": 256
+			}
+		},
+		".[]#tenantOwnership": {
+			"esbuild": {
+				"baselineMin": 36243,
+				"baselineGzip": 11363,
+				"maxMin": 38312,
+				"maxGzip": 12060
+			},
+			"rollup": {
+				"baselineMin": 36193,
+				"baselineGzip": 11337,
+				"maxMin": 38259,
+				"maxGzip": 12032
+			}
+		},
+		".[]#tenantTable": {
+			"esbuild": {
+				"baselineMin": 49876,
+				"baselineGzip": 15611,
+				"maxMin": 52626,
+				"maxGzip": 16520
+			},
+			"rollup": {
+				"baselineMin": 49788,
+				"baselineGzip": 15540,
+				"maxMin": 52534,
+				"maxGzip": 16445
+			}
+		},
+		".[]#timestamps": {
+			"esbuild": {
+				"baselineMin": 460,
+				"baselineGzip": 275,
+				"maxMin": 739,
+				"maxGzip": 417
+			},
+			"rollup": {
+				"baselineMin": 421,
+				"baselineGzip": 254,
+				"maxMin": 699,
+				"maxGzip": 395
+			}
+		},
+		".[]#triggerContext": {
+			"esbuild": {
+				"baselineMin": 189,
+				"baselineGzip": 151,
+				"maxMin": 455,
+				"maxGzip": 287
+			},
+			"rollup": {
+				"baselineMin": 170,
+				"baselineGzip": 145,
+				"maxMin": 435,
+				"maxGzip": 281
+			}
+		},
+		".[]#webhookEventsTable": {
+			"esbuild": {
+				"baselineMin": 49865,
+				"baselineGzip": 15614,
+				"maxMin": 52615,
+				"maxGzip": 16523
+			},
+			"rollup": {
+				"baselineMin": 49773,
+				"baselineGzip": 15534,
+				"maxMin": 52518,
+				"maxGzip": 16439
+			}
+		},
+		"./zod/core[]#kZodIds": {
+			"esbuild": {
+				"baselineMin": 62,
+				"baselineGzip": 82,
+				"maxMin": 322,
+				"maxGzip": 215
+			},
+			"rollup": {
+				"baselineMin": 64,
+				"baselineGzip": 80,
+				"maxMin": 324,
+				"maxGzip": 212
+			}
+		},
+		"./zod/core[]#toZod": {
+			"esbuild": {
+				"baselineMin": 11458,
+				"baselineGzip": 4344,
+				"maxMin": 12287,
+				"maxGzip": 4690
+			},
+			"rollup": {
+				"baselineMin": 11372,
+				"baselineGzip": 4271,
+				"maxMin": 12197,
+				"maxGzip": 4613
+			}
+		},
+		"./zod/core[]#toZodWithFactory": {
+			"esbuild": {
+				"baselineMin": 10626,
+				"baselineGzip": 4028,
+				"maxMin": 11414,
+				"maxGzip": 4358
+			},
+			"rollup": {
+				"baselineMin": 10511,
+				"baselineGzip": 3945,
+				"maxMin": 11293,
+				"maxGzip": 4271
+			}
+		},
+		"./zod/classic/core[]#kZodIds": {
+			"esbuild": {
+				"baselineMin": 62,
+				"baselineGzip": 82,
+				"maxMin": 322,
+				"maxGzip": 215
+			},
+			"rollup": {
+				"baselineMin": 64,
+				"baselineGzip": 80,
+				"maxMin": 324,
+				"maxGzip": 212
+			}
+		},
+		"./zod/classic/core[]#toZod": {
+			"esbuild": {
+				"baselineMin": 11778,
+				"baselineGzip": 4500,
+				"maxMin": 12623,
+				"maxGzip": 4853
+			},
+			"rollup": {
+				"baselineMin": 11663,
+				"baselineGzip": 4439,
+				"maxMin": 12503,
+				"maxGzip": 4789
+			}
+		},
+		"./zod/install[]#installZod": {
+			"esbuild": {
+				"baselineMin": 31407,
+				"baselineGzip": 10210,
+				"maxMin": 33234,
+				"maxGzip": 10849
+			},
+			"rollup": {
+				"baselineMin": 31243,
+				"baselineGzip": 10137,
+				"maxMin": 33062,
+				"maxGzip": 10772
+			}
+		},
+		"./sync/node[]#eraseNodeStorage": {
+			"esbuild": {
+				"baselineMin": 897,
+				"baselineGzip": 556,
+				"maxMin": 1198,
+				"maxGzip": 712
+			},
+			"rollup": {
+				"baselineMin": 895,
+				"baselineGzip": 554,
+				"maxMin": 1196,
+				"maxGzip": 710
+			}
+		},
+		"./sync/browser[]#eraseIndexedDbStorage": {
+			"esbuild": {
+				"baselineMin": 16599,
+				"baselineGzip": 5964,
+				"maxMin": 17685,
+				"maxGzip": 6391
+			},
+			"rollup": {
+				"baselineMin": 16036,
+				"baselineGzip": 5762,
+				"maxMin": 17094,
+				"maxGzip": 6179
+			}
+		},
+		"./sync/sqlite[]#eraseSQLiteStorage": {
+			"esbuild": {
+				"baselineMin": 762,
+				"baselineGzip": 469,
+				"maxMin": 1057,
+				"maxGzip": 621
+			},
+			"rollup": {
+				"baselineMin": 760,
+				"baselineGzip": 467,
+				"maxMin": 1054,
+				"maxGzip": 619
+			}
+		},
+		"./sync/expo[]#eraseSQLiteStorage": {
+			"esbuild": {
+				"baselineMin": 788,
+				"baselineGzip": 478,
+				"maxMin": 1084,
+				"maxGzip": 630
+			},
+			"rollup": {
+				"baselineMin": 786,
+				"baselineGzip": 476,
+				"maxMin": 1082,
+				"maxGzip": 628
+			}
+		},
+		"./sync/browser[]#StorageErasurePendingError": {
+			"esbuild": {
+				"baselineMin": 387,
+				"baselineGzip": 291,
+				"maxMin": 663,
+				"maxGzip": 434
+			},
+			"rollup": {
+				"baselineMin": 269,
+				"baselineGzip": 218,
+				"maxMin": 539,
+				"maxGzip": 357
+			}
+		},
+		"./sync[]#createWriteTrace": {
+			"esbuild": {
+				"baselineMin": 2556,
+				"baselineGzip": 1128,
+				"maxMin": 2940,
+				"maxGzip": 1313
+			},
+			"rollup": {
+				"baselineMin": 2556,
+				"baselineGzip": 1128,
+				"maxMin": 2940,
+				"maxGzip": 1313
+			}
+		}
+	}
+}

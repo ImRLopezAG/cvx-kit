@@ -53,7 +53,7 @@ try {
 			join(fixture, 'convex/components/example/client.ts'),
 			'export function run() { return 1 }\n',
 		)
-		for (const directory of ['api', 'components/example']) {
+		for (const directory of ['api', 'components/example', 'domain/sync']) {
 			mkdirSync(join(fixture, 'convex', directory, '__tests__'), { recursive: true })
 			writeFileSync(
 				join(fixture, 'convex', directory, '__tests__/behavior.test.ts'),
@@ -61,6 +61,11 @@ try {
 			)
 		}
 		const oxlint = join(fixture, 'node_modules/.bin/oxlint')
+		mkdirSync(join(fixture, 'convex/domain/sync'), { recursive: true })
+		writeFileSync(
+			join(fixture, 'convex/domain/sync/schema.ts'),
+			"import { syncEngineKTable } from 'cvx-kit/sync/server'; export const syncEngine = syncEngineKTable()\n",
+		)
 		run(oxlint, ['--config', '.oxlintrc.json', 'convex'], fixture)
 		writeFileSync(
 			join(fixture, 'convex/components/example/convex.config.ts'),

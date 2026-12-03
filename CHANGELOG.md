@@ -3,12 +3,495 @@
 All notable changes to cvx-kit are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-**Semver contract (from 0.1.0):** while on 0.x, breaking changes land only on
-minor bumps; patches are additive or fixes. The breaking window formally
-closes at the follow-up consolidation release (package-name decision + full
-export-name API audit) — until then, the six 0.1.0 helper surfaces may still
-be renamed in a minor. Every release tag gets a GitHub Release whose notes
-are this file's matching section.
+**Semver contract (2.x):** breaking changes land only in major releases.
+This applies to every public entry, including sync, with one exception: the
+storage adapter interface for writing your own sync adapter may change in a
+minor release. Minor releases add compatible features; patches contain
+compatible fixes. Every release tag
+gets a GitHub Release whose notes are this file's matching section.
+
+## [Unreleased]
+
+### 2.0.1 draft
+
+This is the first stable 2.x release. **2.0.0 is skipped.**
+
+cvx-kit 2 replaces the Zod-based schema layer in 0.1.35 with `k`, built on
+native Convex validators. Read the [2.0 migration guide](skills/cvx-kit/references/migration-v2.md)
+before upgrading; migrate the Convex project together and run the supplied
+`cvx-kit-codemod-v2` codemod first. Existing stored table shapes need no data
+migration when declarations preserve the same fields and indexes.
+
+### Added
+
+- `k` schemas for parsing, validation, transforms, refinements, dates and typed
+  ids, with JSON Schema and optional Zod conversion.
+- `kTable` boundaries from plain field objects and `kVariantTable` boundaries
+  from variant schemas, plus native-validator function registration helpers.
+- Reactive paginated lists with range-aware updates, browser-safe filters,
+  and native-ID relations.
+- Supported local sync collections with saved rows, durable queued writes,
+  optimistic predictions and viewer-scoped React integration. Storage adapters
+  cover memory, IndexedDB, SQLite and Expo. Refusals clear saved rows and remain
+  fenced across reopening until a fresh answer from the confirmed viewer;
+  peer recovery asks each tab to obtain its own answer. Chrome is the priority
+  browser. See the [sync guide](skills/cvx-kit/references/sync.md) for guarantees.
+
+### Sync: read before relying on it
+
+- Use `serverLedger` for any write that must not be applied twice. Without it,
+  a queued write can be applied twice on the first reconnect after a late
+  `setAuth`, because the Convex client then resends without its handshake.
+- The ledger keeps the results of a client's last 8 writes (up to 8192 bytes
+  each) for 60 seconds, so a replayed write resolves with the real result.
+  They are bound to the same user, client, scope, function and arguments. Pass
+  `retainResults: false` on a mutation whose result must not be kept.
+- Sync on the native Convex client is verified with Convex 1.46.0 to 1.51.1.
+  The peer range also accepts later 1.x releases; those are not yet verified
+  for sync.
+- The storage adapter interface (for custom adapters) is outside the 2.x
+  compatibility promise; the shipped adapters are covered.
+- Coming from a 2.0.0 release candidate: redeploy your Convex functions (the
+  ledger table changed) and reload every open tab and restart workers, because
+  the stored format changed. A tab still on an older candidate reads storage
+  as unavailable until it is reloaded.
+
+### Breaking changes and migration
+
+- Replace `zodTable`, `zodVariantTable`, `zodContract` and
+  `effectZodApiBuilder` with `kTable`, `kVariantTable`, `kContract` and
+  `effectApiBuilder`. The `cvx-kit/zod-table` entry is removed; table helpers
+  live in `cvx-kit/table`. Replace `zid` with `k.id`.
+- Table declarations take plain field objects. Function inputs and returns
+  use `k` schemas or native Convex validators. Argument validation defaults to
+  `KValidationError`; parsing is synchronous. Review the migration guide's
+  unknown-key, transform, number, date, record and patch-default changes.
+- Handler return values use native output validation: refinements and
+  transforms do not run, and extra fields are rejected rather than stripped.
+  Project DTOs explicitly in handlers.
+- Cursor sealing and opening are asynchronous. Configure cursor keys, await
+  `seal` and `open`, and restart pagination and jobs holding old-format cursors.
+- Use `usePaginatedList` from `cvx-kit/react` for kit-engine pagination;
+  native Convex `usePaginatedQuery` remains appropriate for endpoints using
+  native `.paginate()`.
+- Upgrade peers to Convex `^1.46.0` and convex-helpers `>=0.1.130 <0.2.0`.
+  Effect APIs use optional Effect `>=4.0.1 <5`. Zod is optional (`^4.6.7`)
+  and is needed only for interop. The package is ESM-only.
+
+### Bundle size
+
+- Unused named exports can be discarded by production ESM bundlers. Small
+  trigger imports no longer retain unrelated validator construction. The
+  package marks its import-time registrations accurately.
+- `cvx-kit/zod/core` and `cvx-kit/zod/classic/core` expose conversion without
+  installing prototype methods; a registry-only import is about 62 bytes
+  minified with peers external. Existing `cvx-kit/zod` and
+  `cvx-kit/zod/classic` still install methods on import. The explicit Mini
+  installer is available at `cvx-kit/zod/install`. The `k` namespace retains its
+  validator factories together.
+
+## [2.0.0-rc.23]
+
+Fixes what two applications and a whole-module read found on rc.22. **If you use the server ledger, deploy your Convex functions again:** the ledger keeps a write's result for a short time, and its table has one new optional field.
+
+### Fixed (sync)
+
+- A write could leave its caller waiting without end. It needed the server ledger, a write on the wire when the socket closed, and the first reconnect after the page loaded: the server had applied the write, the Convex client sent it again, and the ledger answered that it was already applied. The kit then neither settled the caller nor removed its stored record, while `pendingCount` read 0. The ledger now keeps the result of each of a client's last eight writes for 60 seconds (up to 8 KB each) and returns it to the same function called with the same arguments, so the caller resolves with the mutation's real result. When no result is kept, the caller rejects with `WRITE_OUTCOME_UNKNOWN` at once. Records left by rc.22 are removed when the store opens. Set `retainResults: false` on the ledger wrapper to turn result keeping off for a mutation whose result is sensitive.
+- A plain server error on a query in one tab (for example a function timeout) blanked the same viewer's other tabs until the server happened to send them a new answer. They now ask for their own answer at once. Rows the server refused still leave memory and the device in the tab that was refused, and stay away after a reload, for every kind of server error.
+- After the three automatic retries a query that had failed with a plain server error stayed in `error` until a reload. The kit now tries again, three times at most, when the page becomes visible, the network returns or the socket reconnects, at most once a minute.
+- After a reconnect a write could wait for replies to unrelated requests before it was sent.
+- When the kit reconnected the Convex socket and stopping it failed, the socket was not started again and nothing was reported. It is always started again, and a failure is reported with the code `SOCKET_RESTART_FAILED`.
+- Errors thrown while closing a collection, a scope or a subscription were lost. They now reach `onError` or the collection's state.
+- A reply the Convex client had received but not delivered to its caller is now delivered. This is a fault in the Convex client that also affects mutations called without the kit.
+
+### Added (sync)
+
+- `createWriteTrace()` lists the writes whose callers are still waiting, with their stored state and the Convex request they map to. It records no arguments, results or function names, and costs nothing until it is called.
+- The sync reference opens with a numbered list of what the module guarantees, each with the test that proves it.
+
+### Changed
+
+- Without the server ledger a write can be applied twice. It happens when sign-in is applied after the socket opens and the socket closes with a write on the wire before the first reconnect; the Convex client then sends the write again and the server cannot tell it is a repeat. This is how the Convex client behaves for any mutation. Use the server ledger where a write must not repeat.
+- Native sync is verified with Convex 1.46.0 to 1.51.1. Later versions are not verified.
+- The types for writing a storage adapter are documented as outside the 2.x compatibility promise.
+- Codemod: reports a contract whose schema it did not convert, reports intersections and `safeParse().error` reads, no longer reports code that is already migrated, and reports nothing on a second run. The migration guide covers test directories and files that keep Zod.
+
+## [2.0.0-rc.22]
+
+Fixes what one application found on rc.20 with several tabs open and writes made around a reconnect. All changes are in the sync module. **Reload every open tab after upgrading:** this release changes the stored format, and a tab still running an earlier release candidate stops syncing (its collections read `stale`, storage unavailable) until it is reloaded.
+
+### Fixed (sync)
+
+- A write could be reported as failed although the server had applied it. With two or more tabs of the same viewer open, another tab could deliver a write stored by the first; the first tab then found its record gone and rejected the caller with “Write retired without a local native result”. The tab that delivers a write now stores the mutation's real result, or the server's rejection, and the tab that made the write settles its caller with it. Any tab can still deliver any stored write.
+- A write made in the moment after a reconnect, while the same viewer was being confirmed again, was rejected with `VIEWER_UNCONFIRMED` and not sent. It is now stored and sent once the viewer is confirmed, like a write made offline. A cleared sign-in or a different viewer is still rejected.
+- A write that was acknowledged, rejected or discarded while saved rows were being prepared could have its predicted change applied again.
+- A caller could wait without end when the Convex client was closed. It now rejects with `WRITE_STORED_ON_CLOSE` when the write is stored and unsent, or `WRITE_OUTCOME_UNKNOWN` when it was sent and no result exists.
+- Every rejection the kit creates has a `code`. A write whose result cannot be recovered rejects with `WRITE_OUTCOME_UNKNOWN`; the kit never reports it as a server failure.
+
+### Added (sync)
+
+- After a query fails with a plain server error (no `ConvexError` data), the kit asks the server again by itself: after 1 s, 5 s and 30 s, at most three times per refusal. Rows stay hidden until the server answers that query successfully. A structured `ConvexError` is not retried. On the native client each attempt reconnects the socket, so every query on that client is asked again.
+- A stored format number. A tab that finds a format newer than it understands stops reading and writing the store and reports storage as unavailable. Sign-out cleanup (`kit.purge`, `purgeOtherScopes`, scope retirement) still erases: if it cannot read the format it erases the whole store and returns `STORAGE_ERASED`, or `STORAGE_ERASURE_PENDING` while another tab keeps the store open.
+
+### Changed (sync)
+
+- `canDeliver` means a write can be sent now. It is `false` while connected when every waiting write is blocked. Use `online` for the connection. An app that takes its offline path on `canDeliver === false` now also takes it in that case.
+- Results kept for another tab have their own limits: 100 results and 1 MiB per scope, 64 KiB each, removed after five minutes, oldest first. A tab whose result was removed gets `WRITE_OUTCOME_UNKNOWN`.
+- A repeated plain failure in one tab no longer clears the rows of another tab that has its own successful answer.
+- A tab running rc.21 or earlier cannot erase the store after it has been upgraded; run sign-out cleanup from a reloaded tab.
+
+## [2.0.0-rc.21]
+
+Fixes what a second application found running rc.20 in production mode with a real sign-in, and prepares the stable release. Sync is documented as a supported module from this release; see “Stability” in the sync reference.
+
+### Fixed (sync)
+
+- After an offline save and a reload, a subscriber first received the saved row without the change still waiting to be sent, and the change a moment later. A form that keeps its first value opened with the old value, and an autosave could send it back. A saved row now reaches subscribers together with its waiting changes. For this, declare every mutation that predicts a change, including one that edits another collection with `tx.in(...)`, before subscribing. Saved rows do not wait when no prediction callback is registered, or when the loaded outbox has no unsettled records for a registered callback. If a predicting mutation is declared later, its queued change still appears offline, a moment after the saved row.
+- With the scope unchanged, a collection kept the status `live` after sign-in was cleared on the client. It now reads `historical` until the viewer is confirmed again. A scheduled token refresh stays `live`.
+- `online` in write state follows the connection only. It could read `false` for a moment while the viewer was being confirmed on a connected client.
+
+### Changed
+
+- The sync reference has a “Stability” section: what the 2.x promise covers, what may be tuned in a minor release, and which Convex version the native client path was tested with (1.51.0).
+- `engines.node` is `>=24.0.0`, as the README already said.
+- The release workflow publishes only a version that matches its tag, is not a prerelease and has a changelog section. Continuous integration now also runs type checking, lint, the full unit suite, the sync browser suite and the packed-package checks.
+
+## [2.0.0-rc.20]
+
+Fixes what one application found on rc.19. All changes are in the experimental sync module.
+
+### Fixed (experimental sync)
+
+- A collection opened again while its query was still refused (`setScope(null)` then the same scope, a new kit on the same client, or a reload) stayed in `loading` without end. It now reads `error` with the code `QUERY_REFUSED`, and `awaitSync()` rejects. The server's original message is not kept across reopening; the message says the collection is waiting for a new answer from the server.
+- When a refusal ended in one tab, the same viewer's other tabs stayed empty until the server happened to send them a new answer for that query, which might not come. The tab whose refusal ended now asks the others to fetch their own answer. A tab shows rows only from its own answer from the server for its own confirmed viewer; another tab's message never brings rows back.
+
+### Changed (experimental sync)
+
+- To fetch that new answer on the native Convex client, the kit reconnects the client's socket, once per refusal. Every query on that client is asked again and requests in flight are sent again with their original ids, as on any reconnect. A custom transport is resubscribed instead and must deliver a new answer, not a remembered one.
+- A refusal seen through another tab has the code `QUERY_REFUSED`. It was `QUERY_FAILED`.
+
+## [2.0.0-rc.19]
+
+Fixes what one application found on rc.17 and a privacy defect present in every earlier release candidate. All changes are in the experimental sync module.
+
+### Security
+
+- Rows the server had refused could be shown and saved again. It needed the Convex client to still hold the answer it had cached before the refusal, for example because another subscriber kept the same query open, and the kit's scope to be opened again without a page reload (`setScope(null)` then the same scope, or a new kit on the same client). The cached rows then came back as `live`, the recorded refusal was deleted and the rows were saved. A refusal now lasts until the server answers that query successfully after the refusal. It survives reopening the scope, a new kit on the same client and a reload; an answer that was already in the client's cache does not end it.
+
+### Fixed (experimental sync)
+
+- On some warm reloads a collection's status went from `historical` back to `loading` for 35 to 55 ms while its saved rows were still there, so a screen that draws a skeleton for `loading` blinked. Once rows are showing, status stays `historical` until it becomes `live`.
+- A paginated collection keeps all its saved pages while its scope finishes opening. It could fall back to the first page.
+- A query the server refused while a token was being refreshed stayed in `error` until a reload. The kit now keeps the subscription, and the collection recovers when the server answers that query successfully for the confirmed viewer. Refused rows are still removed at once, from memory and from the device, and only a new answer from the server brings rows back.
+- `awaitSync()` rejects while a query is refused. It could wait without end.
+- An error in a collection's state always has a `message` and a `code`.
+
+## [2.0.0-rc.18]
+
+Makes single imports cheap. No change to the experimental sync module's behaviour.
+
+### Fixed
+
+- Importing one small export no longer keeps unrelated code in the bundle. Schemas and contracts that were built when a module loaded are now built on first use. A consumer importing three small helpers went from 54.8 KB to 1.2 KB minified with esbuild (54.3 KB to 1.1 KB with Rollup). A trigger helper such as `appendOnly` from `cvx-kit/triggers` went from about 36 KB to a few hundred bytes. An export that builds a schema, such as `paginated` or `rateLimit`, still brings the validator code with it.
+- `sideEffects` in `package.json` now lists only the files that have them: the `cvx-kit/zod`, `cvx-kit/zod/classic` and `cvx-kit/json-schema` entries. A bundler could previously drop the classic Zod entry's installation.
+
+### Added
+
+- `cvx-kit/zod/core` and `cvx-kit/zod/classic/core` convert schemas without installing anything when imported. Importing only `kZodIds` from `cvx-kit/zod/core` is about 60 bytes; from `cvx-kit/zod` it was about 31 KB. The registry is the same object on every path.
+- `installZod()` from `cvx-kit/zod/install` installs the `.toZod()` method when called, and can be called more than once. `cvx-kit/zod` and `cvx-kit/zod/classic` still install it when imported.
+- The release checks build one consumer per export from the built package and from the packed tarball, with a size limit for each, and fail if server code contains React, TanStack DB or browser code, or if `KitScope` or `createKit` statically include the sync engine.
+
+## [2.0.0-rc.17]
+
+Fixes a lost write in rc.16 and what two applications found on it. All changes are in the experimental sync module.
+
+### Fixed (experimental sync)
+
+- rc.16 threw away a queued write when the user signed out and back in, or another user signed in and the first returned, without a page reload. The write had been stored on the device; its promise rejected with `VIEWER_UNCONFIRMED` and the server never received it. A stored write now belongs to its scope: a change of sign-in never removes it, and it is sent once when that scope is open again with a confirmed viewer. Only a write that is still held in memory, issued while the scope was opening, is rejected when the identity is replaced before it is stored.
+- With a kit created with `scope: null` and opened at first render, rows stayed hidden while a confirmed `beforeScope` was running. Rows of a scope that is not purged show during that time, as in rc.15.
+- A purged scope that opens again no longer reports `live` with no rows for a moment.
+- With the registry, after the browser database is replaced under the page `KitScope` keeps the rows readable and `storageUnavailable` true until the app retries. rc.16 could clear them.
+
+### Changed (experimental sync)
+
+- `pauseReason` is `confirming` until the first connection attempt has finished, not `offline`, so an offline notice does not flash on every page load. It is `storage` when storage is unusable and `preparing` while a confirmed `beforeScope` runs.
+- `pendingCount` and `pending` do not include a write that is still held in memory while a scope opens. Track the returned promise's `.stored` for that write.
+
+## [2.0.0-rc.16]
+
+Fixes the regressions two applications found on rc.15. All changes are in the experimental sync module.
+
+### Changed (experimental sync)
+
+- A write made while a confirmed scope is still opening (rows are showing, `canDeliver` is false) is accepted. rc.15 rejected it. Its prediction is shown, it is held in memory, and it is stored when the scope has opened; `.stored` resolves then, so a reload before that loses it. It is rejected if the scope fails to open, the scope changes, or a different identity is applied before it is stored.
+- A write is only stored and sent under the identity that was applied when the app issued it.
+- Write state has `pauseReason`: `none`, `offline`, `confirming`, `preparing`, `held`, `storage` or `scope`. `canDeliver` stays true while a write is being sent.
+- Rejections for scope reasons carry a `code`: `KIT_SCOPE_UNAVAILABLE`, `VIEWER_UNCONFIRMED`, `SCOPE_PREPARATION_FAILED`, `SCOPE_RETIRED`.
+- `pendingCount` can stay above zero for a moment after a write's promise resolves, until the stored record is removed.
+- After a scope is purged and activated again, its `sync_engine` client id and sequence are kept, which the server needs to recognise repeated writes. A recorded refusal is kept too and hides that query's rows until the server answers it successfully.
+
+### Fixed (experimental sync)
+
+- With the registry, a scope purged before the page loaded stayed on `loading` and called `onError`. It now stays hidden until Convex confirms the viewer, runs `beforeScope` confirmed, and opens by itself if that activates it.
+- `getWriteState()` and `getState()` return the same object until the state changes. With a `beforeScope`, rc.15 returned a new object on every call, and `useSyncExternalStore` threw React error 185.
+- Mutation argument types accept Convex ids. rc.15 treated `Id<'table'>` as an object.
+- `utils.close()` and `utils.release()` reject a held write at once.
+
+## [2.0.0-rc.15]
+
+Fixes what a run inside a real application and an interleaved timing run found on rc.14. All changes are in the experimental sync module.
+
+### Changed (experimental sync)
+
+- The sync engine and the IndexedDB adapter load in the background, started by `createKit` and `indexedDbAdapter()` alongside the connection. `kit.collection()` still returns a real TanStack DB collection at once.
+- A collection's Convex query is sent when something first reads or subscribes to it, in the same batch as plain hooks, paginated queries included. A declared collection nothing reads does not subscribe, and one with no subscribers is released after five minutes. rc.14 subscribed every declared collection when the scope opened and sent paginated queries late.
+- `live` means the current viewer's rows from the server are showing. Rows no longer wait for `beforeScope` to finish or for storage to be ready. Whether writes can be sent is `canDeliver` in write state; `await kit.setScope(scope)` resolves when the scope is fully open. `flushWrites()` still rejects while the scope is being confirmed.
+- Write state: `online` now only says whether the connection is up. It no longer turns false during a token refresh for the same viewer or while a write is being sent. `canDeliver` is new.
+- With the registry, the kit reads once, when a scope opens, whether that scope has been purged; a purged scope shows no rows. A purge by another tab after that reaches this tab by the cross-tab message: until it arrives new rows of the same viewer can still appear, as rows already on screen always could. Nothing is saved or sent for a purged scope.
+- Measured against plain hooks in a production bundle (Chromium, registry on): with a backend that answers at once the kit authenticates and shows rows about 30 ms later, because TanStack DB and the collection shell load with the page. At a 20 ms round trip saved rows appear about 9 ms after hooks' rows and live rows about 20 ms after. At 50 ms and 80 ms saved rows appear 40 ms and 85 ms sooner than hooks' rows, and live rows about 8 ms later.
+
+### Fixed (experimental sync)
+
+- A row read from a collection can be passed as mutation arguments. Fields TanStack DB adds, such as `$collectionId`, are removed from the arguments; rc.14 sent them and Convex rejected the call.
+- Saved rows are no longer shown after rows from the server have arrived.
+- `hasMore` no longer changes briefly while a paginated collection opens.
+- `KitScope` calls `onError` once when `beforeScope` rejects.
+
+## [2.0.0-rc.14]
+
+Fixes a security defect present in rc.13 and what one application found on it. All changes are in the experimental sync module.
+
+### Security
+
+- rc.13 could send a queued write unauthenticated. While the first Convex token was still being fetched, a query the server answered without authentication made the kit treat the session as confirmed. The kit then replaced the scope's saved rows with that answer, cleared a recorded refusal and handed queued writes to Convex; if the token fetch returned nothing, they went out with no identity. A kit with a string scope on a Convex client now treats the session as confirmed only when a token has been applied and the server has confirmed that identity. Until then nothing is saved, no refusal is cleared, `beforeScope` is not called confirmed and no write is sent.
+- Breaking: an app with no authentication must pass `auth: false` to `createKit` or `kitCollection`. Without it, a kit on a client that never authenticates shows saved rows only and sends nothing. `testKit` defaults to `auth: false`. A custom client that is not a Convex SDK client is unaffected: the host owns confirmation there.
+- The scope the app passes is still trusted: take the scope and the Convex token from the same server session.
+
+### Added (experimental sync)
+
+- A mutation's returned promise has `.stored`, a promise that resolves once the write is stored on the device. The promise itself still resolves when the server confirms. Use `.stored` and write state for "saved on this device, not sent yet".
+- Saved rows are also shown early when the kit is created on a client's first connection while its first token fetch is pending, with no identity applied and no query results held. A kit created with `scope: null` treats its first `setScope(scope)` as the initial scope under the same conditions; a failed or replaced first open ends that.
+
+### Fixed (experimental sync)
+
+- A write queued before confirmation could stay unsent after the session was confirmed, until a reload, when a token refresh overlapped the confirmed `beforeScope`.
+
+## [2.0.0-rc.13]
+
+Fixes what two applications found on rc.12, and queues writes made before the session is confirmed. All changes are in the experimental sync module.
+
+### Changed (experimental sync)
+
+- On a fresh page load (a kit created with a string `scope` on a Convex client that has never connected), a write made before Convex confirms the session is stored on the device and its prediction is shown, also offline. rc.12 rejected it. It is sent once Convex has confirmed the session and `beforeScope` has run confirmed. Until then write state reports `online: false` with the queued entries. If the session is refused, the prediction is hidden and the write stays stored in its scope for a later confirmed open. `scope: null`, and a scope opened on a connected client before its identity is confirmed, still reject at once and store nothing. `testKit({ confirmed: false })` and `fixture.confirm()` cover this in tests.
+- That write is stored under the scope the app passed. If the app passes one viewer's scope while the Convex token belongs to another, it is sent as the other viewer. Take the initial scope from the same server session that issues the Convex token.
+- `kit.purge()` rejects a waiting write with `WritesPurgedError` (`code: 'WRITES_PURGED'`), and only when the write was removed before it was handed to Convex. A write this tab already sent keeps its real result. When another tab may have sent it and the result is not available, the error is `WriteOutcomeUnknownError` (`code: 'WRITE_OUTCOME_UNKNOWN'`). `ScopeRetiredError` has `code: 'SCOPE_RETIRED'`.
+- `activate(scope)` on a scope that is active and not retired changes nothing, so several tabs of one viewer can use the registry recipe and all of them can write. rc.12 let only the last-opened tab write.
+- With the registry, a browser database deleted or upgraded under the page is reported to `onError` when it happens, not at the next write. A write refused on the old session rejects with `SCOPE_RETIRED` and `storageReplaced: true` and must be submitted again after the retry.
+- After `kit.close()` or `utils.close()`, subscribing a new live query to that collection throws.
+
+### Fixed (experimental sync)
+
+- A page whose session was confirmed within a few milliseconds of loading, as against a local backend, crashed with `Collection is closed` thrown from `useLiveQuery`. A collection between two sessions now reports loading.
+- `kit.collection()` threw `The kit is closed or switching scope` while a scope was switching or its confirmed `beforeScope` was running. It returns the collection, which loads when the scope opens.
+- A write already handed to Convex could be rejected to its caller as purged and still be applied.
+- `beforeScope` could receive `confirmed: false` for a scope change of an already confirmed viewer while the connection was resynchronising.
+- A collection could report ready with no rows for one frame on a first visit with an asynchronous `beforeScope`.
+
+## [2.0.0-rc.12]
+
+Fixes the regressions two applications found on rc.11, and what three reviews found on the fixes. All changes are in the experimental sync module.
+
+### Security
+
+- Leaving a scope by `setScope(null)`, a change of scope or `purge()` clears its rows from the collection and from every live query on it, whatever state the session was in. rc.11 kept them after the browser database was replaced under the page.
+- A scope opened before Convex has confirmed its identity rejects mutations at once and stores nothing. rc.11 did this only on a fresh page load.
+
+### Changed (experimental sync)
+
+- An accepted write's promise outlives the session that made it. `setScope(null)` or a change of scope no longer rejects it; when the scope opens again the write is sent once and the caller gets its result. The promise does not survive a page reload.
+- `kit.close()`, and `utils.close()` on a standalone `kitCollection`, reject writes that are stored but not yet sent with `error.code === 'WRITE_STORED_ON_CLOSE'`. The write stays stored and is sent on the next open: do not submit it again.
+- A purge of a scope rejects the waiting writes of that scope with `ScopeRetiredError`.
+- A result from Convex settles the caller at once; recording it in storage is retried separately.
+- Several `KitScope` components with the same `identity` and `scope` on one kit share one open scope, which goes pending when the last one unmounts. Components that disagree stay pending and call `onError`.
+- `KitScope` calls `onError` when its open scope is purged by another tab or its storage is replaced. It does not reopen by itself: retry with `kit.setScope(scope)`. After a storage replacement rows stay readable as stale and `storageUnavailable` is true.
+- A `setScope` for the scope that is already being prepared joins that preparation. Do not await the kit's lifecycle methods inside `beforeScope`.
+- `openedScopeRegistry` accepts a promised adapter.
+
+### Fixed (experimental sync)
+
+- An asynchronous `beforeScope` left most warm reloads on `loading` with no rows.
+- After a purged scope was opened again, the collection had its rows but live queries on it stayed empty until a reload.
+- A paginated collection subscribed again when its scope opened and was live one round trip late.
+- `beforeScope` was not called with `confirmed: true` for a session opened by `setScope` or by a `KitScope` that remounted while auth was loading. `KitScope` no longer closes the scope on a remount in the same tick.
+- An inline `onError` made `KitScope` call `setScope` on every render.
+- With the registry, a database deleted under the page left writes failing with `Collection is closed` after the documented retry.
+
+## [2.0.0-rc.11]
+
+Fixes what one application found on rc.10 when its scope changes while the user stays signed in, and a cross-tab gap two reviews found. All changes are in the experimental sync module.
+
+### Security
+
+- After another tab purges a scope and activates it again, an older tab can no longer write into it. Every durable effect of a session opened through `openedScopeRegistry` checks, inside its storage transaction, that the scope has not been retired since the session opened; a write is handed to Convex only under that check. rc.10 relied on the cross-tab message, which can arrive late.
+
+### Changed (experimental sync)
+
+- A custom adapter used with `openedScopeRegistry` must provide `withScopeEpoch(scope, epoch)`. The four built-in adapters do.
+- `KitScope` no longer throws a failed open into render. It takes `onError`; without it the failure is logged in development only and the scope stays pending until a prop or auth change. Pass `onError` in production and retry with `kit.setScope(scope)`.
+- `beforeScope` is called a second time with `confirmed: true` when a fresh-load scope becomes confirmed, so one callback is enough for cleanup. Saved rows and queued predictions stay shown while it runs.
+- A session opened through the registry stops for good when its database is deleted or upgraded under the page. `registry.activate(scope)` then `kit.setScope(scope)`, or a `setScope` whose `beforeScope` activates, reopens the same kit without a reload. `retryPersistence()` does not.
+
+### Fixed (experimental sync)
+
+- A scope that was purged can be opened again in the same page after `activate(scope)`. rc.10 rejected with `ScopeRetiredError`, which broke grants that change and change back.
+- A fresh-load scope that was purged in an earlier page load reopens once confirmed. rc.10 left its collections closed or loading.
+- With `serverLedger`, a deleted database no longer fails every write with `Server ledger sequence exhausted`; the scope gets a new client id.
+- A `setScope` issued after Convex had confirmed passed `confirmed: false` to `beforeScope`.
+- Sign-out no longer shows one `error` state before `loading`.
+
+## [2.0.0-rc.10]
+
+Fixes what two applications found on rc.9: the sign-in gate removed the faster reload, and a pending kit could show the previous viewer's rows. All changes are in the experimental sync module.
+
+### Security
+
+- After a kit has had a scope, leaving it empties its collections at once, and they stay empty and not `live` until the next scope opens. rc.9 showed the Convex client's cached rows of the previous viewer in a pending kit.
+- A scope opened after another one publishes a subscription's value only once Convex has confirmed the current identity. Opening the new viewer's scope too early no longer shows the previous viewer's rows.
+- The fresh-load path below trusts the scope the app passes. If the scope names one viewer and the Convex token belongs to another, the first viewer's saved rows are shown, their queued writes are sent under the other identity, and their saved rows are overwritten. Take the initial scope from the same server session that issues the Convex token. The `sync_engine` table does not reject such a write.
+
+### Added (experimental sync)
+
+- Fresh-load path: a kit created with a string `scope` on a Convex client that has never connected shows that scope's saved rows and queued predictions before Convex confirms the session, also offline. Nothing is saved, no refusal is cleared and no write is sent until Convex confirms; new mutations reject until then. A server refusal clears the rows. `KitScope` keeps a matching initial scope while auth is loading.
+- `KitScope` takes `identity`. A `scope` change with the same `identity` switches at once; an `identity` change waits for a new confirmation. `identity` must include the organisation and change in the same render as `scope`. A development warning appears when it stays pending while authenticated.
+- `adapter` may be a promise: `createKit({ adapter: indexedDbAdapter() })` needs no top-level `await` and touches no storage until a collection is used, so it can be constructed during server rendering.
+- `beforeScope(scope, { confirmed })` on `createKit` runs before a scope's storage, channel and rows open; a rejection prevents opening. `confirmed` is false on the fresh-load path: do not delete other viewers' data then. It must not call the kit's lifecycle methods. A `setScope` or `close` issued meanwhile supersedes it.
+- Write state has `storageUnavailable`.
+
+### Changed (experimental sync)
+
+- The kit keeps its Convex subscription when a scope opens, so live rows arrive no later than with a plain hook. rc.9 subscribed again and lost one round trip.
+- `setScope` checks that storage is usable before it resolves. When a change of scope fails, the kit stays closed until a later `setScope` succeeds. When a check of the current scope fails, rows stay readable and writes reject.
+
+### Fixed (experimental sync)
+
+- The browser adapter reopens its database after it was deleted or upgraded under the page. rc.9 rejected every write until a reload.
+- A rejected adapter promise no longer surfaces as an unhandled rejection.
+
+## [2.0.0-rc.9]
+
+Fixes what two applications found on rc.8 and what four independent reviews found after it. All changes are in the experimental sync module.
+
+### Security
+
+- `scope` accepts `null`, meaning the viewer is not confirmed yet. Under `null` the kit never opens the supplied adapter or channel: nothing is saved or restored, no refusal is cleared, no queued write is sent or retired, and mutations reject locally. Live rows still render. Open a string scope only after Convex has confirmed that viewer. The kit cannot detect a user switch whose token is still being fetched, so on a client that stays alive, set `null` before starting a sign-out or a user or organisation switch.
+- A cached value from before a reconnect, an unconfirmed identity or a native optimistic update is no longer treated as server data. Such a value could be saved, clear a recorded refusal, or confirm another tab's write.
+- If the installed Convex client lacks the internals the kit reads to tell fresh data from cached data, the kit saves nothing and one-shot reads reject. Live rows still render.
+
+### Added (experimental sync)
+
+- `kit.setScope(scope | null)` switches a module-level kit to another viewer in place. Collection objects and live queries built on them stay valid. The previous viewer's rows and pending write payloads leave the collections at once; their saved rows and queued writes stay in their own scope and resume if it reopens. The last call wins. A switch that fails on storage stays closed, and the next `setScope` retries.
+- `KitScope` from `cvx-kit/react`: `<KitScope kit={kit} scope={user ? user.id : null} />` under `ConvexProviderWithAuth` drives `setScope` from `useConvexAuth()`. It opens the scope only after Convex confirms, and after the value changes it waits for a new confirmation. For a user or organisation change without sign-out the app must pass a new `fetchAccessToken` function, or the scope stays pending.
+- `openedScopeRegistry` and `purgeOtherScopes({ keep })` remove other viewers' saved data on sign-in and report `{ purged, superseded }`.
+- `scopeFirst` puts a tenant column first in the `sync_engine` index, with matching cleanup.
+- `testKit` supports `loading`, `error`, `scope: null` and `setScope`.
+
+### Changed (experimental sync)
+
+- A failing query no longer holds the write queue. Only a mutation refused because the session is not authenticated holds writes; rc.8 held every write of the scope when one collection's query failed.
+- Native `useMutation(...).withOptimisticUpdate` on the same Convex client works alongside kit collections. The kit defers saving rows while a native mutation is in flight.
+- Closing the Convex client cancels pending one-shot reads; a result that arrives in the same tick as the close is dropped.
+- Saved pages of a paginated collection are restored in parallel, at most 16 at a time.
+
+### Fixed (experimental sync)
+
+- A collection no longer reports ready with no rows for a moment before its first rows appear.
+- `utils.refresh()` and one-shot reads settle after a reconnect when the data did not change, and on a query the app already subscribes to.
+- A refusal that arrives just before the client closes is recorded for `ConvexClient` as well as `ConvexReactClient`.
+- Closing the client releases the kit's subscriptions; a second close does not report failures again.
+- A hold written by an older version stays in place until `resumeWrites()`.
+- The lint plugin recognises `sync_engine` table declarations.
+
+## [2.0.0-rc.8]
+
+Fixes what two applications found when they moved real screens onto rc.7's `kitCollection`. All changes are in the experimental sync module.
+
+### Security
+
+- Saved rows are now cleared on any error the server returns for a collection's query, including the kit's own `UNAUTHENTICATED` and an app's `NOT_FOUND`. rc.7 only recognised four error codes, so a signed-out browser could keep showing saved rows and restore them offline. Being offline, a transport failure or a closed client still keeps saved rows as stale. `isRefusal(error)` on `createKit` or `kitCollection` overrides the rule.
+
+### Changed (experimental sync)
+
+- A paginated collection loads one live page after another with the previous page's cursor, as Convex's own client does. rc.7 asked for one larger first page and stopped at the endpoint's page limit.
+- A repeated write is signalled by `ConvexError({ _sync: 'already-applied', clientId, seq })`, which the client treats as confirmation. A wrapped mutation keeps its own return type; rc.7 changed it to a union. Apps must not throw that shape themselves.
+- The hold a tab keeps on a write it is sending is 5 seconds, renewed every 1.5 seconds. A reloaded tab no longer waits for its previous session's hold.
+- A server error that is temporary, such as an internal error, also clears that query's saved rows. Exempt known codes with `isRefusal`.
+
+### Added (experimental sync)
+
+- `cvx-kit/sync/server` fits kit apps: `syncEngineMutation` accepts plain, kit, Effect and auth builders and `k.strictObject` args; `syncEngineKTable` registers with the relations; `syncEngineRules` supplies the own-row policy for deny-by-default writers; extra columns such as a tenant id can be added and are filled from trusted context. `applySyncEngineEffect` in `cvx-kit/effect` wraps an Effect command.
+- `key: (result) => result.id` on a mutation says where the created row's key is, and `matches(serverRow, predictedRow)` ties a pending create to its server row.
+- `clearFailed()`. `discardWrite` now also removes a rejected write. Rejected writes are kept on the device for seven days, up to the newest 100.
+- `utils.release()` releases one collection before its scope closes.
+- `cvx-kit/sync/testing`: `testKit` gives collections fed from supplied rows that record mutation calls, for component tests.
+- `lastKnownScope` stores the scope a viewer last had on this device, to open before the network answers. The reference states what this exposes.
+
+### Fixed (experimental sync)
+
+- A write queued offline is shown again after an offline reload.
+- A created row is no longer shown twice when the mutation returns an object.
+- While a create is unconfirmed, other new rows keep arriving; rc.7 briefly held them back.
+- Read and write state report offline when the browser does.
+- `utils.subscribeState` and `utils.getState` can be passed unbound to `useSyncExternalStore`.
+
+### Limits
+
+- Unchanged from rc.7: experimental; proven in headless Chromium and Node; the Expo adapter is tested against a stand-in; Firefox and Safari were not run.
+- Two users creating identical rows at the same moment can be matched to the wrong pending create until its result arrives. Use `matches` with a unique field to avoid it.
+
+## [2.0.0-rc.7]
+
+Rebuilds the experimental local-first module around one constructor, `kitCollection`. This breaks the rc.6 `cvx-kit/sync` API. Nothing outside the sync module changes, except that three rc.6 exports of `cvx-kit/querying` are removed.
+
+### Breaking (experimental sync)
+
+- `kitCollection({ id, client, query, mutations, queries, adapter, scope })` replaces `createSync` and `sync.one`, `sync.list`, `sync.paginated`, `sync.grid` and `sync.mutation`. It returns a real TanStack DB collection fed by an ordinary Convex query, with typed `mutations`, `queries` and `loadMore()`. `createKit({ client, adapter, scope })` sets the shared options once.
+- Mutations are the app's ordinary Convex mutations, declared on the collection. A prediction is written on the collection as `optimistic(args, tx)`. The kit adds nothing on the server for this.
+- `browseQuery`, `tableMutation`, `syncReceipts`, the generated manifest and the `cvx-kit-sync-manifest` CLI are removed.
+- Adapters are renamed `memoryAdapter`, `indexedDbAdapter`, `nodeAdapter` and `expoAdapter`.
+- The grid is removed. A paginated query takes `pageSize` and grows with `loadMore()`.
+
+### Added (experimental)
+
+- Every declared mutation is queued on the device. A write that was never sent is replayed after a reload or reconnect.
+- `cvx-kit/sync/server`: an optional `sync_engine` table and a wrapper for the app's own mutation builder. With `serverLedger: true` the client numbers each write and the server skips the ones it already applied, so a write runs exactly once across a reload. It costs one read and one write per mutation.
+- Write state is observable (`getWriteState`, `subscribeWrites`), with `retryWrite`, `discardWrite` and an `onUncertain` callback.
+
+### Limits
+
+- Without the `sync_engine` table, a write that was in flight at a crash or reload is not re-sent on its own. It is dropped if fresh data shows it landed; otherwise it is held as uncertain for the app to retry or discard.
+- With the table, exactly-once holds while the device's row exists. Its cleanup age must exceed the longest offline period the app supports.
+- If a mutation's arguments change while old writes are queued on devices, the app must purge or migrate them.
+- Experimental. Proven in headless Chromium and Node. The Expo adapter is tested against a stand-in for `expo-sqlite`, not on a device. Firefox and Safari were not run.
+
+## [2.0.0-rc.6]
+
+Adds an experimental local-first client, `cvx-kit/sync`, and two server constructors it builds on. Nothing existing changes behaviour. Server entries do not load any of it.
+
+### Added (experimental)
+
+- `cvx-kit/sync`: screens read local TanStack DB collections. Saved results show first from device storage, and Convex subscriptions keep the same collections current. Reads are `sync.one`, `sync.list`, `sync.paginated` and `sync.grid`, each called as `(ref, args, options?)`. It needs the optional peers `@tanstack/db` and `@tanstack/convex-db-collection`.
+- Storage drivers: `cvx-kit/sync/browser` (IndexedDB), `cvx-kit/sync/node` (Node SQLite), `cvx-kit/sync/expo` and `cvx-kit/sync/sqlite` (any async SQLite handle). `cvx-kit/sync/auto` picks one by platform. Memory is the default.
+- `browseQuery` in `cvx-kit/querying`: a server-owned paginated list over one table with fixed index, order, projection and filter contract. A saved broader result can answer a narrower filter on the client.
+- `tableMutation` and `syncReceipts` in `cvx-kit/querying`: a server-owned insert, patch or remove on one table. The client predicts its effect, so `sync.mutation(ref, args)` updates local collections at once. Each write carries a key and the server stores a receipt in the same transaction, so a retry returns the stored result.
+- Offline queue: `tableMutation` writes made offline are saved on the device and replayed in order on reconnect.
+- `cvx-kit-sync-manifest`: generates the client manifest for `browseQuery` and `tableMutation` definitions, with `--check`.
+
+### Limits
+
+- Experimental. The API may change before it is stable.
+- Proven in headless Chromium and Node. The Expo driver is tested against a stand-in for `expo-sqlite`, not on a device. Firefox and Safari were not run.
+- A refused query clears and deletes its saved result. Saved rows are shown before the server confirms them and do not prove current access.
+- Grids do not show pending writes. No replay while the app is closed.
 
 ## [2.0.0-rc.5]
 
@@ -138,7 +621,7 @@ On one consumer app's pre-migration source the codemod now rewrites 96.7% of dec
 
 ### Fixed
 
-Regressions in beta.7, found by the Accord and one-office trials:
+Regressions in beta.7, found by trials in two production applications:
 
 - `k.enum(values)` infers again when `values` is a type parameter of the calling function. The conditional return type added with the object form stayed deferred there, so the enum was not assignable to a schema.
 - A converted schema works with `z.toJSONSchema` again: an `.optional()` field made it throw, and a field with a refinement or a normaliser lost its type in output mode.
@@ -156,7 +639,7 @@ Also fixed:
 
 ## [2.0.0-beta.7]
 
-Closes the defects the Accord and one-office trials found on beta.6, and the findings of an independent review of beta.4–beta.6.
+Closes the defects trials in two production applications found on beta.6, and the findings of an independent review of beta.4–beta.6.
 
 ### Breaking for an app on beta.6
 
@@ -255,6 +738,11 @@ Closes the defects the Accord and one-office trials found on beta.6, and the fin
 - In a `k.union`, application parse prefers a member that accepts every key of the value over an earlier member that would strip some.
 
 ## [Unreleased]
+
+### Changed (experimental sync)
+
+- Mutation replies expose `.stored`, a separate promise for durable admission, so offline screens can show “saved on this device” without waiting for server confirmation.
+- Initial saved-row preview also accepts a native client's first open connection while its first token fetch is still pending, with no applied identity or cached results. Applied identity, current remote outcomes and reconnects exclude it. This tests current blank SDK state rather than lifetime history; a one-time matching initial designation separately gates preview and provisional admission. The host must still derive the initial scope from the same server session that issues the token: a write stored under scope A can be sent as B if the host supplies A with B's token.
 
 These changes are planned as 2.0.0, a breaking release that removes Zod from the kit. Follow the [2.0 migration guide](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/migration-v2.md); the codemod in `tools/codemod-v2/` rewrites the mechanical call sites and reports the rest.
 

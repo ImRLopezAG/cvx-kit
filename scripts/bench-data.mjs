@@ -13,7 +13,7 @@ import {
 	writeFileSync,
 } from 'node:fs'
 import { createServer } from 'node:net'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { extractV1, V1_COMMIT } from './bench/v1-source.mjs'
 import {
@@ -27,7 +27,7 @@ const args = process.argv.slice(2)
 const settings = {
 	rows: '1000,10000,100000',
 	runs: '50',
-	output: '/tmp/rc4/data-bench-results.json',
+	output: join(mkdtempSync(join(tmpdir(), 'cvx-data-results-')), 'results.json'),
 }
 for (let i = 0; i < args.length; i += 2) {
 	const key = args[i].replace(/^--/, '')

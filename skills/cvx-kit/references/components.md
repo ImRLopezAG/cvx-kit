@@ -276,10 +276,14 @@ foreign keys use its own generated IDs. See [auth](auth.md).
 
 ## Lint configuration
 
-Load `cvx-kit/oxlint` using the configuration in [oxlint](oxlint.md). For Accord,
-use `convexDir: 'src'` when cwd is `apps/convex` (or its full repo-relative path
-when lint runs from the monorepo root). Remove the component schema rule-off
-override. Ordinary `components/<name>` needs no additional option.
+Load `cvx-kit/oxlint` using the configuration in [oxlint](oxlint.md). For an
+`apps/convex/src` layout, use `convexDir: 'src'` when lint runs from
+`apps/convex`, or `convexDir: 'apps/convex/src'` from the monorepo root.
+The path is relative to the lint working directory. Ordinary
+`components/<name>` needs no additional option.
+
+The following example allows one extra public helper in a hypothetical
+`notifications` domain; choose an allowlist only for your application's public API.
 
 ```json
 {
@@ -288,7 +292,7 @@ override. Ordinary `components/<name>` needs no additional option.
 		{
 			"convexDir": "src",
 			"domainPublicFiles": {
-				"communication": ["helpers/delivery"]
+				"notifications": ["helpers/dispatch"]
 			}
 		}
 	],
@@ -608,12 +612,11 @@ otherwise-deferred registry validation.
 | Auth constructors, HTTP, webhooks, env   | Host responsibilities for this pattern: authenticate browser/provider requests, verify signatures, read env and pass only required configuration/facts. Components can orchestrate action work through injected callbacks; keep provider SDK adapters in the host to satisfy the portable-component lint rules. They do not inherit host auth or HTTP routes. |
 | React/client hooks                       | Run in the app against app API references and public contracts, outside the server component database.                                                                                                                                                                                                                                                        |
 
-For Accord's omni migration, keep agents, channels, conversations, runs,
-knowledge, procedures and workflow-definition tables local to omni; keep app
-RBAC, HTTP, provider env and automation-engine tables in the host. Convert host
-references to opaque strings and pass trusted actor/tenant/permission facts or
-narrow callbacks through the host facade. Mount RAG/workflow/workpool only where
-their lifecycle is owned. Preserve synchronous owner/revision fences in host
-mutations. Data backfills, existing job handles, provider setup and deployment
-cutover remain Accord migration work; adopting these authoring APIs does not
-perform that migration.
+When extracting a reusable component, keep its domain tables local; keep app
+RBAC, HTTP, provider configuration and app-wide orchestration tables in the
+host. Convert host references to opaque strings and pass trusted actor, tenant
+and permission facts or narrow callbacks through the host facade. Mount
+RAG/workflow/workpool only where their lifecycle is owned. Preserve synchronous
+owner/revision fences in host mutations. Data backfills, existing job handles,
+provider setup and deployment cutover remain application migration work;
+adopting these authoring APIs does not perform that migration.

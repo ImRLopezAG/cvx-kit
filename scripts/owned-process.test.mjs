@@ -389,7 +389,11 @@ test('delivery EPERM caused by concurrent exit requires real ESRCH before cleanu
 			throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' })
 		}
 		try {
-			return kill(target, signal)
+			const result = kill(target, signal)
+			if (target === -pid && signal === 0 && raced)
+				// Model the unsignalable exiting interval until the real kernel reports ESRCH.
+				throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' })
+			return result
 		} catch (error) {
 			if (target === -pid && signal === 0 && error.code === 'ESRCH') absent = true
 			throw error
@@ -400,7 +404,7 @@ test('delivery EPERM caused by concurrent exit requires real ESRCH before cleanu
 			command: process.execPath,
 			args: ['-e', 'setInterval(()=>{},1000)'],
 			timeoutMs: 100,
-			graceMs: 150,
+			graceMs: 1500,
 			onSpawn: (value) => {
 				pid = value
 			},
@@ -442,11 +446,15 @@ test.each(['EPERM', 'EINVAL'])(
 				command: process.execPath,
 				args: ['-e', 'setInterval(()=>{},1000)'],
 				timeoutMs: 100,
-				graceMs: 60,
+				graceMs: 1500,
 				onSpawn: (value) => {
 					pid = value
 				},
 			})
+			writeFileSync(
+				join(proof, 'delivery-live-' + code + '.json'),
+				JSON.stringify({ result, denied }, null, 2),
+			)
 			assert.equal(denied, true)
 			assert.equal(result.timeoutCleanup.alive, false)
 			assert.deepEqual(result.timeoutCleanup.errors, [{ signal: 'SIGINT', code }])

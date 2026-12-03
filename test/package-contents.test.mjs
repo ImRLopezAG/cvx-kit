@@ -57,8 +57,11 @@ describe('packed Convex components', () => {
 	})
 	it('ships the v2 codemod as a bin, without its fixtures', () => {
 		const manifest = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8'))
-		expect(manifest.bin).toEqual({ 'cvx-kit-codemod-v2': './tools/codemod-v2/index.mjs' })
-		const codemod = packedFiles.filter((file) => file.startsWith('tools/'))
+		expect(manifest.bin).toEqual({
+			'cvx-kit-codemod-v2': './tools/codemod-v2/index.mjs',
+		})
+		expect(packedFiles.filter((file) => file.startsWith('tools/sync-manifest/'))).toEqual([])
+		const codemod = packedFiles.filter((file) => file.startsWith('tools/codemod-v2/'))
 		expect(codemod).toContain('tools/codemod-v2/index.mjs')
 		expect(codemod).toContain('tools/codemod-v2/transforms/schema.mjs')
 		expect(
@@ -119,10 +122,11 @@ describe('packed Convex components', () => {
 				/^dist\/(zod-(table|registration|convex)|querying\/v1-zod-[^/]*)\./.test(file),
 			),
 		).toEqual([])
-		// A string export is its own target; a conditional one lists every target.
-		for (const target of Object.values(manifest.exports).flatMap((entry) =>
-			entry.types === undefined ? [entry] : Object.values(entry),
-		))
+		// Check every runtime and type target, including nested platform conditions.
+		const targets = (entry) =>
+			// oxlint-disable-next-line anti-slop/no-runtime-typeof -- Parse package.json export targets at their JSON boundary.
+			typeof entry === 'string' ? [entry] : Object.values(entry).flatMap(targets)
+		for (const target of Object.values(manifest.exports).flatMap(targets))
 			expect(packedFiles, target).toContain(target.replace(/^\.\//, ''))
 	})
 	it('keeps the optional Effect peer outside Convex component discovery', () => {
@@ -142,7 +146,9 @@ describe('packed Convex components', () => {
 		expect(packedFiles).toContain('dist/oxlint.d.mts')
 		expect(
 			packedFiles.filter(
-				(file) => file.startsWith('tools/') && !file.startsWith('tools/codemod-v2/'),
+				(file) =>
+					file.startsWith('tools/') &&
+					!file.startsWith('tools/codemod-v2/'),
 			),
 		).toEqual([])
 	})

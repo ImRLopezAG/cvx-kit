@@ -19,7 +19,7 @@ origin: docs/plans/2026-11-26-0157-feat-v2-native-validators-plan.md
 - **Execution profile:** one pull request, the open ImRLopezAG/cvx-kit#77 on branch `plan/v2-native-validators`. Units run in dependency order and each is committed with its tests green.
 - **Stop conditions:** evidence that `toZod` cannot carry refinements without a second Zod import in the core (KTD6); or a fix in U1–U4 that changes a stored shape or a native validator of an existing schema.
 - **Finishes the work:** the executor implements U1–U14 and returns. Publishing to npm, the PR body and the trial notifications happen after code review, as KTD9 states.
-- **Standing limits:** npm `beta` dist-tag only and `latest` stays at 0.1.35; no merge; Accord, one-office and `/Users/angel/dev/cvx-perf` are read-only; no `"use node"` in Convex code; `.env` files are never read, printed or committed; no `git stash`.
+- **Standing limits:** npm `beta` dist-tag only and `latest` stays at 0.1.35; no merge; Accord, one-office and `<benchmark-checkout>` are read-only; no `"use node"` in Convex code; `.env` files are never read, printed or committed; no `git stash`.
 
 ---
 
@@ -118,7 +118,7 @@ Three commits (`ea938d7`, `2d82475`, `ffac0b7`) shipped as beta.4–beta.6 witho
 
 ### Dependencies / Assumptions
 
-- The trial reports are read-only inputs: `docs/cvx-kit-v2-trial.md` in the one-office worktree `/Users/angel/dev/t3/one-office/chore-cvx-kit-v2-beta-t-dbec1f1c3aef288d` and in the Accord worktree `/Users/angel/dev/t3/accord/chore-cvx-kit-v2-beta-p-fc395f65f0641349`.
+- The trial reports are read-only inputs: `docs/cvx-kit-v2-trial.md` in the one-office worktree `<one-office-worktree>` and in the Accord worktree `<accord-worktree>`.
 - Accord's written report lists `toZod` as correct. The request for classic output and carried refinements came from its thread and is carried here as a settled decision.
 - `convex-helpers/server/zod4` exports `zid` across the peer range. U8 verifies this before relying on it.
 - `k.isoDateTime()` accepts offsets by default. U7 verifies this before dropping `{ offset: true }`.

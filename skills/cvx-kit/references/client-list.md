@@ -2,6 +2,8 @@
 
 Import `usePaginatedList` from `cvx-kit/react`. React is an optional peer; backend and pure error imports do not require it.
 
+**Use this hook (or a kit collection) for kit-engine paginated queries.** Plain Convex `usePaginatedQuery` can silently lose rows at page boundaries on live inserts: it depends on native `.paginate()` journals, which the engine's stream executor does not produce. This was already true for stream-backed 0.1.x endpoints. Endpoints using native Convex `.paginate()` directly are unaffected and may keep the native hook.
+
 ```tsx
 const list = usePaginatedList(
 	api.tasks.paginatedList,

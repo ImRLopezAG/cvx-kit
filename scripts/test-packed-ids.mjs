@@ -51,35 +51,54 @@ import { strict as assert } from 'node:assert'
 import { readFileSync } from 'node:fs'
 const manifest = JSON.parse(readFileSync('node_modules/cvx-kit/package.json', 'utf8'))
 // Entries that need an optional peer this project does not install.
-const needsPeer = { './effect': 'effect', './react': 'react' }
-const skipped = new Set(['./package.json', './test', './zod', './zod/classic'])
+const needsPeer = {
+	'./effect': ['effect'],
+	'./react': ['react'],
+	// The sync client rests on TanStack DB; the Expo driver also needs expo-sqlite.
+	'./sync': ['@tanstack/db'],
+	'./sync/testing': ['@tanstack/db'],
+	'./sync/auto': ['@tanstack/db'],
+	'./sync/browser': ['@tanstack/db'],
+	'./sync/expo': ['@tanstack/db', 'expo-sqlite'],
+	'./sync/node': ['@tanstack/db'],
+	'./sync/sqlite': ['@tanstack/db'],
+}
+const skipped = new Set(['./package.json', './test'])
 // Component configs are bundled by Convex, not imported by Node (their component
 // dependencies use extensionless ESM imports); the script bundles them instead.
 const bundled = (key) => key.includes('convex.config')
 const imported = []
+const zodEntries = []
 for (const [key, target] of Object.entries(manifest.exports)) {
 	// Types-only entries (no runtime condition) have nothing to import.
 	if (skipped.has(key) || bundled(key) || (typeof target === 'object' && !target.import && !target.default))
 		continue
 	const specifier = 'cvx-kit' + key.slice(1)
+	if (key === './zod' || key.startsWith('./zod/')) {
+		await assert.rejects(import(specifier), (error) => {
+			assert.equal(error.code, 'ERR_MODULE_NOT_FOUND')
+			assert.match(error.message, /Cannot find package 'zod'/)
+			return true
+		})
+		zodEntries.push(key)
+		continue
+	}
 	try {
 		await import(specifier)
 		imported.push(key)
 	} catch (error) {
-		const peer = needsPeer[key]
+		const peers = needsPeer[key]
 		assert.ok(
-			peer && error.code === 'ERR_MODULE_NOT_FOUND' && error.message.includes("'" + peer + "'"),
+			peers &&
+				error.code === 'ERR_MODULE_NOT_FOUND' &&
+				peers.some((peer) => error.message.includes("'" + peer + "'")),
 			specifier + ' failed without zod: ' + error.message,
 		)
 	}
 }
 assert.ok(imported.length >= 20, 'only ' + imported.length + ' core entries imported')
-await assert.rejects(import('cvx-kit/zod'), (error) => {
-	assert.equal(error.code, 'ERR_MODULE_NOT_FOUND')
-	assert.match(error.message, /Cannot find package 'zod'/)
-	return true
-})
-console.log(imported.length + ' core entries import without zod; cvx-kit/zod fails with module-not-found for zod')
+assert.ok(zodEntries.length >= 5, 'only ' + zodEntries.length + ' Zod entries checked')
+console.log(imported.length + ' core entries import without zod; ' + zodEntries.length + ' Zod entries fail with module-not-found for zod')
 `
 
 const idsProbe = `
@@ -134,6 +153,19 @@ try {
 			throw new Error(`${installer}: zod was installed into a project that does not depend on it`)
 		writeFileSync(join(fixture, 'entries.mjs'), entriesProbe)
 		console.log(`${installer}: ${run('node', ['entries.mjs'], fixture).trim()}`)
+		// Plain Convex ledger users must also bundle without the optional Effect peer.
+		await esbuild.build({
+			absWorkingDir: fixture,
+			stdin: {
+				contents: "export { syncEngineMutation } from 'cvx-kit/sync/server'",
+				resolveDir: fixture,
+			},
+			bundle: true,
+			write: false,
+			platform: 'browser',
+			format: 'esm',
+			logLevel: 'silent',
+		})
 		for (const key of Object.keys(manifest.exports).filter((key) =>
 			key.includes('convex.config'),
 		)) {

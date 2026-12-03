@@ -188,7 +188,7 @@ function once<T>(build: () => T): () => T {
 }
 
 /** Built on the first search, never at import. */
-const searchInput = once(() =>
+const searchInput = /*#__PURE__*/ once(() =>
 	k.strictObject({
 		numItems: k.int().min(1).max(Number.MAX_SAFE_INTEGER),
 		cursor: k.string().nullable(),
@@ -199,7 +199,7 @@ const searchInput = once(() =>
 	}),
 )
 
-const searchCursor = once(() =>
+const searchCursor = /*#__PURE__*/ once(() =>
 	k.strictObject({
 		v: k.literal(1),
 		mode: k.literal('search'),
@@ -208,7 +208,7 @@ const searchCursor = once(() =>
 	}),
 )
 
-const nativePage = once(() =>
+const nativePage = /*#__PURE__*/ once(() =>
 	k
 		.object({
 			page: k.array(k.any()),

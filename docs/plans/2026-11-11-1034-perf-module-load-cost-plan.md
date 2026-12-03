@@ -71,7 +71,7 @@ Convex evaluates a function's whole static import graph on every request, and dy
 ### Scope Boundaries
 
 - No dynamic `import()`, no `"use node"`, default Convex V8 runtime only.
-- No edits or commits in `/Users/angel/dev/accord`. Accord is measured by bundling its entries with a resolve redirect to the local dist, never by modifying its `node_modules`.
+- No edits or commits in `<accord-checkout>`. Accord is measured by bundling its entries with a resolve redirect to the local dist, never by modifying its `node_modules`.
 - Pruning Accord's import graph (triggers → domains → schema/relations/AI catalog) belongs to the Accord thread.
 - Effect, xstate and evlog: research found `effect` only behind `cvx-kit/effect`, which Accord imports directly. xstate, evlog and mime are not cvx-kit dependencies. This plan documents that finding and does not change packaging.
 - Considered and not built: a cross-call `zodToConvex` WeakMap cache. Zod schemas and Convex validators are mutable, and module state does not survive across requests, so the cache would add risk without production benefit. Evidence that would change this is profiled repeated conversion of one schema within a single request.

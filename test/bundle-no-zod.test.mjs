@@ -11,6 +11,14 @@ const manifest = JSON.parse(readFileSync(join(checkout, 'package.json'), 'utf8')
 const dir = mkdtempSync(join(tmpdir(), 'cvx-bundle-no-zod-'))
 afterAll(() => rmSync(dir, { recursive: true, force: true }))
 
+const runtimeTargets = (entry) =>
+	// oxlint-disable-next-line anti-slop/no-runtime-typeof -- Parse package.json export targets at their JSON boundary.
+	typeof entry === 'string'
+		? [entry]
+		: Object.entries(entry).flatMap(([condition, target]) =>
+				condition === 'types' ? [] : runtimeTargets(target),
+			)
+
 /**
  * Every package entry except the opt-in `./zod` and `./zod/classic` interop entries, as its `src/` file: the export's
  * built target with `dist/` mapped back to `src/`. Skipped: `./package.json`, the type-only component
@@ -20,9 +28,13 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }))
 const coreEntries = [
 	...new Set(
 		Object.entries(manifest.exports)
-			.filter(([path]) => !['./package.json', './zod', './zod/classic', './test'].includes(path))
-			// A string export is its own target; a conditional one runs its `import` target.
-			.flatMap(([, target]) => (target.types === undefined ? [target] : (target.import ?? [])))
+			.filter(
+				([path]) =>
+					!['./package.json', './test'].includes(path) &&
+					path !== './zod' &&
+					!path.startsWith('./zod/'),
+			)
+			.flatMap(([, target]) => runtimeTargets(target))
 			.map((target) => target.replace(/^\.\/dist\//, 'src/').replace(/\.(mjs|js)$/, '.ts')),
 	),
 ]
@@ -52,7 +64,10 @@ async function bundleInputs(name, entries, imports = [], node = false, source = 
 		conditions: ['convex', 'module'],
 		treeShaking: true,
 		logLevel: 'silent',
-		external: node ? ['node:*', 'oxc-parser', 'oxc-resolver', '@oxlint/plugins'] : ['node:*'],
+		// The optional native host module needs Metro's Flow transform, not esbuild.
+		external: node
+			? ['node:*', 'oxc-parser', 'oxc-resolver', '@oxlint/plugins', 'expo-sqlite']
+			: ['node:*', 'expo-sqlite'],
 		metafile: true,
 	})
 	const output = Object.values(result.metafile.outputs).find((item) => item.entryPoint)
@@ -71,6 +86,8 @@ describe('v2 bundles', () => {
 	it('derive the core entries from every package export except the interop entry', () => {
 		expect(coreEntries).toContain('src/index.ts')
 		expect(coreEntries).toContain('src/k.ts')
+		for (const platform of ['browser', 'native', 'node', 'default'])
+			expect(coreEntries).toContain(`src/sync/auto-${platform}.ts`)
 		expect(coreEntries).toContain('src/components/foundation/convex.config.ts')
 		expect(coreEntries).not.toContain('src/zod.ts')
 		expect(coreEntries).not.toContain('src/zod-classic.ts')
@@ -182,15 +199,19 @@ describe('v1 removal', () => {
 	const zodImport =
 		/(?:from|import)\s*\(?\s*['"](?:zod(?:\/[^'"]*)?|convex-helpers\/server\/zod4)['"]/
 
-	it('limits Zod imports to the two opt-in entries', () => {
+	it('limits Zod imports to the opt-in interop modules', () => {
 		const importing = sourceFiles().filter((file) =>
 			zodImport.test(readFileSync(join(checkout, file), 'utf8')),
 		)
-		expect(importing.sort()).toEqual(['src/zod-classic.ts', 'src/zod.ts'])
-		const mini = readFileSync(join(checkout, 'src/zod.ts'), 'utf8')
+		expect(importing.sort()).toEqual([
+			'src/zod-classic-convert.ts',
+			'src/zod-convert.ts',
+			'src/zod-registry.ts',
+		])
+		const mini = readFileSync(join(checkout, 'src/zod-convert.ts'), 'utf8')
 		expect(mini).toMatch(/import type \* as classic from 'zod'/)
 		expect(mini).not.toMatch(/import (?!type)[^\n]+ from 'zod'/)
-		const classic = readFileSync(join(checkout, 'src/zod-classic.ts'), 'utf8')
+		const classic = readFileSync(join(checkout, 'src/zod-classic-convert.ts'), 'utf8')
 		expect(classic).toMatch(/import \{[^}]+\} from 'zod'/s)
 		expect(classic).not.toMatch(/import (?:\*|[\w]+[, ])[^\n]*from 'zod'/)
 		expect(classic).not.toContain('zod/mini')

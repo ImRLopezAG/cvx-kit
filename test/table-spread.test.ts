@@ -2,7 +2,7 @@ import { defineTable } from 'convex/server'
 import { describe, expect, it } from 'vitest'
 import { k } from '../src/k'
 import { defineRelations } from '../src/relations'
-import { kTable, kVariantTable } from '../src/table'
+import { kTable, kVariantTable, tenantTable } from '../src/table'
 
 const lazyMembers = [
 	'table',
@@ -16,6 +16,22 @@ const lazyMembers = [
 ] as const
 
 describe('object spread of a table boundary', () => {
+	it('shares managed field schemas and accessor descriptors across declarations', () => {
+		const first = tenantTable('first', { title: k.string() })
+		const second = tenantTable('second', { title: k.string() })
+		for (const key of ['createdAt', 'updatedAt', 'archivedAt'] as const) {
+			expect(first.storage.shape[key]).toBe(second.storage.shape[key])
+			expect(first.storage.shape[key]).toBe(first.storage.shape.createdAt)
+		}
+		expect(first.storage.shape.tenant).toBe(second.storage.shape.tenant)
+		for (const member of lazyMembers) {
+			const descriptor = Object.getOwnPropertyDescriptor(first, member)
+			expect(descriptor?.get).toBe(Object.getOwnPropertyDescriptor(second, member)?.get)
+			expect(descriptor).toMatchObject({ enumerable: true, configurable: true })
+			expect(descriptor).not.toHaveProperty('value')
+		}
+	})
+
 	it('keeps every lazy member of a kTable boundary', () => {
 		const tasks = kTable('tasks', { title: k.string() }, { publicFields: ['title'] })
 		const copy = { ...tasks }

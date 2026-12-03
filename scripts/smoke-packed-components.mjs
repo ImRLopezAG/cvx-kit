@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { waitForApprovalDecision } from './approval-smoke-wait.mjs'
 import {
 	assertIsolatedConvexFixture,
 	assertLocalConvexState,
@@ -301,22 +302,12 @@ export const status = query({
 	}
 
 	// start schedules the workflow; a successful start is not decision readiness.
-	let readyStatus
-	const readyDeadline = Date.now() + 60_000
-	while (Date.now() < readyDeadline) {
-		readyStatus = JSON.parse(runConvex('run', 'smoke:status', JSON.stringify({ runId })))
-		if (
-			readyStatus?.run.state !== 'pending' ||
-			['failed', 'canceled', 'completed'].includes(readyStatus?.execution?.type)
-		) {
-			throw new Error(`Approval ended before decision readiness: ${JSON.stringify(readyStatus)}`)
-		}
-		if (readyStatus.run.currentStepKey === 'releaseDecision') break
-		await new Promise((resolve) => setTimeout(resolve, 500))
-	}
-	if (readyStatus?.run.currentStepKey !== 'releaseDecision') {
-		throw new Error(`Approval did not become decision-ready: ${JSON.stringify(readyStatus)}`)
-	}
+	const readiness = await waitForApprovalDecision(() =>
+		JSON.parse(runConvex('run', 'smoke:status', JSON.stringify({ runId }))),
+	)
+	console.log(
+		`smoke approval decision-ready after ${readiness.elapsedMs} ms (${readiness.polls} polls)`,
+	)
 	const decision = JSON.parse(runConvex('run', 'smoke:decide', JSON.stringify({ runId })))
 	if (decision.state !== 'approved') {
 		throw new Error(`Unexpected decision response: ${JSON.stringify(decision)}`)

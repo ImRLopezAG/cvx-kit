@@ -53,7 +53,7 @@ Convex actions (e-CF provider calls, background settlement, DGII signing) are ad
 - No `expose()` for actions. `selectOperation` supports only `mutation` and `query`.
 - No `permission` on actions. `checkPermission` is typed for the app's mutation/query host; actions use `guard`.
 - No idempotency or replay (`prepare`, `replayResult`) for actions.
-- No edits to `/Users/angel/dev/one-office`.
+- No edits to `<consumer-checkout>`.
 - Service registry: out of scope. Nothing in the evidence calls for it beyond what Action plus `context` injection already give.
 
 #### Deferred to Follow-Up Work
@@ -74,7 +74,7 @@ Convex actions (e-CF provider calls, background settlement, DGII signing) are ad
 ### Sources
 
 - Kit: `src/modules/effect/{command,query,operation,domain,errors,normalize,api-runtime,foundation}.ts`, `src/components/foundation/modules/command/lifecycle.ts`, `src/components/foundation/modules/observability/observability.ts`, `src/modules/contracts/{errors,domain,binding,exposure}.ts`.
-- Consumer evidence: `/Users/angel/dev/one-office/apps/convex` — `src/domain/sales/commands.ts:18-21`, `src/domain/sales/customers/commands.ts:26-32`, `src/domain/sales/errors.ts`, `tools/oxlint/convex/effect-throws.ts`, `tools/oxlint/convex/enforcement.ts`, `src/domain/ecf/internal.ts`, `src/components/ecf/*Processing.ts`, `src/foundation.ts`, `src/audit.ts`.
+- Consumer evidence: `<consumer-checkout>/apps/convex` — `src/domain/sales/commands.ts:18-21`, `src/domain/sales/customers/commands.ts:26-32`, `src/domain/sales/errors.ts`, `tools/oxlint/convex/effect-throws.ts`, `tools/oxlint/convex/enforcement.ts`, `src/domain/ecf/internal.ts`, `src/components/ecf/*Processing.ts`, `src/foundation.ts`, `src/audit.ts`.
 
 ## Planning Contract
 
@@ -360,7 +360,7 @@ U1 → U2 → U3 → U4 → U5 → U6. U2 depends on U1 for scope-aware suppress
 - U1–U4 and U6 landed, each as its own commit with tests, docs, llms and CHANGELOG lines. U5 landed, or its deferral is recorded in the PR body.
 - All Verification Contract commands pass locally.
 - No raw input, defect message or stack reaches a failure-audit entry (U2 tests prove it).
-- No edits under `/Users/angel/dev/one-office` or the main checkout `/Users/angel/dev/cvx`.
+- No edits under `<consumer-checkout>` or the main checkout `<main-checkout>`.
 - No abandoned-attempt or experimental code remains in the diff.
 
 ## Deferred / Open Questions

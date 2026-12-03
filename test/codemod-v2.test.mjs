@@ -1317,7 +1317,10 @@ describe('codemod-v2 app gap regressions', () => {
 		const source =
 			"import { z } from 'zod'\nconst A = z.enum(list.map(item => item.slug))\nconst B = z.enum(list.filter(Boolean))\nconst C = z.enum(Object.keys(values))\nconst D = z.enum(Object.values(values))\nconst E = z.enum(load())\nenum Numeric { A, B }\nconst F = z.enum(Numeric)\nconst Mixed = { a: 'a', b: 1 } as const\nconst G = z.enum(Mixed)\n"
 		const out = transformTemp('enums.ts', source)
-		expect(out.info.map((site) => site.code)).toEqual(Array(5).fill('enum-runtime-checked'))
+		expect(out.info.map((site) => site.code)).toEqual([
+			'kept-zod-import',
+			...Array(5).fill('enum-runtime-checked'),
+		])
 		expect(out.skipped.map((site) => site.code)).toEqual(['enum-unproven', 'enum-unproven'])
 		expect(out.output).toContain('k.enum(list.map(item => item.slug))')
 		expect(transformTemp('enums.ts', out.output).output).toBe(out.output)

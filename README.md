@@ -9,12 +9,14 @@ component, auth-aware function constructors with per-app role vocabularies, an
 application trigger registry, and an audited command protocol.
 
 ```sh
-bun add cvx-kit
-# or: npm install cvx-kit
+bun add cvx-kit@^2
+# or: npm install cvx-kit@^2
 ```
 
+The stable 2.x release line starts at 2.0.1; 2.0.0 is skipped. These commands select the latest compatible stable 2.x release.
+
 Supported versions: Convex `^1.46.0`, convex-helpers `>=0.1.130 <0.2.0`, Bun
-`1.3+`, and Node.js `24+` with npm `11+`. The library runtime is ESM-only.
+`1.3+`, and Node.js `>=24.0.0` with npm `11+`. The library runtime is ESM-only.
 Zod is not required. Install `zod` (`^4.6.7`) only to use the optional
 `cvx-kit/zod` interop entry; install `effect` (`>=4.0.1 <5`) for
 `cvx-kit/effect`.
@@ -36,7 +38,8 @@ To upgrade from cvx-kit 0.1.x (Zod), follow the
 
 Full docs live on [GitHub](https://github.com/ImRLopezAG/cvx-kit/tree/main/skills/cvx-kit/references)
 and are bundled with the repository's [agent skill](https://github.com/ImRLopezAG/cvx-kit/tree/main/skills/cvx-kit).
-The npm package includes this README; full docs and skills are installed separately.
+The npm package includes this README and the Markdown references. Install the
+full agent skill separately.
 
 If you use a coding agent, install the cvx-kit skill from your application directory:
 
@@ -79,6 +82,27 @@ Guides:
 - [`maintainability.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/maintainability.md) — keeping a Convex app maintainable long-term
 - [`migration.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/migration.md) — restructuring an existing raw Convex project into this architecture
 - [`llms.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/llms.md) — optional condensed reference for coding agents
+
+## Local collections and queued writes
+
+`cvx-kit/sync` is a supported module for local collections, saved rows and
+durable queued writes with Convex. Use `KitScope` from `cvx-kit/react` to bind
+collections to the authenticated viewer. Chrome is the priority browser.
+Sync uses the optional `@tanstack/db ^1.0.0-rc.1.5` peer; upstream has not
+published a stable 1.x release.
+Read the [sync guide](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/sync.md)
+for scope isolation, refusal recovery, storage adapters and write guarantees.
+See [Sync stability](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/sync.md#stability) for the 2.x promise and tested compatibility limits.
+
+## Tree-shaking
+
+Production ESM bundlers can discard unused named exports. Server entries such as `cvx-kit`, `cvx-kit/auth`, `cvx-kit/table`, `cvx-kit/triggers`, and `cvx-kit/sync/server` do not import the React or sync client. Use `cvx-kit/react` and `cvx-kit/sync` in clients; the sync engine loads dynamically when needed. Platform adapters belong to their named runtime (`sync/node`, `sync/browser`, or `sync/expo`).
+
+The `k` namespace keeps its validator factories together. Importing `cvx-kit/zod` (also reached through `cvx-kit/zod/classic`) installs schema prototype methods, and importing `cvx-kit/json-schema` registers JSON Schema conversion; these imports intentionally have side effects. Tree-shaking removes unused code from a bundle; it does not defer native ESM module evaluation.
+
+Use `cvx-kit/zod/core` for conversion functions or `kZodIds` without installing `.toZod()`, or `cvx-kit/zod/classic/core` for pure classic conversion. Registry-only imports discard the converter. To install the Mini method explicitly, call `installZod()` from `cvx-kit/zod/install`; importing that function alone does not install it. All paths share the same registry. Existing `cvx-kit/zod` and `cvx-kit/zod/classic` imports keep their install-on-import behavior.
+
+Release checks run `bun run check:tree-shaking` against built entries and `bun run test:package:tree-shaking` against the packed artifact, using both esbuild and Rollup. Per-export byte budgets and module exclusions live in `scripts/tree-shaking-budgets.json` and `scripts/check-tree-shaking.mjs`; budget changes require measured evidence.
 
 ## Per-request import cost
 
@@ -269,7 +293,7 @@ payloads under the same binding reveal equality. Tokens bind filters, selected
 output, index, order, relation ancestry, principal/tenant/security scope, and
 registry/policy/engine versions. Page-size changes alone remain valid. Retain
 old keys during rotation when existing cursors should continue working.
-The rc.5 token format rejects older tokens. Finished child pages return an empty
+The current token format rejects older tokens. Finished child pages return an empty
 `continueCursor`; sending it back fails before row reads. Root cursors stay sealed.
 
 Private DTO schemas are built on a table's first projection, and helper schemas

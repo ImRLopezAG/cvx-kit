@@ -48,6 +48,8 @@ import type { Value } from 'convex/values'
 
 import { planSearch, executeSearch, SearchError } from './querying/search'
 export { SearchError } from './querying/search'
+export { registerQueryReader } from './querying/security'
+export type { ManagedQueryContext, ManagedScope } from './querying/security'
 export type { SearchPaginationResult } from './querying/search'
 export { queryFailureContract } from './querying/failures'
 export { CursorError } from './querying/cursors'
@@ -327,7 +329,12 @@ export function createQueryEngine<
 	const { relations } = config
 	// Retain released one-argument calls; a second argument overrides legacy fields.
 	const settings = { ...config, ...options }
-	const planner = createPlanner(config.schema, relations)
+	const maxPageSize = settings.maxPageSize ?? 100
+	if (!Number.isSafeInteger(maxPageSize) || maxPageSize <= 0 || maxPageSize > 1000)
+		throw new Error('Invalid central page size: maxPageSize must be an integer from 1 to 1000')
+	// Preserve the default grammar boundary; smaller configured ceilings retain the central error contract.
+	const plannerBoundary = Math.max(100, maxPageSize)
+	const planner = createPlanner(config.schema, relations, plannerBoundary)
 	const schema = planner.streamSchema
 	// Copy callback references once: later option mutation cannot replace engine authority.
 	const policies = new Map<
@@ -351,9 +358,6 @@ export function createQueryEngine<
 		}
 	}
 	let cursorCodec = settings.cursor === undefined ? undefined : createCursorCodec(settings.cursor)
-	const maxPageSize = settings.maxPageSize ?? 100
-	if (!Number.isSafeInteger(maxPageSize) || maxPageSize <= 0 || maxPageSize > 100)
-		throw new Error('Invalid central page size')
 	const engineVersion = settings.engineVersion ?? 'scalar-1'
 	const policyVersion = settings.policyVersion ?? '1'
 	// Cursors from 0.1.24 and earlier bound the full registry identity, not the

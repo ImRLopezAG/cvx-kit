@@ -13,7 +13,7 @@ import {
 	writeFileSync,
 } from 'node:fs'
 import { createServer } from 'node:net'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { extractV1, V1_COMMIT } from './bench/v1-source.mjs'
 import {
@@ -28,7 +28,7 @@ const settings = {
 	rows: '1000,10000,100000',
 	runs: '15',
 	prefetch: '100',
-	output: '/tmp/rc4/scan/results.json',
+	output: join(mkdtempSync(join(tmpdir(), 'cvx-scan-results-')), 'results.json'),
 }
 for (let i = 0; i < args.length; i += 2) {
 	const key = args[i].replace(/^--/, '')

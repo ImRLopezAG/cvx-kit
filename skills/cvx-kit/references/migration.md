@@ -317,7 +317,7 @@ new contributor. Minimum set:
   commands that matter (test, typecheck, deploy), and links to
   `CODE_CONDUCT.md` + the [cvx-kit skill](https://github.com/ImRLopezAG/cvx-kit/tree/main/skills/cvx-kit).
   Include `npx skills add ImRLopezAG/cvx-kit --skill cvx-kit` for installation;
-  full documentation is bundled with the skill rather than the npm package.
+  the full skill is installed separately; its Markdown references also ship in the npm package.
   Agent files that duplicate the conduct doc drift; keep them as an index.
 - **Architecture tests as documentation** — the test names in
   `architecture.test.ts` are the enforceable summary of the conduct doc;

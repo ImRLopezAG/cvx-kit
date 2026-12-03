@@ -459,6 +459,28 @@ const outputSchema = toJsonSchema(documentInput, { io: 'output' })
 
 ## Zod interop
 
+Choose the entry by whether you need the prototype method:
+
+| Entry | Runtime behavior |
+|---|---|
+| `cvx-kit/zod/core` | Pure Mini `toZod(schema)` and shared `kZodIds`; installs no method. Registry-only imports discard conversion code. |
+| `cvx-kit/zod/classic/core` | Pure classic `toZod(schema)` with chain methods and the same registry. |
+| `cvx-kit/zod/install` | Exports idempotent `installZod()`; call it to install the Mini method. Importing the function alone does nothing. |
+| `cvx-kit/zod` | Existing Mini function API and install-on-import `.toZod()` behavior. |
+| `cvx-kit/zod/classic` | Existing classic function API; also installs the Mini prototype method, as before. |
+
+```ts
+import { toZod, kZodIds } from 'cvx-kit/zod/core'
+import { installZod } from 'cvx-kit/zod/install'
+
+const converted = toZod(k.id('users')) // No prototype installation needed.
+const table = kZodIds.get(converted)?.tableName
+installZod() // Optional; repeated calls preserve the installed method's identity.
+const mini = k.string().toZod()
+```
+
+Core imports do not add `.toZod()` to the schema's TypeScript interface. Importing the installer or a legacy entry supplies that type augmentation. Without installation, calling the runtime method still throws the documented missing-entry error. Importing core and legacy paths together shares both the registry and conversion functions; there is no second registry.
+
 `cvx-kit/zod` converts a `k` schema to Zod 4 for libraries that only accept Zod. Install `zod` (an optional peer) to use it. By default the result is a `zod/mini` schema: it has `parse`, `safeParse` and `check`, works with any library that accepts a Zod 4 schema, and converts back through convex-helpers' `zodToConvex`. It does not have the classic chain methods (`.optional()`, `.extend()`); extend it with the `zod/mini` functions (`z.optional(schema)`, `z.extend(schema, shape)`).
 
 Import the classic entry to get a classic Zod schema with chain methods:
@@ -571,7 +593,7 @@ A type-only import does not install the converter. A `~standard` object captured
 
 ## Recursion and wire formats
 
-There is no `k.lazy()` in rc.2. Keep finite rule-tree levels individually inferred, or retain an application parser whose output is explicitly typed for recursive data. `k.json()` checks JSON recursively but is not a general recursive-schema facility. Its native array and record members contain `any`. Existing JSON Schema refs deduplicate finite repeated schemas and do not create recursion. A bounded string refinement on recursive JSON is not faithfully represented in its current JSON Schema export.
+There is no `k.lazy()`. Keep finite rule-tree levels individually inferred, or retain an application parser whose output is explicitly typed for recursive data. `k.json()` checks JSON recursively but is not a general recursive-schema facility. Its native array and record members contain `any`. Existing JSON Schema refs deduplicate finite repeated schemas and do not create recursion. A bounded string refinement on recursive JSON is not faithfully represented in its current JSON Schema export.
 
 A diagnostic mentioning `_req`, `_d` or `_t` means that position requires a `k` schema. Use `k.object({ name: k.string() })` or the documented explicit foreign-schema bridge. No diagnostic brand or conditional foreign-schema detection is added to the shared types.
 

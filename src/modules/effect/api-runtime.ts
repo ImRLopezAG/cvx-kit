@@ -1,6 +1,8 @@
 import { Cause, Context, Effect, Exit } from 'effect'
+import { registerBuilderCompletion, carryBuilderArgs } from '../../registration-completion'
 import type { Scope } from 'effect'
 import { ConvexError, type Value } from 'convex/values'
+import { isSyncEngineAcknowledgement } from '../../sync/protocol'
 import type { ErrorContract, ErrorDefinitions } from '../contracts/errors'
 import { memoize } from '../contracts/lazy'
 import { getArgumentRejection, projectErrorCause } from './errors'
@@ -27,18 +29,18 @@ export type EffectApiContext = EffectApiHandlerValue<Record<string, unknown>>
 type KeysOfUnion<Value> = Value extends object ? keyof Value : never
 export type CheckedContext<Ctx, Added> =
 	Extract<KeysOfUnion<EffectValue<Added>>, keyof Ctx> extends never ? unknown : never
-export type EffectApiOptions<Ctx, Provider extends EffectApiServices, Added = {}> = (
-	[ProvidedServices<Provider>] extends [never]
-		? { services?: (ctx: Ctx) => Provider }
-		: { services: (ctx: Ctx) => Provider }
-) & (
-	[KeysOfUnion<EffectValue<Added>>] extends [never]
+export type EffectApiOptions<Ctx, Provider extends EffectApiServices, Added = {}> = ([
+	ProvidedServices<Provider>,
+] extends [never]
+	? { services?: (ctx: Ctx) => Provider }
+	: { services: (ctx: Ctx) => Provider }) &
+	([KeysOfUnion<EffectValue<Added>>] extends [never]
 		? { context?: (ctx: Ctx) => Added & CheckedContext<Ctx, Added> }
-		: { context: (ctx: Ctx) => Added & CheckedContext<Ctx, Added> }
-) & (
-	| { errors: EffectApiErrorContract; mapError?: never }
-	| { errors?: never; mapError?: EffectApiErrorProjection }
-)
+		: { context: (ctx: Ctx) => Added & CheckedContext<Ctx, Added> }) &
+	(
+		| { errors: EffectApiErrorContract; mapError?: never }
+		| { errors?: never; mapError?: EffectApiErrorProjection }
+	)
 export type CheckedApiRequirements<Returned, Provider> = [
 	Exclude<CallbackRequirements<NoInfer<Returned>>, ProvidedServices<Provider> | Scope.Scope>,
 ] extends [never]
@@ -55,7 +57,7 @@ export function wrapEffectBuilder(
 		errors?: EffectApiErrorContract
 	},
 ): Function {
-	return (definition: Function | { handler: Function }) => {
+	const wrapped = (definition: Function | { handler: Function }) => {
 		// oxlint-disable-next-line anti-slop/no-runtime-typeof -- Native registration explicitly accepts a callable or an object with a handler.
 		const original = typeof definition === 'function' ? definition : definition.handler
 		// oxlint-disable-next-line anti-slop/no-unknown-parameters -- Private erased callback receives the context already constructed by the checked native/custom builder.
@@ -79,12 +81,14 @@ export function wrapEffectBuilder(
 									if (key in originalContext)
 										throw Error(`Effect API context cannot replace ${String(key)}`)
 								}
-								return options.context
+								const context = options.context
 									? Object.create(Object.getPrototypeOf(originalContext), {
 											...Object.getOwnPropertyDescriptors(originalContext),
 											...Object.getOwnPropertyDescriptors(added),
 										})
-									: ctx
+									: originalContext
+								carryBuilderArgs(originalContext, context)
+								return context
 							}),
 						),
 						Effect.flatMap((context) => normalizeEffect(() => original(context, ...args))),
@@ -101,6 +105,9 @@ export function wrapEffectBuilder(
 			const reason = exit.cause.reasons.length === 1 ? exit.cause.reasons[0] : undefined
 			if (reason && Cause.isDieReason(reason) && getArgumentRejection(exit.cause))
 				throw reason.defect
+			// Engine acknowledgements are transport control, outside the app error contract.
+			if (reason && Cause.isDieReason(reason) && isSyncEngineAcknowledgement(reason.defect))
+				throw reason.defect
 			if (options.errors) {
 				// SAFETY: declared projection copies validated JSON-safe fields; all other Causes have a fixed safe envelope.
 				throw new ConvexError(projectErrorCause(options.errors, exit.cause) as Value)
@@ -114,6 +121,12 @@ export function wrapEffectBuilder(
 		// oxlint-disable-next-line anti-slop/no-runtime-typeof -- Preserve the original native callable or object registration form.
 		return builder(typeof definition === 'function' ? handler : withHandler(definition, handler))
 	}
+	return registerBuilderCompletion(wrapped, async (result, commit) => {
+		if (Effect.isEffect(result))
+			return result.pipe(Effect.tap((value) => Effect.promise(() => commit(value))))
+		await commit(result)
+		return result
+	})
 }
 
 /**

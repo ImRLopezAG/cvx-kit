@@ -3,10 +3,8 @@
 // function module registering five operations of one domain (no relations or
 // contracts; scripts/bench-app-load.mjs measures the full app).
 //
-// v1 is not in this tree: its source is extracted from commit 8d979a5 with
-// `git archive` (scripts/bench/v1-source.mjs) and scripts/bench/request/ is
-// copied next to it, so v1-fixture.ts bundles against the v1 `src`. When the
-// commit is unavailable (shallow clone) the v1 rows are skipped with a note.
+// v1 source is restored from the integrity-pinned published 0.1.35 source
+// maps. Request fixtures are copied beside it; no local Git history is needed.
 //
 // Each case is bundled the way Convex does (browser, ESM, `convex,module`
 // conditions) and imported in fresh `node --expose-gc` processes. Reports
@@ -24,7 +22,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { extractV1, V1_COMMIT, versionLine } from './bench/v1-source.mjs'
+import { versionLine } from './bench/v1-source.mjs'
+import { extractPublishedRelease } from './legacy-release.mjs'
 
 const here = path.dirname(new URL(import.meta.url).pathname)
 const checkout = path.resolve(here, '..')
@@ -41,12 +40,10 @@ export const caseList = [
 ]
 
 /**
- * Extracts the v1 source and copies the request fixtures beside it. Returns
- * `{ root, cleanup }`, or `{ reason }` when commit 8d979a5 is unavailable.
+ * Restores the published v1 source and copies the request fixtures beside it.
  */
 export function prepareV1() {
-	const v1 = extractV1(['src'])
-	if (v1.reason) return v1
+	const v1 = extractPublishedRelease('0.1.35', { sources: true })
 	fs.cpSync(fixtureDir, path.join(v1.root, fixturePath), { recursive: true })
 	return v1
 }
@@ -228,18 +225,16 @@ async function main() {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cvx-request-'))
 	const notes = []
 	const v1 = prepareV1()
-	if (v1.reason) notes.push(`v1 rows skipped: ${v1.reason}.`)
 	let cases
 	try {
 		cases = []
 		for (const item of caseList) {
-			if (item.side === 'v1' && v1.reason) continue
 			const out = path.join(dir, `${item.name.replaceAll(' ', '-')}.mjs`)
 			cases.push({ ...item, out, bundle: await buildCase(item, out, v1.root), samples: [] })
 		}
 		const loader = writeLoader(dir)
 
-		// Parity: every case must match the first (v1 eager when v1 is available) exactly.
+		// Parity: every case must match v1 eager exactly.
 		const reference = runChild(loader, cases[0].out, 'check')
 		for (const item of cases.slice(1))
 			assertParity(
@@ -310,7 +305,7 @@ async function main() {
 		'',
 		`Parity: exportArgs()/exportReturns() JSON of all 5 functions, call results and the rejected invalid call match across ${cases.length} cases.`,
 		...notes,
-		`node ${process.version}, ${process.platform} ${process.arch}, ${os.cpus()[0]?.model ?? 'unknown cpu'}, runs=${runs}, warm calls=${warmCalls}; v1 = commit ${V1_COMMIT}; ${versionLine()}`,
+		`node ${process.version}, ${process.platform} ${process.arch}, ${os.cpus()[0]?.model ?? 'unknown cpu'}, runs=${runs}, warm calls=${warmCalls}; v1 = cvx-kit@0.1.35; ${versionLine()}`,
 	)
 	console.log(lines.join('\n'))
 

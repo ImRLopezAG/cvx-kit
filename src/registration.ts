@@ -1,3 +1,4 @@
+import { captureBuilderArgs, rawBuilderArgs, carryBuilderArgs } from './registration-completion'
 // cvx-kit 2 function registration: custom query/mutation/action builders over `k` schemas and native
 // Convex validators. Same customization contract as convex-helpers' customQuery.
 //
@@ -283,9 +284,6 @@ export function kCustomFunctions(options?: KCustomFunctionOptions): KCustomFunct
 	}
 }
 
-/** Raw function arguments, keyed by the native ctx of one invocation. */
-const rawArguments = new WeakMap<object, DefaultFunctionArgs>()
-
 /**
  * The raw arguments of the invocation that produced `ctx`, before the kit applied declared behaviour.
  * Available inside a customization `input` callback; empty for unknown contexts.
@@ -293,7 +291,7 @@ const rawArguments = new WeakMap<object, DefaultFunctionArgs>()
 export function rawFunctionArgs<DataModel extends GenericDataModel>(
 	ctx: GenericQueryCtx<DataModel> | GenericMutationCtx<DataModel> | GenericActionCtx<DataModel>,
 ): DefaultFunctionArgs {
-	return rawArguments.get(ctx) ?? {}
+	return rawBuilderArgs(ctx) ?? {}
 }
 
 /* oxlint-disable anti-slop/no-object-parameters, anti-slop/no-reflect-get, anti-slop/no-unsafe-dictionary-type, anti-slop/no-known-value-widening, anti-slop/no-unknown-parameters -- Registration reads arbitrary user definition records by descriptor so declared accessors stay unread, and classifies undecoded user declarations. */
@@ -587,6 +585,7 @@ function customFnBuilder(
 
 		const finish = async (ctx: any, args: any, added: any) => {
 			const finalCtx = { ...ctx, ...added.ctx }
+			carryBuilderArgs(ctx, finalCtx)
 			// No made args: the handler receives the args object itself, untouched.
 			const finalArgs = hasFields(added.args) ? { ...args, ...added.args } : args
 			const result = await handler(finalCtx, finalArgs)
@@ -618,7 +617,7 @@ function customFnBuilder(
 			const native = nativeDefinition(async (ctx: any, allArgs: any) => {
 				const { keys, run, boundary } = argsState()
 				if (boundary) rejecting(reject, 'filter', () => boundary.preflight(allArgs))
-				rawArguments.set(ctx, allArgs)
+				captureBuilderArgs(ctx, allArgs, keys.includes('_sync') || inputKeys.includes('_sync'))
 				const customArgs = inputKeys.length === 0 ? {} : pick(allArgs, inputKeys)
 				const added = await customInput(
 					ctx,
@@ -648,7 +647,7 @@ function customFnBuilder(
 		}
 		return builder(
 			nativeDefinition(async (ctx: any, args: any) => {
-				rawArguments.set(ctx, args)
+				captureBuilderArgs(ctx, args)
 				return finish(ctx, args, await customInput(ctx, args, extra))
 			}),
 		)

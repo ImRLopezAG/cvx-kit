@@ -1,0 +1,117 @@
+import {
+	mutation,
+	query,
+	internalMutation,
+	internalQuery,
+	type MutationCtx,
+} from './_generated/server'
+import { v } from 'convex/values'
+import { syncEngineMutation } from '../lib/sync/server'
+import { kCustomMutation } from '../lib/registration'
+const args = { run: v.string(), index: v.number(), kind: v.string() }
+const handler = async (ctx: MutationCtx, input: { run: string; index: number; kind: string }) => {
+	await ctx.db.insert('applications', input)
+	return input.index
+}
+export const plain = mutation({ args, returns: v.number(), handler })
+export const ledger = syncEngineMutation(mutation)({
+	args,
+	returns: v.number(),
+	handler,
+})
+export const rows = query({
+	args: { run: v.string() },
+	handler: (ctx, { run }) =>
+		ctx.db
+			.query('applications')
+			.withIndex('by_run', (q) => q.eq('run', run))
+			.take(100),
+})
+
+// These functions and internal controls exist only in the disposable backend fixture.
+export const ledgerOther = syncEngineMutation(mutation)({
+	args,
+	returns: v.number(),
+	handler,
+})
+const noRetention = { scope: () => ({}), retainResults: false }
+export const ledgerOptOut = syncEngineMutation(
+	mutation,
+	noRetention,
+)({
+	args,
+	returns: v.number(),
+	handler,
+})
+export const ledgerPermission = syncEngineMutation(mutation)({
+	args,
+	returns: v.number(),
+	handler: async (ctx, input) => {
+		const permission = await ctx.db
+			.query('permissions')
+			.withIndex('by_run', (q) => q.eq('run', input.run))
+			.unique()
+		if (permission?.revoked) throw new Error('fixture permission revoked')
+		return handler(ctx, input)
+	},
+})
+export const maintain = internalMutation({
+	args: { run: v.string(), clientId: v.string(), legacy: v.boolean() },
+	returns: v.null(),
+	handler: async (ctx, input) => {
+		if (input.legacy) {
+			await ctx.db.insert('sync_engine', {
+				subject: 'reconnect-fixture',
+				clientId: input.clientId,
+				lastSeq: 1,
+				updatedAt: Date.now(),
+				results: [{ seq: 1, result: 903 }],
+			})
+		} else await ctx.db.insert('permissions', { run: input.run, revoked: true })
+		return null
+	},
+})
+export const inspectLedger = internalQuery({
+	args: { clientId: v.string() },
+	handler: async (ctx, input) =>
+		(
+			await ctx.db
+				.query('sync_engine')
+				.withIndex('by_subject_and_clientId', (q) => q.eq('subject', 'reconnect-fixture'))
+				.take(100)
+		).find((row) => row.clientId === input.clientId) ?? null,
+})
+export const metadataSupport = query({
+	args: {},
+	returns: v.object({
+		supported: v.boolean(),
+		name: v.optional(v.string()),
+		componentPath: v.optional(v.string()),
+		error: v.optional(v.string()),
+	}),
+	handler: async (ctx) => {
+		try {
+			const metadata = await ctx.meta.getFunctionMetadata()
+			return {
+				supported: true,
+				name: metadata.name,
+				componentPath: metadata.componentPath,
+			}
+		} catch (error) {
+			return { supported: false, error: String(error) }
+		}
+	},
+})
+
+const nestedBuilder = kCustomMutation(mutation, {
+	args: { payload: v.object({ secret: v.string() }) },
+	input: async (_ctx, input) => {
+		input.payload.secret = 'normalized-by-customization'
+		return { ctx: {}, args: {} }
+	},
+})
+export const ledgerNested = syncEngineMutation(nestedBuilder)({
+	args,
+	returns: v.number(),
+	handler,
+})

@@ -832,7 +832,7 @@ function createAuthCore<DataModel extends GenericDataModel, Role extends string>
 }
 
 /** The minimum a host factory must return; unknown keys pass, the rest of the bundle is the host's contract. */
-const principalContract = memoize(() =>
+const principalContract = /*#__PURE__*/ memoize(() =>
 	k.object({ user: k.object({ id: k.string() }).strip(), tenant: k.string() }).strip(),
 )
 

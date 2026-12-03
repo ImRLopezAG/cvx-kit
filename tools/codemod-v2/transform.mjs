@@ -249,6 +249,25 @@ function rewrite(path, source, program, options) {
 	classifyBindings(ctx, units)
 	prepareGenericHelpers(ctx, units)
 	for (const unit of units) scanUnit(ctx, unit)
+	for (const unit of units)
+		walk(unit.node, (node) => {
+			if (node.type !== 'MemberExpression' || node.computed || node.property.name !== 'error')
+				return
+			if (node.object.type !== 'Identifier' || unit.safeResults.has(node.object.name)) return
+			const binding = resolveBinding(node.object, ctx.parents)
+			const initial = unwrap(binding?.init)
+			const call = initial?.type === 'AwaitExpression' ? unwrap(initial.argument) : initial
+			if (
+				binding?.kind === 'const' &&
+				binding.path?.length === 0 &&
+				call?.type === 'CallExpression' &&
+				call.callee.type === 'MemberExpression' &&
+				!call.callee.computed &&
+				['safeParse', 'safeParseAsync'].includes(call.callee.property.name) &&
+				isSchemaExpression(ctx, call.callee.object)
+			)
+				addManual(ctx, unit, node, 'zod-introspection')
+		})
 	for (const unit of units) scanConsumers(ctx, unit)
 	walk(program, (node) => {
 		const value =
@@ -269,6 +288,20 @@ function rewrite(path, source, program, options) {
 				(property) => !unit.foreignProperties?.has(property),
 			)
 	const left = decideComponents(ctx, units)
+	for (const unit of units)
+		walk(unit.node, (node) => {
+			if (node.type !== 'CallExpression' || node.callee.type !== 'Identifier') return
+			const imported = ctx.imported.get(node.callee.name)
+			if (
+				!['kContract', 'zodContract'].includes(imported?.imported) ||
+				!['cvx-kit', 'cvx-kit/contracts'].includes(imported.source)
+			)
+				return
+			if (isShadowed(node.callee, node.callee.name, ctx.parents)) return
+			const argument = node.arguments[0]
+			if (argument && (left.has(unit) || !isSchemaExpression(ctx, argument)))
+				addManual(ctx, unit, argument, 'contract-schema-unproven')
+		})
 	if (ctx.kConflict && units.some((unit) => unit.edits.length > 0)) {
 		const skipped = [{ ...siteAt(ctx, ctx.kConflict), code: 'k-conflict' }]
 		return result(path, source, 'untouched', { skipped })
@@ -465,6 +498,7 @@ function summarize(
 		else if (unit.edits.length > 0 || unit.kitEdits.length > 0 || unit.getterEdits.length > 0)
 			declarations.rewritten++
 	}
+	if (units.some((unit) => isLeft(unit) && unit.zodRefs > 0)) info.push(...keptZodHints(ctx))
 	if (ctx.options.writtenPositions && edits.length > 0) {
 		const starts = [0]
 		for (let index = 0; index < source.length; index++)
@@ -644,6 +678,20 @@ function collectSchemaPaths(ctx, expression, path, selected = [], seen = new Set
 	if (isSchemaExpression(ctx, node)) {
 		if (selected.length === 0) ctx.schemaPaths.add(path)
 		return
+	}
+	if (node.type === 'CallExpression' && node.callee.type === 'Identifier') {
+		const imported = ctx.imported.get(node.callee.name)
+		if (
+			['kContract', 'zodContract'].includes(imported?.imported) &&
+			['cvx-kit', 'cvx-kit/contracts'].includes(imported.source) &&
+			!isShadowed(node.callee, node.callee.name, ctx.parents)
+		) {
+			if (selected.length === 0)
+				collectSchemaPaths(ctx, node.arguments[0], `${path}.schema`, [], seen)
+			else if (selected[0] === 'schema')
+				collectSchemaPaths(ctx, node.arguments[0], path, selected.slice(1), seen)
+			return
+		}
 	}
 	if (node.type === 'CallExpression' && isDomainContractCallee(ctx, node.callee)) {
 		collectSchemaPaths(ctx, contractDefinition(node.arguments[0]), path, selected, seen)
@@ -988,6 +1036,17 @@ function consumedSchemas(ctx, expression, seen = new Set()) {
 }
 
 /** A file marker only counts actual held Zod declarations, rather than type-only uses. */
+function keptZodHints(ctx) {
+	return ctx.zodDecls
+		.filter((decl) =>
+			decl.specifiers.some(
+				(spec) =>
+					spec.type === 'ImportSpecifier' && (spec.imported.name ?? spec.imported.value) === 'z',
+			),
+		)
+		.map((decl) => ({ ...siteAt(ctx, decl), code: 'kept-zod-import' }))
+}
+
 function keptByMarker(path, source, program, options) {
 	const ctx = createContext(path, source, program, options)
 	collectImports(ctx)
@@ -997,6 +1056,7 @@ function keptByMarker(path, source, program, options) {
 	const held = units.filter((unit) => counted(unit) && unit.zodRefs > 0)
 	for (const unit of units) checkHeldPipes(ctx, unit)
 	return result(path, source, held.length > 0 ? 'kept' : 'untouched', {
+		info: held.length > 0 ? keptZodHints(ctx) : [],
 		declarations: { rewritten: 0, left: held.length },
 		skipped: [
 			...held.map((unit) => ({ ...siteAt(ctx, unit.node), code: 'keep-zod-marker' })),

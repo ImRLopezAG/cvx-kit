@@ -4,6 +4,12 @@ cvx-kit 2 removes Zod from the kit. Apps on cvx-kit 0.1.x (v1) declare schemas w
 
 The steps, in order: [update dependencies](#prerequisites), [run the codemod](#the-codemod), fix what it reports using the [name map](#name-map), the [Zod to `k` map](#zod-to-k-map) and the [behaviour changes](#behaviour-changes), then [verify](#verification-checklist). The `k` API is in [k](k.md) and tables are in [table](table.md).
 
+## Check paginated React screens before migrating
+
+A kit-engine paginated query must be read with `usePaginatedList` from `cvx-kit/react`, or a kit collection. Plain Convex `usePaginatedQuery` can silently lose rows at page boundaries after live inserts because it relies on native pagination journals that the engine's stream executor does not create. This also affects stream-backed 0.1.x endpoints; moving to v2 does not introduce or repair that compatibility gap. Endpoints that directly call native Convex `.paginate()` are unaffected and can keep `usePaginatedQuery`.
+
+Use `convexPaginationOptions()` in the endpoint and forward the complete pagination options, including `endCursor`; preserve `splitCursor` and `pageStatus` in its result. See [reactive paginated lists](client-list.md) for the supported hook and [querying](querying.md) for the range protocol.
+
 ## Prerequisites
 
 | Package          | 2.0 requirement                                      |
@@ -12,16 +18,16 @@ The steps, in order: [update dependencies](#prerequisites), [run the codemod](#t
 | `convex-helpers` | `>=0.1.130 <0.2.0` (peer)                            |
 | `effect`         | `>=4.0.1 <5`, optional; needed for `cvx-kit/effect`  |
 | `react`          | `^18 \|\| ^19`, optional; needed for `cvx-kit/react` |
-| `zod`            | `^4.6.7`, optional; needed only for `cvx-kit/zod`    |
+| `zod`            | `^4.6.7`, optional; needed only for Zod interop    |
 
-Zod is no longer required. Remove it from the app's dependencies once no app code imports it. Keep it if app code still parses external data with Zod or uses `cvx-kit/zod`.
+Zod is no longer required. Remove it from the app's dependencies once no app code imports it. Keep it if app code still parses external data with Zod or uses a `cvx-kit/zod` interop path. Sync is opt-in: it uses optional `@tanstack/db ^1.0.0-rc.1.5`; the Expo adapter also uses optional `expo-sqlite >=15 <59`. These peers are not required for the server migration.
 
 ```sh
 bun add cvx-kit@^2
 # or: npm install cvx-kit@^2
 ```
 
-## Coming from before 0.1.31 or 0.2.0
+## Coming from before 0.1.31 or the pre-2.0 release line 0.2.0
 
 An app moving to 2.0 from a release before 0.1.31 or 0.2.0 also crosses the behaviour changes of those releases. None of them is a type error, so check each one ([upgrading](upgrading.md) has the details):
 
@@ -30,7 +36,7 @@ An app moving to 2.0 from a release before 0.1.31 or 0.2.0 also crosses the beha
 | 0.1.31 | `nestedAudit: 'fold'` is the default: an Effect command nested under an operation that declares an audit callback writes no audit entry of its own; the outermost entry stands for the request. A bulk command that `exec`s one nested command per row used to write one audit entry per row and now writes one. | `createEffectFoundation({ nestedAudit: 'separate' })`, then remove any `nestedAudit` flag from bound contexts.   |
 | 0.1.31 | `projectErrorCause` (and the Effect API adapters' `errors` projection) projects a trusted declared error thrown inside `Effect.gen` (`throw errors.create(...)`) to its `DeclaredFailure` instead of `UnknownFailure`. Clients that matched `UNKNOWN_FAILURE` for those errors now receive the declared code.    | No setting; return `yield* fail(...)` or map the cause yourself if a declared error must stay hidden.            |
 | 0.2.0  | `argumentFailure` decides what an argument rejection throws. Its 0.2.0 default `'legacy'` (`ConvexError({ ZodError })`) is gone in 2.0; the default is `'validation'` (`KValidationError`).                                                                                                                      | `argumentFailure: 'declared'` for the `INVALID_ARGUMENTS` envelope, or a function returning the app's own error. |
-| 0.2.0  | Peer ranges: `zod ^4.6.7` (only for `cvx-kit/zod` in 2.0) and `convex-helpers >=0.1.130 <0.2.0`.                                                                                                                                                                                                                 | None; upgrade the peers.                                                                                         |
+| 0.2.0  | Peer ranges: `zod ^4.6.7` (only for Zod interop in 2.0) and `convex-helpers >=0.1.130 <0.2.0`.                                                                                                                                                                                                                 | None; upgrade the peers.                                                                                         |
 
 ## Name map
 
@@ -46,7 +52,7 @@ Every name exported by cvx-kit 0.1.35, by entry point. Names that are not listed
 | `zid('table')`                                                                                                                                                             | `cvx-kit/zod-table` (and `convex-helpers/server/zod4`) | `k.id('table')`                                                                                                                                                           |
 | `jsonSafeZid('table')`                                                                                                                                                     | `cvx-kit`, `cvx-kit/zod-table`                         | Removed. Use `k.id('table')`; `toJsonSchema` renders ids as strings.                                                                                                      |
 | `zodToConvex(schema)`                                                                                                                                                      | `cvx-kit/zod-table`                                    | Removed. Read `schema.validator` (input side) or `schema.outputValidator` (output side).                                                                                  |
-| `convexToZod(validator)`                                                                                                                                                   | `cvx-kit/zod-table`                                    | Removed from the kit. For a `k` schema use `toZod(schema)` from `cvx-kit/zod`; for a native validator import `convexToZod` from `convex-helpers/server/zod4` in app code. |
+| `convexToZod(validator)`                                                                                                                                                   | `cvx-kit/zod-table`                                    | Removed from the kit. For a `k` schema use `toZod(schema)` from `cvx-kit/zod/core`; for a native validator import `convexToZod` from `convex-helpers/server/zod4` in app code. |
 | `TableBoundary` (type)                                                                                                                                                     | `cvx-kit/zod-table`                                    | `KTableBoundary`                                                                                                                                                          |
 | `VariantBoundaryOptions` (type)                                                                                                                                            | `cvx-kit/zod-table`                                    | `KVariantOptions`                                                                                                                                                         |
 | `VariantTableBoundary` (type)                                                                                                                                              | `cvx-kit/zod-table`                                    | `KVariantTableBoundary`                                                                                                                                                   |
@@ -116,6 +122,10 @@ Signature changes among the kept names:
 
 New in 2.0: `cvx-kit/k` (`k`, `KValidationError` and the schema types, including `AnyKSchema`, `KType` and `KRecordKey`), `cvx-kit/table` (the table builders and types), `cvx-kit/registration` (`kCustomQuery`, `kCustomMutation`, `kCustomAction`, `rawFunctionArgs`, `KCustomBuilder`, `KCustomCtx` and the arg/return types), `cvx-kit/json-schema` (`toJsonSchema`, `JsonSchema`, `JsonSchemaOptions`) and `cvx-kit/zod` (`toZod`, `KZod`). `cvx-kit` adds `k`, `kTable`, `kVariantTable`, the namespace helpers, the `K*` table types, `KCustomBuilder` and `KCustomCtx`. `cvx-kit/querying` exports `KCursorSchema`, the schema type `cursorCodec` accepts.
 
+For optional Zod interop, `cvx-kit/zod/core` provides pure Mini conversion and registry access, and `cvx-kit/zod/classic/core` provides pure classic conversion. Importing either core path does not install schema methods. `installZod()` from `cvx-kit/zod/install` explicitly installs the Mini `.toZod()` method and is idempotent; importing the installer alone does nothing. Existing `cvx-kit/zod` and `cvx-kit/zod/classic` imports still install the Mini method on import. All paths share one registry.
+
+The supported [sync module](sync.md) adds opt-in local collections and queued writes through `cvx-kit/sync`, React integration, and the `sync/server`, `sync/testing`, `sync/browser`, `sync/node`, `sync/sqlite`, `sync/expo` and `sync/auto` subpaths. Existing server applications do not need to adopt sync to migrate.
+
 ## Zod to `k` map
 
 | Zod 4                                                                | `k`                                                                                         | Notes                                                                                                                                                                                                                                  |
@@ -165,7 +175,7 @@ New in 2.0: `cvx-kit/k` (`k`, `KValidationError` and the schema types, including
 | `.normalize(form?)`                                                  | `.overwrite((value) => value.normalize(form))`                                              | a type-preserving normaliser, allowed on table fields                                                                                                                                                                                  |
 | `z.instanceof(ArrayBuffer)`                                          | `k.bytes()`                                                                                 | natively `v.bytes()` where v1 exported `v.any()`                                                                                                                                                                                       |
 | `z.email()`, `z.url()`, `.email()`, `.url()`                         | `k.email()`, `k.url()`, `.email()`, `.url()`                                                | same message and `{ protocol, hostname }` options; Zod's `pattern` and `normalize` options have no `k` form                                                                                                                            |
-| `z.uuid()`, other string formats                                     | `k.string().regex(pattern, message)`                                                        | no helper for these                                                                                                                                                                                                                    |
+| String formats without a matching `k` helper                                     | `k.string().regex(pattern, message)`                                                        | use the matching factory for `uuid`, `ipv4` and `ipv6`; other formats need a regex                                                                                                                                                                                                                    |
 | `.trim()`, `.toLowerCase()`, `.toUpperCase()`, `.overwrite(fn)`      | same                                                                                        | allowed on table fields                                                                                                                                                                                                                |
 | `.refine(fn, message)`, `.refine(fn, { message, path })`             | same                                                                                        | synchronous only; a type-guard `fn` narrows the type, as in Zod                                                                                                                                                                        |
 | `.superRefine((value, ctx) => ctx.addIssue({...}))`                  | `.check((value, ctx) => ctx.addIssue({ message, path?, code? }))`                           |                                                                                                                                                                                                                                        |
@@ -220,6 +230,8 @@ const result = schema.safeParse(input)
 if (!result.success) log(result.issues)
 ```
 
+Include test directories in the codemod run. Assertions such as `expect(result.error.issues)` need `expect(result.issues)` after migration too; the codemod reports `zod-introspection` for these consumers instead of guessing how an assertion should change.
+
 ### Unknown keys
 
 `k.object` strips unknown keys when application code calls `parse`, `safeParse` or Standard Schema `validate`, like `z.object`. Function `args` and `returns`, table fields and writes, `kContract`, contract inputs and results of the command and query registries (Effect ones included), CRUD masks, filters and cursors still reject unknown keys. Native Convex object validators remain closed.
@@ -245,7 +257,7 @@ Contract results reject unknown keys at any depth. In v1 a contract `result: z.o
 result: k.object({ id: k.string() }).strip(), // strips secret, as v1 did
 ```
 
-**If you migrated with the beta.0, beta.1 or beta.2 codemod:** it rewrote every `z.strictObject(...)` and `.strict()` to a plain `k.object(...)`, which was strict then. On beta.3 each of those strips unknown keys under an application `parse`, with no type error, and the source no longer says which ones were strict. Kit boundaries still reject, so only objects parsed directly are affected: validators of server functions, webhooks and other untrusted input outside the kit. The codemod can restore them from the commit before the migration:
+**Before 2.0 history — only for apps migrated with an early prerelease codemod:** it rewrote every `z.strictObject(...)` and `.strict()` to a plain `k.object(...)`, which was strict then. The later prereleases and stable 2.x strip unknown keys under an application `parse`, with no type error, and the source no longer says which ones were strict. Kit boundaries still reject, so only objects parsed directly are affected: validators of server functions, webhooks and other untrusted input outside the kit. The codemod can restore them from the commit before the migration:
 
 ```sh
 npx cvx-kit-codemod-v2 apps packages --restore-strict <pre-migration-ref>          # dry run
@@ -254,7 +266,7 @@ npx cvx-kit-codemod-v2 apps packages --restore-strict <pre-migration-ref> --writ
 
 In this mode it rewrites nothing else. It reads each file as it was at the ref, pairs its Zod object factories with the file's current ones (first by the binding and property path that holds the object and its field names, then by field names alone when they are unique on both sides), and turns each `k.object` whose Zod original was `z.strictObject` or ended in `.strict()` into `k.strictObject`. It lists what it could not do, with line numbers in the file at the ref: `strict-on-reference` (`Base.strict()` on a variable: add `.strict()` to the `k` schema by hand), `strict-unpaired` (the object's fields changed or it moved to another file), `strict-ambiguous` (several objects have the same fields, so the codemod cannot tell which one was strict) and `strict-now-other-policy` (the object now says `.strip()` or `.loose()`, or is a `k.strictObject(...)` with a later policy call). The [codemod's reason codes](#the-codemod) table lists them. Files that did not exist at the ref are left alone, and a second run changes nothing.
 
-Since beta.3, code that depended on `unrecognized_key` from application `parse`/`safeParse` must add `.strict()` or use `k.strictObject`. Existing `.strip()` calls still work and can be removed where their only purpose was to restore Zod's parse behaviour.
+Code that depended on `unrecognized_key` from application `parse`/`safeParse` must add `.strict()` or use `k.strictObject`. Existing `.strip()` calls still work and can be removed where their only purpose was to restore Zod's parse behaviour.
 
 ### Parse returns the input when nothing is normalised
 
@@ -268,7 +280,7 @@ What to do: at each site, pass `{ dropChecks: true }` as the last argument to dr
 
 ### Table boundaries and object spread
 
-As of 2.0.0-rc.4, `defineRelations(tables, declare)` defers the `declare`
+`defineRelations(tables, declare)` defers the `declare`
 callback, table-name checks and relation structure checks until the registry's
 first use. Callback side effects run later, once. Initialization failures are
 cached and rethrown on later uses. Native `kTable.table` and `kVariantTable.table`
@@ -281,7 +293,7 @@ call instead of at push, and a test that does not use relations passes with a
 broken registry. Call `verifyRelations(relations)` in the schema module, as part
 of declaring every registry. See [Registry capture](querying.md#registry-capture-and-private-dtos).
 
-A table boundary's `table`, `schema`, `publicDto` and the other derived members are built on first read. An object spread copies them, so `{ ...table, table: other }` is a working boundary with one member replaced; it builds every boundary of that table at the spread. 2.0.0-beta.0 dropped them in a spread, and the copy failed at first use in relations (`Expected matching discriminated union boundaries`). See [Replacing a member](table.md#replacing-a-member).
+A table boundary's `table`, `schema`, `publicDto` and the other derived members are built on first read. An object spread copies them, so `{ ...table, table: other }` is a working boundary with one member replaced; it builds every boundary of that table at the spread. Before 2.0, the earliest prerelease dropped them in a spread, and the copy failed at first use in relations (`Expected matching discriminated union boundaries`). See [Replacing a member](table.md#replacing-a-member).
 
 ### Kit validation can report what Convex's argument check reported
 
@@ -396,7 +408,7 @@ export const documents = kTable(
 Other table changes:
 
 - `insert(...)`, `update(...)`, `pick` and `omit` take string keys: `documents.insert('secretNote')` instead of `documents.insert({ secretNote: true })`. The codemod rewrites `pick`/`omit` masks on schemas it can prove, but not `insert`/`update` call sites on tables.
-- `table` and the schema boundaries are built lazily on first read, as enumerable accessors. An object spread copies them, so `{ ...documents, table: other }` is a working boundary with `table` replaced; the spread builds every boundary of that table at that point instead of on first use (see [Replacing a member](table.md#replacing-a-member)). Use `withFieldGroups(documents, fieldGroups)` from `cvx-kit/relations` for field groups. In 2.0.0-beta.0 a spread dropped these members, and the first use failed in relations with `Expected matching discriminated union boundaries`; upgrade past that beta.
+- `table` and the schema boundaries are built lazily on first read, as enumerable accessors. An object spread copies them, so `{ ...documents, table: other }` is a working boundary with `table` replaced; the spread builds every boundary of that table at that point instead of on first use (see [Replacing a member](table.md#replacing-a-member)). Use `withFieldGroups(documents, fieldGroups)` from `cvx-kit/relations` for field groups. Before 2.0, the earliest prerelease dropped these members in a spread and failed at first use in relations with `Expected matching discriminated union boundaries`; remove that prerelease workaround when upgrading.
 - Ids need no shared helper registry. v1 kept id metadata in a convex-helpers instance registry, so two installed helper copies could turn an id into `v.any()`; `k.id` is a native `v.id` and has no such requirement.
 - `tools.*` keep ids as `k.id(...)`. `toJsonSchema` renders them as strings, which is what `jsonSafeZid` existed for.
 - A one-value enum, `k.json()`, every nullable/optional ordering, the timestamps and the tenant field are stored exactly as v1 stored them.
@@ -476,7 +488,7 @@ For `const empty = k.object({})`, `k.input<typeof empty>` is `{ readonly [key: s
 - `defineRelations` takes v2 table boundaries. Relation helpers are memoised and immutable.
 - Search option failures are `VALIDATION` errors (see above).
 - DTOs produced by the engine only validate; they do not transform.
-- The Zod-internals fast path and its list of audited Zod versions are gone; any Zod 4 version works with `cvx-kit/zod`.
+- The Zod-internals fast path and its list of audited Zod versions are gone; interop uses the declared Zod peer range, `^4.6.7`.
 
 For nested Convex pagination inputs, import `convexPaginationOptions()` from `cvx-kit/table`. It provides all six Convex pagination fields as a `k` object, replacing a foreign pagination schema without hand-copying fields. It is distinct from the kit's extra pagination controls.
 
@@ -523,11 +535,11 @@ A Standard Schema object captured before the import has no JSON Schema converter
 
 ### Agent tools
 
-`AgentToolRecord.args` is a `k` schema. It implements Standard Schema v1 and parses with `args.parse`. Convert it for the agent library: `toJsonSchema(record.args)` from `cvx-kit/json-schema` for libraries that take JSON Schema, or `toZod(record.args)` from `cvx-kit/zod` for libraries that take Zod. See [agent-tools](agent-tools.md).
+`AgentToolRecord.args` is a `k` schema. It implements Standard Schema v1 and parses with `args.parse`. Convert it for the agent library: `toJsonSchema(record.args)` from `cvx-kit/json-schema` for libraries that take JSON Schema, or `toZod(record.args)` from `cvx-kit/zod/core` for libraries that take Zod. See [agent-tools](agent-tools.md).
 
 ### Zod interop
 
-`toZod(schema)` carries `refine`, `check`, `overwrite`, `transform` and `pipe`, so the Zod schema runs the same callbacks as `k` `parse`. Three differences come from Zod itself and remain: Zod's number rejects `NaN` and `Infinity` where `k.number()` accepts them unless `.finite()` is declared, `z.any()` (the converted `k.custom`) accepts `undefined` where `k` refuses it, and a Zod union takes its first matching member where `k` prefers a member that accepts every key. Import `toZod` from `cvx-kit/zod/classic` for classic Zod with chain methods, or from `cvx-kit/zod` for `zod/mini`. `.catch` is not carried and throws. `toZod` maps a `k` default to Zod's `prefault`, so the default runs through the rest of the chain (normalisers and checks) as it does in `k`; Zod's `default` would skip them. A default declared above a transform or pipe supplies parsed output, so it converts to Zod's `default`. A `partial()` field converts without its default, matching `k`, where a partial field stays omitted.
+`toZod(schema)` carries `refine`, `check`, `overwrite`, `transform` and `pipe`, so the Zod schema runs the same callbacks as `k` `parse`. Three differences come from Zod itself and remain: Zod's number rejects `NaN` and `Infinity` where `k.number()` accepts them unless `.finite()` is declared, `z.any()` (the converted `k.custom`) accepts `undefined` where `k` refuses it, and a Zod union takes its first matching member where `k` prefers a member that accepts every key. Import `toZod` from `cvx-kit/zod/classic/core` for classic Zod with chain methods, or from `cvx-kit/zod/core` for `zod/mini`. `.catch` is not carried and throws. `toZod` maps a `k` default to Zod's `prefault`, so the default runs through the rest of the chain (normalisers and checks) as it does in `k`; Zod's `default` would skip them. A default declared above a transform or pipe supplies parsed output, so it converts to Zod's `default`. A `partial()` field converts without its default, matching `k`, where a partial field stays omitted.
 
 ### Components
 
@@ -552,7 +564,7 @@ const cardPayment = basePayment.extend({ type: k.literal('card'), last4: k.strin
 const payment = k.discriminatedUnion('type', [cardPayment, bankPayment])
 ```
 
-Two errors that earlier betas produced are fixed in 2.0.0-beta.7, so their workarounds can go:
+Before 2.0, early prereleases produced two errors that are now fixed; apps migrated during that period can remove their workarounds:
 
 - `TS2589` (type instantiation is excessively deep) on long `.extend` chains. It appeared at about 33 chained calls; 40 now check.
 - `TS2589`, or `TS5114` (`SupportedNative` referenced circularly), where a query-engine handle (`querying(ctx).tasks`) was passed as a function argument, returned from a context function, or used after an Effect `yield*`. The filter types recursed forever on an unresolved union validator. It did not depend on the number of tables. Building the query inside the handler is no longer required.
@@ -564,6 +576,7 @@ These are not supported in 2.0. `cvx-kit/zod` does not help: it converts `k` to 
 | Construct                                                              | What to do                                                                                                                                                                                                                                           |
 | ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `.catchall(x)`                                                         | Convex stored these as closed objects and rejected the extra keys on write. Use `.loose()` when parse should keep extra keys unchecked, a strict `k.object` with every field declared, or a `k.record(k.string(), value)` field for open-ended keys. |
+| `.and()`, `z.intersection(a, b)` | Compose objects or use the table row schema; see [Intersections](#intersections). |
 | `z.lazy` (recursive schemas)                                           | Restructure: store a bounded depth explicitly (nested objects to a fixed depth), store children as separate rows linked by `k.id`, or store the tree as `k.json()` and check it with `.check(...)`.                                                  |
 | tuples with optional or void positions                                 | Use required positions or change the data model explicitly.                                                                                                                                                                                          |
 | `z.instanceof`                                                         | Use the closest structural schema plus `.refine(...)`, or `k.custom<T>(guard)`. Convex values cannot be class instances except `ArrayBuffer` (`k.bytes()`).                                                                                          |
@@ -575,9 +588,15 @@ These are not supported in 2.0. `cvx-kit/zod` does not help: it converts `k` to 
 | `.meta({...})`                                                         | Use `.describe(text)`.                                                                                                                                                                                                                               |
 | Async refinements and transforms                                       | Move the work into the handler.                                                                                                                                                                                                                      |
 | `.error` on a `safeParse` result, `._zod`, `.def`                      | Read `result.issues`; there are no Zod internals.                                                                                                                                                                                                    |
-| String format helpers other than `email` and `url` (`uuid`, `ipv4`, …) | `k.string().regex(pattern, message)`.                                                                                                                                                                                                                |
+| String formats without a matching `k` helper (for example `cuid`, `ulid`, `hostname`) | `k.string().regex(pattern, message)`.                                                                                                                                                                                                                |
 
 App code that parses external data with Zod (JWT claims, webhook payloads, third-party API responses) is the app's own. It may keep importing `zod`; mark the file with the codemod keep marker. Keep such modules out of the import graph of Convex function modules where possible, because Zod in any imported module puts Zod back into that function's bundle.
+
+### Intersections
+
+There is no direct `k` equivalent of `.and()` or `z.intersection(a, b)`. For objects with disjoint fields, compose their fields with `.extend(...)` or `k.object({ ...a.shape, ...b.shape })`. Review overlapping keys, refinements and transforms explicitly: extending an object replaces overlapping fields, whereas a Zod intersection validates both sides. Preserve both sides' checks by hand where needed; the codemod reports `intersection` instead of guessing.
+
+For a complete table row, use `<table>.schema`, which already includes `_id` and `_creationTime`. For example, replace `z.array(eventSchema.and(z.object({ _id: zid('events'), _creationTime: z.number() })))` with `k.array(events.schema)` when `events` is that table boundary.
 
 ### Schemas shared with Zod libraries
 
@@ -590,18 +609,18 @@ export const invoiceInput = k.object({ number: k.string().trim().min(1), total: 
 
 // apps/web/src/invoice-form.tsx: a library that takes Zod
 import { zodResolver } from '@hookform/resolvers/zod'
-import { toZod } from 'cvx-kit/zod/classic'
-import { toZod as toMiniZod } from 'cvx-kit/zod'
+import { toZod } from 'cvx-kit/zod/classic/core'
+import { toZod as toMiniZod } from 'cvx-kit/zod/core'
 import { invoiceInput } from '@acme/shared/invoice'
 const resolver = zodResolver(toZod(invoiceInput)) // classic Zod
 const tool = { inputSchema: toMiniZod(invoiceInput) } // zod/mini, for libraries that take any Zod 4 schema
 ```
 
-The classic entry imports named constructors: the one-field bundle test measures 219,220 Zod bytes, including English error messages and zero non-English locale bytes, versus 79,065 bytes for Mini with no locales. Passing the whole namespace retains 771,692 Zod bytes in that test; a consumer measured 754 KB. The deprecated `toZod(schema, { zod: z })` option from `cvx-kit/zod` remains supported, but keeps all of Zod in the bundle.
+The classic entry imports named constructors: the one-field bundle test measures 219,220 Zod bytes, including English error messages and zero non-English locale bytes, versus 79,065 bytes for Mini with no locales. Passing the whole namespace retains 771,692 Zod bytes in that test; a consumer measured 754 KB. The deprecated `toZod(schema, { zod: z })` option from `cvx-kit/zod/core` remains supported, but keeps all of Zod in the bundle.
 
 Refinements, checks, normalisers, transforms and pipes are carried, so the Zod copy runs the same callbacks as the `k` schema; [Zod interop](#zod-interop) lists the three differences that remain. `.catch` is not carried. There is no conversion from Zod to `k`, which is why the `k` schema is the source. Keep `cvx-kit/zod` out of Convex function modules; it belongs where the Zod library is called.
 
-The codemod follows this pattern. When a file passes a schema to a third-party library (a call whose callee chain starts at an import that is not `zod`, `cvx-kit`, `convex` or `convex-helpers`), it leaves that schema and everything it references in Zod and reports `zod-consumer`. When the schema comes from another file of the run, it rewrites the schema there and reports the consumer site as `zod-consumer-import`: use the schema directly for a Standard Schema consumer, or wrap the argument in `toZod(schema)` from `cvx-kit/zod/classic` for a library that needs classic Zod.
+The codemod follows this pattern. When a file passes a schema to a third-party library (a call whose callee chain starts at an import that is not `zod`, `cvx-kit`, `convex` or `convex-helpers`), it leaves that schema and everything it references in Zod and reports `zod-consumer`. When the schema comes from another file of the run, it rewrites the schema there and reports the consumer site as `zod-consumer-import`: use the schema directly for a Standard Schema consumer, or wrap the argument in `toZod(schema)` from `cvx-kit/zod/classic/core` for a library that needs classic Zod.
 
 #### oRPC validation and OpenAPI
 
@@ -637,7 +656,9 @@ In a file that keeps Zod, import it as a namespace:
 import * as z from 'zod' // not: import { z } from 'zod'
 ```
 
-The named `{ z }` import keeps Zod's whole namespace object in the bundle, locale tables and JSON Schema converters included. Measured in the Accord trial of this release, not by the kit's own benchmarks: one service file bundled alone held 733 KB of Zod with `import { z }` and 194 KB with `import * as z`. One `import { z }` anywhere in a bundle, including in a dependency, keeps the whole namespace, which cost about 520 KB per function bundle there (737 KB against 213 KB). Check dependencies too: Accord's bundles stayed at 737 KB after its own files were changed, because one dependency still imports `{ z }`. The `import { z } from 'zod'` lines elsewhere in this guide show v1 code.
+For kept or mixed files with a named `{ z }` import, the codemod prints `kept-zod-import` with this advice; it leaves the import and keep-marker decision to you. A separate migration dry run measured 95 Zod inputs and an 823 KB HTTP bundle when that file retained the named import. These are workload measurements, not guaranteed savings.
+
+The named `{ z }` import keeps Zod's whole namespace object in the bundle, locale tables and JSON Schema converters included. Measured in one production application during this release trial, not by the kit's own benchmarks: one service file bundled alone held 733 KB of Zod with `import { z }` and 194 KB with `import * as z`. One `import { z }` anywhere in a bundle, including in a dependency, keeps the whole namespace, which cost about 520 KB per function bundle there (737 KB against 213 KB). Check dependencies too: That application's bundles stayed at 737 KB after its own files were changed, because one dependency still imports `{ z }`. The `import { z } from 'zod'` lines elsewhere in this guide show v1 code.
 
 With `import * as z from 'zod/mini'`, no locale is loaded by default, so issues without a custom message read `Invalid input`. Call `z.config(z.locales.en())` once to enable English messages.
 
@@ -647,15 +668,15 @@ The codemod rewrites the mechanical majority of call sites and reports every sit
 
 ```sh
 # 1. Dry run: writes nothing except the optional report
-npx cvx-kit-codemod-v2 convex src --report codemod-report.json
+npx cvx-kit-codemod-v2 convex src test --report codemod-report.json
 
 # 2. Review the summary and the report, then write
-npx cvx-kit-codemod-v2 convex src --write --report codemod-report.json
+npx cvx-kit-codemod-v2 convex src test --write --report codemod-report.json
 ```
 
 From a cvx-kit checkout, `node path/to/cvx-kit/tools/codemod-v2/index.mjs` is the same program.
 
-Options: `--write` writes the files (without it nothing is written), `--report <file>` writes the JSON report, `--ext ts,tsx,mts` sets the extensions, `--no-getters` keeps function `args` and `returns` as data properties, `--native-number-bounds` omits the added `.finite()` on `k.number()` (see [Numbers](#numbers-accept-nan-and-infinity)), `--ignore <glob…>` skips paths, `--include-packages-without-kit` also rewrites packages that do not depend on cvx-kit, and `--help` prints the options. `node_modules`, `dist`, `build`, `.next`, `_generated`, `.git` and `.d.ts` files are always skipped. Run it on a clean working tree so the diff is reviewable. Running it twice changes nothing the second time. Pass every directory of the app in one run: the codemod reads all the files twice, so type helpers on imported schemas are judged with the whole run in view. `--no-strip-parsed` is accepted as a deprecated no-op and prints one line to stderr; it is omitted from help.
+Options: `--write` writes the files (without it nothing is written), `--report <file>` writes the JSON report, `--ext ts,tsx,mts` sets the extensions, `--no-getters` keeps function `args` and `returns` as data properties, `--native-number-bounds` omits the added `.finite()` on `k.number()` (see [Numbers](#numbers-accept-nan-and-infinity)), `--ignore <glob…>` skips paths, `--include-packages-without-kit` also rewrites packages that do not depend on cvx-kit, and `--help` prints the options. `node_modules`, `dist`, `build`, `.next`, `_generated`, `.git` and `.d.ts` files are always skipped. Run it on a clean working tree so the diff is reviewable. Running it twice on unchanged migrated source makes no further edits; unresolved manual sites remain reported until fixed. Manual edits can enable more conversion on the next run. Pass every directory of the app, including tests (`test`, `tests` or your project's equivalent), in one run: the codemod reads all the files twice, so type helpers on imported schemas are judged with the whole run in view. `--no-strip-parsed` is accepted as a deprecated no-op and prints one line to stderr; it is omitted from help.
 
 By default each file uses its nearest ancestor `package.json`, including one above the working directory. Packages must list `cvx-kit` in `dependencies`, `devDependencies`, `peerDependencies` or `optionalDependencies`, or be named `cvx-kit`. A package whose files import only client entries of the kit (`cvx-kit/react`, `cvx-kit/client`) is treated the same way, because its Zod (forms, API clients) does not reach Convex. Other packages are left `untouched`, with one informational `package-without-cvx-kit` entry per file and a unique `packagesWithoutKit` directory list in the report and summary. Pass `--include-packages-without-kit` to include them. Files with no manifest within that boundary are processed as before. This boundary does not apply to `--restore-strict`.
 
@@ -693,6 +714,9 @@ The report holds `packagesWithoutKit` (skipped package directories), `summary` (
 
 | Reason code                  | Meaning                                                                                                                                                                                                                                       | What to do                                                                                                                                      |
 | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `contract-schema-unproven` | A renamed contract receives a schema not proved to migrate. | Convert this schema to `k` (include its source file in the run) before passing it to `kContract`; the renamed call still needs manual migration. |
+| `intersection` | `.and()` or `z.intersection(...)` has no direct `k` form. | Compose object fields with `.extend` or `k.object`, or use `<table>.schema` for complete rows; review checks and overlapping fields. See [Intersections](#intersections). |
+| `kept-zod-import` | A kept or mixed file retains a named `{ z }` import (informational). | If this file intentionally keeps Zod, add `// cvx-kit-codemod: keep-zod` and prefer `import * as z from 'zod'` to avoid retaining the whole named namespace; measure the resulting bundle. |
 | `catchall`                   | `.catchall()` (`z.looseObject` and `.passthrough()` are rewritten to `k.looseObject` and `.loose()`)                                                                                                                                          | Decide per site; see [No v2 form](#constructs-with-no-v2-form).                                                                                 |
 | `catch`                      | `.catch(...)` whose callback reads Zod's `ctx.value` or `ctx.error`, or has no single argument                                                                                                                                                | Read `input` and `issues` instead; `k` passes `{ issues, input }`.                                                                              |
 | `recursive`                  | `z.lazy`                                                                                                                                                                                                                                      | Spell out finite levels, or use `k.json()` for a JSON value and check application rules explicitly.                                             |
@@ -705,7 +729,7 @@ The report holds `packagesWithoutKit` (skipped package directories), `summary` (
 | `transform-issue`            | a `.transform` callback using its context other than `ctx.addIssue({ code: 'custom', message, path? })`                                                                                                                                       | Use `ctx.addIssue({ message, path?, code? })` and `return k.NEVER`.                                                                             |
 | `meta`                       | `.meta(...)`                                                                                                                                                                                                                                  | `.describe(text)`.                                                                                                                              |
 | `brand`                      | `.brand()`                                                                                                                                                                                                                                    | Remove; brand in app types if needed.                                                                                                           |
-| `string-format`              | `z.uuid()`, `z.iso.time()`, other formats; `z.email()`/`z.url()` with a `pattern` or `normalize` option                                                                                                                                       | `k.string().regex(...)`.                                                                                                                        |
+| `string-format`              | Unsupported formats or UUID version options; `z.email()`/`z.url()` with a `pattern` or `normalize` option                                                                                                                                       | `k.string().regex(...)`.                                                                                                                        |
 | `iso-options`                | `z.iso.datetime(...)` with options other than `{ offset: true }`, or `z.iso.date(...)` with any argument                                                                                                                                      | `k.isoDateTime()`/`k.isoDate()` take no options; add a `.regex` or `.refine` for the rule you need.                                             |
 | `void-position`              | `z.void()` anywhere but as the `returns` of a function definition (an object with a `handler`) or the `result` of a contract operation, or with arguments                                                                                     | Make the field `.optional()`; use `k.void()` only in `returns`.                                                                                 |
 | `enum-unproven`              | `z.enum(x)` where `x` is a constant, object or enum the codemod cannot show to hold only strings (a numeric enum, mixed values, an import outside the run)                                                                                    | `k.enum` of string values; for numbers, a `k.union` of `k.literal`s.                                                                            |
@@ -834,7 +858,7 @@ No data migration is expected: the stored shape and indexes are unchanged. If `n
 
   ```sh
   npx esbuild convex/documents.ts --bundle --platform=browser --format=esm \
-    --conditions=convex,module --external:node:* --metafile=/tmp/meta.json --outfile=/tmp/out.mjs
+    --conditions=convex,module '--external:node:*' --metafile=/tmp/meta.json --outfile=/tmp/out.mjs
   node -e "const m=require('/tmp/meta.json');console.log(Object.keys(m.inputs).filter((p)=>/node_modules\/(zod|convex-helpers\/server\/zod)/.test(p)))"
   ```
 
@@ -846,7 +870,7 @@ No data migration is expected: the stored shape and indexes are unchanged. If `n
 ## Client-side changes
 
 - Validation failures arrive as `ConvexError` with `data: { code: 'VALIDATION', issues: [{ path, code, message }] }`. Structural failures raised by Convex keep Convex's own error. An error contract decodes only the codes it declares, so read `error.data` directly for validation failures. See [client-failures](client-failures.md).
-- Forms: `k` schemas implement Standard Schema v1, so form libraries that accept Standard Schema (for example TanStack Form) take them directly, including `documents.commandInput`. Libraries that need Zod can use `toZod(schema)` from `cvx-kit/zod`, or `toZod(schema)` from `cvx-kit/zod/classic` for classic Zod; refinements and transforms are carried. See [Schemas shared with Zod libraries](#schemas-shared-with-zod-libraries).
+- Forms: `k` schemas implement Standard Schema v1, so form libraries that accept Standard Schema (for example TanStack Form) take them directly, including `documents.commandInput`. Libraries that need Zod can use `toZod(schema)` from `cvx-kit/zod/core`, or `toZod(schema)` from `cvx-kit/zod/classic/core` for classic Zod; refinements and transforms are carried. See [Schemas shared with Zod libraries](#schemas-shared-with-zod-libraries).
 - Frontend Zod schemas that are not shared with Convex code do not need to change.
 - Ids typed `Id<'table'>` on input: pass ids from query results or the generated data model, not plain strings.
 
@@ -854,7 +878,7 @@ No data migration is expected: the stored shape and indexes are unchanged. If `n
 
 The benchmark record is `docs/benchmarks/validators.md` in the repository. On one consumer app's finance-contract schema graph (350 schemas), declaring the schemas on import fell from 23.44 ms with classic Zod to 4.78 ms with `k` (79.6% lower), and retained heap from 10.56 MB to 1.61 MB. On the representative benchmark app a function module's bundle fell from 815.8 KB to 220.6 KB and its load time from 28.34 ms to 7.97 ms.
 
-## rc.5 cursor changes
+## Cursor migration
 
 Set `CVX_QUERY_CURSOR_SECRET` to 64 hex characters from 32 random bytes for a
 single-key setup. The rotation pair `CVX_QUERY_CURSOR_KEYS_JSON` and
@@ -868,3 +892,8 @@ must still be synchronous. Native Web Crypto replaces the former AES-SIV codec.
 Format 2 rejects previous tokens, so restart pagination after upgrading.
 Finished child pages return `continueCursor: ""`; sending it back rejects before
 row reads. Root pages still return sealed cursors, including finished pages.
+
+A background job that stores a kit cursor in a table and resumes from it (an
+export, a backfill) holds a previous-format token after the upgrade. Its next
+run throws `CursorError`. Let such jobs finish before deploying, or catch
+`CursorError` in the job and restart it from the beginning.

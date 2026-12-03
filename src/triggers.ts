@@ -121,4 +121,4 @@ export function timestamps<DataModel extends GenericDataModel>(
 }
 
 // Strip: the post-image carries every stored field; only the tenant is checked here.
-const tenantDocument = k.object({ tenant: k.string().min(1) }).strip()
+const tenantDocument = /*#__PURE__*/ (() => k.object({ tenant: k.string().min(1) }).strip())()

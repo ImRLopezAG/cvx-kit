@@ -13,7 +13,7 @@ import {
 	writeFileSync,
 } from 'node:fs'
 import { createServer } from 'node:net'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 import {
@@ -28,7 +28,7 @@ const settings = {
 	rows: '1000,10000',
 	runs: '50',
 	prefetch: '100',
-	output: '/tmp/rc5/results.json',
+	output: join(mkdtempSync(join(tmpdir(), 'cvx-perdoc-results-')), 'results.json'),
 	experiments: 'none',
 }
 for (let i = 0; i < args.length; i += 2) {

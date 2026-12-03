@@ -2516,7 +2516,7 @@ function optionsOf(union: KType): readonly KType[] {
 }
 
 /** A table export's index lists, read with unknown export keys stripped. */
-const indexExport = once(() => {
+const indexExport = /*#__PURE__*/ once(() => {
 	const searchIndex = k
 		.object({
 			indexDescriptor: k.string(),
@@ -2535,7 +2535,7 @@ const indexExport = once(() => {
 		.strip()
 })
 
-const groupDefinitions = once(() => k.record(k.string(), k.array(k.string()).min(1)))
+const groupDefinitions = /*#__PURE__*/ once(() => k.record(k.string(), k.array(k.string()).min(1)))
 
 /** A table's own field-group data, read by descriptor so no caller accessor runs. */
 function declaredGroups(table: RelationTable): Readonly<Record<string, string[]>> {
@@ -2547,7 +2547,7 @@ function declaredGroups(table: RelationTable): Readonly<Record<string, string[]>
 	return groupDefinitions()['~parseStrict'](declared)
 }
 
-const groupSelection = once(() =>
+const groupSelection = /*#__PURE__*/ once(() =>
 	k.strictObject({
 		fieldGroups: k.record(k.string(), k.enum(['required', 'if-permitted'])).optional(),
 		relations: k.record(k.string(), k.any()).optional(),

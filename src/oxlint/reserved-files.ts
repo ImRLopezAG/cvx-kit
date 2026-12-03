@@ -130,6 +130,10 @@ function provenance(
 			}
 	}
 	function imported(source: string, name: string): string | null {
+		if (source === 'cvx-kit/sync/server') {
+			if (name === '*') return `namespace:${source}`
+			return name === 'syncEngineKTable' ? 'shapeFactory' : null
+		}
 		if (
 			[
 				'cvx-kit',

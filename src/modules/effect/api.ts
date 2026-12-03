@@ -95,6 +95,8 @@ type Reserved = 'args' | 'returns' | 'handler' | 'skipConvexValidation'
  * constructors): `args` and `returns` accept `k` schemas and native validators, and the customization's
  * context, made args and extra options are retained.
  */
+declare const effectApiParameters: unique symbol
+
 export type EffectApiBuilder<
 	Kind extends 'query' | 'mutation' | 'action',
 	CustomArgs extends PropertyValidators,
@@ -108,6 +110,18 @@ export type EffectApiBuilder<
 	Added = {},
 	Initialized = {},
 > = {
+	/** Type witness used by adapters that retain service requirements. No runtime property. */
+	readonly [effectApiParameters]?: [
+		CustomArgs,
+		CustomCtx,
+		CustomMadeArgs,
+		InputCtx,
+		Visibility,
+		ExtraArgs,
+		Services,
+		Added,
+		Initialized,
+	]
 	<
 		Args extends KArgs | void = void,
 		Returns extends KReturns | void = void,

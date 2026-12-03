@@ -13,6 +13,7 @@ assert.deepEqual(Object.keys(queryingPublic).sort(), [
 	'SearchError',
 	'createQueryEngine',
 	'queryFailureContract',
+	'registerQueryReader',
 ])
 for (const path of ['cvx-kit/querying/security', 'cvx-kit/querying/search'])
 	await assert.rejects(import(path), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' })

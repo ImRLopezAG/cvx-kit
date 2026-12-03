@@ -1,5 +1,11 @@
 // Fix sentences shared by the JSON report and text summary. The guide table is checked in tests.
 export const REPORT_FIXES = {
+	'kept-zod-import':
+		'If this file intentionally keeps Zod, add `// cvx-kit-codemod: keep-zod` and prefer `import * as z from \'zod\'` to avoid retaining the whole named namespace; measure the resulting bundle.',
+	intersection:
+		'Compose object fields with `.extend` or `k.object`, or use `<table>.schema` for complete rows; review checks and overlapping fields. See [Intersections](#intersections).',
+	'contract-schema-unproven':
+		'Convert this schema to `k` (include its source file in the run) before passing it to `kContract`; the renamed call still needs manual migration.',
 	catchall: 'Decide per site; see [No v2 form](#constructs-with-no-v2-form).',
 	catch: 'Read `input` and `issues` instead; `k` passes `{ issues, input }`.',
 	recursive:

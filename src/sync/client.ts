@@ -26,7 +26,11 @@ const closeListeners = new WeakMap<KitClient, Set<() => void>>()
 const closedClients = new WeakSet<KitClient>()
 const clientErrors = new WeakMap<
 	KitClient,
-	{ error?: LocalClientError; listeners: Set<() => void> }
+	{
+		error?: LocalClientError
+		reconciliations: Map<object, LocalClientError>
+		listeners: Set<() => void>
+	}
 >()
 /** Shared socket failures are observable independently of any one query's refusal. */
 export function subscribeClientError(client: KitClient, listener: () => void) {
@@ -36,7 +40,10 @@ export function subscribeClientError(client: KitClient, listener: () => void) {
 		state.listeners.delete(listener)
 	}
 }
-export const clientError = (client: KitClient) => clientErrors.get(client)?.error
+export const clientError = (client: KitClient) => {
+	const state = clientErrors.get(client)
+	return state?.error ?? state?.reconciliations.values().next().value
+}
 /** Observe terminal SDK ownership, independently of connection/reconnect state. */
 export function subscribeClientClose(client: KitClient, listener: () => void): () => void {
 	if (closedClients.has(client)) {
@@ -295,6 +302,7 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 	if (previous) return previous
 	const failures = clientErrors.get(client) ?? {
 		error: undefined,
+		reconciliations: new Map<object, LocalClientError>(),
 		listeners: new Set<() => void>(),
 	}
 	clientErrors.set(client, failures)
@@ -657,9 +665,19 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 		boundary.mutation = (ref, args) =>
 			new Promise((resolve, reject) => {
 				let timer: ReturnType<typeof setTimeout> | undefined
+				let reconciliation: object | undefined
 				const clear = () => {
 					if (timer) clearTimeout(timer)
 					closers.delete(cancel)
+					if (reconciliation && failures.reconciliations.delete(reconciliation)) {
+						for (const listener of failures.listeners) {
+							try {
+								listener()
+							} catch {
+								/* Isolate host observers while publishing recovery. */
+							}
+						}
+					}
 				}
 				const cancel = () => {
 					clear()
@@ -680,6 +698,7 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 					const pending = mutation(ref, args)
 					const manager = base?.requestManager
 					const request = id === undefined ? undefined : manager?.inflightRequests?.get(id)
+					reconciliation = request
 					// A replayed reply can follow a transition already covering its commit.
 					// Convex 1.51 only drains Completed requests on the next transition.
 					// Reuse that exact drain + notification, never infer success from rows
@@ -709,10 +728,13 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 									return
 								}
 							} catch (cause) {
-								failures.error = new LocalClientError(
-									'Failed to reconcile a completed native mutation',
-									'NATIVE_RECONCILIATION_FAILED',
-									{ cause },
+								failures.reconciliations.set(
+									request,
+									new LocalClientError(
+										'Failed to reconcile a completed native mutation',
+										'NATIVE_RECONCILIATION_FAILED',
+										{ cause },
+									),
 								)
 								for (const listener of failures.listeners) {
 									try {

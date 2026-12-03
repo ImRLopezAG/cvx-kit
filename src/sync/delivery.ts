@@ -720,35 +720,42 @@ export function deliveryQueue(config: {
 						// atomically; existing writes keep their original ledger envelopes.
 						if (config.serverLedger && !state.engine)
 							state.engine = { clientId: crypto.randomUUID(), next: 1 }
-						pruneFailed(state)
-						pruneOutcomes(state)
-						const value = change(state)
-						pruneOutcomes(state)
-						// Retain terminal evidence for this reconciliation even when the host
-						// configured zero retention; callers still receive the native error.
-						const failures = state.failed
-						const settled = structuredClone(
-							[...state.entries, ...state.failed].filter(
-								(row): row is SettledWrite => row.settled !== undefined,
-							),
-						)
+						const collected = new Map<string, SettledWrite>()
 						const picked = (row: SyncQueuedWrite | SyncFailedWrite) =>
 							row.settled &&
 							!row.settled.unknown &&
 							row.issuedBy &&
 							(pickups.get(row.id) === row.issuedBy ||
 								receipts.get(row.id)?.issuedBy === row.issuedBy)
+						function collectOwn() {
+							for (const row of [...state.entries, ...state.failed])
+								if (picked(row) && row.settled)
+									collected.set(row.id, structuredClone({ ...row, settled: row.settled }))
+							state.entries = state.entries.filter((row) => !picked(row))
+							state.failed = state.failed.filter((row) => {
+								if (!picked(row)) return true
+								const retained = row.settled?.diagnostic !== false
+								delete row.settled
+								delete row.issuedBy
+								return retained
+							})
+						}
+						// Pickup is part of this transaction, before TTL/count/byte eviction.
+						// Promise settlement still waits for the committed detached evidence below.
+						collectOwn()
+						pruneFailed(state)
+						pruneOutcomes(state)
+						const value = change(state)
+						pruneOutcomes(state)
+						const failures = state.failed
+						for (const row of [...state.entries, ...state.failed])
+							if (row.settled)
+								collected.set(row.id, structuredClone({ ...row, settled: row.settled }))
+						const settled = [...collected.values()]
+						collectOwn()
 						state.entries = state.entries.filter(
-							(row) =>
-								!picked(row) && !(row.settled && Date.now() - row.settled.at >= settledMaxAgeMs),
+							(row) => !row.settled || Date.now() - row.settled.at < settledMaxAgeMs,
 						)
-						state.failed = state.failed.filter((row) => {
-							if (!picked(row)) return true
-							const retained = row.settled?.diagnostic !== false
-							delete row.settled
-							delete row.issuedBy
-							return retained
-						})
 						pruneFailed(state)
 						const remaining = new Set(state.entries.map((row) => row.id))
 						const removed = previous.filter((id) => !remaining.has(id))

@@ -105,6 +105,7 @@ export type KitWriteState = Readonly<{
 }>
 export type DeliveryDefinition = {
 	targets: Set<string>
+	optimistic?: boolean
 	activate(
 		args: DefaultFunctionArgs,
 		localId: string,
@@ -1374,6 +1375,17 @@ export function deliveryQueue(config: {
 			;({ receipts, calls, listeners: outcomeListeners } = logical)
 			terminalSets = [...new Set([config.storage, storageIdentity, callerOwner])].map(terminalScope)
 			if (observing) for (const observers of terminalSets) observers.add(observeTerminal)
+		},
+		needsPreparation(target: string) {
+			if (![...definitions.values()].some((definition) => definition.optimistic)) return false
+			// The initial load already owns this read; a known-empty queue needs no barrier.
+			if (!loaded) return true
+			return cached.entries.some(
+				(entry) =>
+					isDelivery(entry) &&
+					definitions.get(entry.fingerprint)?.optimistic &&
+					entry.targets.includes(target),
+			)
 		},
 		async prepare() {
 			await ready

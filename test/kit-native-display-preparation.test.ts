@@ -331,7 +331,7 @@ for (const sdk of ['simple', 'react'] as const) {
 			})
 	for (const resultKind of ['array', 'object', 'page'] as const)
 		for (const order of ['saved-first', 'live-first', 'anonymous-first'] as const)
-			test(`${sdk} ${resultKind} ${order} holds saved display for predictions while live display bypasses storage`, async () => {
+			test(`${sdk} ${resultKind} ${order} read-only saved display does not wait for outbox storage`, async () => {
 				const net = nativeClient(sdk),
 					storage = memoryAdapter()
 				let releaseOutbox!: () => void, releaseRead!: () => void
@@ -401,11 +401,11 @@ for (const sdk of ['simple', 'react'] as const) {
 					if (order === 'saved-first') {
 						releaseRead()
 						await microtasks()
-						// The base exists internally, but no subscriber may receive it before replay.
+						// No declarations can predict here; a pending outbox cannot hide a readable snapshot.
 						expect.soft(rows.toArray.map((row) => row._id)).toEqual(['saved'])
-						expect.soft(frames).toEqual([])
-						expect.soft(projected.toArray).toEqual([])
-						expect.soft(rows.utils.getState().status).toBe('loading')
+						expect.soft(frames).toContainEqual(['saved'])
+						expect.soft(projected.toArray.map((row) => row._id)).toEqual(['saved'])
+						expect.soft(rows.utils.getState().status).toBe('historical')
 					}
 					net.open()
 					if (order !== 'anonymous-first') {
@@ -429,8 +429,9 @@ for (const sdk of ['simple', 'react'] as const) {
 					releaseRead()
 					await microtasks()
 					if (order === 'anonymous-first') {
-						expect.soft(frames).toEqual([])
-						expect.soft(rows.utils.getState().status).toBe('loading')
+						expect.soft(frames).toContainEqual(['saved'])
+						expect.soft(projected.toArray.map((row) => row._id)).toEqual(['saved'])
+						expect.soft(rows.utils.getState().status).toBe('historical')
 						releaseOutbox()
 						await microtasks()
 						expect.soft(rows.toArray.map((row) => row._id)).toEqual(['saved'])
@@ -539,3 +540,57 @@ for (const sdk of ['simple', 'react'] as const) {
 			}
 		})
 }
+
+for (const sdk of ['simple', 'react'] as const)
+	test(`${sdk} mutation without optimistic prediction does not hold saved publication for outbox`, async () => {
+		const net = nativeClient(sdk),
+			storage = memoryAdapter()
+		await storage.write(
+			'A',
+			JSON.stringify([1, 'A', 'collection', 'preparation:list', 'rows', null, '', '{}', true]),
+			JSON.stringify([{ _id: 'saved', text: 'saved' }]),
+		)
+		let release!: () => void
+		const gate = new Promise<void>((resolve) => {
+			release = resolve
+		})
+		const adapter: SyncPersistence = {
+			...storage,
+			async outbox(scope, change, select) {
+				await gate
+				return storage.outbox!(scope, change, select)
+			},
+		}
+		const kit = createKit({ client: net.client, adapter, scope: 'A' })
+		const rows = kit.collection({
+			id: 'rows',
+			query: list,
+			mutations: {
+				rename: makeFunctionReference<'mutation', { text: string }, null>('preparation:rename'),
+			},
+		})
+		const frames: string[][] = []
+		const source = rows.subscribeChanges(() => frames.push(rows.toArray.map((row) => row._id)))
+		const projected = createLiveQueryCollection((q) =>
+			q.from({ row: rows }).select(({ row }) => ({ ...row })),
+		)
+		const dependent = projected.subscribeChanges(() => {})
+		try {
+			void rows.preload().catch(() => {})
+			await expect.poll(() => frames.some((frame) => frame.includes('saved'))).toBe(true)
+			await expect.poll(() => projected.toArray.map((row) => row._id)).toEqual(['saved'])
+			expect(rows.utils.getState().status).toBe('historical')
+			expect(net.mutations()).toEqual([])
+		} finally {
+			release()
+			source.unsubscribe()
+			dependent.unsubscribe()
+			await projected.cleanup()
+			await kit.close().catch(() => {})
+			const closing = net.client.close()
+			try {
+				net.open()
+			} catch {}
+			await closing
+		}
+	})

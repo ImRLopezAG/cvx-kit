@@ -1499,7 +1499,8 @@ function collectionForSession<
 								for (const release of historicalPublications) release()
 								releasePublication()
 							}
-							await runtime.queue.prepare()
+							if (!historical || runtime.queue.needsPreparation(options.id))
+								await runtime.queue.prepare()
 						})
 						.finally(releasePublication)
 					void accepted.catch(() => {})
@@ -1933,6 +1934,7 @@ function collectionForSession<
 			})
 			runtime.queue.register(registration, {
 				targets,
+				optimistic: !!config.optimistic,
 				activate(input, localId, answer, retry, predictionError, restoredTargets, request) {
 					const prepared = deferred<void>()
 					const retained: { unsubscribe(): void }[] = []

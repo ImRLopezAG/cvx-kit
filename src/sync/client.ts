@@ -241,6 +241,7 @@ type NativeSync = {
 	hasSyncedPastLastReconnect(): boolean
 	addOnTransitionHandler(listener: () => void): () => void
 	state: {
+		hasSyncedPastLastReconnect?(): boolean
 		identityVersion: number
 		setAuth?: (...args: never[]) => void
 		setAdminAuth?: (...args: never[]) => void
@@ -358,7 +359,8 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 			return (
 				(!auth || (base.state.hasAuth?.() === true && base.state.identityVersion > 0)) &&
 				state.isWebSocketConnected &&
-				base.hasSyncedPastLastReconnect() &&
+				((!authoritative && base.state.hasSyncedPastLastReconnect?.()) ||
+					base.hasSyncedPastLastReconnect()) &&
 				base.state.identityVersion === base.remoteQuerySet.version.identity &&
 				(!authoritative ||
 					(!mutationsInFlight(client) &&

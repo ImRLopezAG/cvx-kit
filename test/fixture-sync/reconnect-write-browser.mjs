@@ -7,7 +7,9 @@ import { indexedDbAdapter } from '../../src/sync/browser'
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const timestamp = (n) => btoa(String.fromCharCode(n & 255, (n >> 8) & 255, 0, 0, 0, 0, 0, 0))
 /** Actual SDK reconnect; controlled server deduplicates requests before delayed replies. */
-export async function reconnectWriteBrowser({ sdk, name }) {
+export async function reconnectWriteBrowser({
+	sdk, name, cut = true, count = 14, accord = false, cutAfter = 4, replayReplyDelay = 500,
+}) {
 	const started = performance.now(),
 		events = [],
 		ledger = new Map(),
@@ -16,7 +18,9 @@ export async function reconnectWriteBrowser({ sdk, name }) {
 	let online = true,
 		socket,
 		tick = 0,
-		latest = -1
+		latest = -1,
+		failSecondary = false,
+		secondaryQuery
 	const event = (type, detail = {}) =>
 		events.push({ at: performance.now() - started, type, ...detail })
 	const later = (fn, ms = 500) => {
@@ -31,6 +35,7 @@ export async function reconnectWriteBrowser({ sdk, name }) {
 	}
 	function transition(connection) {
 		if (connection.readyState !== 1) return
+		event('transition', { connection: sockets.indexOf(connection) + 1 })
 		const endVersion = {
 			querySet: connection.querySet,
 			identity: connection.identity,
@@ -40,13 +45,17 @@ export async function reconnectWriteBrowser({ sdk, name }) {
 			type: 'Transition',
 			startVersion: connection.version,
 			endVersion,
-			modifications: [...connection.active].map((queryId) => ({
-				type: 'QueryUpdated',
-				queryId,
-				value: [{ _id: 'row', name: latest < 0 ? 'initial' : 'write-' + latest }],
-				logLines: [],
-				journal: null,
-			})),
+			modifications: [...connection.active].map((queryId) => {
+				const failed = failSecondary && queryId === secondaryQuery
+				const modification = { queryId, logLines: [], journal: null }
+				if (failed)
+					return { ...modification, type: 'QueryFailed', errorMessage: 'temporary secondary query failure' }
+				return {
+					...modification,
+					type: 'QueryUpdated',
+					value: [{ _id: 'row', name: latest < 0 ? 'initial' : 'write-' + latest }],
+				}
+			}),
 		})
 		connection.version = endVersion
 	}
@@ -86,8 +95,10 @@ export async function reconnectWriteBrowser({ sdk, name }) {
 				} else if (message.type === 'ModifyQuerySet') {
 					this.querySet = message.newVersion
 					for (const modification of message.modifications)
-						if (modification.type === 'Add') this.active.add(modification.queryId)
-						else this.active.delete(modification.queryId)
+						if (modification.type === 'Add') {
+							this.active.add(modification.queryId)
+							if (modification.udfPath === 'reconnect:secondary') secondaryQuery = modification.queryId
+						} else this.active.delete(modification.queryId)
 					later(() => transition(this))
 				} else if (message.type === 'Mutation') {
 					let entry = ledger.get(message.requestId)
@@ -115,7 +126,7 @@ export async function reconnectWriteBrowser({ sdk, name }) {
 							logLines: [],
 						})
 						transition(this)
-					})
+					}, entry.receives > 1 ? replayReplyDelay : 500)
 				}
 			})
 		}
@@ -148,6 +159,9 @@ export async function reconnectWriteBrowser({ sdk, name }) {
 			},
 		},
 	})
+	const secondary = accord ? kit.collection({ id: 'secondary', query: makeFunctionReference('reconnect:secondary') }) : undefined
+	const plain = accord && client.watchQuery ? client.watchQuery(makeFunctionReference('reconnect:plain'), {}) : undefined
+	const stopPlain = plain?.onUpdate(() => {}) ?? (accord && client.onUpdate ? client.onUpdate(makeFunctionReference('reconnect:plain'), {}, () => {}) : undefined)
 	const outcomes = [],
 		issued = [],
 		stored = []
@@ -166,26 +180,34 @@ export async function reconnectWriteBrowser({ sdk, name }) {
 			() => {},
 		)
 		void rows.preload().catch(() => {})
+		void secondary?.preload().catch(() => {})
 		await until(
 			() => state().canDeliver && state().status === 'live',
 			'initial viewer not confirmed',
 		)
 		const issuanceStart = performance.now()
-		const restarting = (async () => {
+		const restarting = cut ? (async () => {
 			await until(
-				() => [...ledger.values()].some((entry) => entry.index === 4),
+				() => [...ledger.values()].some((entry) => entry.index === cutAfter),
 				'outstanding write never reached server',
 			)
 			await pause(100)
+			if (cut === 'recovery') {
+				event('secondary-query-failure')
+				failSecondary = true
+				transition(socket)
+				failSecondary = false
+				return
+			}
 			online = false
-			event('drop-with-applied-write-outstanding', { index: 4 })
+			event('drop-with-applied-write-outstanding', { index: cutAfter })
 			socket.close()
 			await pause(1200)
 			online = true
 			if (socket.readyState === 0) socket.open()
-		})()
+		})() : Promise.resolve()
 		const completions = []
-		for (let index = 0; index < 14; index++) {
+		for (let index = 0; index < count; index++) {
 			await pause(Math.max(0, issuanceStart + index * 800 - performance.now()))
 			const kind = index % 2 === 0 ? 'kit' : 'native',
 				snapshot = state()
@@ -195,14 +217,14 @@ export async function reconnectWriteBrowser({ sdk, name }) {
 			const reply = kind === 'kit' ? rows.mutations.write(args) : client.mutation(mutation, args)
 			if (kind === 'kit') {
 				void reply.stored.then(
-					() => stored.push({ index, success: true }),
+					() => stored.push({ index, success: true, at: performance.now() - started }),
 					(error) =>
 						stored.push({ index, success: false, message: error?.message, code: error?.code }),
 				)
 			}
 			completions.push(
 				reply.then(
-					(result) => outcomes.push({ index, kind, success: true, result }),
+					(result) => outcomes.push({ index, kind, success: true, result, at: performance.now() - started }),
 					(error) =>
 						outcomes.push({
 							index,
@@ -215,7 +237,7 @@ export async function reconnectWriteBrowser({ sdk, name }) {
 			)
 		}
 		await restarting
-		await until(() => outcomes.length === 14, 'write promises did not all settle', 20000)
+		await until(() => outcomes.length === count, 'write promises did not all settle', 20000)
 		await Promise.all(completions)
 		await until(
 			() => state().canDeliver && state().pendingCount === 0,
@@ -234,6 +256,7 @@ export async function reconnectWriteBrowser({ sdk, name }) {
 		}
 	} finally {
 		stop()
+		stopPlain?.()
 		await kit.close()
 		const closing = client.close()
 		if (socket.readyState === 0) socket.open()

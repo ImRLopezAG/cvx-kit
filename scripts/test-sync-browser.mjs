@@ -960,6 +960,46 @@ try {
 	await proof('phase27b-applied-owner-close ledger and fallback outcomes', () => multitabClosedAppliedChecks({ browser, ready, saveEvidence }))
 	await proof('phase27b-lifecycle live issuer and departed document', () => multitabLifecycleChecks({ browser, ready, saveEvidence }))
 	await proof('phase27b shared IndexedDB multitab write outcomes', () => multitabWriteChecks({ browser, ready, saveEvidence }))
+	await proof('phase29 reconnect latency timeline', async () => {
+		const observations = []
+		for (const sdk of ['simple', 'react'])
+			for (const scenario of [
+				{ cut: false, label: 'no-cut' },
+				{ cut: true, label: 'drop' },
+				{ cut: 'recovery', label: 'recovery' },
+				{ cut: true, cutAfter: 5, replayReplyDelay: 2500, label: 'late-plain-replay' },
+			]) {
+				await ready(page)
+				const result = await page.evaluate(options => syncTest.reconnectWriteBrowser(options), {
+					sdk, ...scenario, accord: true, count: 18, name: 'latency-' + crypto.randomUUID(),
+				})
+				observations.push({ ...result, scenario: scenario.label })
+			}
+		saveEvidence('phase29-reconnect-latency', observations)
+		for (const result of observations) {
+			assert.equal(result.outcomes.length, 18)
+			assert(result.outcomes.every(o => o.success && o.result === 'applied-' + o.index))
+			assert.equal(result.ledger.length, 18)
+			assert.equal(new Set(result.ledger.map(entry => entry.index)).size, 18)
+			assert(result.ledger.every(entry => entry.applications === 1))
+			assert(result.stored.every(entry => entry.success))
+			assert.equal(result.stored.length, 9)
+			if (result.scenario === 'late-plain-replay') {
+				const sent = result.events.find(event => event.type === 'wire-send' && event.index === 6)
+				const plain = result.outcomes.find(outcome => outcome.index === 5)
+				const replay = result.events.filter(event => event.type === 'wire-send' && event.index === 5)
+				assert.equal(replay.length, 2)
+				assert.equal(new Set(replay.map(event => event.requestId)).size, 1)
+				assert.equal(new Set(replay.map(event => event.connection)).size, 2)
+				assert.equal(result.ledger.find(entry => entry.index === 5).receives, 2)
+				assert(sent.at < plain.at, result.sdk + ' kit handoff must precede unrelated replay reply')
+			}
+			assert.equal(result.connections, result.scenario === 'no-cut' ? 1 : 2)
+			assert.equal(result.final.pendingCount, 0)
+			assert.equal(result.final.canDeliver, true)
+		}
+		return true
+	})
 	await proof('phase27 reconnect preserves fourteen alternating kit and native write results', async () => {
  const observations = []
  for (const sdk of ['simple', 'react']) {

@@ -478,3 +478,42 @@ for (const sdk of ['simple', 'react'] as const)
 			vi.useRealTimers()
 		}
 	})
+
+for (const sdk of ['simple', 'react'] as const)
+	test(`${sdk}: a replayed plain mutation does not block kit handoff after query resync`, async () => {
+		vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+		const net = replayClient(sdk)
+		const kit = createKit({ client: net.client, adapter: memoryAdapter(), scope: 'latency', auth: false })
+		const rows = kit.collection({ id: 'rows', query, mutations: { write: mutation } })
+		try {
+			void rows.preload().catch(() => {})
+			await pump()
+			net.open()
+			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', n: 0 }])
+			await until(() => rows.utils.getWriteState().canDeliver, 'initial delivery ready')
+			const plain = observe(net.client.mutation(mutation, { n: 1 }))
+			const original = net.mutations()[0]!.requestId!
+			const opened = net.connections()
+			net.disconnect()
+			const reply = rows.mutations.write({ n: 2 })
+			void reply.catch(() => {})
+			await reply.stored
+			for (let tick = 0; tick < 20 && net.connections() === opened; tick++)
+				await vi.advanceTimersByTimeAsync(500)
+			await net.reconnect()
+			expect(net.mutations().map(m => m.requestId)).toEqual([original])
+			for (let tick = 0; tick < 20; tick++) await pump()
+			expect(net.mutations()).toHaveLength(1)
+			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', n: 1 }])
+			await until(() => net.mutations().length === 2, 'kit handoff must not wait for unrelated replay reply')
+			expect(plain.count).toBe(0)
+			net.resolveMutation(original)
+			net.resolveMutation(net.mutations()[1]!.requestId)
+			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', n: 2 }])
+			await reply
+		} finally {
+			await kit.close().catch(() => {})
+			await net.client.close()
+			vi.useRealTimers()
+		}
+	})

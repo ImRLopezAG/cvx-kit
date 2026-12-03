@@ -2765,10 +2765,8 @@ function session(
 			if (!canPublish(client)) return false
 			// Identity/resync evidence can become usable again without a transport
 			// change or a changed query value. Every grant must wake the current queue.
-			if (canAcknowledge(client)) {
-				evidenceReady = true
-				queue.changed()
-			}
+			if (canAcknowledge(client)) evidenceReady = true
+			queue.changed()
 			const recoveringRefusal = fence.has(permit.key)
 			const needed = fence.has(permit.key) || !fence.loaded || store.needsGrant(permit.key)
 			if (!canAcknowledge(client)) return !needed && permit.allows()

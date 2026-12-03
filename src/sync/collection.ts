@@ -528,7 +528,7 @@ export function createKit(inputOptions: KitOptions, hydration?: KitHydration) {
 					await retiring.retry().catch((cause) => {
 						if (!(cause instanceof ScopeRetiredError)) throw cause
 					})
-				await retiring.close()
+				await retiring.closeAfterRetry()
 			} else if (!confirming || !('close' in inputOptions.client)) await (closing ?? detach())
 			if (closed || epoch !== generation) return
 			options = { ...openOptions(next, confirming), preserveRows: preserve }
@@ -1215,12 +1215,12 @@ function collectionForSession<
 		if (!options.beforeScope || 'close' in options.client) return attach()
 		let active = true
 		let off = () => {}
-		void runtime.prepared
-			.then(() => {
-				if (active) off = attach()
-			})
-			.catch((cause) => {
-				if (active)
+		void runtime.prepared.then(
+			() => {
+				if (!active) return
+				try {
+					off = attach()
+				} catch (cause) {
 					failed(
 						new LocalClientError(
 							'Failed to attach the query subscription',
@@ -1228,7 +1228,11 @@ function collectionForSession<
 							{ cause },
 						),
 					)
-			})
+				}
+			},
+			// Preparation failure already has its scope error owner.
+			() => {},
+		)
 		return () => {
 			active = false
 			off()
@@ -2433,6 +2437,7 @@ function session(
 	let verificationError: Error | undefined
 	let evidenceReady = !options.waitForEvidence
 	let closing: Promise<void> | undefined
+	const teardownErrors: Error[] = []
 	let closed = false,
 		writes = Promise.resolve()
 	const sources = new Set<{
@@ -2668,7 +2673,9 @@ function session(
 			try {
 				action()
 			} catch (cause) {
-				errors.push(normalizeError(cause, code))
+				const error = normalizeError(cause, code)
+				teardownErrors.push(error)
+				errors.push(error)
 			}
 		}
 		attempt(() => journal.cancel(undefined, retirement ?? new SyncError('Collection is closed')))
@@ -2825,6 +2832,14 @@ function session(
 			})
 			await Promise.all([scopeEpoch, fence.ready, store.flush(), queue.flush()])
 			await checkActive()
+		},
+		closeAfterRetry: async () => {
+			// Keep terminal close's original outcome; a scope retry may repair durability,
+			// but cannot repair a failed resource teardown.
+			await close().catch(() => {})
+			if (teardownErrors.length) throw teardownErrors[0]
+			if (!persistence.preparationFailed)
+				await ledger.wait(undefined, (cause) => cause instanceof ScopeRetiredError)
 		},
 		close,
 	}

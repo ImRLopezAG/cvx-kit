@@ -224,6 +224,10 @@ function lazyKit(input: KitOptions, standalone: boolean): Kit {
 					recheckClient(clientBoundary(input.client, input.auth))
 				})
 				.catch((cause) => {
+					// The epoch check owns an already-retired preview; confirmed
+					// preparation can still activate a fresh lifetime for this scope.
+					if (cause instanceof ScopeRetiredError && initialScope === scope && !earlyEpoch?.error)
+						return
 					if (!closed && epoch === generation)
 						failed(normalizeError(cause, 'PERSISTENCE_FAILED'))
 				})

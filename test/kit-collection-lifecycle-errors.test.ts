@@ -4,9 +4,87 @@ import { makeFunctionReference } from 'convex/server'
 import { createKit, kitCollection, type KitClient } from '../src/sync/collection'
 import { memoryAdapter } from '../src/sync/persistence'
 import { createKit as lazyKit } from '../src/sync/lazy'
+import { openedScopeRegistry } from '../src/sync/opened-scopes'
 
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('lifecycle:rows')
 const mutation = makeFunctionReference<'mutation', {}, null>('lifecycle:write')
+
+test('scope retry cannot discard a failed channel teardown', async () => {
+	const release = vi.fn(() => { throw new Error('release failed') })
+	const kit = createKit({
+		client: client(), scope: 'a', adapter: memoryAdapter(), auth: false,
+		channel: { publish() {}, subscribe: () => release },
+	})
+	const rows = kit.collection({ id: 'rows', query })
+	await rows.preload()
+	await rows.utils.awaitSync()
+	await expect(kit.setScope('b')).rejects.toMatchObject({ code: 'CHANNEL_UNSUBSCRIBE_FAILED' })
+	await expect(kit.setScope('b')).rejects.toMatchObject({ code: 'CHANNEL_UNSUBSCRIBE_FAILED' })
+	await expect(kit.close()).rejects.toMatchObject({ code: 'CHANNEL_UNSUBSCRIBE_FAILED' })
+	expect(release).toHaveBeenCalledTimes(1)
+})
+
+for (const closeWhileOpening of [false, true])
+	test(`promised registry retains actual release failure (opening=${closeWhileOpening})`, async () => {
+		const release = vi.fn(() => { throw new Error('registry release failed') })
+		const registry = openedScopeRegistry({
+			adapter: Promise.resolve(memoryAdapter()), deployment: 'test',
+			channel: { publish() {}, subscribe: () => release },
+		})
+		const opening = registry.scopes()
+		void opening.catch(() => {})
+		if (!closeWhileOpening) await opening
+		await expect(registry.close()).rejects.toMatchObject({ code: 'CHANNEL_UNSUBSCRIBE_FAILED' })
+		await expect(registry.close()).rejects.toMatchObject({ code: 'CHANNEL_UNSUBSCRIBE_FAILED' })
+		expect(release).toHaveBeenCalledTimes(1)
+	})
+
+for (const rollbackThrows of [false, true])
+	test(`registry rolls back partial subscription (rollback throws=${rollbackThrows})`, async () => {
+		const attachment = new Error('storage attachment failed')
+		const rollback = new Error('primary rollback failed')
+		const release = vi.fn(() => { if (rollbackThrows) throw rollback })
+		const registry = openedScopeRegistry({
+			adapter: Promise.resolve({ ...memoryAdapter(), channel: {
+				publish() {}, subscribe() { throw attachment },
+			} }),
+			deployment: 'test', channel: { publish() {}, subscribe: () => release },
+		})
+		const error = await registry.scopes().catch((cause: unknown) => cause)
+		expect(release).toHaveBeenCalledTimes(1)
+		expect(error).toMatchObject({ code: 'CHANNEL_SUBSCRIBE_FAILED' })
+		if (rollbackThrows) {
+			expect(error).toBeInstanceOf(AggregateError)
+			expect(error).toMatchObject({ errors: [attachment, rollback] })
+			await expect(registry.close()).rejects.toBe(error)
+			await expect(registry.close()).rejects.toBe(error)
+		} else await registry.close()
+		expect(release).toHaveBeenCalledTimes(1)
+	})
+
+for (const secondaryThrows of [false, true])
+	test(`registry releases both subscriptions once (secondary throws=${secondaryThrows})`, () => {
+		const primaryError = new Error('primary release failed')
+		const secondaryError = new Error('secondary release failed')
+		const primary = vi.fn(() => { throw primaryError })
+		const secondary = vi.fn(() => { if (secondaryThrows) throw secondaryError })
+		const registry = openedScopeRegistry({
+			adapter: { ...memoryAdapter(), channel: { publish() {}, subscribe: () => secondary } },
+			deployment: 'test', channel: { publish() {}, subscribe: () => primary },
+		})
+		let failure: unknown
+		try { registry.close() } catch (cause) { failure = cause }
+		expect(secondary).toHaveBeenCalledTimes(1)
+		expect(failure).toMatchObject({ code: 'CHANNEL_UNSUBSCRIBE_FAILED' })
+		if (secondaryThrows) {
+			expect(failure).toBeInstanceOf(AggregateError)
+			expect(failure).toMatchObject({ errors: [primaryError, secondaryError] })
+		}
+		expect(() => registry.close()).toThrow(failure as Error)
+		expect(primary).toHaveBeenCalledTimes(1)
+		expect(secondary).toHaveBeenCalledTimes(1)
+	})
+
 function client(): Extract<KitClient, { onUpdate: unknown }> {
 	return {
 		onUpdate(_ref, _args, receive) {

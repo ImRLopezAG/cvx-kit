@@ -85,14 +85,25 @@ export function openedScopeRegistry(
 	let pending: Promise<OpenedScopeRegistry> | undefined
 	let closed = false
 	let stopped = false
+	let stopError: Error | undefined
 	const stop = (registry: OpenedScopeRegistry) => {
-		if (stopped) return
+		if (stopped) {
+			if (stopError) throw stopError
+			return
+		}
 		stopped = true
-		registry.close()
+		try {
+			registry.close()
+		} catch (cause) {
+			stopError = normalizeError(cause, 'SCOPE_REGISTRY_CLOSE_FAILED')
+			throw stopError
+		}
 	}
 	const start = () =>
 		(pending ??= Promise.resolve(input).then((raw) => {
-			const registry = resolvedScopeRegistry({ ...options, adapter: raw })
+			const registry = resolvedScopeRegistry({ ...options, adapter: raw }, (error) => {
+				stopError = error
+			})
 			if (closed) stop(registry)
 			return registry
 		}))
@@ -120,16 +131,19 @@ export function openedScopeRegistry(
 		},
 		async close() {
 			closed = true
-			try {
-				if (pending) stop(await pending)
-			} catch (cause) {
-				throw normalizeError(cause, 'SCOPE_REGISTRY_CLOSE_FAILED')
-			}
+			// Failed opening rolls back acquired subscriptions. Preserve the operation's
+			// error (including erasure receipts) when close runs in a finally handler.
+			const registry = await pending?.catch(() => undefined)
+			if (registry) stop(registry)
+			if (stopError) throw stopError
 		},
 	}
 }
 
-function resolvedScopeRegistry(options: OpenedScopeOptions & { adapter: SyncPersistence }) {
+function resolvedScopeRegistry(
+	options: OpenedScopeOptions & { adapter: SyncPersistence },
+	cleanupFailed?: (error: Error) => void,
+) {
 	const { adapter: raw, deployment } = options
 	const registry = raw.scopeRegistry
 	if (!registry || !raw.withScopeEpoch)
@@ -155,15 +169,48 @@ function resolvedScopeRegistry(options: OpenedScopeOptions & { adapter: SyncPers
 	function subscribe(receive: Parameters<SyncInvalidationChannel['subscribe']>[0]) {
 		const off = channel!.subscribe(receive)
 		// A host channel replaces peer transport, not this connection's lifecycle.
-		const offStorage =
-			raw.channel !== channel
+		let offStorage: (() => void) | undefined
+		try {
+			offStorage = raw.channel !== channel
 				? raw.channel?.subscribe((message) => {
 						if (message.kind === 'retire' && message.storageReplaced) receive(message)
 					})
 				: undefined
+		} catch (cause) {
+			try {
+				off()
+			} catch (cleanup) {
+				const error = normalizeError(
+					new AggregateError([cause, cleanup], 'Channel attachment and rollback failed', { cause }),
+					'CHANNEL_SUBSCRIBE_FAILED',
+				)
+				cleanupFailed?.(error)
+				throw error
+			}
+			throw normalizeError(cause, 'CHANNEL_SUBSCRIBE_FAILED')
+		}
+		let released = false
+		let releaseError: Error | undefined
 		return () => {
-			off()
-			offStorage?.()
+			if (!released) {
+				released = true
+				const errors: unknown[] = []
+				for (const release of [off, offStorage]) {
+					try {
+						release?.()
+					} catch (cause) {
+						errors.push(cause)
+					}
+				}
+				if (errors.length)
+					releaseError = normalizeError(
+						errors.length === 1
+							? errors[0]
+							: new AggregateError(errors, 'Channel releases failed', { cause: errors[0] }),
+						'CHANNEL_UNSUBSCRIBE_FAILED',
+					)
+			}
+			if (releaseError) throw releaseError
 		}
 	}
 	const unsubscribe = subscribe((message) => {

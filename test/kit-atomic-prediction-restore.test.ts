@@ -48,7 +48,7 @@ for (const sdk of ['simple', 'react'] as const)
 				const cold = make(first)
 				let warm: ReturnType<typeof make> | undefined
 				let next: ReturnType<typeof nativeClient> | undefined
-				let dependent: ReturnType<typeof createLiveQueryCollection<Row>> | undefined
+				let dependent: { cleanup(): Promise<void> } | undefined
 				const stops: (() => void)[] = []
 				try {
 					void cold.rows.preload().catch(() => {})
@@ -88,10 +88,10 @@ for (const sdk of ['simple', 'react'] as const)
 					const source = rows.subscribeChanges(() => record('source'))
 					stops.push(() => source.unsubscribe())
 					stops.push(rows.utils.subscribeState(() => record('state')))
-					dependent = createLiveQueryCollection((q) =>
+					const live = createLiveQueryCollection((q) =>
 						q.from({ row: rows }).select(({ row }) => ({ ...row })),
 					)
-					const live = dependent
+					dependent = live
 					const changes = live.subscribeChanges(() => record('dependent', live.toArray))
 					stops.push(() => changes.unsubscribe())
 					await rows.preload()

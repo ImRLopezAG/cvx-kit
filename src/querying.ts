@@ -364,6 +364,9 @@ export function createQueryEngine<
 	// scope of their query. They still open: the first one in an engine pays for
 	// the full digest once, and every continuation reseals under its scope.
 	let legacyDigest: string | undefined
+	// A registry that owns a table outside native validation (the sync ledger's
+	// retained results) has no full identity, so no legacy cursor can open in it.
+	let legacyUnavailable = false
 	const security = createManagedSecurity<DataModelFromSchemaDefinition<Schema>>({
 		tables: Object.keys(relations.tables),
 		policyVersion,
@@ -696,9 +699,15 @@ export function createQueryEngine<
 					try {
 						result = await execute()
 					} catch (error) {
-						if (!legacy) throw error
+						if (!legacy || legacyUnavailable) throw error
 						// Every cursor opens before the first read, so the retry repeats no reads.
-						legacyDigest ??= await digest(relations.identity)
+						try {
+							legacyDigest ??= await digest(relations.identity)
+						} catch {
+							// The cursor's own failure stands, typed, instead of the registry's.
+							legacyUnavailable = true
+							throw error
+						}
 						result = await execute()
 					}
 					// SAFETY: the private executor validated and projected every row against

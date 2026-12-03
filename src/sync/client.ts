@@ -188,7 +188,10 @@ export const restartClientQueries = (client: KitClient): boolean => {
 const publications = new WeakMap<KitClient, () => boolean>()
 const admissions = new WeakMap<KitClient, () => boolean>()
 const admissionIdentities = new WeakMap<KitClient, () => number | undefined>()
-const identityFacts = new WeakMap<KitClient, () => { applied: number; version: number }>()
+const identityFacts = new WeakMap<
+	KitClient,
+	() => { applied: number; version: number; authenticated: boolean }
+>()
 const appliedIdentities = new WeakMap<object, { applied: number; listeners: Set<() => void> }>()
 /** Monotonic applied-token history also survives SDK version resets on reconnect. */
 export const admissionFacts = (client: KitClient) => identityFacts.get(client)?.()
@@ -676,6 +679,7 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 	const facts = () => ({
 		applied: sync ? (appliedIdentities.get(sync.state)?.applied ?? -1) : native ? -1 : 0,
 		version: sync?.state.identityVersion ?? 0,
+		authenticated: !native || !auth || sync?.state.hasAuth?.() === true,
 	})
 	identityFacts.set(client, facts)
 	identityFacts.set(boundary, facts)

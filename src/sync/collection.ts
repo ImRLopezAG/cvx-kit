@@ -25,6 +25,7 @@ import {
 	canAcknowledge,
 	canPublish,
 	canAdmit,
+	admissionFacts,
 	recheckClient,
 	restartClientQueries,
 	refusalRecovery,
@@ -2149,7 +2150,10 @@ function collectionForSession<
 		connection() {
 			if (deferredSnapshot !== undefined && !mutationsInFlight(client))
 				persistSnapshot(deferredSnapshot)
-			if (status === 'live' && (!runtime.online() || !canAdmit(client))) {
+			if (
+				status === 'live' &&
+				(!runtime.online() || admissionFacts(client)?.authenticated === false)
+			) {
 				status = runtime.online() ? 'historical' : 'stale'
 				state.notify()
 			}

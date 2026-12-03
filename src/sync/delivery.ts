@@ -290,6 +290,7 @@ export function deliveryQueue(config: {
 		const keep = new Set(retainedFailures(state.failed).map((row) => row.id))
 		state.failed = state.failed.filter((row) => {
 			const before = outboxCharge(row)
+			row.message = diagnosticMessage(row.message)
 			if (row.settled && Date.now() - row.settled.at >= settledMaxAgeMs) {
 				delete row.settled
 				delete row.issuedBy
@@ -353,6 +354,10 @@ export function deliveryQueue(config: {
 		delete row.leaseUntil
 	}
 	function encodeOutcome(outcome: NativeOutcome): SyncWriteOutcome {
+		const encoded = encodeNativeOutcome(outcome)
+		return outcomeBytes(encoded) > 64 * 1024 ? { at: encoded.at, unknown: true } : encoded
+	}
+	function encodeNativeOutcome(outcome: NativeOutcome): SyncWriteOutcome {
 		if ('result' in outcome)
 			return outcome.resultUnavailable
 				? { at: Date.now(), unknown: true }
@@ -365,6 +370,55 @@ export function deliveryQueue(config: {
 		}
 		if (data !== undefined) error.data = encode(data)
 		return { at: Date.now(), error }
+	}
+	function diagnosticMessage(message: string) {
+		return outcomeBytes(message) <= 4096 ? message : message.slice(0, 1024) + '…'
+	}
+	function diagnosticOutcome(failure: SyncFailedWrite | undefined, id: string) {
+		// Diagnostics are not a native reply. Issued callers require the full outcome.
+		return failure && !receipts.get(id)?.issuedBy
+			? writeError(failure.message)
+			: unavailableResult()
+	}
+	function outcomeBytes(value: unknown) {
+		return new TextEncoder().encode(JSON.stringify(value)).byteLength
+	}
+	function pruneOutcomes(state: SyncOutboxState) {
+		const rows = [...state.entries, ...state.failed].filter((row) => row.settled)
+		// Normalize already-stored replies too; an oversized payload must not survive a reload.
+		for (const row of rows) {
+			if (outcomeBytes(row.settled) <= 64 * 1024) continue
+			const before = outboxCharge(row)
+			row.settled = { at: row.settled!.at, unknown: true, diagnostic: row.settled!.diagnostic }
+			if (state.bytes !== undefined) state.bytes += outboxCharge(row) - before
+		}
+		let bytes = rows.reduce((sum, row) => sum + outcomeBytes(row), 0),
+			count = rows.length
+		const evicted = new Set<string>()
+		for (const row of rows.sort((a, b) => a.settled!.at - b.settled!.at)) {
+			if (count <= 100 && bytes <= 1024 * 1024) break
+			bytes -= outcomeBytes(row)
+			count--
+			const before = outboxCharge(row)
+			if ('fingerprint' in row || row.settled!.diagnostic === false) {
+				evicted.add(row.id)
+				if (state.count !== undefined) state.count--
+				if (state.bytes !== undefined) state.bytes -= before
+			} else {
+				delete row.settled
+				delete row.issuedBy
+				if (state.bytes !== undefined) state.bytes += outboxCharge(row) - before
+			}
+		}
+		state.entries = state.entries.filter((row) => !evicted.has(row.id))
+		state.failed = state.failed.filter((row) => !evicted.has(row.id))
+	}
+	function admissionBudget(state: SyncOutboxState) {
+		const outcomes = [...state.entries, ...state.failed].filter((row) => row.settled)
+		return {
+			count: (state.count ?? state.entries.length + state.failed.length) - outcomes.length,
+			bytes: (state.bytes ?? 0) - outcomes.reduce((sum, row) => sum + outboxCharge(row), 0),
+		}
 	}
 	function decodeOutcome(outcome: SyncWriteOutcome): NativeOutcome {
 		if (outcome.error) {
@@ -398,6 +452,17 @@ export function deliveryQueue(config: {
 			const item = items.get(row.id)
 			if (!item || item.purged) continue
 			const receipt = receipts.get(row.id)
+			if (receipt?.issuedBy && receipt.issuedBy !== row.issuedBy) continue
+			const own = item.outcome
+			if (
+				row.settled.unknown &&
+				own &&
+				('result' in own ||
+					('sentBy' in row && row.sentBy === own.sender && row.sentAttempt === own.attempt))
+			) {
+				retire(item, own)
+				continue
+			}
 			if (
 				row.settled.unknown &&
 				(receipt?.issuedBy || calls.get(row.id)?.some((call) => call.status === 'pending'))
@@ -406,12 +471,10 @@ export function deliveryQueue(config: {
 				item.answer.resolve(acknowledgedWithoutResult)
 				continue
 			}
-			if (receipt?.issuedBy && receipt.issuedBy !== row.issuedBy) continue
 			if (receipt?.issuedBy) {
 				pickups.set(row.id, receipt.issuedBy)
 				ids.push(row.id)
 			}
-			const own = item.outcome
 			retire(
 				item,
 				own &&
@@ -635,7 +698,7 @@ export function deliveryQueue(config: {
 	): Promise<T> {
 		// Include the bounded failed partition in point transactions so rejection and
 		// admission prune atomically, including failures written by another session.
-		if (select) select = { ...select, failed: true }
+		if (select) select = { ...select, failed: true, outcomes: true }
 		const next = config.ledger(() =>
 			saving.then(async () => {
 				if (!config.storage.outbox)
@@ -654,7 +717,9 @@ export function deliveryQueue(config: {
 						if (config.serverLedger && !state.engine)
 							state.engine = { clientId: crypto.randomUUID(), next: 1 }
 						pruneFailed(state)
+						pruneOutcomes(state)
 						const value = change(state)
+						pruneOutcomes(state)
 						// Retain terminal evidence for this reconciliation even when the host
 						// configured zero retention; callers still receive the native error.
 						const failures = state.failed
@@ -827,7 +892,11 @@ export function deliveryQueue(config: {
 			}
 			if (!item.terminal && (!touched || touched.has(item.entry.id))) {
 				const row = cached.entries.find((row) => row.id === item.entry.id)
-				if (row?.settled?.unknown) continue
+				if (
+					row?.settled?.unknown ||
+					failures.find((row) => row.id === item.entry.id)?.settled?.unknown
+				)
+					continue
 				if (row && isDelivery(row)) {
 					item.admitted = true
 					const waiting = waitingCalls.get(row.id)
@@ -876,7 +945,7 @@ export function deliveryQueue(config: {
 											(failure?.sentBy === own.sender && failure?.sentAttempt === own.attempt))
 									? own
 									: {
-											error: failure ? writeError(failure.message) : unavailableResult(),
+											error: diagnosticOutcome(failure, item.entry.id),
 										},
 					)
 				}
@@ -1008,6 +1077,7 @@ export function deliveryQueue(config: {
 			// the row before this session closes or its admission callback returns.
 			if (!closed || !item.admitted || !item.removed) continue
 			const { failure } = item.removed
+			if (settled.some((row) => row.id === item.entry.id && row.settled.unknown)) continue
 			const own = item.outcome ?? receipts.get(item.entry.id)?.outcome
 			if (
 				!failure &&
@@ -1025,7 +1095,7 @@ export function deliveryQueue(config: {
 						(failure?.sentBy === own.sender && failure?.sentAttempt === own.attempt))
 					? own
 					: {
-							error: failure ? writeError(failure.message) : unavailableResult(),
+							error: diagnosticOutcome(failure, item.entry.id),
 						},
 			)
 		}
@@ -1140,7 +1210,7 @@ export function deliveryQueue(config: {
 					args: entry.originalArgs ?? entry.args,
 					createdAt: entry.createdAt,
 					failedAt: Date.now(),
-					message: String(cause instanceof Error ? cause.message : cause),
+					message: diagnosticMessage(String(cause instanceof Error ? cause.message : cause)),
 					sentBy: call.sender,
 					sentAttempt: call.attempt,
 				})
@@ -1311,8 +1381,8 @@ export function deliveryQueue(config: {
 										args: entry.originalArgs ?? entry.args,
 										createdAt: entry.createdAt,
 										failedAt: Date.now(),
-										message: String(
-											value.error instanceof Error ? value.error.message : value.error,
+										message: diagnosticMessage(
+											String(value.error instanceof Error ? value.error.message : value.error),
 										),
 										sentBy: call.sender,
 										sentAttempt: call.attempt,
@@ -1749,9 +1819,10 @@ export function deliveryQueue(config: {
 								entry.engine = { clientId: state.engine.clientId, seq: state.engine.next++ }
 							}
 							if (state.held || held) throw new SyncError('Writes are held after refusal')
+							const budget = admissionBudget(state)
 							if (
-								(state.count ?? state.entries.length) >= (config.maxEntries ?? 1000) ||
-								(state.bytes ?? 0) + outboxCharge(entry) > (config.maxBytes ?? 4000000)
+								budget.count >= (config.maxEntries ?? 1000) ||
+								budget.bytes + outboxCharge(entry) > (config.maxBytes ?? 4000000)
 							)
 								throw new SyncError('Write queue bounds exceeded')
 							state.entries.push(entry)

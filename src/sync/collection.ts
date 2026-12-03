@@ -2592,15 +2592,16 @@ function session(
 		for (const s of sources) s.stop(new SyncError('Collection scope purged'), false, publish)
 		const marking = ledger.run('purge-mark', 'purge', undefined, () => store.mark([null], false))
 		if (publish) broadcast(null)
-		const result = await eraseOnProtocolMismatch(persistence.adapter, () =>
+		const work = () =>
 			enqueue('purge', 'purge', async () => {
 				await marking
 				await store.purge(false)
 				await queue.purge()
 				fence.clear()
 				acks.clear()
-			}),
-		)
+			})
+		// Only the host's own call may erase a store this code cannot read; a peer's notice may not.
+		const result = publish ? await eraseOnProtocolMismatch(persistence.adapter, work) : await work()
 		if (result?.storageErased) {
 			await queue.purge(result)
 			fence.clear()

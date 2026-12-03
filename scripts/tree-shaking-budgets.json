@@ -1705,14 +1705,14 @@
 			"esbuild": {
 				"baselineMin": 88550,
 				"baselineGzip": 30957,
-				"maxMin": 112384,
-				"maxGzip": 38976
+				"maxMin": 112640,
+				"maxGzip": 39168
 			},
 			"rollup": {
 				"baselineMin": 87868,
 				"baselineGzip": 30759,
-				"maxMin": 111360,
-				"maxGzip": 38592
+				"maxMin": 111872,
+				"maxGzip": 38720
 			}
 		},
 		"./sync[]#ScopeRetiredError": {
@@ -1789,14 +1789,14 @@
 			"esbuild": {
 				"baselineMin": 99928,
 				"baselineGzip": 34385,
-				"maxMin": 126976,
-				"maxGzip": 43584
+				"maxMin": 127232,
+				"maxGzip": 43776
 			},
 			"rollup": {
 				"baselineMin": 97956,
 				"baselineGzip": 34347,
-				"maxMin": 124672,
-				"maxGzip": 43264
+				"maxMin": 125184,
+				"maxGzip": 43456
 			}
 		},
 		"./sync[]#createMemoryInvalidationChannel": {
@@ -1817,14 +1817,14 @@
 			"esbuild": {
 				"baselineMin": 99942,
 				"baselineGzip": 34389,
-				"maxMin": 126976,
-				"maxGzip": 43584
+				"maxMin": 127232,
+				"maxGzip": 43776
 			},
 			"rollup": {
 				"baselineMin": 98288,
 				"baselineGzip": 34457,
-				"maxMin": 124928,
-				"maxGzip": 43328
+				"maxMin": 125440,
+				"maxGzip": 43520
 			}
 		},
 		"./sync[]#lastKnownScope": {

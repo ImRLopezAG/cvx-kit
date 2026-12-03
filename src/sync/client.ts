@@ -243,6 +243,7 @@ type NativeSync = {
 	state: {
 		hasSyncedPastLastReconnect?(): boolean
 		identityVersion: number
+		auth?: { tokenType?: string; value?: unknown }
 		setAuth?: (...args: never[]) => void
 		setAdminAuth?: (...args: never[]) => void
 		clearAuth?: (...args: never[]) => void
@@ -317,8 +318,10 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 			const apply = sync.state[name]
 			if (typeof apply !== 'function') continue
 			sync.state[name] = function (this: NativeSync['state'], ...args: never[]) {
+				const previous = this.auth?.tokenType === 'User' ? this.auth.value : undefined
 				const result = apply.apply(this, args)
-				++history.applied
+				// Re-applying one viewer's token (a second setAuth or an SDK refresh) is not a new identity.
+				if (name !== 'setAuth' || !sameViewerToken(previous, args[0])) ++history.applied
 				// oxlint-disable-next-line unicorn/no-useless-spread -- A callback may register another observer during dispatch.
 				for (const listener of [...history.listeners]) {
 					try {
@@ -1030,4 +1033,30 @@ function subscription(release: () => void) {
 function receiptArgs(args: DefaultFunctionArgs) {
 	// SAFETY: query arguments are Convex records, validated by the SDK serializer.
 	return JSON.stringify(convexToJson(args as Value))
+}
+
+/** Issuer, subject and audience of a JWT; undefined unless all are readable. */
+function viewerClaims(token: string): string | undefined {
+	try {
+		const payload = token.split('.')[1]!
+		const claims: { iss?: unknown; sub?: unknown; aud?: unknown } = JSON.parse(
+			atob(payload.replace(/-/g, '+').replace(/_/g, '/')),
+		)
+		if (typeof claims.iss !== 'string' || typeof claims.sub !== 'string') return undefined
+		if (!claims.iss || !claims.sub) return undefined
+		return JSON.stringify([claims.iss, claims.sub, claims.aud ?? null])
+	} catch {
+		return undefined
+	}
+}
+/**
+ * The same token, or a JWT naming the same issuer, subject and audience, is the same viewer
+ * to Convex (`tokenIdentifier` is issuer|subject). Anything unreadable counts as a new viewer.
+ * The server still verifies the token before any write is sent under it.
+ */
+function sameViewerToken(previous: unknown, next: unknown): boolean {
+	if (typeof previous !== 'string' || typeof next !== 'string' || !previous) return false
+	if (previous === next) return true
+	const claims = viewerClaims(previous)
+	return claims !== undefined && claims === viewerClaims(next)
 }

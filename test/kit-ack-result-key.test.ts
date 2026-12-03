@@ -1,6 +1,6 @@
 // @vitest-environment node
 /* oxlint-disable anti-slop/no-unknown-parameters -- The controlled transport only implements the declared test references. */
-import { expect, test, vi } from 'vite-plus/test'
+import { expect, test } from 'vite-plus/test'
 import { ConvexError } from 'convex/values'
 import { makeFunctionReference } from 'convex/server'
 import { kitCollection, type KitClient } from '../src/sync'
@@ -60,25 +60,10 @@ for (const kind of storageKinds)
 				void result.catch(() => {})
 				await expect.poll(() => !!reject).toBe(true)
 				if (subscriptionFirst) receive(server)
-				let settled = false
-				void result
-					.finally(() => {
-						settled = true
-					})
-					.catch(() => {})
 				reject(new Error())
 				await c.utils.flushWrites()
-				// A duplicate ledger acknowledgement has no return value. Keep the
-				// receipt available for a delayed peer's real reply, while refreshing rows.
-				expect(settled).toBe(false)
-				const afterRetention = Date.now() + 5 * 60000 + 1
-				const clock = vi.spyOn(Date, 'now').mockReturnValue(afterRetention)
-				try {
-					await c.utils.flushWrites()
-					await expect(result).rejects.toMatchObject({ code: 'WRITE_OUTCOME_UNKNOWN' })
-				} finally {
-					clock.mockRestore()
-				}
+				// This client has no original native result to recover from the acknowledgement.
+				await expect(result).rejects.toMatchObject({ code: 'WRITE_OUTCOME_UNKNOWN' })
 
 				expect(keys).toBe(0)
 				expect(reads).toBeGreaterThan(0)

@@ -90,6 +90,7 @@ Sync uses the optional `@tanstack/db ^1.0.0-rc.1.5` peer; upstream has not
 published a stable 1.x release.
 Read the [sync guide](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/sync.md)
 for scope isolation, refusal recovery, storage adapters and write guarantees.
+See [Sync stability](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/sync.md#stability) for the 2.x promise and tested compatibility limits.
 
 ## Tree-shaking
 

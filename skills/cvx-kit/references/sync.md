@@ -2,6 +2,18 @@
 
 `cvx-kit/sync` is a supported module. Chrome is the priority browser.
 
+## Stability
+
+The 2.x compatibility promise covers the public exports, options and documented contracts of `cvx-kit/sync`, its adapter entries and `KitScope` from `cvx-kit/react`. Breaking changes require a major version. Scope isolation, durable refusal fencing and the documented write receipts are part of that promise. Saved rows remain historical data, not proof of current access; the host must supply the correct viewer scope and close it during identity changes.
+
+The core declarations, adapter options and `KitScope` props were established by rc.14. More recent contracts include lazy subscription/collection retention and `canDeliver` (rc.15), `gcTime` and `pauseReason` (rc.15–16), preparation/write-state semantics (rc.17), refusal recovery and row-status continuity (rc.19), and cross-tab recovery plus `QUERY_REFUSED` (rc.20). These are supported in 2.x too; they have a shorter release history.
+
+Native freshness checks depend on private Convex SDK state. The declared peer is `convex ^1.46.0`; the native sync suite and packed sync consumers have been exercised with **1.51.0**, not every version allowed by that range. Other packed server/querying consumers also exercise 1.46.0; that is not sync compatibility coverage. Missing freshness evidence denies authoritative saving, refusal acknowledgement and write delivery; fresh reads reject. A missing socket-restart hook leaves a refused query fenced but can prevent automatic peer recovery. Custom transports own their fresh-answer and identity evidence.
+
+Acceptance covers Chromium and a local Convex backend; the Chromium sync fixtures use controlled protocol responses. Safari, Firefox, hosted production authentication and a real Expo device are not certified by those checks. Expo SQLite uses a stand-in in the adapter suite. The optional `@tanstack/db` peer remains `^1.0.0-rc.1.5`, tested at `1.0.0-rc.1.5`; upstream has no stable 1.x in the release audit's registry snapshot.
+
+Minor releases may refine scheduling, human-readable diagnostics and server-error classification while preserving the documented privacy rules and public contracts. Exact milliseconds and callback counts are not guaranteed. Public status meanings, typed error codes and documented fallback codes are not exempt from the major-only breaking-change rule. By default every server query error is a refusal; use the documented `isRefusal` override for a host-owned policy.
+
 `createKit`, `kit.collection(...)`, `indexedDbAdapter()` and `KitScope` keep synchronous declarations. A collection is a real TanStack DB collection immediately, so existing `useLiveQuery`, joins and `createLiveQueryCollection` consumers keep their imports. In browsers, creating the kit starts loading the sync engine in parallel with Convex connection/authentication; creating the adapter starts loading and opening IndexedDB separately. Neither is awaited on the authentication path. A failed engine load reports collection error state and the scope error channel used by `KitScope onError`.
 
 The engine is deferred; TanStack DB's collection core remains in the declaration entry, and an app's static `useLiveQuery` import retains its query engine too. To defer those dependencies, place the consumer and its imports in an application lazy module. Server imports and unused declarations do not start loading the sync engine; using a collection starts it. Adapter construction may open the database independently of scope selection; pending scopes still perform no scoped storage operations.

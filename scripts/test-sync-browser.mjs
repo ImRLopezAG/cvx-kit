@@ -1145,7 +1145,7 @@ try {
 				await c.utils.awaitSync()
 				if ((await adapter.entries('Alice')).length !== 1)
 					throw Error('fixture did not persist the private snapshot')
-				refuse(new syncTest.KitError({ code: 'UNAUTHENTICATED' }))
+				refuse(new syncTest.ConvexError({ code: 'UNAUTHENTICATED' }))
 				await c.utils.retryPersistence()
 				const good =
 					c.size === 0 &&
@@ -1326,7 +1326,9 @@ try {
 					await rows.utils.awaitSync()
 				})
 			}
-			await page.evaluate(() => callbacks[0].error(new Error('Access refused')))
+			await page.evaluate(() =>
+				callbacks[0].error(new syncTest.ConvexError({ code: 'DENIED', message: 'Access refused' })),
+			)
 			await peer.waitForFunction(
 				() => rows.toArray.length === 0 && rows.utils.getState().status === 'error',
 			)

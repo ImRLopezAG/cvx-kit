@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { expect, test } from 'vite-plus/test'
+import { expect, test, vi } from 'vite-plus/test'
 import { makeFunctionReference, type FunctionReturnType } from 'convex/server'
 import {
 	createKit,
@@ -221,7 +221,13 @@ for (const serverLedger of [false, true])
 					await expect.poll(net.calls).toBe(1)
 					net.resolve('later-native-result')
 					await next.utils.flushWrites()
-					expect(await fixture.store.outbox!('A', (state) => state.entries.length)).toBe(0)
+					const retained = await fixture.store.outbox!('A', (state) => state.entries)
+					expect(retained.filter((entry) => !entry.settled)).toEqual([])
+					expect(retained).toMatchObject([
+						{ settled: { at: expect.any(Number), result: JSON.stringify('later-native-result') } },
+					])
+					expect(next.utils.getWriteState().pendingCount).toBe(0)
+					await next.utils.flushWrites()
 					expect(net.calls()).toBe(1)
 					expect(old()).toMatchObject({ status: 'error', error: { code: 'WRITE_STORED_ON_CLOSE' } })
 				} finally {
@@ -412,3 +418,53 @@ for (const kind of storageKinds)
 			await fixture.cleanup()
 		}
 	})
+
+for (const kind of storageKinds)
+	for (const serverLedger of [false, true])
+		test(`${kind} ledger=${serverLedger}: abandoned native result expires at five minutes without resend`, async () => {
+			const fixture = await testStorage(kind),
+				net = transport()
+			const options = { client: net.client, adapter: fixture.store, scope: 'A', serverLedger }
+			const first = createKit(options)
+			const rows = first.collection({ id: 'rows', query, mutations: { write } })
+			let peer: ReturnType<typeof createKit> | undefined
+			const clock = vi.spyOn(Date, 'now')
+			try {
+				await rows.preload()
+				const original = observe(rows.mutations.write({}))
+				await rows.utils.flushWrites()
+				await first.close()
+				await expect.poll(() => original().status).toBe('error')
+				net.online()
+				peer = createKit(options)
+				const next = peer.collection({ id: 'rows', query, mutations: { write } })
+				await next.preload()
+				await expect.poll(net.calls).toBe(1)
+				net.resolve('abandoned-result')
+				await next.utils.flushWrites()
+				const retained = await fixture.store.outbox!('A', (state) => state.entries)
+				expect(retained).toMatchObject([
+					{ settled: { at: expect.any(Number), result: JSON.stringify('abandoned-result') } },
+				])
+				const settledAt = retained[0].settled!.at
+				clock.mockReturnValue(settledAt + 5 * 60000 - 1)
+				await next.utils.flushWrites()
+				expect(await fixture.store.outbox!('A', (state) => state.entries)).toEqual(retained)
+				expect(next.utils.getWriteState().pendingCount).toBe(0)
+				expect(net.calls()).toBe(1)
+				clock.mockReturnValue(settledAt + 5 * 60000)
+				await next.utils.flushWrites()
+				expect(await fixture.store.outbox!('A', (state) => state.entries)).toEqual([])
+				await next.utils.flushWrites()
+				expect(net.calls()).toBe(1)
+				expect(original()).toMatchObject({
+					status: 'error',
+					error: { code: 'WRITE_STORED_ON_CLOSE' },
+				})
+			} finally {
+				clock.mockRestore()
+				await peer?.close()
+				await first.close()
+				await fixture.cleanup()
+			}
+		})

@@ -82,7 +82,8 @@ export function planOutbox<T>(
 			const record: OutboxRecord = {
 				sequence: old?.sequence ?? meta.next++,
 				kind:
-					kind === 'pending' && 'result' in value && value.result !== undefined
+					kind === 'pending' &&
+					(value.settled !== undefined || ('result' in value && value.result !== undefined))
 						? 'confirming'
 						: kind,
 				value,

@@ -6,6 +6,7 @@ export type SyncInvalidation = Readonly<
 	} & (
 		| { kind: 'invalidate' | 'evict'; identity: string | null }
 		| { kind: 'recover'; identity: string }
+		| { kind: 'queue'; identity: null }
 		/** Retirement targets lifetimes bound before this durable epoch. */
 		| { kind: 'retire'; identity: null; epoch: number; storageReplaced?: boolean }
 	)
@@ -53,7 +54,7 @@ export function validInvalidation(message: unknown, scope: string): message is S
 	if (
 		!('kind' in message) ||
 		typeof message.kind !== 'string' ||
-		!['invalidate', 'evict', 'retire', 'recover'].includes(message.kind)
+		!['invalidate', 'evict', 'retire', 'recover', 'queue'].includes(message.kind)
 	)
 		return false
 	if (
@@ -65,8 +66,9 @@ export function validInvalidation(message: unknown, scope: string): message is S
 	)
 		return false
 	if (!('identity' in message)) return false
-	if (message.identity === null) return message.kind === 'invalidate' || message.kind === 'retire'
-	if (message.kind === 'retire') return false
+	if (message.identity === null)
+		return message.kind === 'invalidate' || message.kind === 'retire' || message.kind === 'queue'
+	if (message.kind === 'retire' || message.kind === 'queue') return false
 	if (
 		typeof message.identity !== 'string' ||
 		message.identity.length === 0 ||

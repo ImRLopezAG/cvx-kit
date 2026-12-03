@@ -1,4 +1,15 @@
+/** Convex-encoded native outcome, retained briefly for the originating caller. */
+export type SyncWriteOutcome = {
+	at: number
+	/** False once configured diagnostic retention has removed the original arguments. */
+	diagnostic?: false
+	result?: string
+	error?: { code: string; message: string; data?: string }
+	unknown?: boolean
+}
 export type SyncQueuedWrite = {
+	issuedBy?: string
+	settled?: SyncWriteOutcome
 	id: string
 	name: string
 	args: string
@@ -14,6 +25,8 @@ export type SyncQueuedWrite = {
 	result?: string
 }
 export type SyncFailedWrite = {
+	issuedBy?: string
+	settled?: SyncWriteOutcome
 	/** Native attempt that produced this terminal rejection, when supplied by the engine. */
 	sentBy?: string
 	sentAttempt?: string

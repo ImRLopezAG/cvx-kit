@@ -2440,7 +2440,7 @@ function session(
 	const collections = new Map<string, { key(): string; definition: string; collection: object }>()
 	const rowKeys = new Map<string, string>()
 	const queue = deliveryQueue({
-		protectIssuer: true,
+		retainOutcomes: true,
 		observeClose: (listener) => subscribeClientClose(client, listener),
 		storage: adapter,
 		scopeEpoch,
@@ -2500,6 +2500,7 @@ function session(
 	}
 	const unpeer = channel?.subscribe((message) => {
 		if (!validInvalidation(message, scope) || message.origin === origin) return
+		if (message.kind === 'queue') return
 		if (message.kind === 'retire') {
 			const retire = (epoch: number) => {
 				if (message.epoch <= epoch) return

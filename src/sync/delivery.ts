@@ -1,5 +1,4 @@
 import { normalizeError, SyncError } from './errors'
-import { acquireWriteIssuer } from './write-issuer'
 import { checkAdmission, type AdmissionRequest } from './admission'
 import { ScopeRetiredError } from './opened-scopes'
 import { validInvalidation } from './channel'
@@ -60,7 +59,12 @@ import { makeFunctionReference, type DefaultFunctionArgs } from 'convex/server'
 import { convexToJson, jsonToConvex, type Value } from 'convex/values'
 import { outboxCharge, type OutboxSelection } from './outbox-records'
 import type { SyncPersistence } from './persistence'
-import type { SyncQueuedWrite, SyncFailedWrite, SyncOutboxState } from './outbox-state'
+import type {
+	SyncQueuedWrite,
+	SyncFailedWrite,
+	SyncOutboxState,
+	SyncWriteOutcome,
+} from './outbox-state'
 import { isSyncEngineAcknowledgement } from './protocol'
 
 import {
@@ -78,8 +82,6 @@ export type DeliveryWrite = SyncQueuedWrite & {
 	collectionId: string
 	targets: string[]
 	delivery: 'queued' | 'sent'
-	/** Immutable lifetime lock held by the issuing caller until its result settles. */
-	issuedBy?: string
 	/** Session that performed the native handoff, preserved when a peer claims delivery work. */
 	sentBy?: string
 	/** Unique native attempt; legacy records without it remain recoverable. */
@@ -132,6 +134,7 @@ export type DeliveryDefinition = {
 }
 type NativeAttempt = { sender: string; attempt: string }
 type NativeCall = NativeAttempt & {
+	outcome?: NativeOutcome
 	resultUnavailable?: boolean
 	promise: Promise<Value>
 	status: 'pending' | 'fulfilled' | 'rejected'
@@ -139,7 +142,7 @@ type NativeCall = NativeAttempt & {
 }
 type NativeOutcome = { result: Value; resultUnavailable?: boolean } | { error: unknown }
 type LogicalReceipt = {
-	issuer?: () => void
+	issuedBy?: string
 	admission?: AdmissionRequest
 	reply: ReturnType<typeof deferred<Value>>
 	outcome?: NativeOutcome & NativeAttempt
@@ -154,7 +157,12 @@ type LogicalScope = {
 // Session replacement cancels optimistic presentation, not the admitted command.
 // The host identity includes both the raw client and raw adapter; scopes never mix.
 const logicalOwners = new WeakMap<object, Map<string, LogicalScope>>()
-type TerminalObserver = (removed: ReadonlySet<string>, failures: readonly SyncFailedWrite[]) => void
+type SettledWrite = (SyncQueuedWrite | SyncFailedWrite) & { settled: SyncWriteOutcome }
+type TerminalObserver = (
+	removed: ReadonlySet<string>,
+	failures: readonly SyncFailedWrite[],
+	settled?: readonly SettledWrite[],
+) => void
 const terminalObservers = new WeakMap<object, Map<string, Set<TerminalObserver>>>()
 type RegistryItem = {
 	queueRetired?: boolean
@@ -177,8 +185,8 @@ type RegistryItem = {
 export function deliveryQueue(config: {
 	storage: SyncPersistence
 	callerOwner?: object
-	/** Public kit sessions protect live issuing callers; low-level legacy recovery can omit it. */
-	protectIssuer?: boolean
+	/** Retain native outcomes for receipts issued by public kit sessions. */
+	retainOutcomes?: boolean
 	/** Terminal native ownership outlives read-session detachment. */
 	observeClose?(listener: () => void): () => void
 	serverLedger?: boolean
@@ -264,7 +272,11 @@ export function deliveryQueue(config: {
 		const now = Date.now()
 		const newest = failed
 			.map((row, index) => ({ row, index }))
-			.filter(({ row }) => now - (row.failedAt ?? row.createdAt) < failedMaxAgeMs)
+			.filter(
+				({ row }) =>
+					row.settled?.diagnostic !== false &&
+					now - (row.failedAt ?? row.createdAt) < failedMaxAgeMs,
+			)
 			.sort(
 				(a, b) =>
 					(b.row.failedAt ?? b.row.createdAt) - (a.row.failedAt ?? a.row.createdAt) ||
@@ -275,29 +287,48 @@ export function deliveryQueue(config: {
 		return failed.filter((row) => keep.has(row.id))
 	}
 	function pruneFailed(state: SyncOutboxState) {
-		const retained = retainedFailures(state.failed)
-		const keep = new Set(retained.map((row) => row.id))
-		for (const row of state.failed) {
-			if (keep.has(row.id)) continue
-			// Admission reads these totals inside the same callback. The adapter updates
-			// its authoritative metadata from the final record diff at commit.
-			if (state.count !== undefined) state.count--
-			if (state.bytes !== undefined) state.bytes -= outboxCharge(row)
-		}
-		state.failed = retained
+		const keep = new Set(retainedFailures(state.failed).map((row) => row.id))
+		state.failed = state.failed.filter((row) => {
+			const before = outboxCharge(row)
+			if (row.settled && Date.now() - row.settled.at >= settledMaxAgeMs) {
+				delete row.settled
+				delete row.issuedBy
+			}
+			if (!keep.has(row.id) && row.settled) {
+				row.args = ''
+				row.name = ''
+				row.message = ''
+				row.settled.diagnostic = false
+			}
+			const retained = keep.has(row.id) || row.settled !== undefined
+			if (state.count !== undefined && !retained) state.count--
+			if (state.bytes !== undefined) state.bytes += (retained ? outboxCharge(row) : 0) - before
+			return retained
+		})
 	}
 	function armFailedExpiry(retry = false) {
 		if (failedTimer) clearTimeout(failedTimer)
 		failedTimer = undefined
-		if (closed || !cached.failed.length) return
-		const expiresAt = cached.failed.reduce(
-			(soonest, row) => Math.min(soonest, (row.failedAt ?? row.createdAt) + failedMaxAgeMs),
+		const expiring = [...cached.failed, ...cached.entries.filter((row) => row.settled)]
+		if (closed || !expiring.length) return
+		const expiresAt = expiring.reduce(
+			(soonest, row) =>
+				Math.min(
+					soonest,
+					row.settled ? row.settled.at + settledMaxAgeMs : Infinity,
+					'message' in row && row.settled?.diagnostic !== false
+						? (row.failedAt ?? row.createdAt) + failedMaxAgeMs
+						: Infinity,
+				),
 			Infinity,
 		)
 		failedTimer = setTimeout(
 			() => {
 				failedTimer = undefined
-				void transact(() => {}, { failed: true }).catch(() => armFailedExpiry(true))
+				void transact(() => {}, {
+					failed: true,
+					ids: cached.entries.filter((row) => row.settled).map((row) => row.id),
+				}).catch(() => armFailedExpiry(true))
 			},
 			Math.min(
 				2147483647,
@@ -305,6 +336,95 @@ export function deliveryQueue(config: {
 			),
 		)
 		failedTimer.unref?.()
+	}
+	// Results are normally picked up within one read (250 ms). Five minutes bounds
+	// abandoned terminal payloads; suspended issuers can no longer expect the reply.
+	const settledMaxAgeMs = 5 * 60000
+	const pickups = new Map<string, string>()
+	function storeOutcome(state: SyncOutboxState, row: SyncQueuedWrite, outcome: NativeOutcome) {
+		if (!row.issuedBy) {
+			state.entries = state.entries.filter((entry) => entry.id !== row.id)
+			return
+		}
+		if (row.settled && (!row.settled.unknown || ('result' in outcome && outcome.resultUnavailable)))
+			return
+		row.settled = encodeOutcome(outcome)
+		delete row.owner
+		delete row.leaseUntil
+	}
+	function encodeOutcome(outcome: NativeOutcome): SyncWriteOutcome {
+		if ('result' in outcome)
+			return outcome.resultUnavailable
+				? { at: Date.now(), unknown: true }
+				: { at: Date.now(), result: encode(outcome.result) }
+		const cause = writeError(outcome.error)
+		const data = 'data' in cause ? cause.data : undefined
+		const error: NonNullable<SyncWriteOutcome['error']> = {
+			code: cause.code,
+			message: cause.message,
+		}
+		if (data !== undefined) error.data = encode(data)
+		return { at: Date.now(), error }
+	}
+	function decodeOutcome(outcome: SyncWriteOutcome): NativeOutcome {
+		if (outcome.error) {
+			const error = Object.assign(new Error(outcome.error.message), { code: outcome.error.code })
+			if (outcome.error.data !== undefined)
+				Object.assign(error, { data: jsonToConvex(JSON.parse(outcome.error.data)) })
+			return { error }
+		}
+		if (outcome.result !== undefined) return { result: jsonToConvex(JSON.parse(outcome.result)) }
+		return { error: unavailableResult() }
+	}
+	let pickupTimer: ReturnType<typeof setTimeout> | undefined
+	function watchPickup() {
+		if (pickupTimer || ![...items.values()].some((item) => receipts.get(item.entry.id)?.issuedBy))
+			return
+		pickupTimer = setTimeout(() => {
+			pickupTimer = undefined
+			const ids = [...items.values()]
+				.filter((item) => receipts.get(item.entry.id)?.issuedBy)
+				.map((item) => item.entry.id)
+			if (!ids.length) return
+			void transact(() => {}, { ids })
+				.catch(() => {})
+				.finally(watchPickup)
+		}, 250)
+		pickupTimer.unref?.()
+	}
+	function observeSettled(settled: readonly SettledWrite[]) {
+		const ids: string[] = []
+		for (const row of settled) {
+			const item = items.get(row.id)
+			if (!item || item.purged) continue
+			const receipt = receipts.get(row.id)
+			if (
+				row.settled.unknown &&
+				(receipt?.issuedBy || calls.get(row.id)?.some((call) => call.status === 'pending'))
+			) {
+				item.queueRetired = true
+				item.answer.resolve(acknowledgedWithoutResult)
+				continue
+			}
+			if (receipt?.issuedBy && receipt.issuedBy !== row.issuedBy) continue
+			if (receipt?.issuedBy) {
+				pickups.set(row.id, receipt.issuedBy)
+				ids.push(row.id)
+			}
+			const own = item.outcome
+			retire(
+				item,
+				own &&
+					'error' in own &&
+					row.settled.error &&
+					'sentBy' in row &&
+					row.sentBy === own.sender &&
+					row.sentAttempt === own.attempt
+					? own
+					: decodeOutcome(row.settled),
+			)
+		}
+		if (ids.length) void transact(() => {}, { ids }).catch(() => {})
 	}
 	const definitions = new Map<string, DeliveryDefinition>(),
 		items = new Map<string, RegistryItem>()
@@ -428,7 +548,7 @@ export function deliveryQueue(config: {
 					row.fingerprint !== entry.fingerprint
 				)
 					return false
-				state.entries = state.entries.filter((row) => row.id !== entry.id)
+				storeOutcome(state, row, call.outcome!)
 				return true
 			},
 			{ ids: [entry.id] },
@@ -511,6 +631,7 @@ export function deliveryQueue(config: {
 	function transact<T>(
 		change: (state: SyncOutboxState) => T,
 		select?: OutboxSelection,
+		committed?: (value: T) => void,
 	): Promise<T> {
 		// Include the bounded failed partition in point transactions so rejection and
 		// admission prune atomically, including failures written by another session.
@@ -523,6 +644,11 @@ export function deliveryQueue(config: {
 					config.scope,
 					(state) => {
 						const previous = state.entries.map((row) => row.id)
+						const noticeKey = () =>
+							JSON.stringify(
+								[...state.entries, ...state.failed].map((row) => [row.id, row.settled]),
+							)
+						const beforeNotice = noticeKey()
 						// Storage may have been recreated since load. Allocate a new identity
 						// atomically; existing writes keep their original ledger envelopes.
 						if (config.serverLedger && !state.engine)
@@ -532,10 +658,39 @@ export function deliveryQueue(config: {
 						// Retain terminal evidence for this reconciliation even when the host
 						// configured zero retention; callers still receive the native error.
 						const failures = state.failed
+						const settled = structuredClone(
+							[...state.entries, ...state.failed].filter(
+								(row): row is SettledWrite => row.settled !== undefined,
+							),
+						)
+						const picked = (row: SyncQueuedWrite | SyncFailedWrite) =>
+							row.settled &&
+							!row.settled.unknown &&
+							row.issuedBy &&
+							(pickups.get(row.id) === row.issuedBy ||
+								receipts.get(row.id)?.issuedBy === row.issuedBy)
+						state.entries = state.entries.filter(
+							(row) =>
+								!picked(row) && !(row.settled && Date.now() - row.settled.at >= settledMaxAgeMs),
+						)
+						state.failed = state.failed.filter((row) => {
+							if (!picked(row)) return true
+							const retained = row.settled?.diagnostic !== false
+							delete row.settled
+							delete row.issuedBy
+							return retained
+						})
 						pruneFailed(state)
 						const remaining = new Set(state.entries.map((row) => row.id))
 						const removed = previous.filter((id) => !remaining.has(id))
-						return { value, state, failures, removed }
+						return {
+							value,
+							state,
+							failures,
+							removed,
+							settled,
+							changed: beforeNotice !== noticeKey(),
+						}
 					},
 					select,
 				)
@@ -559,6 +714,9 @@ export function deliveryQueue(config: {
 					cached.holdCause = answer.state.holdCause
 				}
 				error = undefined
+				committed?.(answer.value)
+				observeSettled(answer.settled)
+				for (const id of answer.removed) pickups.delete(id)
 				reconcile(
 					select
 						? new Set([
@@ -573,10 +731,17 @@ export function deliveryQueue(config: {
 				// Only a removal witnessed inside this atomic change can settle another
 				// session. A delayed read may predate that session's admission entirely.
 				const removed = new Set(answer.removed)
-				if (removed.size)
+				if (removed.size || answer.settled.length)
 					for (const key of new Set([config.storage, storageIdentity, callerOwner]))
 						for (const observer of terminalObservers.get(key)?.get(config.scope) ?? [])
-							observer(removed, answer.failures)
+							observer(removed, answer.failures, answer.settled)
+				if (answer.changed && config.retainOutcomes)
+					config.storage.channel?.publish({
+						scope: config.scope,
+						origin: owner,
+						kind: 'queue',
+						identity: null,
+					})
 				notify()
 				return answer.value
 			}),
@@ -614,9 +779,11 @@ export function deliveryQueue(config: {
 		if (!items.size) for (const observers of terminalSets) observers.delete(observeTerminal)
 		prepared.delete(item.entry.id)
 		calls.delete(item.entry.id)
-		receipts.get(item.entry.id)?.issuer?.()
 		receipts.delete(item.entry.id)
 		if (!items.size) {
+			if (closed) unqueue?.()
+			if (pickupTimer) clearTimeout(pickupTimer)
+			pickupTimer = undefined
 			unnativeClose?.()
 			unnativeClose = undefined
 			unretire?.()
@@ -652,7 +819,7 @@ export function deliveryQueue(config: {
 
 	// Settlement follows durable terminal evidence and the local native outcome, never
 	// the drain generation or lease owner. Presentation has its own refusal/run fence.
-	function reconcile(touched?: Set<string>, failures = cached.failed) {
+	function reconcile(touched?: Set<string>, failures: readonly SyncFailedWrite[] = cached.failed) {
 		for (const item of items.values()) {
 			if (item.purged) {
 				settlePurged(item)
@@ -660,6 +827,7 @@ export function deliveryQueue(config: {
 			}
 			if (!item.terminal && (!touched || touched.has(item.entry.id))) {
 				const row = cached.entries.find((row) => row.id === item.entry.id)
+				if (row?.settled?.unknown) continue
 				if (row && isDelivery(row)) {
 					item.admitted = true
 					const waiting = waitingCalls.get(row.id)
@@ -761,6 +929,7 @@ export function deliveryQueue(config: {
 		}
 		terminalSets = [...new Set([config.storage, storageIdentity, callerOwner])].map(terminalScope)
 		items.set(entry.id, item)
+		watchPickup()
 		unnativeClose ??= config.observeClose?.(() => {
 			queue.closeStoredCallers()
 			// No native reply can arrive after irreversible SDK close. Release retained
@@ -819,7 +988,13 @@ export function deliveryQueue(config: {
 		void item.presentation.catch(() => {})
 		return item
 	}
-	function observeTerminal(removed: ReadonlySet<string>, failures: readonly SyncFailedWrite[]) {
+	function observeTerminal(
+		removed: ReadonlySet<string>,
+		failures: readonly SyncFailedWrite[],
+		settled: readonly SettledWrite[] = [],
+	) {
+		observeSettled(settled)
+		if (settled.length) reconcile(new Set(settled.map((row) => row.id)), failures)
 		// A peer can retire a later record before preparation has activated it.
 		if (removed.size) cached.entries = cached.entries.filter((entry) => !removed.has(entry.id))
 		for (const item of items.values()) {
@@ -882,6 +1057,23 @@ export function deliveryQueue(config: {
 			for (const entry of cached.entries) recoveryClaims.add(entry.id)
 		})
 	}
+	let unqueue: (() => void) | undefined
+	function watchQueue() {
+		if (unqueue || !config.retainOutcomes) return
+		unqueue = config.storage.channel?.subscribe((message) => {
+			if (
+				!validInvalidation(message, config.scope) ||
+				message.origin === owner ||
+				message.kind !== 'queue'
+			)
+				return
+			if (closed && !items.size) return
+			void transact(() => {}, closed ? { ids: [...items.keys()] } : undefined)
+				.then(() => drain())
+				.catch(() => {})
+		})
+	}
+
 	let boundEpoch: number | undefined
 	let unretire: (() => void) | undefined
 	function watchRetirement() {
@@ -941,6 +1133,8 @@ export function deliveryQueue(config: {
 					return false
 				state.entries = state.entries.filter((e) => e.id !== entry.id)
 				state.failed.push({
+					issuedBy: entry.issuedBy,
+					settled: entry.issuedBy ? encodeOutcome({ error: cause }) : undefined,
 					id: entry.id,
 					name: entry.name,
 					args: entry.originalArgs ?? entry.args,
@@ -953,11 +1147,11 @@ export function deliveryQueue(config: {
 				return true
 			},
 			{ ids: [entry.id] },
+			(applied) => {
+				if (applied) config.onRejected?.(cause)
+			},
 		)
-		if (applied) {
-			uncertain.delete(entry.id)
-			config.onRejected?.(cause)
-		}
+		if (applied) uncertain.delete(entry.id)
 		return applied
 	}
 	async function decide(id: string, retry: boolean) {
@@ -987,6 +1181,7 @@ export function deliveryQueue(config: {
 				if (!retry) state.failed = state.failed.filter((e) => e.id !== id)
 				const entry = state.entries.find((e) => e.id === id)
 				if (!entry) return state.failed.some((e) => e.id === id) ? 'failed' : 'missing'
+				if (retry && entry.settled) return 'settled'
 				if (retry && isDelivery(entry)) {
 					entry.delivery = 'queued'
 					delete entry.owner
@@ -1049,6 +1244,7 @@ export function deliveryQueue(config: {
 		const item = items.get(entry.id)
 		const outcome = (value: NativeOutcome) => {
 			call.status = 'result' in value ? 'fulfilled' : 'rejected'
+			call.outcome = value
 			if ('error' in value && !config.online()) call.ambiguous = true
 			const receipt = receipts.get(entry.id)
 			if (receipt && calls.get(entry.id)?.includes(call)) {
@@ -1057,13 +1253,12 @@ export function deliveryQueue(config: {
 				for (const listener of outcomeListeners) if (listener !== nativeChanged) listener()
 			}
 			if ('error' in value && value.error instanceof WriteOutcomeUnknownError) {
-				receipt?.issuer?.()
-				if (receipt) delete receipt.issuer
 				receipt?.reply.reject(value.error)
 			}
 			if ('result' in value && receipt) {
-				if (value.resultUnavailable) receipt.reply.reject(unavailableResult())
-				else receipt.reply.resolve(value.result)
+				if (value.resultUnavailable) {
+					if (!receipt.issuedBy) receipt.reply.reject(unavailableResult())
+				} else receipt.reply.resolve(value.result)
 			}
 			if (item && items.get(entry.id) === item && calls.get(entry.id)?.includes(call)) {
 				if (!item.outcome || !('result' in item.outcome))
@@ -1097,12 +1292,20 @@ export function deliveryQueue(config: {
 						transact(
 							(state) => {
 								const row = state.entries.find((row) => row.id === entry.id)
-								if (!row || !isDelivery(row)) return
-								if ('error' in value && (!sameAttempt(row, call) || row.owner !== owner)) return
+								if (!row || !isCommand(row)) return
+								if (
+									'error' in value &&
+									(!sameAttempt(row, call) || (row.owner !== owner && !row.settled?.unknown))
+								)
+									return
 								if ('error' in value) receipt?.reply.reject(value.error)
-								state.entries = state.entries.filter((row) => row.id !== entry.id)
+								storeOutcome(state, row, value)
+								if ('error' in value)
+									state.entries = state.entries.filter((entry) => entry.id !== row.id)
 								if ('error' in value)
 									state.failed.push({
+										issuedBy: row.issuedBy,
+										settled: row.issuedBy ? encodeOutcome(value) : undefined,
 										id: entry.id,
 										name: entry.name,
 										args: entry.originalArgs ?? entry.args,
@@ -1219,199 +1422,184 @@ export function deliveryQueue(config: {
 				continue
 			}
 			if (!currentRun() || !active(entry.id, current) || cached.held || !config.online()) return
-			let releaseIssuer: (() => void) | undefined
-			if (entry.issuedBy && !receipts.get(entry.id)?.issuer) {
-				releaseIssuer = await acquireWriteIssuer(entry.issuedBy)
-				if (!releaseIssuer) {
-					// Ownership may end without a storage/channel event (destroyed document).
-					schedule(1000)
+			const claim = await transact(
+				(state) => {
+					const candidate = state.entries.find((e) => e.id === entry.id)
+					if (!active(entry.id, current) || !candidate || !isDelivery(candidate) || state.held)
+						return false
+					if (
+						candidate.owner &&
+						candidate.owner !== owner &&
+						(candidate.leaseUntil ?? 0) > Date.now() &&
+						!recoveryClaims.has(entry.id)
+					)
+						return false
+					if (candidate.delivery === 'sent') candidate.sentBy ??= candidate.owner
+					candidate.owner = owner
+					candidate.leaseUntil = Date.now() + 5000
+					return structuredClone(candidate)
+				},
+				{ ids: [entry.id] },
+			)
+			if (!currentRun() || !active(entry.id, current)) return
+			if (!claim || cached.held) {
+				if (!closed && !held) schedule()
+				if (config.serverLedger || entry.engine) break
+				for (const target of entry.targets) blocked.add(target)
+				continue
+			}
+			entry = claim
+			recoveryClaims.delete(entry.id)
+			const recovered = knownCall(entry)
+			if (entry.engine && recovered?.status === 'rejected' && recovered.ambiguous) {
+				// A transport rejection while offline is not a terminal server refusal.
+				// Ledger recovery can safely resend this envelope; never forget a live or successful attempt.
+				calls.set(
+					entry.id,
+					(calls.get(entry.id) ?? []).filter((call) => call !== recovered),
+				)
+				const item = items.get(entry.id)
+				if (item?.outcome && sameAttempt(entry, item.outcome)) item.outcome = undefined
+				uncertain.delete(entry.id)
+			}
+			const previousUncertainty = uncertain.get(entry.id)
+			if (
+				previousUncertainty &&
+				(previousUncertainty.sentBy !== entry.sentBy ||
+					previousUncertainty.sentAttempt !== entry.sentAttempt)
+			)
+				uncertain.delete(entry.id)
+			const stopRenewing = renew(entry, current)
+			try {
+				if (
+					!entry.engine &&
+					entry.delivery === 'sent' &&
+					!knownCall(entry) &&
+					!(
+						receipts.get(entry.id)?.prepared &&
+						sameAttempt(entry, receipts.get(entry.id)!.prepared!)
+					) &&
+					!(entry.sentBy === owner && prepared.get(entry.id) === current.revision)
+				) {
+					let landed: boolean | undefined
+					try {
+						landed = await wait(definition.landed(entry), entry.id, current)
+						if (!active(entry.id, current)) return
+						const owned = await transact(
+							(state) =>
+								active(entry.id, current) &&
+								!!owns(
+									state.entries.find((e) => e.id === entry.id),
+									entry,
+								),
+							{ ids: [entry.id] },
+						)
+						if (!active(entry.id, current) || !owned) return
+					} catch (cause) {
+						if (!active(entry.id, current)) return
+						error = cause
+						schedule()
+						throw cause
+					}
+					if (!active(entry.id, current) || cached.held) return
+					if (landed !== true) {
+						schedule()
+						for (const target of entry.targets) blocked.add(target)
+						if (!uncertain.has(entry.id)) {
+							uncertain.set(entry.id, { sentBy: entry.sentBy, sentAttempt: entry.sentAttempt })
+							notify()
+							const decision = await wait(
+								Promise.resolve(config.onUncertain?.(publicWrite(entry))),
+								entry.id,
+								current,
+							)
+							if (!active(entry.id, current)) return
+							if (decision === 'retry' || decision === 'discard')
+								await decide(entry.id, decision === 'retry')
+							if (decision === 'retry') schedule()
+						}
+						if (config.serverLedger || entry.engine) break
+						continue
+					}
+					if (landed) {
+						uncertain.delete(entry.id)
+						const removed = await updateOwned(entry, current, (state, row) => {
+							storeOutcome(state, row, { result: null, resultUnavailable: true })
+						})
+						if (!active(entry.id, current) || !removed) return
+
+						continue
+					}
+				}
+				if (uncertain.has(entry.id) && knownCall(entry)?.status !== 'fulfilled') {
+					schedule()
 					if (config.serverLedger || entry.engine) break
 					for (const target of entry.targets) blocked.add(target)
 					continue
 				}
-			}
-			try {
-				const claim = await transact(
+				const item = activate(entry)
+				if (!item) continue
+				// Persist intent before handing the native call to Convex. A crash in this gap is conservatively ambiguous.
+				const sent = await transact(
 					(state) => {
-						const candidate = state.entries.find((e) => e.id === entry.id)
-						if (!active(entry.id, current) || !candidate || !isDelivery(candidate) || state.held)
-							return false
+						const row = state.entries.find((e) => e.id === entry.id)
 						if (
-							candidate.owner &&
-							candidate.owner !== owner &&
-							(candidate.leaseUntil ?? 0) > Date.now() &&
-							!recoveryClaims.has(entry.id)
+							!active(entry.id, current) ||
+							state.held ||
+							!row ||
+							!isDelivery(row) ||
+							row.owner !== owner
 						)
 							return false
-						if (candidate.delivery === 'sent') candidate.sentBy ??= candidate.owner
-						candidate.owner = owner
-						candidate.leaseUntil = Date.now() + 5000
-						return structuredClone(candidate)
+						row.delivery = 'sent'
+						if (!knownCall(entry)) {
+							row.sentBy = owner
+							row.sentAttempt = crypto.randomUUID()
+							prepared.set(entry.id, current.revision)
+						}
+						return structuredClone(row)
 					},
 					{ ids: [entry.id] },
 				)
-				if (!currentRun() || !active(entry.id, current)) return
-				if (!claim || cached.held) {
-					if (!closed && !held) schedule()
-					if (config.serverLedger || entry.engine) break
-					for (const target of entry.targets) blocked.add(target)
-					continue
-				}
-				entry = claim
-				recoveryClaims.delete(entry.id)
-				const recovered = knownCall(entry)
-				if (entry.engine && recovered?.status === 'rejected' && recovered.ambiguous) {
-					// A transport rejection while offline is not a terminal server refusal.
-					// Ledger recovery can safely resend this envelope; never forget a live or successful attempt.
-					calls.set(
-						entry.id,
-						(calls.get(entry.id) ?? []).filter((call) => call !== recovered),
-					)
-					const item = items.get(entry.id)
-					if (item?.outcome && sameAttempt(entry, item.outcome)) item.outcome = undefined
-					uncertain.delete(entry.id)
-				}
-				const previousUncertainty = uncertain.get(entry.id)
-				if (
-					previousUncertainty &&
-					(previousUncertainty.sentBy !== entry.sentBy ||
-						previousUncertainty.sentAttempt !== entry.sentAttempt)
-				)
-					uncertain.delete(entry.id)
-				const stopRenewing = renew(entry, current)
+				if (sent) entry = sent
+				if (!sent || !active(entry.id, current) || cached.held || !config.online()) return
+				item.owner = 'send'
+				notify()
+				// The sent intent has committed. Registry-bound storage keeps its existing
+				// transaction lock across this synchronous SDK invocation, so retirement
+				// cannot commit between the epoch comparison and native handoff.
+				const call =
+					knownCall(entry) ??
+					(config.storage.handoff
+						? await config.storage.handoff(config.scope, () => handoff(entry, current))
+						: handoff(entry, current))
+				if (!call) return
+				const waiting = { call, revision: current.revision }
+				waitingCalls.set(entry.id, waiting)
 				try {
-					if (
-						!entry.engine &&
-						entry.delivery === 'sent' &&
-						!knownCall(entry) &&
-						!(
-							receipts.get(entry.id)?.prepared &&
-							sameAttempt(entry, receipts.get(entry.id)!.prepared!)
-						) &&
-						!(entry.sentBy === owner && prepared.get(entry.id) === current.revision)
-					) {
-						let landed: boolean | undefined
-						try {
-							landed = await wait(definition.landed(entry), entry.id, current)
-							if (!active(entry.id, current)) return
-							const owned = await transact(
-								(state) =>
-									active(entry.id, current) &&
-									!!owns(
-										state.entries.find((e) => e.id === entry.id),
-										entry,
-									),
-								{ ids: [entry.id] },
-							)
-							if (!active(entry.id, current) || !owned) return
-						} catch (cause) {
-							if (!active(entry.id, current)) return
-							error = cause
-							schedule()
-							throw cause
-						}
-						if (!active(entry.id, current) || cached.held) return
-						if (landed !== true) {
-							schedule()
-							for (const target of entry.targets) blocked.add(target)
-							if (!uncertain.has(entry.id)) {
-								uncertain.set(entry.id, { sentBy: entry.sentBy, sentAttempt: entry.sentAttempt })
-								notify()
-								const decision = await wait(
-									Promise.resolve(config.onUncertain?.(publicWrite(entry))),
-									entry.id,
-									current,
-								)
-								if (!active(entry.id, current)) return
-								if (decision === 'retry' || decision === 'discard')
-									await decide(entry.id, decision === 'retry')
-								if (decision === 'retry') schedule()
-							}
-							if (config.serverLedger || entry.engine) break
-							continue
-						}
-						if (landed) {
-							uncertain.delete(entry.id)
-							const removed = await updateOwned(entry, current, (state) => {
-								state.entries = state.entries.filter((e) => e.id !== entry.id)
-							})
-							if (!active(entry.id, current) || !removed) return
-
-							continue
-						}
-					}
-					if (uncertain.has(entry.id) && knownCall(entry)?.status !== 'fulfilled') {
-						schedule()
-						if (config.serverLedger || entry.engine) break
-						for (const target of entry.targets) blocked.add(target)
-						continue
-					}
-					const item = activate(entry)
-					if (!item) continue
-					// Persist intent before handing the native call to Convex. A crash in this gap is conservatively ambiguous.
-					const sent = await transact(
-						(state) => {
-							const row = state.entries.find((e) => e.id === entry.id)
-							if (
-								!active(entry.id, current) ||
-								state.held ||
-								!row ||
-								!isDelivery(row) ||
-								row.owner !== owner
-							)
-								return false
-							row.delivery = 'sent'
-							if (!knownCall(entry)) {
-								row.sentBy = owner
-								row.sentAttempt = crypto.randomUUID()
-								prepared.set(entry.id, current.revision)
-							}
-							return structuredClone(row)
-						},
-						{ ids: [entry.id] },
-					)
-					if (sent) entry = sent
-					if (!sent || !active(entry.id, current) || cached.held || !config.online()) return
-					item.owner = 'send'
-					notify()
-					// The sent intent has committed. Registry-bound storage keeps its existing
-					// transaction lock across this synchronous SDK invocation, so retirement
-					// cannot commit between the epoch comparison and native handoff.
-					const call =
-						knownCall(entry) ??
-						(config.storage.handoff
-							? await config.storage.handoff(config.scope, () => handoff(entry, current))
-							: handoff(entry, current))
-					if (!call) return
-					const waiting = { call, revision: current.revision }
-					waitingCalls.set(entry.id, waiting)
-					try {
-						await wait(call.promise, entry.id, current)
-					} catch (cause) {
-						if (!active(entry.id, current)) return
-						if (!config.online()) {
-							call.ambiguous = true
-							error = cause
-							uncertain.set(entry.id, { sentBy: entry.sentBy, sentAttempt: entry.sentAttempt })
-							notify()
-							throw cause
-						}
-						if (!(await reject(entry, call, cause, current))) return
-						continue
-					} finally {
-						if (waitingCalls.get(entry.id) === waiting) waitingCalls.delete(entry.id)
-					}
+					await wait(call.promise, entry.id, current)
+				} catch (cause) {
 					if (!active(entry.id, current)) return
-					// Retry storage independently from the already settled native call. Never resend on ack failure.
-					const acknowledged = await acknowledgeSuccess(item, call)
-					if (!active(entry.id, current) || !acknowledged) return
-
-					attempt = 0
+					if (!config.online()) {
+						call.ambiguous = true
+						error = cause
+						uncertain.set(entry.id, { sentBy: entry.sentBy, sentAttempt: entry.sentAttempt })
+						notify()
+						throw cause
+					}
+					if (!(await reject(entry, call, cause, current))) return
+					continue
 				} finally {
-					stopRenewing()
+					if (waitingCalls.get(entry.id) === waiting) waitingCalls.delete(entry.id)
 				}
+				if (!active(entry.id, current)) return
+				// Retry storage independently from the already settled native call. Never resend on ack failure.
+				const acknowledged = await acknowledgeSuccess(item, call)
+				if (!active(entry.id, current) || !acknowledged) return
+
+				attempt = 0
 			} finally {
-				releaseIssuer?.()
+				stopRenewing()
 			}
 		}
 	}
@@ -1492,6 +1680,7 @@ export function deliveryQueue(config: {
 		prepare,
 		register(key: string, definition: DeliveryDefinition) {
 			definitions.set(key, definition)
+			watchQueue()
 			void ready
 				.then(() => {
 					if (definitions.get(key) !== definition) return
@@ -1532,7 +1721,7 @@ export function deliveryQueue(config: {
 				createdAt: Date.now(),
 				clientKey: clientKey ?? 'sync:local:' + id,
 			}
-			if (config.protectIssuer) entry.issuedBy = id
+			if (config.retainOutcomes) entry.issuedBy = owner
 			const current = token(id),
 				admittedIn = admissionGeneration
 			if (admission) receipts.set(id, { reply: deferred<Value>(), admission })
@@ -1540,16 +1729,9 @@ export function deliveryQueue(config: {
 			item.owner = 'saving'
 			// Prediction may declare explicit cross-collection targets synchronously during activation.
 			entry.targets = [...definition.targets]
-			const receipt = receipts.get(id)!
-			const issuing = config.protectIssuer
-				? ready.then(async () => {
-						const release = await acquireWriteIssuer(id)
-						if (!release) throw new SyncError('Write issuer ownership is unavailable')
-						if (receipts.get(id) === receipt) receipt.issuer = release
-						else release()
-					})
-				: ready
-			void issuing
+			receipts.get(id)!.issuedBy = entry.issuedBy
+			watchPickup()
+			void ready
 				.then(() =>
 					transact(
 						(state) => {
@@ -1658,7 +1840,14 @@ export function deliveryQueue(config: {
 		async clearFailed() {
 			await transact(
 				(state) => {
-					state.failed = []
+					state.failed = state.failed.filter((row) => {
+						if (!row.settled) return false
+						row.args = ''
+						row.name = ''
+						row.message = ''
+						row.settled.diagnostic = false
+						return true
+					})
 				},
 				{ failed: true },
 			)
@@ -1691,10 +1880,6 @@ export function deliveryQueue(config: {
 		/** Terminal host close settles unsent callers without cancelling durable commands. */
 		closeStoredCallers() {
 			for (const item of items.values()) {
-				// Public abandonment ends issuer ownership; native results remain observed.
-				const receipt = receipts.get(item.entry.id)
-				receipt?.issuer?.()
-				if (receipt) delete receipt.issuer
 				if (calls.get(item.entry.id)?.length || item.entry.delivery === 'sent') {
 					item.reply.reject(
 						item.outcome && 'result' in item.outcome
@@ -1717,6 +1902,7 @@ export function deliveryQueue(config: {
 		},
 		async close(cause?: Error) {
 			closed = true
+			if (!items.size) unqueue?.()
 			retirement ??= cause
 			if (retirement) {
 				for (const item of items.values()) {
@@ -1754,7 +1940,12 @@ export function deliveryQueue(config: {
 				]),
 			)
 			for (const item of items.values())
-				if (!item.purged && !rows.has(item.entry.id))
+				if (
+					!item.purged &&
+					(!item.terminal || !item.entry.issuedBy) &&
+					!rows.has(item.entry.id) &&
+					!cached.entries.some((row) => row.id === item.entry.id && row.settled)
+				)
 					rows.set(item.entry.id, {
 						...publicWrite(item.entry),
 						status: item.owner === 'saving' ? 'saving' : 'confirming',
@@ -1808,6 +1999,9 @@ export function decodeArgs(value: string): DefaultFunctionArgs {
 	return jsonToConvex(JSON.parse(value)) as DefaultFunctionArgs
 }
 function isDelivery(entry: SyncQueuedWrite): entry is DeliveryWrite {
+	return !entry.settled && isCommand(entry)
+}
+function isCommand(entry: SyncQueuedWrite): entry is DeliveryWrite {
 	return 'delivery' in entry && 'collectionId' in entry && 'targets' in entry
 }
 function encode(value: unknown) {

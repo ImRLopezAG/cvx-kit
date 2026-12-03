@@ -425,7 +425,11 @@ for (const sdk of ['simple', 'react'] as const)
 					})
 					peer.register('write', definition)
 					await peer.retry()
-					expect(await storage.store.outbox!(config.scope, (state) => state.entries)).toEqual([])
+					expect(
+						await storage.store.outbox!(config.scope, (state) =>
+							state.entries.filter((row) => !row.settled),
+						),
+					).toEqual([])
 					await settle()
 					expect(result.status).toBe('pending')
 					if (outcome === 'success') f.net.resolveMutation()

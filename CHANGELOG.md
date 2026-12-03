@@ -67,6 +67,22 @@ migration when declarations preserve the same fields and indexes.
   installer is available at `cvx-kit/zod/install`. The `k` namespace retains its
   validator factories together.
 
+## [2.0.0-rc.21]
+
+Fixes what a second application found running rc.20 in production mode with a real sign-in, and prepares the stable release. Sync is documented as a supported module from this release; see “Stability” in the sync reference.
+
+### Fixed (sync)
+
+- After an offline save and a reload, a subscriber first received the saved row without the change still waiting to be sent, and the change a moment later. A form that keeps its first value opened with the old value, and an autosave could send it back. A saved row now reaches subscribers together with its waiting changes. For this, declare every mutation that predicts a change, including one that edits another collection with `tx.in(...)`, before subscribing. A collection that no declared prediction can change does not wait.
+- With the scope unchanged, a collection kept the status `live` after sign-in was cleared on the client. It now reads `historical` until the viewer is confirmed again. A scheduled token refresh stays `live`.
+- `online` in write state follows the connection only. It could read `false` for a moment while the viewer was being confirmed on a connected client.
+
+### Changed
+
+- The sync reference has a “Stability” section: what the 2.x promise covers, what may be tuned in a minor release, and which Convex version the native client path was tested with (1.51.0).
+- `engines.node` is `>=24.0.0`, as the README already said.
+- The release workflow publishes only a version that matches its tag, is not a prerelease and has a changelog section. Continuous integration now also runs type checking, lint, the full unit suite, the sync browser suite and the packed-package checks.
+
 ## [2.0.0-rc.20]
 
 Fixes what one application found on rc.19. All changes are in the experimental sync module.

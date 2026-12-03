@@ -216,7 +216,18 @@ export function warnUnconfirmedScope(client: KitClient) {
 		)
 	}
 }
+type NativeTimestamp = { lessThanOrEqual(other: NativeTimestamp): boolean }
+type NativeRequest = {
+	message: { type: string; requestId: number; udfPath: string }
+	status: { status: string; ts?: NativeTimestamp }
+}
 type NativeSync = {
+	nextRequestId?: number
+	requestManager?: {
+		inflightRequests?: Map<number, NativeRequest>
+		removeCompleted?(timestamp: NativeTimestamp): Map<number, unknown>
+	}
+	notifyOnQueryResultChanges?(completed: Map<number, unknown>): void
 	webSocketManager?: { stop(): Promise<void>; tryRestart(): void }
 
 	hasSyncedPastLastReconnect(): boolean
@@ -230,6 +241,7 @@ type NativeSync = {
 		queryId(name: string, args: DefaultFunctionArgs): number | null
 	}
 	remoteQuerySet: {
+		timestamp?(): NativeTimestamp
 		version: { identity: number }
 		remoteQueryResults(): Map<number, { success: boolean; value?: Value }>
 	}
@@ -643,23 +655,82 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 		const mutation = client.mutation.bind(client)
 		boundary.mutation = (ref, args) =>
 			new Promise((resolve, reject) => {
-				const cancel = () =>
+				let timer: ReturnType<typeof setTimeout> | undefined
+				const clear = () => {
+					if (timer) clearTimeout(timer)
+					closers.delete(cancel)
+				}
+				const cancel = () => {
+					clear()
 					reject(
 						new WriteOutcomeUnknownError(
 							'The Convex client closed before its mutation result arrived; the server outcome is unknown',
 						),
 					)
+				}
 				if (closed) {
 					cancel()
 					return
 				}
 				closers.add(cancel)
 				try {
-					mutation(ref, args)
-						.then(resolve, reject)
-						.finally(() => closers.delete(cancel))
+					const base = native ? nativeSync(client) : undefined
+					const id = base?.nextRequestId
+					const pending = mutation(ref, args)
+					const manager = base?.requestManager
+					const request = id === undefined ? undefined : manager?.inflightRequests?.get(id)
+					// A replayed reply can follow a transition already covering its commit.
+					// Convex 1.51 only drains Completed requests on the next transition.
+					// Reuse that exact drain + notification, never infer success from rows
+					// or advance the SDK's timestamp from a mutation response.
+					if (
+						base &&
+						Number.isSafeInteger(id) &&
+						request?.message.type === 'Mutation' &&
+						request.message.requestId === id &&
+						request.message.udfPath === getFunctionName(ref) &&
+						typeof manager?.removeCompleted === 'function' &&
+						typeof base.notifyOnQueryResultChanges === 'function' &&
+						typeof base.remoteQuerySet.timestamp === 'function'
+					) {
+						const inspect = () => {
+							if (closed || manager.inflightRequests?.get(id!) !== request) return
+							try {
+								const status = request.status
+								const timestamp = base.remoteQuerySet.timestamp!()
+								if (
+									status.status === 'Completed' &&
+									typeof status.ts?.lessThanOrEqual === 'function' &&
+									status.ts.lessThanOrEqual(timestamp)
+								) {
+									const completed = manager.removeCompleted!(timestamp)
+									if (completed.size) base.notifyOnQueryResultChanges!(completed)
+									return
+								}
+							} catch (cause) {
+								failures.error = new LocalClientError(
+									'Failed to reconcile a completed native mutation',
+									'NATIVE_RECONCILIATION_FAILED',
+									{ cause },
+								)
+								for (const listener of failures.listeners) {
+									try {
+										listener()
+									} catch {
+										/* Isolate host observers. */
+									}
+								}
+								return
+							}
+							timer = setTimeout(inspect, 250)
+							timer.unref?.()
+						}
+						timer = setTimeout(inspect, 250)
+						timer.unref?.()
+					}
+					pending.then(resolve, reject).finally(clear)
 				} catch (cause) {
-					closers.delete(cancel)
+					clear()
 					reject(cause)
 				}
 			})

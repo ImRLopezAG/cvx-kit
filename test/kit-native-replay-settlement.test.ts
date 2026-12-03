@@ -1,0 +1,486 @@
+// @vitest-environment node
+/* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-chained-type-assertions, typescript/no-this-alias -- The inert wire erases only WebSocket construction and query payloads; the installed SDK owns request state and settlement. */
+import { expect, test, vi } from 'vite-plus/test'
+import { makeFunctionReference } from 'convex/server'
+import { createKit, memoryAdapter } from '../src/sync'
+import { createMemoryInvalidationChannel } from '../src/sync/channel'
+import { restartClientQueries } from '../src/sync/client'
+import { ConvexClient } from 'convex/browser'
+import { ConvexReactClient } from 'convex/react'
+import { convexToJson, type Value } from 'convex/values'
+
+const query = makeFunctionReference<'query', {}, { _id: string; n: number }[]>('replay-model:rows')
+const mutation = makeFunctionReference<'mutation', { n: number }, string>('replay-model:write')
+const pump = () => new Promise<void>((resolve) => setImmediate(resolve))
+function random(seed: number) {
+	let state = seed
+	return (max: number) => {
+		state ^= state << 13
+		state ^= state >>> 17
+		state ^= state << 5
+		return (state >>> 0) % max
+	}
+}
+interface Observed {
+	count: number
+	value?: unknown
+	error?: unknown
+}
+function observe(promise: Promise<unknown>) {
+	const result: Observed = { count: 0 }
+	void promise.then(
+		(value) => {
+			result.count++
+			result.value = value
+		},
+		(error) => {
+			result.count++
+			result.error = error
+		},
+	)
+	return result
+}
+async function until(predicate: () => boolean, description: string) {
+	for (let tick = 0; tick < 400 && !predicate(); tick++) {
+		await pump()
+		if (tick % 10 === 0) await vi.advanceTimersByTimeAsync(10)
+	}
+	expect(predicate(), description).toBe(true)
+}
+for (const sdk of ['simple', 'react'] as const)
+	for (const serverLedger of [false, true])
+		for (const tabs of [1, 2])
+			test(`${sdk}: ${tabs} tab ledger=${serverLedger} seeded native replay settles real callers`, async () => {
+				const count = Number(process.env.REPLAY_COUNT ?? 32),
+					coverage = {
+						seeds: 0,
+						plainDrops: 0,
+						recoveryRestarts: 0,
+						replays: 0,
+						applied: 0,
+						callers: 0,
+						lateReplies: 0,
+						stranded: 0,
+						forcedRetirements: 0,
+					}
+				try {
+					for (
+						let seed = Number(process.env.REPLAY_SEED ?? 1);
+						seed <= (process.env.REPLAY_SEED ? Number(process.env.REPLAY_SEED) : count);
+						seed++
+					) {
+						const choose = random(seed),
+							adapter = memoryAdapter(),
+							channel = createMemoryInvalidationChannel()
+						vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+						const sessions = Array.from({ length: tabs }, () => {
+							const net = replayClient(sdk)
+							const kit = createKit({
+								client: net.client,
+								scope: 'replay',
+								auth: false,
+								adapter: { ...adapter },
+								channel,
+								serverLedger,
+							})
+							const rows = kit.collection({
+								id: 'rows',
+								query,
+								mutations: {
+									write: {
+										mutation,
+										optimistic: (args, tx) =>
+											tx.update('one', (row) => {
+												row.n = args.n
+											}),
+										landed: (args, rows) => rows.some((row) => row.n >= args.n),
+									},
+								},
+							})
+							return { net, kit, rows, opened: 0 }
+						})
+						let applied = 0,
+							serverN = 0,
+							serverTimestamp = 1
+						const commitTimes = new Map<string, number>()
+						const applications = new Set<string>(),
+							originalIds: number[] = []
+						function apply(tab: number) {
+							for (const message of sessions[tab]!.net.mutations()) {
+								const key = `${tab}:${message.requestId}`
+								if (applications.has(key)) continue
+								applications.add(key)
+								applied++
+								commitTimes.set(key, ++serverTimestamp)
+								// SAFETY: all wire writes in this fixture have the same declared n argument.
+								const wire = message as typeof message & { args: { n: number }[] }
+								serverN = Math.max(serverN, wire.args[0]!.n)
+							}
+						}
+						function answer(tab: number) {
+							const { net } = sessions[tab]!
+							const removed = new Set(net.removes().map((entry) => entry.queryId))
+							const ids = new Set(
+								net
+									.adds()
+									.map((entry) => entry.queryId)
+									.filter((id) => !removed.has(id)),
+							)
+							for (const id of ids)
+								net.transition(
+									id,
+									'success',
+									[{ _id: 'one', n: serverN }],
+									undefined,
+									false,
+									Math.max(net.tick() + 1, serverTimestamp),
+								)
+						}
+						try {
+							for (const session of sessions) {
+								void session.rows.preload().catch(() => {})
+								await pump()
+								session.net.open()
+								session.opened = session.net.connections()
+							}
+							for (let tab = 0; tab < tabs; tab++) {
+								answer(tab)
+								await until(
+									() => sessions[tab]!.rows.utils.getState().status === 'live',
+									`seed${seed}: tab${tab} live`,
+								)
+							}
+							const owner = sessions[0]!
+							const reply = owner.rows.mutations.write({ n: 1 })
+							const caller = observe(reply),
+								stored = observe(reply.stored)
+							await until(
+								() => owner.net.mutations().length === 1,
+								`seed${seed}: real kit wire handoff`,
+							)
+							const plain = observe(owner.net.client.mutation(mutation, { n: 2 }))
+							await until(
+								() => owner.net.mutations().length === 2,
+								`seed${seed}: plain wire handoff`,
+							)
+							originalIds.push(...owner.net.mutations().map((message) => message.requestId!))
+							apply(0)
+							expect(stored.count).toBe(1)
+							expect(caller.count).toBe(0)
+							for (let tick = 0; tick < choose(12); tick++) await pump()
+							// Server committed both requests, but both response frames are dropped.
+							if (seed % 2) {
+								owner.net.disconnect()
+								coverage.plainDrops++
+							} else {
+								expect(restartClientQueries(owner.net.client)).toBe(true)
+								coverage.recoveryRestarts++
+							}
+							for (let tick = 0; tick < 20 && owner.net.connections() === owner.opened; tick++)
+								await vi.advanceTimersByTimeAsync(500)
+							expect(owner.net.connections(), `seed${seed}: socket replacement`).toBeGreaterThan(
+								owner.opened,
+							)
+							await owner.net.reconnect()
+							owner.opened = owner.net.connections()
+							for (let tick = 0; tick < 1 + choose(12); tick++) await pump()
+							await until(
+								() => owner.net.mutations().length >= 2,
+								`seed${seed}: SDK resends requests`,
+							)
+							expect(
+								owner.net
+									.mutations()
+									.slice(0, 2)
+									.map((message) => message.requestId),
+							).toEqual(originalIds)
+							coverage.replays += 2
+							apply(0)
+							// Commit timestamps belong to the original applications, never the replay.
+							// A late reply must settle even when the query set already passed that stamp.
+							const forcedRetirement = tabs === 2 && seed % 4 === 3
+							const late = seed % 4 === 1 || forcedRetirement
+							owner.net.resolveMutation(originalIds[1], commitTimes.get(`0:${originalIds[1]}`)!)
+							if (!late)
+								owner.net.resolveMutation(originalIds[0], commitTimes.get(`0:${originalIds[0]}`)!)
+							for (let tab = 0; tab < tabs; tab++) answer(tab)
+							for (let tick = 0; tick < 1 + choose(12); tick++) await pump()
+							if (forcedRetirement) {
+								// Forced peer-retirement seam: do not claim natural landed
+								// recovery generated this state. No caller is settled here.
+								await adapter.outbox!('replay', (state) => {
+									for (const row of state.entries) row.settled = { at: Date.now(), unknown: true }
+								})
+								const resumed = observe(owner.rows.utils.resumeWrites())
+								await vi.advanceTimersByTimeAsync(250)
+								await until(
+									() => owner.rows.utils.getWriteState().pendingCount === 0,
+									`seed${seed}: forced durable retirement before reply`,
+								)
+								expect(caller.count).toBe(0)
+								expect(resumed.error).toBeUndefined()
+								coverage.forcedRetirements++
+							}
+							if (late) {
+								coverage.lateReplies++
+								owner.net.resolveMutation(originalIds[0], commitTimes.get(`0:${originalIds[0]}`)!)
+							}
+							// No later server transition is sent in the late-reply branch.
+							for (let tick = 0; tick < 40; tick++) await pump()
+							await vi.advanceTimersByTimeAsync(750)
+							if (!late) for (let tab = 0; tab < tabs; tab++) answer(tab)
+							for (let tick = 0; tick < 40; tick++) await pump()
+							if (caller.count !== 1) coverage.stranded++
+							const diagnostic = JSON.stringify({
+								seed,
+								sdk,
+								tabs,
+								serverLedger,
+								caller: { ...caller },
+								plain: { ...plain },
+								state: owner.rows.utils.getWriteState(),
+							})
+							expect
+								.soft({ ...caller }, diagnostic)
+								.toEqual({ count: 1, value: `server-result:${originalIds[0]}` })
+							expect
+								.soft({ ...plain }, diagnostic)
+								.toEqual({ count: 1, value: `server-result:${originalIds[1]}` })
+							if (caller.count === 1)
+								await until(
+									() => owner.rows.utils.getWriteState().pendingCount === 0,
+									`seed${seed}: durable retirement`,
+								)
+							expect(applied).toBe(2)
+							coverage.seeds++
+							coverage.applied += applied
+							coverage.callers += 2
+						} finally {
+							for (const session of sessions) {
+								await session.kit.close().catch(() => {})
+								const closing = session.net.client.close()
+								if (session.net.connections() > session.opened) session.net.open()
+								await closing
+							}
+							const timers = vi.getTimerCount()
+							vi.useRealTimers()
+							expect(timers).toBe(0)
+						}
+					}
+				} finally {
+					console.log(JSON.stringify({ sdk, tabs, serverLedger, nativeReplaySettlement: coverage }))
+				}
+			}, 60000)
+
+/** Real SDK state machine with only WebSocket delivery controlled. */
+function replayClient(kind: 'simple' | 'react') {
+	let socket!: Socket
+	let disconnected: Socket | undefined
+	let connections = 0
+	type Add = {
+		type: string
+		queryId: number
+		args: {
+			paginationOpts?: { id?: number; cursor: string | null; numItems: number; endCursor?: string }
+		}[]
+	}
+	type Message = {
+		requestId?: number
+		baseVersion?: number
+		type: string
+		newVersion: number
+		modifications: Add[]
+	}
+	class Socket {
+		onopen?: () => void
+		onmessage?: (event: { data: string }) => void
+		onclose?: (event: { reason: string; code: number }) => void
+		readyState = 1
+		sent: Message[] = []
+		constructor() {
+			connections++
+			socket = this
+		}
+		send(value: string) {
+			this.sent.push(JSON.parse(value))
+		}
+		close() {
+			this.readyState = 3
+			queueMicrotask(() => this.onclose?.({ reason: '', code: 1000 }))
+		}
+	}
+	// SAFETY: the fixture implements the WebSocket methods used by the SDK.
+	const options = {
+		webSocketConstructor: Socket as unknown as typeof WebSocket,
+		logger: false as const,
+		unsavedChangesWarning: false,
+	}
+	const client =
+		kind === 'simple'
+			? new ConvexClient('https://test.convex.cloud', options)
+			: new ConvexReactClient('https://test.convex.cloud', options)
+	let version = { querySet: 0, identity: 0, ts: timestamp(0) }
+	let tick = 0
+	return {
+		client,
+		connections: () => connections,
+		tick: () => tick,
+		open: () => socket?.onopen?.(),
+		disconnect() {
+			disconnected = socket
+			socket.readyState = 3
+			socket.onclose?.({ reason: '', code: 1006 })
+		},
+		async reconnect() {
+			for (let i = 0; socket === disconnected && i < 500; i++)
+				await new Promise((resolve) => setTimeout(resolve, 10))
+			if (socket === disconnected) throw new Error('Native SDK did not reconnect')
+			version = { querySet: 0, identity: 0, ts: timestamp(0) }
+			socket.onopen?.()
+		},
+		adds: () =>
+			socket.sent
+				.filter((m) => m.type === 'ModifyQuerySet')
+				.flatMap((m) => m.modifications)
+				.filter((m) => m.type === 'Add'),
+		mutations: () => socket.sent.filter((m) => m.type === 'Mutation'),
+		resolveMutation(requestId?: number, commitTick = tick + 1) {
+			const message = socket.sent
+				.filter((m) => m.type === 'Mutation')
+				.findLast((m) => requestId === undefined || m.requestId === requestId)!
+			socket.onmessage?.({
+				data: JSON.stringify({
+					type: 'MutationResponse',
+					requestId: message.requestId,
+					success: true,
+					result: `server-result:${message.requestId}`,
+					ts: timestamp(commitTick),
+					logLines: [],
+				}),
+			})
+		},
+		rejectMutation() {
+			const message = socket.sent.filter((m) => m.type === 'Mutation').at(-1)!
+			socket.onmessage?.({
+				data: JSON.stringify({
+					type: 'MutationResponse',
+					requestId: message.requestId,
+					success: false,
+					result: 'rejected',
+					logLines: [],
+				}),
+			})
+		},
+		removes: () =>
+			socket.sent
+				.filter((m) => m.type === 'ModifyQuerySet')
+				.flatMap((m) => m.modifications)
+				.filter((m) => m.type === 'Remove'),
+		transition(
+			queryId: number,
+			outcome: 'failure' | 'success',
+			value: unknown = [],
+			errorData: Value = { code: 'FORBIDDEN' },
+			unchanged = false,
+			atTick = tick + 1,
+		) {
+			tick = atTick
+			const endVersion = {
+				querySet: socket.sent.filter((m) => m.type === 'ModifyQuerySet').at(-1)!.newVersion,
+				identity:
+					(socket.sent.filter((m) => m.type === 'Authenticate').at(-1)?.baseVersion ?? -1) + 1,
+				ts: timestamp(tick),
+			}
+			socket.onmessage?.({
+				data: JSON.stringify({
+					type: 'Transition',
+					startVersion: version,
+					endVersion,
+					modifications: unchanged
+						? []
+						: [
+								outcome === 'failure'
+									? {
+											type: 'QueryFailed',
+											queryId,
+											errorMessage: 'server refused',
+											errorData: convexToJson(errorData),
+											logLines: [],
+											journal: null,
+										}
+									: { type: 'QueryUpdated', queryId, value, logLines: [], journal: null },
+							],
+				}),
+			})
+			version = endVersion
+		},
+	}
+}
+function timestamp(n: number) {
+	return btoa(String.fromCharCode(n & 255, 0, 0, 0, 0, 0, 0, 0))
+}
+
+for (const sdk of ['simple', 'react'] as const)
+	test(`${sdk}: replay reply after an already-observed commit timestamp settles without another transition`, async () => {
+		vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+		const net = replayClient(sdk),
+			adapter = memoryAdapter()
+		const kit = createKit({ client: net.client, adapter, scope: 'reply-after-query', auth: false })
+		const rows = kit.collection({ id: 'rows', query, mutations: { write: mutation } })
+		let opened = 0
+		try {
+			void rows.preload().catch(() => {})
+			await pump()
+			net.open()
+			opened = net.connections()
+			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', n: 0 }])
+			const ready = observe(rows.utils.awaitSync())
+			await until(() => ready.count === 1, 'initial awaitSync')
+			const kitReply = rows.mutations.write({ n: 1 }),
+				caller = observe(kitReply)
+			await until(() => net.mutations().length === 1, 'kit request sent')
+			const plain = observe(net.client.mutation(mutation, { n: 2 }))
+			await until(() => net.mutations().length === 2, 'plain request sent')
+			const ids = net.mutations().map((message) => message.requestId!)
+			const commitTick = net.tick() + 1
+			// Both commits happened at this timestamp; their original response frames are lost.
+			net.disconnect()
+			for (let tick = 0; tick < 20 && net.connections() === opened; tick++)
+				await vi.advanceTimersByTimeAsync(500)
+			expect(net.connections()).toBeGreaterThan(opened)
+			await net.reconnect()
+			opened = net.connections()
+			await until(() => net.mutations().length === 2, 'same native requestIds replayed')
+			expect(net.mutations().map((message) => message.requestId)).toEqual(ids)
+			net.resolveMutation(ids[1], commitTick)
+			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', n: 2 }])
+			await until(() => plain.count === 1, 'plain reply followed by query commits')
+			net.resolveMutation(ids[0], commitTick)
+			for (let tick = 0; tick < 20; tick++) await pump()
+			await vi.advanceTimersByTimeAsync(2000)
+			// SAFETY: inspection only; the real SDK owns these fields and settles its promises.
+			const internals = net.client as unknown as { sync?: unknown; client?: unknown }
+			// SAFETY: both installed SDKs expose the same base request manager through these fields.
+			const sdkState = (internals.sync ?? internals.client) as {
+				requestManager: { inflightRequests: Map<number, { status: { status: string } }> }
+			}
+			console.log({
+				sdk,
+				requestStatus: sdkState.requestManager.inflightRequests.get(ids[0]!)?.status.status,
+				caller: { ...caller },
+				plain: { ...plain },
+				writeState: rows.utils.getWriteState(),
+			})
+			expect(
+				{ ...caller },
+				JSON.stringify({ plain, writeState: rows.utils.getWriteState() }),
+			).toEqual({ count: 1, value: `server-result:${ids[0]}` })
+		} finally {
+			await kit.close().catch(() => {})
+			const closing = net.client.close()
+			if (net.connections() > opened) net.open()
+			await closing
+			expect(vi.getTimerCount()).toBe(0)
+			vi.useRealTimers()
+		}
+	})

@@ -174,7 +174,7 @@ test('a promised registry close rejects its channel unsubscribe failure', async 
 	})
 	await registry.scopes()
 	await expect(registry.close()).rejects.toBe(failure)
-	expect(failure).toMatchObject({ code: 'SCOPE_REGISTRY_CLOSE_FAILED' })
+	expect(failure).toMatchObject({ code: 'CHANNEL_UNSUBSCRIBE_FAILED' })
 })
 
 test('registry close during adapter opening releases its channel once', async () => {

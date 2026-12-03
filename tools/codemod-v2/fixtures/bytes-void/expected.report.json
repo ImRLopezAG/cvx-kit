@@ -12,6 +12,10 @@
   ],
   "info": [
     {
+      "line": 1,
+      "code": "kept-zod-import"
+    },
+    {
       "line": 2,
       "code": "bytes-validator-narrowed"
     }

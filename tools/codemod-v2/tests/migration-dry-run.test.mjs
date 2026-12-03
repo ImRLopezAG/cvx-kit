@@ -66,3 +66,14 @@ it('includes safeParse error consumers in test directories in the migration repo
 		)
 	})
 })
+
+it.each(['', '// cvx-kit-codemod: keep-zod\n'])(
+	'hints about namespace imports for intentionally retained Zod: %s', (marker) => {
+		migrate({ 'http.ts': `${marker}import { z } from 'zod'\nconst hook = z.object({}).superRefine(() => {})` }, (root) => {
+			const { report, summary } = run(['.'], root)
+			expect(report.info['kept-zod-import']).toBe(1)
+			expect(summary).toContain('import * as z')
+			expect(summary).toContain('keep-zod')
+		})
+	},
+)

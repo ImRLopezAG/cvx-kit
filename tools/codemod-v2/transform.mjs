@@ -492,6 +492,7 @@ function summarize(
 		else if (unit.edits.length > 0 || unit.kitEdits.length > 0 || unit.getterEdits.length > 0)
 			declarations.rewritten++
 	}
+	if (units.some((unit) => isLeft(unit) && unit.zodRefs > 0)) info.push(...keptZodHints(ctx))
 	if (ctx.options.writtenPositions && edits.length > 0) {
 		const starts = [0]
 		for (let index = 0; index < source.length; index++)
@@ -1029,6 +1030,17 @@ function consumedSchemas(ctx, expression, seen = new Set()) {
 }
 
 /** A file marker only counts actual held Zod declarations, rather than type-only uses. */
+function keptZodHints(ctx) {
+	return ctx.zodDecls
+		.filter((decl) =>
+			decl.specifiers.some(
+				(spec) =>
+					spec.type === 'ImportSpecifier' && (spec.imported.name ?? spec.imported.value) === 'z',
+			),
+		)
+		.map((decl) => ({ ...siteAt(ctx, decl), code: 'kept-zod-import' }))
+}
+
 function keptByMarker(path, source, program, options) {
 	const ctx = createContext(path, source, program, options)
 	collectImports(ctx)
@@ -1038,6 +1050,7 @@ function keptByMarker(path, source, program, options) {
 	const held = units.filter((unit) => counted(unit) && unit.zodRefs > 0)
 	for (const unit of units) checkHeldPipes(ctx, unit)
 	return result(path, source, held.length > 0 ? 'kept' : 'untouched', {
+		info: held.length > 0 ? keptZodHints(ctx) : [],
 		declarations: { rewritten: 0, left: held.length },
 		skipped: [
 			...held.map((unit) => ({ ...siteAt(ctx, unit.node), code: 'keep-zod-marker' })),

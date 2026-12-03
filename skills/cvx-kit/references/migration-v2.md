@@ -656,6 +656,8 @@ In a file that keeps Zod, import it as a namespace:
 import * as z from 'zod' // not: import { z } from 'zod'
 ```
 
+For kept or mixed files with a named `{ z }` import, the codemod prints `kept-zod-import` with this advice; it leaves the import and keep-marker decision to you. A separate migration dry run measured 95 Zod inputs and an 823 KB HTTP bundle when that file retained the named import. These are workload measurements, not guaranteed savings.
+
 The named `{ z }` import keeps Zod's whole namespace object in the bundle, locale tables and JSON Schema converters included. Measured in one production application during this release trial, not by the kit's own benchmarks: one service file bundled alone held 733 KB of Zod with `import { z }` and 194 KB with `import * as z`. One `import { z }` anywhere in a bundle, including in a dependency, keeps the whole namespace, which cost about 520 KB per function bundle there (737 KB against 213 KB). Check dependencies too: That application's bundles stayed at 737 KB after its own files were changed, because one dependency still imports `{ z }`. The `import { z } from 'zod'` lines elsewhere in this guide show v1 code.
 
 With `import * as z from 'zod/mini'`, no locale is loaded by default, so issues without a custom message read `Invalid input`. Call `z.config(z.locales.en())` once to enable English messages.

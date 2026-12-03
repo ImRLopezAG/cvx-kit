@@ -593,7 +593,7 @@ A type-only import does not install the converter. A `~standard` object captured
 
 ## Recursion and wire formats
 
-There is no `k.lazy()` in rc.2. Keep finite rule-tree levels individually inferred, or retain an application parser whose output is explicitly typed for recursive data. `k.json()` checks JSON recursively but is not a general recursive-schema facility. Its native array and record members contain `any`. Existing JSON Schema refs deduplicate finite repeated schemas and do not create recursion. A bounded string refinement on recursive JSON is not faithfully represented in its current JSON Schema export.
+There is no `k.lazy()`. Keep finite rule-tree levels individually inferred, or retain an application parser whose output is explicitly typed for recursive data. `k.json()` checks JSON recursively but is not a general recursive-schema facility. Its native array and record members contain `any`. Existing JSON Schema refs deduplicate finite repeated schemas and do not create recursion. A bounded string refinement on recursive JSON is not faithfully represented in its current JSON Schema export.
 
 A diagnostic mentioning `_req`, `_d` or `_t` means that position requires a `k` schema. Use `k.object({ name: k.string() })` or the documented explicit foreign-schema bridge. No diagnostic brand or conditional foreign-schema detection is added to the shared types.
 

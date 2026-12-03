@@ -304,7 +304,7 @@ During Phase 3 a suite that mixes a converted module with an unconverted one may
 | The performance branch changes the same engine files | That branch is unpushed and in flux; this plan bases on `main`, and whoever merges second resolves conflicts in `src/relations.ts` and `src/querying/` |
 | Bench numbers are noisy | Fresh processes, rotated start order and 15 rounds, as the existing benches do; report medians |
 
-Dependencies: `bun install` must succeed in the worktree; `esbuild` and `typescript` are already available through the toolchain; reading Accord's finance contracts needs the local checkout at `/Users/angel/dev/accord`.
+Dependencies: `bun install` must succeed in the worktree; `esbuild` and `typescript` are already available through the toolchain; reading Accord's finance contracts needs the local checkout at `<accord-checkout>`.
 
 ---
 

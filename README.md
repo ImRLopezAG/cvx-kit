@@ -288,7 +288,7 @@ payloads under the same binding reveal equality. Tokens bind filters, selected
 output, index, order, relation ancestry, principal/tenant/security scope, and
 registry/policy/engine versions. Page-size changes alone remain valid. Retain
 old keys during rotation when existing cursors should continue working.
-The rc.5 token format rejects older tokens. Finished child pages return an empty
+The current token format rejects older tokens. Finished child pages return an empty
 `continueCursor`; sending it back fails before row reads. Root cursors stay sealed.
 
 Private DTO schemas are built on a table's first projection, and helper schemas

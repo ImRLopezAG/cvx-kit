@@ -1963,7 +1963,28 @@ export function deliveryQueue(config: {
 				if (closed || paused === 'scope') return 'scope'
 				if (held || cached.held) return 'held'
 				if (!online) return config.transportConnecting?.() ? 'confirming' : 'offline'
-				return paused ?? (config.online() ? 'none' : 'confirming')
+				if (paused && paused !== 'none') return paused
+				if (!config.online()) return 'confirming'
+				const pending = cached.entries.filter(isDelivery)
+				const blocked = new Set<string>()
+				let advancing = false
+				for (const entry of pending) {
+					const available =
+						definitions.has(entry.fingerprint) &&
+						!uncertain.has(entry.id) &&
+						!entry.targets.some((target) => blocked.has(target)) &&
+						(!entry.owner ||
+							entry.owner === owner ||
+							(entry.leaseUntil ?? 0) <= Date.now() ||
+							recoveryClaims.has(entry.id))
+					if (available) {
+						advancing = true
+						break
+					}
+					if (config.serverLedger || entry.engine) break
+					for (const target of entry.targets) blocked.add(target)
+				}
+				return pending.length && !advancing ? 'preparing' : 'none'
 			})()
 			const value = {
 				online,

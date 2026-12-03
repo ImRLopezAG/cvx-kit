@@ -288,6 +288,51 @@ for (const kind of storageKinds)
 			}
 		})
 
+test('delivery readiness exposes a missing definition and an uncertain predecessor', async () => {
+	const fixture = await testStorage('memory')
+	await fixture.store.outbox!('A', (s) => {
+		const entry: DeliveryWrite = {
+			id: 'legacy',
+			name: 'x:write',
+			args: '{}',
+			fingerprint: 'rows\nwrite',
+			createdAt: 1,
+			collectionId: 'rows',
+			targets: ['rows'],
+			delivery: 'sent',
+			sentBy: 'dead',
+		}
+		s.entries.push(entry)
+	})
+	const q = deliveryQueue({
+		storage: fixture.store,
+		scope: 'A',
+		online: () => true,
+		execute: async () => null,
+		ledger: (f) => f(),
+	})
+	try {
+		await q.flush()
+		expect(q.state()).toMatchObject({
+			canDeliver: false,
+			pauseReason: 'preparing',
+			pendingCount: 1,
+		})
+		q.register('rows\nwrite', definition)
+		await q.flush()
+		expect(q.state()).toMatchObject({
+			canDeliver: false,
+			pauseReason: 'preparing',
+			pending: [{ status: 'uncertain' }],
+		})
+		await q.discardWrite('legacy')
+		expect(q.state()).toMatchObject({ canDeliver: true, pauseReason: 'none', pendingCount: 0 })
+	} finally {
+		await q.close()
+		await fixture.cleanup()
+	}
+})
+
 test('diagnostic expiry runs before an uncollected outcome expires', async () => {
 	const fixture = await testStorage('memory')
 	vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })

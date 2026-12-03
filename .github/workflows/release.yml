@@ -40,6 +40,20 @@ jobs:
       - name: Update npm
         run: npm install -g npm@latest
 
+      # Dispatches must select a tag too; branch dispatches cannot publish latest.
+      - name: Validate stable tag and changelog before publishing
+        run: |
+          VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json', 'utf8')).version")"
+          if [ "$GITHUB_REF_TYPE" != "tag" ] || [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "Release requires a tag equal to v$VERSION (including workflow_dispatch)."
+            exit 1
+          fi
+          case "$VERSION" in
+            *-*) echo "Prerelease versions cannot be published to latest by this workflow."; exit 1 ;;
+          esac
+          node scripts/extract-changelog.mjs "$VERSION" "$RUNNER_TEMP/release-notes.md"
+          test -s "$RUNNER_TEMP/release-notes.md"
+
       - name: Require successful CI for the release commit
         env:
           GH_TOKEN: ${{ github.token }}
@@ -80,6 +94,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          VERSION="${TAG#v}"
-          node scripts/extract-changelog.mjs "$VERSION" release-notes.md
-          gh release create "$TAG" --title "$TAG" --notes-file release-notes.md
+          gh release create "$TAG" --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md"

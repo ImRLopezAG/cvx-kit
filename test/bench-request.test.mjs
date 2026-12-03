@@ -16,15 +16,14 @@ import {
 
 const checkout = resolve(import.meta.dirname, '..')
 const dir = mkdtempSync(join(tmpdir(), 'cvx-bench-request-test-'))
-// v1 is extracted from commit 8d979a5 with `git archive`; in a shallow clone it is unavailable and
-// only the v2 cases are built and checked.
+// Published v1 is verified and restored independently of local Git history.
 const v1 = prepareV1()
 afterAll(() => {
 	rmSync(dir, { recursive: true, force: true })
 	v1.cleanup?.()
 })
 
-const cases = caseList.filter((item) => item.side === 'v2' || !v1.reason)
+const cases = caseList
 const built = {}
 let loader
 beforeAll(async () => {
@@ -55,14 +54,11 @@ describe('request fixtures', () => {
 		assertParity(reference, runChild(loader, built['v2 getter'].out, 'check'), 'v2 getter')
 	})
 
-	it.skipIf(Boolean(v1.reason))(
-		'v2 pushes the same exportArgs/exportReturns JSON and call results as v1 (8d979a5)',
-		() => {
-			const reference = runChild(loader, built['v1 eager'].out, 'check')
-			for (const name of ['v1 getter', 'v2 eager', 'v2 getter'])
-				assertParity(reference, runChild(loader, built[name].out, 'check'), name)
-		},
-	)
+	it('v2 pushes the same exportArgs/exportReturns JSON and call results as v1 (8d979a5)', () => {
+		const reference = runChild(loader, built['v1 eager'].out, 'check')
+		for (const name of ['v1 getter', 'v2 eager', 'v2 getter'])
+			assertParity(reference, runChild(loader, built[name].out, 'check'), name)
+	})
 
 	it('parity check fails on a differing export', () => {
 		const reference = runChild(loader, built['v2 eager'].out, 'check')
@@ -82,7 +78,7 @@ describe('bundle attribution', () => {
 		}
 	})
 
-	it.skipIf(Boolean(v1.reason))('v1 (8d979a5) carries Zod and the v1 table module', () => {
+	it('published v1 carries Zod and the v1 table module', () => {
 		const { bundle } = built['v1 eager']
 		expect(bundle.packages.zod).toBeGreaterThan(500_000)
 		expect(Object.keys(bundle.files).some((file) => file.endsWith('src/zod-table.ts'))).toBe(true)

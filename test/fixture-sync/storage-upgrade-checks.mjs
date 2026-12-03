@@ -1,20 +1,15 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
+import { extractPublishedRelease } from '../../scripts/legacy-release.mjs'
 const { build } = createRequire(import.meta.url)('esbuild')
 
 /** The legacy side is an immutable release archive, never a reimplementation of its guards. */
 export async function storageUpgradeChecks({ context, ready, saveEvidence }) {
-	const archive = mkdtempSync(join(tmpdir(), 'sync-rc21-'))
+	const { root: archive, integrity, cleanup } = extractPublishedRelease('2.0.0-rc.21')
 	const oldPage = await context.newPage(),
 		newPage = await context.newPage()
 	try {
-		execFileSync('tar', ['-x', '-C', archive], {
-			input: execFileSync('git', ['archive', '3812793d', 'src'], { maxBuffer: 16 * 1024 * 1024 }),
-		})
 		const oldBundle = await build({
 			stdin: {
 				contents: `import {registryRecoveryBrowser} from './test/fixture-sync/registry-recovery-browser.mjs'; import {indexedDbAdapter} from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts';globalThis.rc21={registryRecoveryBrowser,indexedDbAdapter,deliveryQueue}`,
@@ -32,11 +27,8 @@ export async function storageUpgradeChecks({ context, ready, saveEvidence }) {
 						b.onResolve({ filter: /^(?:\.\.?\/)+src\// }, (args) => ({
 							path: join(
 								archive,
-								'src',
-								args.path
-									.split('src/')
-									.at(-1)
-									.replace(/(?<!\.ts)$/, '.ts'),
+								'dist',
+								args.path.split('src/').at(-1).replace(/\.ts$/, '') + '.mjs',
 							),
 						}))
 					},
@@ -168,7 +160,9 @@ export async function storageUpgradeChecks({ context, ready, saveEvidence }) {
 		assert.equal(fresh.sends.filter((r) => r.fresh).length, 1)
 		assert.equal(fresh.retained.length, 1)
 		assert.deepEqual(after, fresh.retained)
-		saveEvidence('phase27d-upgrade', [{ release: '3812793d', old, fresh, after }])
+		saveEvidence('phase27d-upgrade', [
+			{ release: 'cvx-kit@2.0.0-rc.21', integrity, old, fresh, after },
+		])
 		return true
 	} finally {
 		await oldPage
@@ -191,6 +185,6 @@ export async function storageUpgradeChecks({ context, ready, saveEvidence }) {
 			.catch(() => {})
 		await oldPage.close()
 		await newPage.close()
-		rmSync(archive, { recursive: true, force: true })
+		cleanup()
 	}
 }

@@ -1,8 +1,5 @@
 // @vitest-environment node
 import { beforeAll, afterAll, expect, test } from 'vite-plus/test'
-import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
@@ -11,18 +8,17 @@ import { nodeAdapter } from '../src/sync/node'
 import { sqliteAdapter } from '../src/sync/sqlite'
 import type { SyncPersistence } from '../src/sync/persistence'
 import { sqliteShim } from './fixture-sync/sqlite-shim'
+import { extractPublishedRelease } from '../scripts/legacy-release.mjs'
 
 let archive: string
+let cleanup: () => void
 let legacy: { nodeAdapter: typeof nodeAdapter; sqliteAdapter: typeof sqliteAdapter }
 beforeAll(async () => {
-	archive = mkdtempSync(join(tmpdir(), 'sync-sql-rc21-'))
-	execFileSync('tar', ['-x', '-C', archive], {
-		input: execFileSync('git', ['archive', '3812793d', 'src'], { maxBuffer: 16 * 1024 * 1024 }),
-	})
+	;({ root: archive, cleanup } = extractPublishedRelease('2.0.0-rc.21'))
 	const outfile = join(archive, 'legacy.mjs')
 	await build({
 		stdin: {
-			contents: `export {nodeAdapter} from './src/sync/node'; export {sqliteAdapter} from './src/sync/sqlite'`,
+			contents: `export {nodeAdapter} from './dist/sync/node.mjs'; export {sqliteAdapter} from './dist/sync/sqlite.mjs'`,
 			resolveDir: archive,
 		},
 		outfile,
@@ -33,7 +29,7 @@ beforeAll(async () => {
 	})
 	legacy = await import(/* @vite-ignore */ pathToFileURL(outfile).href)
 })
-afterAll(() => rmSync(archive, { recursive: true, force: true }))
+afterAll(() => cleanup?.())
 
 for (const kind of ['node', 'sqlite'] as const)
 	test(`${kind}: actual rc21 cannot consume or mutate upgraded SQL; pending commands survive`, async () => {

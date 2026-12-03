@@ -13,6 +13,9 @@
 		"url": "https://github.com/ImRLopezAG/cvx-kit/issues"
 	},
 	"license": "MIT",
+	"engines": {
+		"node": ">=24.0.0"
+	},
 	"author": "Angel Lopez",
 	"repository": {
 		"type": "git",

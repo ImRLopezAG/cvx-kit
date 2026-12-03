@@ -14,7 +14,7 @@ bun add cvx-kit
 ```
 
 Supported versions: Convex `^1.46.0`, convex-helpers `>=0.1.130 <0.2.0`, Bun
-`1.3+`, and Node.js `24+` with npm `11+`. The library runtime is ESM-only.
+`1.3+`, and Node.js `>=24.0.0` with npm `11+`. The library runtime is ESM-only.
 Zod is not required. Install `zod` (`^4.6.7`) only to use the optional
 `cvx-kit/zod` interop entry; install `effect` (`>=4.0.1 <5`) for
 `cvx-kit/effect`.
@@ -86,6 +86,8 @@ Guides:
 `cvx-kit/sync` is a supported module for local collections, saved rows and
 durable queued writes with Convex. Use `KitScope` from `cvx-kit/react` to bind
 collections to the authenticated viewer. Chrome is the priority browser.
+Sync uses the optional `@tanstack/db ^1.0.0-rc.1.5` peer; upstream has not
+published a stable 1.x release.
 Read the [sync guide](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/sync.md)
 for scope isolation, refusal recovery, storage adapters and write guarantees.
 

@@ -7,9 +7,10 @@
 // Scope timings include the committed empty frame and distinct B rows via a viewer query argument.
 // --creation-delay 150 --initial-scope starts the SDK before kit creation.
 // --auth-before-kit pending|applied|none separates preview eligibility cells.
+import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
-import { mkdirSync, writeFileSync, readFileSync } from 'node:fs'
-import { resolve, dirname } from 'node:path'
+import { mkdirSync, writeFileSync, readFileSync , mkdtempSync } from 'node:fs'
+import { resolve, dirname, join } from 'node:path'
 import { createRequire } from 'node:module'
 import { execFileSync } from 'node:child_process'
 import { chromium } from '@playwright/test'
@@ -44,7 +45,7 @@ if (
 	queryDelay < 0
 )
 	throw new Error('Require >=30 samples and nonnegative RTT/query delay')
-const output = resolve(option('--out', '/tmp/sync/phase11-benchmark.json'))
+const output = resolve(option('--out', join(mkdtempSync(join(tmpdir(), 'sync-browser-results-')), 'benchmark.json')))
 const bundle = await build({
 	plugins: [
 		{

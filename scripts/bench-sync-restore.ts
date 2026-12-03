@@ -1,4 +1,6 @@
-import { writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { makeFunctionReference } from 'convex/server'
 import { kitCollection, memoryAdapter } from '../src/sync'
 import { restoreTransport, type RestoreRow } from '../test/fixture-sync/restore'
@@ -42,5 +44,8 @@ const table = [...samples].map(([pages, values]) => {
 	}
 })
 const output = { phase, roundTripMs: 80, samples: Object.fromEntries(samples), table }
-writeFileSync(`/tmp/sync/phase10-restore-bench-${phase}.json`, JSON.stringify(output, null, 2))
+const outputPath = process.argv[4] ?? join(mkdtempSync(join(tmpdir(), 'sync-restore-results-')), `restore-bench-${phase}.json`)
+mkdirSync(dirname(outputPath), { recursive: true })
+writeFileSync(outputPath, JSON.stringify(output, null, 2))
+console.log('Evidence:', outputPath)
 console.log(JSON.stringify(table))

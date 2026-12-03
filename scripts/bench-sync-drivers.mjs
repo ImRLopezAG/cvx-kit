@@ -1,5 +1,6 @@
+import { tmpdir } from 'node:os'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
 import { chromium } from '@playwright/test'
@@ -8,7 +9,8 @@ import { nodeAdapter } from '../dist/sync/node.mjs'
 import { expoAdapter } from '../dist/sync/expo.mjs'
 import { sqliteShim } from '../test/fixture-sync/sqlite-shim.ts'
 import { driverWorkload } from './bench-sync-driver-workload.mjs'
-const output = resolve(process.argv[2] ?? '/tmp/sync/phase8-restore-timings.json')
+const output = resolve(process.argv[2] ?? join(mkdtempSync(join(tmpdir(), 'sync-driver-results-')), 'restore-timings.json'))
+mkdirSync(resolve(output, '..'), { recursive: true })
 const directory = mkdtempSync('/tmp/sync-driver-bench-')
 const { build } = createRequire(import.meta.url)('esbuild')
 const bundle = await build({

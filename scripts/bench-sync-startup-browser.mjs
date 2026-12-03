@@ -1,9 +1,10 @@
 // node scripts/bench-sync-startup-browser.mjs --correctness --out /tmp/sync/startup-proof.json
 // Timing requires an explicit quiet window: --samples 30 --rtt 0 (also 20/80).
+import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
 import { gzipSync } from 'node:zlib'
-import { readFileSync, mkdirSync, writeFileSync } from 'node:fs'
-import { resolve, dirname, relative } from 'node:path'
+import { readFileSync, mkdirSync, writeFileSync, mkdtempSync } from 'node:fs'
+import { resolve, dirname, relative, join } from 'node:path'
 import { createRequire } from 'node:module'
 import { chromium } from '@playwright/test'
 if (process.argv.includes('--accord')) {
@@ -20,7 +21,7 @@ if (assertBudget && correctness) throw Error('Timing budget assertions require a
 const failures = []
 const samples = Number(arg('--samples', correctness ? '1' : '30'))
 const rtt = Number(arg('--rtt','0'))
-const output = resolve(arg('--out','/tmp/sync/startup-benchmark.json'))
+const output = resolve(arg('--out',join(mkdtempSync(join(tmpdir(), 'sync-startup-results-')), 'benchmark.json')))
 if (!Number.isInteger(samples)|| samples < (correctness ? 1 : 30)||!Number.isFinite(rtt)||rtt<0) throw Error('Require >=30 timing samples (or --correctness) and nonnegative RTT')
 const inputHashes = {}
 const bundles = {}

@@ -1,5 +1,6 @@
 // node scripts/test-sync-lazy-engine.mjs [--source /tmp/sync/phase18-before/src]
 // Dedicated correctness proof; never a comparative startup timing workload.
+import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
@@ -10,7 +11,7 @@ import { chromium } from '@playwright/test'
 const { build } = createRequire(import.meta.url)('esbuild')
 const arg = (name, fallback) => process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : fallback
 const source = resolve(arg('--source', 'src'))
-const output = resolve(arg('--out', '/tmp/sync/phase18-lazy-engine-proof.json'))
+const output = resolve(arg('--out', join(mkdtempSync(join(tmpdir(), 'sync-lazy-results-')), 'proof.json')))
 const scratch = mkdtempSync('/tmp/sync-lazy-engine-')
 symlinkSync(resolve('node_modules'), join(scratch, 'node_modules'), 'dir')
 const report = { source, scratch, capturedAt: new Date().toISOString(), inputHashes: {}, browser: null, ssr: null, failures: [], limitations: 'Real Chromium dynamic module fetch failure and React/KitScope. Synthetic authenticated provider client; no backend or JWT validation. SSR uses fresh Node child and a test-only module-evaluation counter inserted by esbuild; production source is unchanged.' }

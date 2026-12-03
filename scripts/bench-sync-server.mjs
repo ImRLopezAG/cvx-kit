@@ -11,7 +11,7 @@ import {
 	writeFileSync,
 } from 'node:fs'
 import { createServer } from 'node:net'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import {
 	localConvexEnvironment,
@@ -20,8 +20,9 @@ import {
 } from './convex-smoke-env.mjs'
 import { runOwnedProcess, cleanupOwnedProcess } from './owned-process.mjs'
 const root = resolve(import.meta.dirname, '..'),
-	output = resolve(process.argv[2] ?? '/tmp/sync/bench')
+	output = resolve(process.argv[2] ?? mkdtempSync(join(tmpdir(), 'sync-server-results-')))
 mkdirSync(output, { recursive: true })
+console.log('Evidence:', output)
 const fixture = mkdtempSync('/tmp/cvx-sync-bench-'),
 	fixtureHome = join(fixture, 'home')
 mkdirSync(fixtureHome)

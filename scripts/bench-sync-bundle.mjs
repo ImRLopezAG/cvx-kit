@@ -1,11 +1,12 @@
 // Comparable single-entry browser bundles. Extract old src to /tmp first.
 // node scripts/bench-sync-bundle.mjs /tmp/sync/phase11-rc8-src /tmp/sync/phase11-baseline-src /tmp/sync/phase11-bundles.json
+import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
-import { resolve, dirname, relative } from 'node:path'
-import { writeFileSync, mkdirSync, realpathSync } from 'node:fs'
+import { resolve, dirname, relative, join } from 'node:path'
+import { writeFileSync, mkdirSync, realpathSync, mkdtempSync } from 'node:fs'
 import { gzipSync } from 'node:zlib'
 const { build } = createRequire(import.meta.url)('esbuild')
-const [oldSource, newSource, out = '/tmp/sync/phase11-bundles.json'] = process.argv.slice(2)
+const [oldSource, newSource, out = join(mkdtempSync(join(tmpdir(), 'sync-bundle-results-')), 'bundles.json')] = process.argv.slice(2)
 if (!oldSource || !newSource) throw new Error('Supply old and new src directories')
 const common = `import React from 'react';import {ConvexReactClient,ConvexProviderWithAuth,useQuery} from 'convex/react';import {useLiveQuery} from '@tanstack/react-db';globalThis.fixture={React,ConvexReactClient,ConvexProviderWithAuth,useQuery,useLiveQuery};`
 const results = {}

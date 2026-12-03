@@ -1,16 +1,17 @@
 /* oxlint-disable anti-slop/no-shape-in-symbol-names -- The frozen benchmark protocol names its array/single/paginated matrix dimension shape. */
 // Correctness only: native Convex SDK, Chromium, real IDB and held production ESM chunk.
+import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
 import {createHash} from 'node:crypto'
 import {execFileSync} from 'node:child_process'
-import {readFileSync,writeFileSync,mkdirSync,readdirSync} from 'node:fs'
+import {readFileSync,writeFileSync,mkdirSync,readdirSync, mkdtempSync } from 'node:fs'
 import {resolve,relative,dirname,join} from 'node:path'
 import {createRequire} from 'node:module'
 import {chromium} from '@playwright/test'
 const {build}=createRequire(import.meta.url)('esbuild')
 const arg=(key,fallback)=>process.argv.includes(key)?process.argv[process.argv.indexOf(key)+1]:fallback
 const source=resolve(arg('--source','src'))
-const output=resolve(arg('--out','/tmp/sync/saved-lazy-'+new Date().toISOString().replaceAll(':','-')+'.json'))
+const output=resolve(arg('--out',join(mkdtempSync(join(tmpdir(), 'sync-saved-lazy-results-')), 'proof.json')))
 const shapes=arg('--shape','all')==='all'?['array','single','paginated']:[arg('--shape')]
 const scenarios=arg('--scenario','all')==='all'?['saved-first','live-first','live-empty','handoff','anonymous','scope-switch']:[arg('--scenario')]
 assert(shapes.every(value=>['array','single','paginated'].includes(value)),'Unknown shape')

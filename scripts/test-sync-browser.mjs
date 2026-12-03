@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { mkdtempSync, symlinkSync, rmSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
 import { chromium } from '@playwright/test'
@@ -45,6 +46,8 @@ const bundle = await build({
 	platform: 'browser',
 })
 const sourceHashes = Object.fromEntries(['sync.ts', 'sync/client.ts', 'sync/collection.ts', 'sync/delivery.ts', 'sync/browser.ts', 'sync/outbox-state.ts'].map(file => [file, createHash('sha256').update(readFileSync(join(source ?? join(process.cwd(), 'src'), file))).digest('hex')]))
+const evidence = mkdtempSync(join(tmpdir(), 'sync-browser-results-'))
+console.log('Evidence directory:', evidence)
 const fixture = mkdtempSync('/tmp/sync-browser-outbox-')
 symlinkSync(join(process.cwd(), 'node_modules'), join(fixture, 'node_modules'), 'dir')
 await build({
@@ -100,8 +103,9 @@ try {
 		console.log('PASS ' + name)
 	}
 	const saveEvidence = (label, observations) => {
-		mkdirSync('/tmp/sync', { recursive: true })
-		writeFileSync(process.env.SYNC_BROWSER_LOAD_OUT ?? `/tmp/sync/${label}.json`, JSON.stringify({
+		const output = process.env.SYNC_BROWSER_LOAD_OUT ?? join(evidence, `${label}.json`)
+		mkdirSync(dirname(output), { recursive: true })
+		writeFileSync(output, JSON.stringify({
 			sourceHashes, browser: browser.version(), source: source ?? join(process.cwd(), 'src'),
 			sourceBundleSha256: createHash('sha256').update(bundle.outputFiles[0].text).digest('hex'),
 			limitations: 'Real Chromium, IndexedDB, Convex SDK and React provider; controlled protocol peer, no backend/JWT validation. No flush/resume/retry calls in liveness probes.',
@@ -266,13 +270,14 @@ try {
 					await tab.close()
 				}
 			}
-		mkdirSync('/tmp/sync', { recursive: true })
+		const output = process.env.SYNC_BROWSER_LOAD_OUT ?? join(evidence, 'phase14-loads.json')
+		mkdirSync(dirname(output), { recursive: true })
 		writeFileSync(
-			process.env.SYNC_BROWSER_LOAD_OUT ?? '/tmp/sync/phase14-loads.json',
+			output,
 			JSON.stringify(observations, null, 2),
 		)
 		writeFileSync(
-			(process.env.SYNC_BROWSER_LOAD_OUT ?? '/tmp/sync/phase14-loads.json') + '.meta.json',
+			output + '.meta.json',
 			JSON.stringify(
 				{
 					browser: browser.version(),

@@ -1,11 +1,12 @@
 // CPU attribution outside the frozen Convex function clock.
 // node scripts/profile-perdoc.mjs [output.cpuprofile] [source-ref]
+import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
 import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { resolve, join } from 'node:path'
 const root = resolve(import.meta.dirname, '..')
-const output = resolve(process.argv[2] ?? '/tmp/rc5/relations.cpuprofile')
+const output = resolve(process.argv[2] ?? join(mkdtempSync(join(tmpdir(), 'cvx-perdoc-results-')), 'relations.cpuprofile'))
 mkdirSync(resolve(output, '..'), { recursive: true })
 const temporary = mkdtempSync('/tmp/cvx-perdoc-profile-')
 const esbuild = createRequire(join(root, 'package.json'))('esbuild')

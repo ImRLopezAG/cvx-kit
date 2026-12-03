@@ -1,7 +1,7 @@
 // Run through bench-sync-writes.mjs after tests. The transport executes real convex-test handlers.
 import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { convexTest } from 'convex-test'
@@ -238,7 +238,10 @@ try {
 			summary,
 			comparisons,
 		}
-		writeFileSync(process.argv[2] ?? '/tmp/sync/phase8-client-timings.json', JSON.stringify(report, null, 2))
+		const outputPath = process.argv[2] ?? join(mkdtempSync(join(tmpdir(), 'sync-write-results-')), 'client-timings.json')
+		mkdirSync(dirname(outputPath), { recursive: true })
+		writeFileSync(outputPath, JSON.stringify(report, null, 2))
+		console.log('Evidence:', outputPath)
 		console.log(JSON.stringify(report, null, 2))
 	}
 } finally {

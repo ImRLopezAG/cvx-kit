@@ -1181,7 +1181,7 @@ try {
 	  await c.utils.close();await adapter.close();return good
 	 })
 	})
-	await proof('sent owner stays uncertain before and after its tab closes', async () => {
+	await proof('sent owner stays protected while alive and uncertain after its tab closes', async () => {
   const ownerTab = await context.newPage()
   await ready(ownerTab)
   await page.evaluate(async () => {
@@ -1202,7 +1202,7 @@ try {
   const held=await page.evaluate(async()=>{
    await liveDriver.outbox('Alice',s=>{for(const e of s.entries)e.leaseUntil=0})
    await peerCollection.utils.flushWrites()
-   return peerCalls===0 && peerCollection.utils.getWriteState().pending[0]?.status==='uncertain'
+   return peerCalls===0 && peerCollection.utils.getWriteState().pending[0]?.status==='sent'
   })
   assert.equal(held,true,'expiry without tab death must hold the sent write')
   await ownerTab.close() // Closing a tab does not prove its accepted server call cannot commit.

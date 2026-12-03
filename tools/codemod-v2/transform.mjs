@@ -255,7 +255,8 @@ function rewrite(path, source, program, options) {
 				return
 			if (node.object.type !== 'Identifier' || unit.safeResults.has(node.object.name)) return
 			const binding = resolveBinding(node.object, ctx.parents)
-			const call = unwrap(binding?.init)
+			const initial = unwrap(binding?.init)
+			const call = initial?.type === 'AwaitExpression' ? unwrap(initial.argument) : initial
 			if (
 				binding?.kind === 'const' &&
 				binding.path?.length === 0 &&

@@ -25,7 +25,7 @@ for (let directory = root; ; directory = resolve(directory, '..')) {
 	if (resolve(directory, '..') === directory) break
 }
 const env = {
-	PATH: '/opt/homebrew/bin:/usr/bin:/bin',
+	PATH: process.env.PATH,
 	HOME: process.env.HOME,
 	TMPDIR: '/tmp',
 	CI: '1',

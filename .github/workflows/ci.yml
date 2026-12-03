@@ -5,9 +5,13 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
 
@@ -19,13 +23,24 @@ jobs:
         with:
           node-version: 24
 
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
+
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
       - name: Build (vp pack + publint)
         run: bun run build
 
-      # Unit, regression, stress, and packed compatibility suites run locally.
+      - name: Verify skill documentation
+        run: bun run skills:check
+
+      - name: Check sync bundle boundaries
+        run: node scripts/check-sync-bundles.mjs
+
       - name: Check built and packed tree-shaking
         run: |
           bun run check:tree-shaking
@@ -34,9 +49,132 @@ jobs:
       - name: Test integration boundaries
         run: bun run test:integration
 
+  static-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: latest
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      # Type fixtures import the public package entries and need their declarations.
+      - name: Build typecheck artifact
+        run: bun run build
+      - name: Typecheck
+        run: bun run typecheck
+      - name: Lint
+        run: bunx vp lint
+
+  unit-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: latest
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      # The unexcluded suite includes tests of the built package contents.
+      - name: Build test artifact
+        run: bun run build
+      - name: Full unit and regression suite
+        run: bunx vp test run
+
+  sync-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: latest
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-chromium-${{ hashFiles('bun.lock') }}
+      # Always install Linux system dependencies, including on a browser-cache hit.
+      - name: Install Chromium
+        run: bunx playwright install --with-deps chromium
+      - name: Build browser artifact
+        run: bun run build
+      - name: Sync browser suite
+        run: node scripts/test-sync-browser.mjs
+
+  packed-consumers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: sync-client
+            suites: sync client
+          - group: auth-effect
+            suites: auth effect
+          - group: ids-oxlint
+            suites: ids oxlint
+          - group: querying-variants
+            suites: querying variant-querying variants
+    name: Packed consumers (${{ matrix.group }})
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: latest
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      # Call the underlying scripts so each group builds only once.
+      - name: Build packed artifact
+        run: bun run build
+      - name: Check packed consumers
+        env:
+          PACKED_SUITES: ${{ matrix.suites }}
+        run: |
+          for suite in $PACKED_SUITES; do
+            node "scripts/test-packed-$suite.mjs"
+          done
+
   packed-component-smoke:
     # Builds its own artifact; it need not wait for verify.
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
 
@@ -47,6 +185,12 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 24
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
 
       - name: Install dependencies
         run: bun install --frozen-lockfile

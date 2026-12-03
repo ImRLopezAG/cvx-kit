@@ -228,6 +228,22 @@ export async function openIndexedDbAdapter(options: BrowserPersistenceOptions): 
 		}
 	}
 	watch(database)
+	function checkProtocol(tx: IDBTransaction, apply: () => void, fail: (cause: Error) => void) {
+		const check = tx.objectStore('scopes').get(['storage-protocol'])
+		check.onsuccess = () => {
+			try {
+				assertStorageProtocol(check.result)
+				apply()
+			} catch (cause) {
+				fail(
+					cause instanceof Error
+						? cause
+						: new SyncError('Storage protocol check failed', { cause }),
+				)
+				tx.abort()
+			}
+		}
+	}
 	async function reopen() {
 		if (closed) throw terminal
 		if (reopening) return reopening
@@ -330,19 +346,27 @@ export async function openIndexedDbAdapter(options: BrowserPersistenceOptions): 
 					}
 				}
 			}
-			if (bound) {
-				const epoch = store.get(['scope-epoch', bound.scope])
-				epoch.onsuccess = () => {
-					if (
-						connectionGeneration !== bound.generation ||
-						scope !== bound.scope ||
-						(epoch.result?.epoch ?? 0) !== bound.epoch
-					) {
-						failure = new ScopeRetiredError(connectionGeneration !== bound.generation)
-						tx.abort()
+			checkProtocol(
+				tx,
+				() => {
+					if (bound) {
+						const epoch = store.get(['scope-epoch', bound.scope])
+						epoch.onsuccess = () => {
+							if (
+								connectionGeneration !== bound.generation ||
+								scope !== bound.scope ||
+								(epoch.result?.epoch ?? 0) !== bound.epoch
+							) {
+								failure = new ScopeRetiredError(connectionGeneration !== bound.generation)
+								tx.abort()
+							} else apply()
+						}
 					} else apply()
-				}
-			} else apply()
+				},
+				(cause) => {
+					failure = cause
+				},
+			)
 		})
 	}
 	const driver = transactionalPersistence({ run })
@@ -417,7 +441,7 @@ export async function openIndexedDbAdapter(options: BrowserPersistenceOptions): 
 					r.onerror = () => no(r.error)
 				})
 			void (async () => {
-				assertStorageProtocol(await request(store.get(['storage-protocol'])))
+				await new Promise<void>((resolve, reject) => checkProtocol(tx, resolve, reject))
 				if (bound) {
 					const state = await request(store.get(['scope-epoch', bound.scope]))
 					if (

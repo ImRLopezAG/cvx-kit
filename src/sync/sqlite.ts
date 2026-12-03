@@ -71,9 +71,16 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 	await database.execAsync(
 		'CREATE TABLE IF NOT EXISTS cvx_sync_epochs (scope TEXT PRIMARY KEY, epoch INTEGER NOT NULL)',
 	)
+	async function transaction<T>(work: (tx: SQLiteTransaction) => Promise<T>): Promise<T> {
+		let result!: T
+		await database.withExclusiveTransactionAsync(async (tx) => {
+			assertStorageProtocol((await tx.getFirstAsync<{ version: number }>(protocolRead))?.version)
+			result = await work(tx)
+		})
+		return result
+	}
 	function makeAdapter(bound?: { scope: string; epoch: number }): SyncPersistence {
 		async function assertEpoch(tx: SQLiteTransaction, scope: string) {
-			assertStorageProtocol((await tx.getFirstAsync<{ version: number }>(protocolRead))?.version)
 			if (
 				bound &&
 				(scope !== bound.scope ||
@@ -89,7 +96,7 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 		const snapshots = transactionalPersistence({
 			async run<T>(scope: string, change: (state: SnapshotState) => T) {
 				let result!: T
-				await database.withExclusiveTransactionAsync(async (tx) => {
+				await transaction(async (tx) => {
 					await assertEpoch(tx, scope)
 					const row = await tx.getFirstAsync<{ state: string }>(
 						'SELECT state FROM cvx_sync_scopes WHERE scope=?',
@@ -118,10 +125,7 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 			scopeRegistry: {
 				async transition(scope, kind, expectedEpoch) {
 					let result: ScopeTransitionResult | undefined
-					await database.withExclusiveTransactionAsync(async (tx) => {
-						assertStorageProtocol(
-							(await tx.getFirstAsync<{ version: number }>(protocolRead))?.version,
-						)
+					await transaction(async (tx) => {
 						const epoch =
 							(
 								await tx.getFirstAsync<{ epoch: number }>(
@@ -169,18 +173,19 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 					return result
 				},
 				async epoch(scope) {
-					return (
-						(
-							await database.getFirstAsync<{ epoch: number }>(
-								'SELECT epoch FROM cvx_sync_epochs WHERE scope=?',
-								scope,
-							)
-						)?.epoch ?? 0
+					return transaction(
+						async (tx) =>
+							(
+								await tx.getFirstAsync<{ epoch: number }>(
+									'SELECT epoch FROM cvx_sync_epochs WHERE scope=?',
+									scope,
+								)
+							)?.epoch ?? 0,
 					)
 				},
 				async advanceEpoch(scope) {
 					let epoch = 0
-					await database.withExclusiveTransactionAsync(async (tx) => {
+					await transaction(async (tx) => {
 						await tx.runAsync(
 							'INSERT INTO cvx_sync_epochs(scope,epoch) VALUES(?,1) ON CONFLICT(scope) DO UPDATE SET epoch=epoch+1',
 							scope,
@@ -193,7 +198,7 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 					return epoch
 				},
 				async register(deployment, scope) {
-					await database.withExclusiveTransactionAsync(async (tx) => {
+					await transaction(async (tx) => {
 						await tx.runAsync(
 							'INSERT OR IGNORE INTO cvx_sync_opened(deployment,scope) VALUES(?,?)',
 							deployment,
@@ -202,12 +207,14 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 					})
 				},
 				async list(deployment) {
-					const row = await database.getFirstAsync<{ scopes: string }>(
-						'SELECT json_group_array(scope) AS scopes FROM cvx_sync_opened WHERE deployment=?',
-						deployment,
-					)
-					// SAFETY: the registry contains only TEXT scope IDs.
-					return JSON.parse(row?.scopes ?? '[]') as string[]
+					return transaction(async (tx) => {
+						const row = await tx.getFirstAsync<{ scopes: string }>(
+							'SELECT json_group_array(scope) AS scopes FROM cvx_sync_opened WHERE deployment=?',
+							deployment,
+						)
+						// SAFETY: the registry contains only TEXT scope IDs.
+						return JSON.parse(row?.scopes ?? '[]') as string[]
+					})
 				},
 			},
 			async outbox<T>(
@@ -216,7 +223,7 @@ export async function sqliteAdapter(database: SQLiteHandle): Promise<SyncPersist
 				select?: OutboxSelection,
 			): Promise<T> {
 				let result!: T
-				await database.withExclusiveTransactionAsync(async (tx) => {
+				await transaction(async (tx) => {
 					await assertEpoch(tx, scope)
 					const row = await tx.getFirstAsync<{ state: string }>(
 						protocolSQL('SELECT state FROM cvx_sync_queue_meta WHERE scope=?'),

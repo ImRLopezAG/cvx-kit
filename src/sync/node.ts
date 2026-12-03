@@ -113,12 +113,23 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 		// SAFETY: these columns are TEXT, integer byte length and a numeric timestamp.
 		return list.all(scope) as SnapshotEntry[]
 	}
+	function transaction<T>(work: () => T): T {
+		database.exec('BEGIN IMMEDIATE')
+		try {
+			assertProtocol()
+			const result = work()
+			database.exec('COMMIT')
+			return result
+		} catch (error) {
+			database.exec('ROLLBACK')
+			throw error
+		}
+	}
 	function makeAdapter(bound?: {
 		scope: string
 		epoch: number
 	}): SyncPersistence & { close(): Promise<void> } {
 		function assertEpoch(scope: string) {
-			assertProtocol()
 			if (
 				bound &&
 				(scope !== bound.scope ||
@@ -131,30 +142,21 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 		}
 		function mutate(scope: string, work: () => void) {
 			if (!bound) return work()
-			database.exec('BEGIN IMMEDIATE')
-			try {
-				assertEpoch(scope)
-				work()
-				database.exec('COMMIT')
-			} catch (error) {
-				database.exec('ROLLBACK')
-				throw error
-			}
+
+			assertEpoch(scope)
+			work()
 		}
 		return {
 			withScopeEpoch: (scope, epoch) => makeAdapter({ scope, epoch }),
 			durability: path === ':memory:' ? 'memory' : 'persistent',
 			scopeRegistry: {
 				async transition(scope, kind, expectedEpoch) {
-					database.exec('BEGIN IMMEDIATE')
-					try {
-						assertProtocol()
+					return transaction(() => {
 						const epoch = Number(
 							database.prepare('SELECT epoch FROM cvx_sync_epochs WHERE scope=?').get(scope)
 								?.epoch ?? 0,
 						)
 						if (expectedEpoch !== undefined && epoch !== expectedEpoch) {
-							database.exec('COMMIT')
 							return
 						}
 						const row = database
@@ -185,43 +187,47 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 								'INSERT INTO cvx_sync_epochs(scope,epoch) VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET epoch=excluded.epoch',
 							)
 							.run(scope, plan.epoch)
-						database.exec('COMMIT')
+
 						return { epoch: plan.epoch, retirementEpoch: plan.retirementEpoch }
-					} catch (error) {
-						database.exec('ROLLBACK')
-						throw error
-					}
+					})
 				},
 				async epoch(scope) {
-					return Number(
-						database.prepare('SELECT epoch FROM cvx_sync_epochs WHERE scope=?').get(scope)?.epoch ??
-							0,
-					)
+					return transaction(() => {
+						return Number(
+							database.prepare('SELECT epoch FROM cvx_sync_epochs WHERE scope=?').get(scope)
+								?.epoch ?? 0,
+						)
+					})
 				},
 				async advanceEpoch(scope) {
-					return Number(
-						database
-							.prepare(
-								'INSERT INTO cvx_sync_epochs(scope,epoch) VALUES(?,1) ON CONFLICT(scope) DO UPDATE SET epoch=epoch+1 RETURNING epoch',
-							)
-							.get(scope)!.epoch,
-					)
+					return transaction(() => {
+						return Number(
+							database
+								.prepare(
+									'INSERT INTO cvx_sync_epochs(scope,epoch) VALUES(?,1) ON CONFLICT(scope) DO UPDATE SET epoch=epoch+1 RETURNING epoch',
+								)
+								.get(scope)!.epoch,
+						)
+					})
 				},
 				async register(deployment, scope) {
-					database
-						.prepare('INSERT OR IGNORE INTO cvx_sync_opened(deployment,scope) VALUES(?,?)')
-						.run(deployment, scope)
+					return transaction(() => {
+						database
+							.prepare('INSERT OR IGNORE INTO cvx_sync_opened(deployment,scope) VALUES(?,?)')
+							.run(deployment, scope)
+					})
 				},
 				async list(deployment) {
-					return database
-						.prepare('SELECT scope FROM cvx_sync_opened WHERE deployment=?')
-						.all(deployment)
-						.map((row) => String(row.scope))
+					return transaction(() => {
+						return database
+							.prepare('SELECT scope FROM cvx_sync_opened WHERE deployment=?')
+							.all(deployment)
+							.map((row) => String(row.scope))
+					})
 				},
 			},
 			async outbox(scope, change, select) {
-				database.exec('BEGIN IMMEDIATE')
-				try {
+				return transaction(() => {
 					assertEpoch(scope)
 					const row = database
 						.prepare(protocolSQL('SELECT state FROM cvx_sync_queue_meta WHERE scope=?'))
@@ -245,16 +251,12 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 					for (const record of plan.writes)
 						database.prepare(protocolSQL(putOutboxRecord)).run(...outboxRecordParams(scope, record))
 					database.prepare(protocolSQL(putOutboxMeta)).run(scope, JSON.stringify(plan.meta))
-					database.exec('COMMIT')
+
 					return plan.result
-				} catch (error) {
-					database.exec('ROLLBACK')
-					throw error
-				}
+				})
 			},
 			async read(scope, key, policy) {
-				if (policy || bound) database.exec('BEGIN IMMEDIATE')
-				try {
+				return transaction(() => {
 					assertEpoch(scope)
 					if (policy) policy = { ...policy, now: clock(scope, policy.now) }
 					let row = read.get(scope, key)
@@ -284,17 +286,13 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 								.prepare('UPDATE cvx_sync SET usedAt = ? WHERE scope = ? AND key = ?')
 								.run(policy.now, scope, key)
 					}
-					if (policy || bound) database.exec('COMMIT')
+
 					// SAFETY: snapshot is a non-null TEXT column.
 					return row?.snapshot as string | undefined
-				} catch (error) {
-					if (policy || bound) database.exec('ROLLBACK')
-					throw error
-				}
+				})
 			},
 			async write(scope, key, snapshot, policy) {
-				database.exec('BEGIN IMMEDIATE')
-				try {
+				return transaction(() => {
 					assertEpoch(scope)
 					if (
 						marked.all(
@@ -304,7 +302,6 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 							JSON.stringify(refusalForStorage(key) ?? key),
 						).length
 					) {
-						database.exec('COMMIT')
 						return { admitted: false, evicted: [] }
 					}
 					if (policy) policy = { ...policy, now: clock(scope, policy.now) }
@@ -316,31 +313,33 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 					)
 					for (const victim of plan.evicted) remove.run(scope, victim)
 					if (plan.admitted) write.run(scope, key, snapshot, policy?.now ?? Date.now())
-					database.exec('COMMIT')
+
 					return plan
-				} catch (error) {
-					database.exec('ROLLBACK')
-					throw error
-				}
+				})
 			},
 			async remove(scope, key) {
-				mutate(scope, () => {
-					remove.run(scope, key)
+				return transaction(() => {
+					mutate(scope, () => {
+						remove.run(scope, key)
+					})
 				})
 			},
 			async purge(scope) {
-				mutate(scope, () => {
-					purge.run(scope)
+				return transaction(() => {
+					mutate(scope, () => {
+						purge.run(scope)
+					})
 				})
 			},
 			async entries(scope) {
-				assertEpoch(scope)
-				return entries(scope)
+				return transaction(() => {
+					assertEpoch(scope)
+					return entries(scope)
+				})
 			},
 
 			async mark(scope, ...keys) {
-				database.exec('BEGIN IMMEDIATE')
-				try {
+				return transaction(() => {
 					assertEpoch(scope)
 					const mark = database.prepare(
 						'INSERT INTO cvx_sync_pending (scope,identity,generation) VALUES (?,?,?) ON CONFLICT(scope,identity) DO UPDATE SET generation=excluded.generation',
@@ -351,60 +350,56 @@ export function nodeAdapter(path: string): SyncPersistence & { close(): Promise<
 					}))
 					for (const { key, generation } of receipt)
 						mark.run(scope, JSON.stringify(key), generation)
-					database.exec('COMMIT')
+
 					return receipt
-				} catch (error) {
-					database.exec('ROLLBACK')
-					throw error
-				}
+				})
 			},
 			async pending(scope) {
-				assertEpoch(scope)
-				return database
-					.prepare('SELECT identity FROM cvx_sync_pending WHERE scope = ?')
-					.all(scope)
-					.map((row) => {
-						// SAFETY: identities are JSON-encoded string or null values written by mark.
-						return JSON.parse(row.identity as string) as string | null
-					})
+				return transaction(() => {
+					assertEpoch(scope)
+					return database
+						.prepare('SELECT identity FROM cvx_sync_pending WHERE scope = ?')
+						.all(scope)
+						.map((row) => {
+							// SAFETY: identities are JSON-encoded string or null values written by mark.
+							return JSON.parse(row.identity as string) as string | null
+						})
+				})
 			},
 			async markerVersions(scope) {
-				assertEpoch(scope)
-				// SAFETY: the private marker table contains JSON string/null identities and generated text tokens.
-				return database
-					.prepare('SELECT identity,generation FROM cvx_sync_pending WHERE scope=?')
-					.all(scope)
-					.map((row) => ({
-						key: JSON.parse(String(row.identity)),
-						generation: String(row.generation),
-					})) as MarkerVersion[]
+				return transaction(() => {
+					assertEpoch(scope)
+					// SAFETY: the private marker table contains JSON string/null identities and generated text tokens.
+					return database
+						.prepare('SELECT identity,generation FROM cvx_sync_pending WHERE scope=?')
+						.all(scope)
+						.map((row) => ({
+							key: JSON.parse(String(row.identity)),
+							generation: String(row.generation),
+						})) as MarkerVersion[]
+				})
 			},
 			async unmark(scope, key, expected) {
-				if (expected !== undefined || bound) {
-					database.exec('BEGIN IMMEDIATE')
-					try {
+				return transaction(() => {
+					if (expected !== undefined || bound) {
 						assertEpoch(scope)
 						const row = database
 							.prepare('SELECT generation FROM cvx_sync_pending WHERE scope=? AND identity=?')
 							.get(scope, JSON.stringify(key))
 						if (expected !== undefined && (row?.generation ?? null) !== expected) {
-							database.exec('COMMIT')
 							return
 						}
 						database
 							.prepare('DELETE FROM cvx_sync_pending WHERE scope=? AND identity=?')
 							.run(scope, JSON.stringify(key))
-						database.exec('COMMIT')
-						return
-					} catch (error) {
-						database.exec('ROLLBACK')
-						throw error
-					}
-				}
 
-				database
-					.prepare('DELETE FROM cvx_sync_pending WHERE scope = ? AND identity = ?')
-					.run(scope, JSON.stringify(key))
+						return
+					}
+
+					database
+						.prepare('DELETE FROM cvx_sync_pending WHERE scope = ? AND identity = ?')
+						.run(scope, JSON.stringify(key))
+				})
 			},
 			async close() {
 				database.close()

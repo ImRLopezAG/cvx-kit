@@ -9,9 +9,11 @@ component, auth-aware function constructors with per-app role vocabularies, an
 application trigger registry, and an audited command protocol.
 
 ```sh
-bun add cvx-kit
-# or: npm install cvx-kit
+bun add cvx-kit@^2
+# or: npm install cvx-kit@^2
 ```
+
+The stable 2.x release line starts at 2.0.1; 2.0.0 is skipped. These commands select the latest compatible stable 2.x release.
 
 Supported versions: Convex `^1.46.0`, convex-helpers `>=0.1.130 <0.2.0`, Bun
 `1.3+`, and Node.js `>=24.0.0` with npm `11+`. The library runtime is ESM-only.

@@ -10,7 +10,9 @@ gets a GitHub Release whose notes are this file's matching section.
 
 ## [Unreleased]
 
-### 2.0.0 draft
+### 2.0.1 draft
+
+The first stable 2.x release is planned as **2.0.1**; **2.0.0 is skipped**.
 
 cvx-kit 2 replaces the Zod-based schema layer in 0.1.35 with `k`, built on
 native Convex validators. Read the [2.0 migration guide](skills/cvx-kit/references/migration-v2.md)

@@ -27,7 +27,7 @@ bun add cvx-kit@^2
 # or: npm install cvx-kit@^2
 ```
 
-## Coming from before 0.1.31 or 0.2.0
+## Coming from before 0.1.31 or the pre-2.0 release line 0.2.0
 
 An app moving to 2.0 from a release before 0.1.31 or 0.2.0 also crosses the behaviour changes of those releases. None of them is a type error, so check each one ([upgrading](upgrading.md) has the details):
 
@@ -257,7 +257,7 @@ Contract results reject unknown keys at any depth. In v1 a contract `result: z.o
 result: k.object({ id: k.string() }).strip(), // strips secret, as v1 did
 ```
 
-**If you migrated with the beta.0, beta.1 or beta.2 codemod:** it rewrote every `z.strictObject(...)` and `.strict()` to a plain `k.object(...)`, which was strict then. On beta.3 each of those strips unknown keys under an application `parse`, with no type error, and the source no longer says which ones were strict. Kit boundaries still reject, so only objects parsed directly are affected: validators of server functions, webhooks and other untrusted input outside the kit. The codemod can restore them from the commit before the migration:
+**Before 2.0 history — only for apps migrated with an early prerelease codemod:** it rewrote every `z.strictObject(...)` and `.strict()` to a plain `k.object(...)`, which was strict then. The later prereleases and stable 2.x strip unknown keys under an application `parse`, with no type error, and the source no longer says which ones were strict. Kit boundaries still reject, so only objects parsed directly are affected: validators of server functions, webhooks and other untrusted input outside the kit. The codemod can restore them from the commit before the migration:
 
 ```sh
 npx cvx-kit-codemod-v2 apps packages --restore-strict <pre-migration-ref>          # dry run
@@ -266,7 +266,7 @@ npx cvx-kit-codemod-v2 apps packages --restore-strict <pre-migration-ref> --writ
 
 In this mode it rewrites nothing else. It reads each file as it was at the ref, pairs its Zod object factories with the file's current ones (first by the binding and property path that holds the object and its field names, then by field names alone when they are unique on both sides), and turns each `k.object` whose Zod original was `z.strictObject` or ended in `.strict()` into `k.strictObject`. It lists what it could not do, with line numbers in the file at the ref: `strict-on-reference` (`Base.strict()` on a variable: add `.strict()` to the `k` schema by hand), `strict-unpaired` (the object's fields changed or it moved to another file), `strict-ambiguous` (several objects have the same fields, so the codemod cannot tell which one was strict) and `strict-now-other-policy` (the object now says `.strip()` or `.loose()`, or is a `k.strictObject(...)` with a later policy call). The [codemod's reason codes](#the-codemod) table lists them. Files that did not exist at the ref are left alone, and a second run changes nothing.
 
-Since beta.3, code that depended on `unrecognized_key` from application `parse`/`safeParse` must add `.strict()` or use `k.strictObject`. Existing `.strip()` calls still work and can be removed where their only purpose was to restore Zod's parse behaviour.
+Code that depended on `unrecognized_key` from application `parse`/`safeParse` must add `.strict()` or use `k.strictObject`. Existing `.strip()` calls still work and can be removed where their only purpose was to restore Zod's parse behaviour.
 
 ### Parse returns the input when nothing is normalised
 
@@ -280,7 +280,7 @@ What to do: at each site, pass `{ dropChecks: true }` as the last argument to dr
 
 ### Table boundaries and object spread
 
-As of 2.0.0-rc.4, `defineRelations(tables, declare)` defers the `declare`
+`defineRelations(tables, declare)` defers the `declare`
 callback, table-name checks and relation structure checks until the registry's
 first use. Callback side effects run later, once. Initialization failures are
 cached and rethrown on later uses. Native `kTable.table` and `kVariantTable.table`
@@ -293,7 +293,7 @@ call instead of at push, and a test that does not use relations passes with a
 broken registry. Call `verifyRelations(relations)` in the schema module, as part
 of declaring every registry. See [Registry capture](querying.md#registry-capture-and-private-dtos).
 
-A table boundary's `table`, `schema`, `publicDto` and the other derived members are built on first read. An object spread copies them, so `{ ...table, table: other }` is a working boundary with one member replaced; it builds every boundary of that table at the spread. 2.0.0-beta.0 dropped them in a spread, and the copy failed at first use in relations (`Expected matching discriminated union boundaries`). See [Replacing a member](table.md#replacing-a-member).
+A table boundary's `table`, `schema`, `publicDto` and the other derived members are built on first read. An object spread copies them, so `{ ...table, table: other }` is a working boundary with one member replaced; it builds every boundary of that table at the spread. Before 2.0, the earliest prerelease dropped them in a spread, and the copy failed at first use in relations (`Expected matching discriminated union boundaries`). See [Replacing a member](table.md#replacing-a-member).
 
 ### Kit validation can report what Convex's argument check reported
 
@@ -408,7 +408,7 @@ export const documents = kTable(
 Other table changes:
 
 - `insert(...)`, `update(...)`, `pick` and `omit` take string keys: `documents.insert('secretNote')` instead of `documents.insert({ secretNote: true })`. The codemod rewrites `pick`/`omit` masks on schemas it can prove, but not `insert`/`update` call sites on tables.
-- `table` and the schema boundaries are built lazily on first read, as enumerable accessors. An object spread copies them, so `{ ...documents, table: other }` is a working boundary with `table` replaced; the spread builds every boundary of that table at that point instead of on first use (see [Replacing a member](table.md#replacing-a-member)). Use `withFieldGroups(documents, fieldGroups)` from `cvx-kit/relations` for field groups. In 2.0.0-beta.0 a spread dropped these members, and the first use failed in relations with `Expected matching discriminated union boundaries`; upgrade past that beta.
+- `table` and the schema boundaries are built lazily on first read, as enumerable accessors. An object spread copies them, so `{ ...documents, table: other }` is a working boundary with `table` replaced; the spread builds every boundary of that table at that point instead of on first use (see [Replacing a member](table.md#replacing-a-member)). Use `withFieldGroups(documents, fieldGroups)` from `cvx-kit/relations` for field groups. Before 2.0, the earliest prerelease dropped these members in a spread and failed at first use in relations with `Expected matching discriminated union boundaries`; remove that prerelease workaround when upgrading.
 - Ids need no shared helper registry. v1 kept id metadata in a convex-helpers instance registry, so two installed helper copies could turn an id into `v.any()`; `k.id` is a native `v.id` and has no such requirement.
 - `tools.*` keep ids as `k.id(...)`. `toJsonSchema` renders them as strings, which is what `jsonSafeZid` existed for.
 - A one-value enum, `k.json()`, every nullable/optional ordering, the timestamps and the tenant field are stored exactly as v1 stored them.
@@ -564,7 +564,7 @@ const cardPayment = basePayment.extend({ type: k.literal('card'), last4: k.strin
 const payment = k.discriminatedUnion('type', [cardPayment, bankPayment])
 ```
 
-Two errors that earlier betas produced are fixed in 2.0.0-beta.7, so their workarounds can go:
+Before 2.0, early prereleases produced two errors that are now fixed; apps migrated during that period can remove their workarounds:
 
 - `TS2589` (type instantiation is excessively deep) on long `.extend` chains. It appeared at about 33 chained calls; 40 now check.
 - `TS2589`, or `TS5114` (`SupportedNative` referenced circularly), where a query-engine handle (`querying(ctx).tasks`) was passed as a function argument, returned from a context function, or used after an Effect `yield*`. The filter types recursed forever on an unresolved union validator. It did not depend on the number of tables. Building the query inside the handler is no longer required.
@@ -714,6 +714,9 @@ The report holds `packagesWithoutKit` (skipped package directories), `summary` (
 
 | Reason code                  | Meaning                                                                                                                                                                                                                                       | What to do                                                                                                                                      |
 | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `contract-schema-unproven` | A renamed contract receives a schema not proved to migrate. | Convert the schema to `k` (include its source file) before passing it to `kContract`. |
+| `intersection` | `.and()` or `z.intersection(...)` has no direct `k` form. | See [Intersections](#intersections); compose fields and preserve checks explicitly. |
+| `kept-zod-import` | A kept or mixed file retains a named `{ z }` import (informational). | If intentional, add the keep marker and use `import * as z`; see [Files that keep Zod](#files-that-keep-zod-use-the-namespace-import). |
 | `catchall`                   | `.catchall()` (`z.looseObject` and `.passthrough()` are rewritten to `k.looseObject` and `.loose()`)                                                                                                                                          | Decide per site; see [No v2 form](#constructs-with-no-v2-form).                                                                                 |
 | `catch`                      | `.catch(...)` whose callback reads Zod's `ctx.value` or `ctx.error`, or has no single argument                                                                                                                                                | Read `input` and `issues` instead; `k` passes `{ issues, input }`.                                                                              |
 | `recursive`                  | `z.lazy`                                                                                                                                                                                                                                      | Spell out finite levels, or use `k.json()` for a JSON value and check application rules explicitly.                                             |
@@ -855,7 +858,7 @@ No data migration is expected: the stored shape and indexes are unchanged. If `n
 
   ```sh
   npx esbuild convex/documents.ts --bundle --platform=browser --format=esm \
-    --conditions=convex,module --external:node:* --metafile=/tmp/meta.json --outfile=/tmp/out.mjs
+    --conditions=convex,module '--external:node:*' --metafile=/tmp/meta.json --outfile=/tmp/out.mjs
   node -e "const m=require('/tmp/meta.json');console.log(Object.keys(m.inputs).filter((p)=>/node_modules\/(zod|convex-helpers\/server\/zod)/.test(p)))"
   ```
 

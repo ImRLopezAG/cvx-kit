@@ -165,6 +165,11 @@ export async function probeLazyCrossRestore(
 		if (terminalEntry) {
 			if (terminal === 'discard') await cold.rows.utils.discardWrite(terminalEntry.id)
 			else {
+				// Exercise peer settlement for legacy durable records without issuer ownership.
+				await storage.store.outbox!('A', (s) => {
+					const entry = s.entries.find((e) => e.id === terminalEntry!.id)!
+					Reflect.deleteProperty(entry, 'issuedBy')
+				})
 				peer = deliveryQueue({
 					storage: {
 						...storage.store,

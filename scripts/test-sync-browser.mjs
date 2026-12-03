@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
 import { chromium } from '@playwright/test'
 import { autonomousReconnectChecks, interruptedStorageChecks } from '../test/fixture-sync/autonomous-reconnect-checks.mjs'
+import { multitabWriteChecks, multitabLifecycleChecks, multitabClosedAppliedChecks } from '../test/fixture-sync/multitab-write-checks.mjs'
 import { deliveryReloadChecks } from '../test/fixture-sync/delivery-reload-checks.mjs'
 const { build } = createRequire(import.meta.url)('esbuild')
 const source = process.env.SYNC_BROWSER_SOURCE
@@ -37,7 +38,7 @@ const bundle = await build({
 		: [],
 	stdin: {
 		contents:
-			"import {reconnectWriteBrowser} from './test/fixture-sync/reconnect-write-browser.mjs'; import {atomicRestoreBrowser} from './test/fixture-sync/atomic-restore-browser.mjs'; import {peerRecoveryBrowser} from './test/fixture-sync/peer-recovery-browser.mjs'; import {autonomousOfflineBrowser} from './test/fixture-sync/autonomous-offline-browser.mjs'; import {deliveryPredictionBrowser} from './test/fixture-sync/delivery-prediction-browser.mjs'; import {storageLifecycleBrowser} from './test/fixture-sync/storage-lifecycle-browser.mjs'; import {freshOfflineBrowser} from './test/fixture-sync/fresh-offline-browser.mjs'; import {pendingAuthBrowser} from './test/fixture-sync/pending-auth-browser.mjs'; import {providerLoadBrowser} from './test/fixture-sync/provider-load-browser.mjs'; import {warmMonotonicBrowser} from './test/fixture-sync/warm-monotonic-browser.mjs'; import {registryRecoveryBrowser} from './test/fixture-sync/registry-recovery-browser.mjs'; import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {cursorPages} from './src/sync/pages.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={reconnectWriteBrowser,atomicRestoreBrowser,peerRecoveryBrowser,warmMonotonicBrowser,pendingAuthBrowser,autonomousOfflineBrowser,deliveryPredictionBrowser,storageLifecycleBrowser,freshOfflineBrowser,providerLoadBrowser,registryRecoveryBrowser,cursorPages,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
+			"import {multitabWriteBrowser} from './test/fixture-sync/multitab-write-browser.mjs'; import {reconnectWriteBrowser} from './test/fixture-sync/reconnect-write-browser.mjs'; import {atomicRestoreBrowser} from './test/fixture-sync/atomic-restore-browser.mjs'; import {peerRecoveryBrowser} from './test/fixture-sync/peer-recovery-browser.mjs'; import {autonomousOfflineBrowser} from './test/fixture-sync/autonomous-offline-browser.mjs'; import {deliveryPredictionBrowser} from './test/fixture-sync/delivery-prediction-browser.mjs'; import {storageLifecycleBrowser} from './test/fixture-sync/storage-lifecycle-browser.mjs'; import {freshOfflineBrowser} from './test/fixture-sync/fresh-offline-browser.mjs'; import {pendingAuthBrowser} from './test/fixture-sync/pending-auth-browser.mjs'; import {providerLoadBrowser} from './test/fixture-sync/provider-load-browser.mjs'; import {warmMonotonicBrowser} from './test/fixture-sync/warm-monotonic-browser.mjs'; import {registryRecoveryBrowser} from './test/fixture-sync/registry-recovery-browser.mjs'; import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {cursorPages} from './src/sync/pages.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={multitabWriteBrowser,reconnectWriteBrowser,atomicRestoreBrowser,peerRecoveryBrowser,warmMonotonicBrowser,pendingAuthBrowser,autonomousOfflineBrowser,deliveryPredictionBrowser,storageLifecycleBrowser,freshOfflineBrowser,providerLoadBrowser,registryRecoveryBrowser,cursorPages,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
 		resolveDir: process.cwd(),
 	},
 	bundle: true,
@@ -335,7 +336,7 @@ try {
 			}, name)
 			await page.waitForFunction(() => freshOffline.frames.at(-1)?.status === 'historical' && freshOffline.frames.at(-1)?.value === 'initial')
 			const edited = await page.evaluate(async () => {
-				freshOffline.write('edited-offline')
+				await freshOffline.write('edited-offline')
 				await freshOffline.rows.utils.flushWrites()
 				return freshOffline.inspect()
 			})
@@ -936,6 +937,9 @@ try {
   await q.enqueue('a','x:run',{});await q.flush();await q.close()
   release(null);await storage.close();return calls===2
  }))
+	await proof('phase27b-applied-owner-close ledger and fallback outcomes', () => multitabClosedAppliedChecks({ browser, ready, saveEvidence }))
+	await proof('phase27b-lifecycle live issuer and departed document', () => multitabLifecycleChecks({ browser, ready, saveEvidence }))
+	await proof('phase27b shared IndexedDB multitab write outcomes', () => multitabWriteChecks({ browser, ready, saveEvidence }))
 	await proof('phase27 reconnect preserves fourteen alternating kit and native write results', async () => {
  const observations = []
  for (const sdk of ['simple', 'react']) {

@@ -162,6 +162,11 @@ for (const sdk of ['simple', 'react'] as const)
 							if (outcome === 'discard')
 								await (stage === 'outbox' ? cold.rows : rows).utils.discardWrite(discardId)
 							else {
+								// Older durable writes can settle on a peer while restoration is held.
+								await storage.store.outbox!('A', (s) => {
+									const entry = s.entries.find((e) => e.id === discardId)!
+									Reflect.deleteProperty(entry, 'issuedBy')
+								})
 								peer = deliveryQueue({
 									storage: {
 										...storage.store,

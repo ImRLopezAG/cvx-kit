@@ -2440,6 +2440,7 @@ function session(
 	const collections = new Map<string, { key(): string; definition: string; collection: object }>()
 	const rowKeys = new Map<string, string>()
 	const queue = deliveryQueue({
+		protectIssuer: true,
 		storage: adapter,
 		scopeEpoch,
 		serverLedger: options.serverLedger,

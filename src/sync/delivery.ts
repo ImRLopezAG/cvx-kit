@@ -1,4 +1,5 @@
 import { normalizeError, SyncError } from './errors'
+import { acquireWriteIssuer } from './write-issuer'
 import { checkAdmission, type AdmissionRequest } from './admission'
 import { ScopeRetiredError } from './opened-scopes'
 import { validInvalidation } from './channel'
@@ -77,6 +78,8 @@ export type DeliveryWrite = SyncQueuedWrite & {
 	collectionId: string
 	targets: string[]
 	delivery: 'queued' | 'sent'
+	/** Immutable lifetime lock held by the issuing caller until its result settles. */
+	issuedBy?: string
 	/** Session that performed the native handoff, preserved when a peer claims delivery work. */
 	sentBy?: string
 	/** Unique native attempt; legacy records without it remain recoverable. */
@@ -136,6 +139,7 @@ type NativeCall = NativeAttempt & {
 }
 type NativeOutcome = { result: Value; resultUnavailable?: boolean } | { error: unknown }
 type LogicalReceipt = {
+	issuer?: () => void
 	admission?: AdmissionRequest
 	reply: ReturnType<typeof deferred<Value>>
 	outcome?: NativeOutcome & NativeAttempt
@@ -173,6 +177,8 @@ type RegistryItem = {
 export function deliveryQueue(config: {
 	storage: SyncPersistence
 	callerOwner?: object
+	/** Public kit sessions protect live issuing callers; low-level legacy recovery can omit it. */
+	protectIssuer?: boolean
 	serverLedger?: boolean
 	scope: string
 	scopeEpoch?: Promise<number>
@@ -353,10 +359,12 @@ export function deliveryQueue(config: {
 		error: unknown,
 		sequence = 0
 	let timer: ReturnType<typeof setTimeout> | undefined,
+		timerAt = 0,
 		attempt = 0,
 		snapshot: KitWriteState | undefined,
 		snapshotKey = '',
 		snapshotError: unknown
+	const admissions = new Set<Promise<void>>()
 	const revisions = new Map<string, number>()
 	const token = (id: string) => ({ generation, revision: revisions.get(id) ?? 0 })
 	const active = (id: string, value: ReturnType<typeof token>) =>
@@ -579,18 +587,21 @@ export function deliveryQueue(config: {
 		)
 		return next
 	}
-	function schedule() {
-		if (timer || closed) return
-		timer = setTimeout(
-			() => {
-				timer = undefined
-				// Durable success repair must not wait behind an unrelated SDK call.
-				void acknowledgeKnownSuccesses()
-					.then(() => drain())
-					.catch(() => schedule())
-			},
-			Math.min(30000, (config.retryMs ?? 250) * 2 ** Math.min(attempt++, 7)),
-		)
+	function schedule(maxDelay = 30000) {
+		if (closed) return
+		const delay = Math.min(maxDelay, (config.retryMs ?? 250) * 2 ** Math.min(attempt, 7))
+		const due = Date.now() + delay
+		if (timer && timerAt <= due) return
+		if (timer) clearTimeout(timer)
+		timerAt = due
+		attempt++
+		timer = setTimeout(() => {
+			timer = undefined
+			// Durable success repair must not wait behind an unrelated SDK call.
+			void acknowledgeKnownSuccesses()
+				.then(() => drain())
+				.catch(() => schedule())
+		}, delay)
 		timer.unref?.()
 	}
 	function finish(item: RegistryItem, outcome: NativeOutcome) {
@@ -600,6 +611,7 @@ export function deliveryQueue(config: {
 		if (!items.size) for (const observers of terminalSets) observers.delete(observeTerminal)
 		prepared.delete(item.entry.id)
 		calls.delete(item.entry.id)
+		receipts.get(item.entry.id)?.issuer?.()
 		receipts.delete(item.entry.id)
 		if (!items.size) {
 			unretire?.()
@@ -1032,8 +1044,11 @@ export function deliveryQueue(config: {
 					receipt.outcome = { ...value, sender: call.sender, attempt: call.attempt }
 				for (const listener of outcomeListeners) if (listener !== nativeChanged) listener()
 			}
-			if ('error' in value && value.error instanceof WriteOutcomeUnknownError)
+			if ('error' in value && value.error instanceof WriteOutcomeUnknownError) {
+				receipt?.issuer?.()
+				if (receipt) delete receipt.issuer
 				receipt?.reply.reject(value.error)
+			}
 			if ('result' in value && receipt) {
 				if (value.resultUnavailable) receipt.reply.reject(unavailableResult())
 				else receipt.reply.resolve(value.result)
@@ -1192,184 +1207,199 @@ export function deliveryQueue(config: {
 				continue
 			}
 			if (!currentRun() || !active(entry.id, current) || cached.held || !config.online()) return
-			const claim = await transact(
-				(state) => {
-					const candidate = state.entries.find((e) => e.id === entry.id)
-					if (!active(entry.id, current) || !candidate || !isDelivery(candidate) || state.held)
-						return false
-					if (
-						candidate.owner &&
-						candidate.owner !== owner &&
-						(candidate.leaseUntil ?? 0) > Date.now() &&
-						!recoveryClaims.has(entry.id)
-					)
-						return false
-					if (candidate.delivery === 'sent') candidate.sentBy ??= candidate.owner
-					candidate.owner = owner
-					candidate.leaseUntil = Date.now() + 5000
-					return structuredClone(candidate)
-				},
-				{ ids: [entry.id] },
-			)
-			if (!currentRun() || !active(entry.id, current)) return
-			if (!claim || cached.held) {
-				if (!closed && !held) schedule()
-				if (config.serverLedger || entry.engine) break
-				for (const target of entry.targets) blocked.add(target)
-				continue
-			}
-			entry = claim
-			recoveryClaims.delete(entry.id)
-			const recovered = knownCall(entry)
-			if (entry.engine && recovered?.status === 'rejected' && recovered.ambiguous) {
-				// A transport rejection while offline is not a terminal server refusal.
-				// Ledger recovery can safely resend this envelope; never forget a live or successful attempt.
-				calls.set(
-					entry.id,
-					(calls.get(entry.id) ?? []).filter((call) => call !== recovered),
-				)
-				const item = items.get(entry.id)
-				if (item?.outcome && sameAttempt(entry, item.outcome)) item.outcome = undefined
-				uncertain.delete(entry.id)
-			}
-			const previousUncertainty = uncertain.get(entry.id)
-			if (
-				previousUncertainty &&
-				(previousUncertainty.sentBy !== entry.sentBy ||
-					previousUncertainty.sentAttempt !== entry.sentAttempt)
-			)
-				uncertain.delete(entry.id)
-			const stopRenewing = renew(entry, current)
-			try {
-				if (
-					!entry.engine &&
-					entry.delivery === 'sent' &&
-					!knownCall(entry) &&
-					!(
-						receipts.get(entry.id)?.prepared &&
-						sameAttempt(entry, receipts.get(entry.id)!.prepared!)
-					) &&
-					!(entry.sentBy === owner && prepared.get(entry.id) === current.revision)
-				) {
-					let landed: boolean | undefined
-					try {
-						landed = await wait(definition.landed(entry), entry.id, current)
-						if (!active(entry.id, current)) return
-						const owned = await transact(
-							(state) =>
-								active(entry.id, current) &&
-								!!owns(
-									state.entries.find((e) => e.id === entry.id),
-									entry,
-								),
-							{ ids: [entry.id] },
-						)
-						if (!active(entry.id, current) || !owned) return
-					} catch (cause) {
-						if (!active(entry.id, current)) return
-						error = cause
-						schedule()
-						throw cause
-					}
-					if (!active(entry.id, current) || cached.held) return
-					if (landed !== true) {
-						schedule()
-						for (const target of entry.targets) blocked.add(target)
-						if (!uncertain.has(entry.id)) {
-							uncertain.set(entry.id, { sentBy: entry.sentBy, sentAttempt: entry.sentAttempt })
-							notify()
-							const decision = await wait(
-								Promise.resolve(config.onUncertain?.(publicWrite(entry))),
-								entry.id,
-								current,
-							)
-							if (!active(entry.id, current)) return
-							if (decision === 'retry' || decision === 'discard')
-								await decide(entry.id, decision === 'retry')
-							if (decision === 'retry') schedule()
-						}
-						if (config.serverLedger || entry.engine) break
-						continue
-					}
-					if (landed) {
-						uncertain.delete(entry.id)
-						const removed = await updateOwned(entry, current, (state) => {
-							state.entries = state.entries.filter((e) => e.id !== entry.id)
-						})
-						if (!active(entry.id, current) || !removed) return
-
-						continue
-					}
-				}
-				if (uncertain.has(entry.id) && knownCall(entry)?.status !== 'fulfilled') {
-					schedule()
+			let releaseIssuer: (() => void) | undefined
+			if (entry.issuedBy && !receipts.get(entry.id)?.issuer) {
+				releaseIssuer = await acquireWriteIssuer(entry.issuedBy)
+				if (!releaseIssuer) {
+					// Ownership may end without a storage/channel event (destroyed document).
+					schedule(1000)
 					if (config.serverLedger || entry.engine) break
 					for (const target of entry.targets) blocked.add(target)
 					continue
 				}
-				const item = activate(entry)
-				if (!item) continue
-				// Persist intent before handing the native call to Convex. A crash in this gap is conservatively ambiguous.
-				const sent = await transact(
+			}
+			try {
+				const claim = await transact(
 					(state) => {
-						const row = state.entries.find((e) => e.id === entry.id)
+						const candidate = state.entries.find((e) => e.id === entry.id)
+						if (!active(entry.id, current) || !candidate || !isDelivery(candidate) || state.held)
+							return false
 						if (
-							!active(entry.id, current) ||
-							state.held ||
-							!row ||
-							!isDelivery(row) ||
-							row.owner !== owner
+							candidate.owner &&
+							candidate.owner !== owner &&
+							(candidate.leaseUntil ?? 0) > Date.now() &&
+							!recoveryClaims.has(entry.id)
 						)
 							return false
-						row.delivery = 'sent'
-						if (!knownCall(entry)) {
-							row.sentBy = owner
-							row.sentAttempt = crypto.randomUUID()
-							prepared.set(entry.id, current.revision)
-						}
-						return structuredClone(row)
+						if (candidate.delivery === 'sent') candidate.sentBy ??= candidate.owner
+						candidate.owner = owner
+						candidate.leaseUntil = Date.now() + 5000
+						return structuredClone(candidate)
 					},
 					{ ids: [entry.id] },
 				)
-				if (sent) entry = sent
-				if (!sent || !active(entry.id, current) || cached.held || !config.online()) return
-				item.owner = 'send'
-				notify()
-				// The sent intent has committed. Registry-bound storage keeps its existing
-				// transaction lock across this synchronous SDK invocation, so retirement
-				// cannot commit between the epoch comparison and native handoff.
-				const call =
-					knownCall(entry) ??
-					(config.storage.handoff
-						? await config.storage.handoff(config.scope, () => handoff(entry, current))
-						: handoff(entry, current))
-				if (!call) return
-				const waiting = { call, revision: current.revision }
-				waitingCalls.set(entry.id, waiting)
-				try {
-					await wait(call.promise, entry.id, current)
-				} catch (cause) {
-					if (!active(entry.id, current)) return
-					if (!config.online()) {
-						call.ambiguous = true
-						error = cause
-						uncertain.set(entry.id, { sentBy: entry.sentBy, sentAttempt: entry.sentAttempt })
-						notify()
-						throw cause
-					}
-					if (!(await reject(entry, call, cause, current))) return
+				if (!currentRun() || !active(entry.id, current)) return
+				if (!claim || cached.held) {
+					if (!closed && !held) schedule()
+					if (config.serverLedger || entry.engine) break
+					for (const target of entry.targets) blocked.add(target)
 					continue
-				} finally {
-					if (waitingCalls.get(entry.id) === waiting) waitingCalls.delete(entry.id)
 				}
-				if (!active(entry.id, current)) return
-				// Retry storage independently from the already settled native call. Never resend on ack failure.
-				const acknowledged = await acknowledgeSuccess(item, call)
-				if (!active(entry.id, current) || !acknowledged) return
+				entry = claim
+				recoveryClaims.delete(entry.id)
+				const recovered = knownCall(entry)
+				if (entry.engine && recovered?.status === 'rejected' && recovered.ambiguous) {
+					// A transport rejection while offline is not a terminal server refusal.
+					// Ledger recovery can safely resend this envelope; never forget a live or successful attempt.
+					calls.set(
+						entry.id,
+						(calls.get(entry.id) ?? []).filter((call) => call !== recovered),
+					)
+					const item = items.get(entry.id)
+					if (item?.outcome && sameAttempt(entry, item.outcome)) item.outcome = undefined
+					uncertain.delete(entry.id)
+				}
+				const previousUncertainty = uncertain.get(entry.id)
+				if (
+					previousUncertainty &&
+					(previousUncertainty.sentBy !== entry.sentBy ||
+						previousUncertainty.sentAttempt !== entry.sentAttempt)
+				)
+					uncertain.delete(entry.id)
+				const stopRenewing = renew(entry, current)
+				try {
+					if (
+						!entry.engine &&
+						entry.delivery === 'sent' &&
+						!knownCall(entry) &&
+						!(
+							receipts.get(entry.id)?.prepared &&
+							sameAttempt(entry, receipts.get(entry.id)!.prepared!)
+						) &&
+						!(entry.sentBy === owner && prepared.get(entry.id) === current.revision)
+					) {
+						let landed: boolean | undefined
+						try {
+							landed = await wait(definition.landed(entry), entry.id, current)
+							if (!active(entry.id, current)) return
+							const owned = await transact(
+								(state) =>
+									active(entry.id, current) &&
+									!!owns(
+										state.entries.find((e) => e.id === entry.id),
+										entry,
+									),
+								{ ids: [entry.id] },
+							)
+							if (!active(entry.id, current) || !owned) return
+						} catch (cause) {
+							if (!active(entry.id, current)) return
+							error = cause
+							schedule()
+							throw cause
+						}
+						if (!active(entry.id, current) || cached.held) return
+						if (landed !== true) {
+							schedule()
+							for (const target of entry.targets) blocked.add(target)
+							if (!uncertain.has(entry.id)) {
+								uncertain.set(entry.id, { sentBy: entry.sentBy, sentAttempt: entry.sentAttempt })
+								notify()
+								const decision = await wait(
+									Promise.resolve(config.onUncertain?.(publicWrite(entry))),
+									entry.id,
+									current,
+								)
+								if (!active(entry.id, current)) return
+								if (decision === 'retry' || decision === 'discard')
+									await decide(entry.id, decision === 'retry')
+								if (decision === 'retry') schedule()
+							}
+							if (config.serverLedger || entry.engine) break
+							continue
+						}
+						if (landed) {
+							uncertain.delete(entry.id)
+							const removed = await updateOwned(entry, current, (state) => {
+								state.entries = state.entries.filter((e) => e.id !== entry.id)
+							})
+							if (!active(entry.id, current) || !removed) return
 
-				attempt = 0
+							continue
+						}
+					}
+					if (uncertain.has(entry.id) && knownCall(entry)?.status !== 'fulfilled') {
+						schedule()
+						if (config.serverLedger || entry.engine) break
+						for (const target of entry.targets) blocked.add(target)
+						continue
+					}
+					const item = activate(entry)
+					if (!item) continue
+					// Persist intent before handing the native call to Convex. A crash in this gap is conservatively ambiguous.
+					const sent = await transact(
+						(state) => {
+							const row = state.entries.find((e) => e.id === entry.id)
+							if (
+								!active(entry.id, current) ||
+								state.held ||
+								!row ||
+								!isDelivery(row) ||
+								row.owner !== owner
+							)
+								return false
+							row.delivery = 'sent'
+							if (!knownCall(entry)) {
+								row.sentBy = owner
+								row.sentAttempt = crypto.randomUUID()
+								prepared.set(entry.id, current.revision)
+							}
+							return structuredClone(row)
+						},
+						{ ids: [entry.id] },
+					)
+					if (sent) entry = sent
+					if (!sent || !active(entry.id, current) || cached.held || !config.online()) return
+					item.owner = 'send'
+					notify()
+					// The sent intent has committed. Registry-bound storage keeps its existing
+					// transaction lock across this synchronous SDK invocation, so retirement
+					// cannot commit between the epoch comparison and native handoff.
+					const call =
+						knownCall(entry) ??
+						(config.storage.handoff
+							? await config.storage.handoff(config.scope, () => handoff(entry, current))
+							: handoff(entry, current))
+					if (!call) return
+					const waiting = { call, revision: current.revision }
+					waitingCalls.set(entry.id, waiting)
+					try {
+						await wait(call.promise, entry.id, current)
+					} catch (cause) {
+						if (!active(entry.id, current)) return
+						if (!config.online()) {
+							call.ambiguous = true
+							error = cause
+							uncertain.set(entry.id, { sentBy: entry.sentBy, sentAttempt: entry.sentAttempt })
+							notify()
+							throw cause
+						}
+						if (!(await reject(entry, call, cause, current))) return
+						continue
+					} finally {
+						if (waitingCalls.get(entry.id) === waiting) waitingCalls.delete(entry.id)
+					}
+					if (!active(entry.id, current)) return
+					// Retry storage independently from the already settled native call. Never resend on ack failure.
+					const acknowledged = await acknowledgeSuccess(item, call)
+					if (!active(entry.id, current) || !acknowledged) return
+
+					attempt = 0
+				} finally {
+					stopRenewing()
+				}
 			} finally {
-				stopRenewing()
+				releaseIssuer?.()
 			}
 		}
 	}
@@ -1476,6 +1506,8 @@ export function deliveryQueue(config: {
 			const definition = definitions.get(key)
 			if (!definition) return rejectedDeliveryReply(new SyncError('Mutation is not registered'))
 			const stored = deferred<void>()
+			admissions.add(stored.promise)
+			void stored.promise.finally(() => admissions.delete(stored.promise)).catch(() => {})
 			const id = crypto.randomUUID()
 			const entry: DeliveryWrite = {
 				id,
@@ -1488,6 +1520,7 @@ export function deliveryQueue(config: {
 				createdAt: Date.now(),
 				clientKey: clientKey ?? 'sync:local:' + id,
 			}
+			if (config.protectIssuer) entry.issuedBy = id
 			const current = token(id),
 				admittedIn = admissionGeneration
 			if (admission) receipts.set(id, { reply: deferred<Value>(), admission })
@@ -1495,7 +1528,16 @@ export function deliveryQueue(config: {
 			item.owner = 'saving'
 			// Prediction may declare explicit cross-collection targets synchronously during activation.
 			entry.targets = [...definition.targets]
-			void ready
+			const receipt = receipts.get(id)!
+			const issuing = config.protectIssuer
+				? ready.then(async () => {
+						const release = await acquireWriteIssuer(id)
+						if (!release) throw new SyncError('Write issuer ownership is unavailable')
+						if (receipts.get(id) === receipt) receipt.issuer = release
+						else release()
+					})
+				: ready
+			void issuing
 				.then(() =>
 					transact(
 						(state) => {
@@ -1553,6 +1595,7 @@ export function deliveryQueue(config: {
 		},
 		async flush() {
 			await ready
+			await Promise.allSettled(admissions)
 			await saving
 			await Promise.all([...items.values()].map((item) => item.prepared))
 			if (!config.online()) return
@@ -1636,6 +1679,10 @@ export function deliveryQueue(config: {
 		/** Terminal host close settles unsent callers without cancelling durable commands. */
 		closeStoredCallers() {
 			for (const item of items.values()) {
+				// Public abandonment ends issuer ownership; native results remain observed.
+				const receipt = receipts.get(item.entry.id)
+				receipt?.issuer?.()
+				if (receipt) delete receipt.issuer
 				if (calls.get(item.entry.id)?.length || item.entry.delivery === 'sent') {
 					item.reply.reject(
 						item.outcome && 'result' in item.outcome
@@ -1673,6 +1720,7 @@ export function deliveryQueue(config: {
 			invalidate()
 			if (timer) clearTimeout(timer)
 			for (const item of items.values()) item.answer.reject(new SyncError('Collection is closed'))
+			await Promise.allSettled(admissions)
 			await saving
 			observeTerminal(new Set(), [])
 			releaseEmptyScopes()

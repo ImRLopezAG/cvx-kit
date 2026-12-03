@@ -264,7 +264,8 @@ export async function freshOfflineBrowser({
 		},
 		write(name) {
 			caller = 'pending'
-			void rows.mutations.write({ name }).then(
+			const reply = rows.mutations.write({ name })
+			void reply.then(
 				() => {
 					caller = 'resolved'
 				},
@@ -273,6 +274,7 @@ export async function freshOfflineBrowser({
 					callerError = { message: error.message, code: error.code }
 				},
 			)
+			return reply.stored
 		},
 		async inspect() {
 			return {

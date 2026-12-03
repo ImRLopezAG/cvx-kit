@@ -359,6 +359,13 @@ for (const kind of storageKinds)
 					await expect.poll(() => preparing).toBe(true)
 					await expect(other.utils.flushWrites()).rejects.toThrow('switching')
 					expect(peer.mutations()).toHaveLength(0)
+					// A live issuer keeps its caller. Public close explicitly releases it
+					// before this peer is allowed to recover the stored command.
+					await first.close()
+					expect(caller).toMatchObject({
+						status: 'error',
+						error: { code: 'WRITE_STORED_ON_CLOSE' },
+					})
 					release()
 					await second.setScope('A')
 					await expect.poll(() => peer.mutations().length).toBe(1)

@@ -126,7 +126,7 @@ for (const kind of storageKinds) for (const landed of [true, false]) for (const 
 
 for (const kind of storageKinds)
 for (const effect of ['present', 'absent'] as const) {
- test(`${kind}: a peer started before admission treats foreign sent owner with effect ${effect} conservatively`, async () => {
+ test(`${kind}: a peer started before admission treats legacy foreign sent owner with effect ${effect} conservatively`, async () => {
   const storage = await testStorage(kind)
   const pending = deferred<string>()
   let calls = 0
@@ -143,8 +143,8 @@ for (const effect of ['present', 'absent'] as const) {
   await Promise.all([a.utils.flushWrites(),b.utils.flushWrites()])
   void a.mutations.write({}).catch(()=>{})
   await expect.poll(()=>calls).toBe(1)
-  // Expiry transfers the claim but never authorizes replay.
-  await storage.store.outbox!('Alice',state=>{for(const entry of state.entries)entry.leaseUntil=0})
+  // Legacy records have no issuer lock. Expiry transfers their claim, never replay permission.
+  await storage.store.outbox!('Alice',state=>{for(const entry of state.entries){entry.leaseUntil=0;Reflect.deleteProperty(entry,'issuedBy')}})
   await b.utils.flushWrites()
   expect(calls).toBe(1)
   expect(b.utils.getWriteState().pending.map(w=>w.status)).toEqual(effect==='absent' ? ['uncertain'] : [])

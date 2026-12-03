@@ -73,7 +73,7 @@ Fixes what a second application found running rc.20 in production mode with a re
 
 ### Fixed (sync)
 
-- After an offline save and a reload, a subscriber first received the saved row without the change still waiting to be sent, and the change a moment later. A form that keeps its first value opened with the old value, and an autosave could send it back. A saved row now reaches subscribers together with its waiting changes. For this, declare every mutation that predicts a change, including one that edits another collection with `tx.in(...)`, before subscribing. A collection that no declared prediction can change does not wait.
+- After an offline save and a reload, a subscriber first received the saved row without the change still waiting to be sent, and the change a moment later. A form that keeps its first value opened with the old value, and an autosave could send it back. A saved row now reaches subscribers together with its waiting changes. For this, declare every mutation that predicts a change, including one that edits another collection with `tx.in(...)`, before subscribing. Saved rows do not wait when no prediction callback is registered, or when the loaded outbox has no unsettled records for a registered callback. If a predicting mutation is declared later, its queued change still appears offline, a moment after the saved row.
 - With the scope unchanged, a collection kept the status `live` after sign-in was cleared on the client. It now reads `historical` until the viewer is confirmed again. A scheduled token refresh stays `live`.
 - `online` in write state follows the connection only. It could read `false` for a moment while the viewer was being confirmed on a connected client.
 

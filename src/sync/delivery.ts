@@ -1355,6 +1355,16 @@ export function deliveryQueue(config: {
 		void running.catch(() => {})
 		return running
 	}
+	async function prepare() {
+		await ready
+		for (const entry of cached.entries.filter(isDelivery)) {
+			if (closed || purging) return
+			if (config.canPrepare?.(entry.targets) === false) continue
+			// Preparation follows durable issue order, even if a cross-collection
+			// proposal has to wait for another source's restored base.
+			await activate(entry)?.prepared
+		}
+	}
 	return {
 		hasCallers: () => items.size > 0,
 		/** Bind the raw adapter identity before deferred storage becomes ready. */
@@ -1381,23 +1391,20 @@ export function deliveryQueue(config: {
 			// The initial load already owns this read; a known-empty queue needs no barrier.
 			if (!loaded) return true
 			return cached.entries.some(
-				(entry) =>
-					isDelivery(entry) &&
-					definitions.get(entry.fingerprint)?.optimistic,
+				(entry) => isDelivery(entry) && definitions.get(entry.fingerprint)?.optimistic,
 			)
 		},
-		async prepare() {
-			await ready
-			for (const entry of cached.entries.filter(isDelivery)) {
-				if (config.canPrepare?.(entry.targets) === false) continue
-				// Preparation follows durable issue order, even if a cross-collection
-				// proposal has to wait for another source's restored base.
-				await activate(entry)?.prepared
-			}
-		},
+		prepare,
 		register(key: string, definition: DeliveryDefinition) {
 			definitions.set(key, definition)
-			void ready.then(() => drain()).catch(() => {})
+			void ready
+				.then(() => {
+					if (definitions.get(key) !== definition) return
+					// Local replay must also run offline, when delivery cannot drain.
+					if (definition.optimistic) void prepare().catch(() => {})
+					return drain()
+				})
+				.catch(() => {})
 		},
 		unregister(key: string) {
 			definitions.delete(key)

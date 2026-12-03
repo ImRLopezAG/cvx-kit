@@ -734,12 +734,21 @@ export function deliveryQueue(config: {
 							for (const row of [...state.entries, ...state.failed])
 								if (picked(row) && row.settled)
 									collected.set(row.id, structuredClone({ ...row, settled: row.settled }))
-							state.entries = state.entries.filter((row) => !picked(row))
+							state.entries = state.entries.filter((row) => {
+								if (!picked(row)) return true
+								if (state.count !== undefined) state.count--
+								if (state.bytes !== undefined) state.bytes -= outboxCharge(row)
+								return false
+							})
 							state.failed = state.failed.filter((row) => {
 								if (!picked(row)) return true
 								const retained = row.settled?.diagnostic !== false
+								const before = outboxCharge(row)
 								delete row.settled
 								delete row.issuedBy
+								if (state.count !== undefined && !retained) state.count--
+								if (state.bytes !== undefined)
+									state.bytes += (retained ? outboxCharge(row) : 0) - before
 								return retained
 							})
 						}

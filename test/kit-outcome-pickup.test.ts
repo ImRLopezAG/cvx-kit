@@ -9,6 +9,7 @@ for (const kind of storageKinds)
 			storage: { ...f.store, channel: undefined },
 			scope: 'A',
 			retainOutcomes: true,
+			maxEntries: 1,
 			online: () => false,
 			ledger: async (f) => f(),
 			execute: async () => null,

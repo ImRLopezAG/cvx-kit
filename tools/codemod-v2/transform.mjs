@@ -249,6 +249,24 @@ function rewrite(path, source, program, options) {
 	classifyBindings(ctx, units)
 	prepareGenericHelpers(ctx, units)
 	for (const unit of units) scanUnit(ctx, unit)
+	for (const unit of units)
+		walk(unit.node, (node) => {
+			if (node.type !== 'MemberExpression' || node.computed || node.property.name !== 'error')
+				return
+			if (node.object.type !== 'Identifier' || unit.safeResults.has(node.object.name)) return
+			const binding = resolveBinding(node.object, ctx.parents)
+			const call = unwrap(binding?.init)
+			if (
+				binding?.kind === 'const' &&
+				binding.path?.length === 0 &&
+				call?.type === 'CallExpression' &&
+				call.callee.type === 'MemberExpression' &&
+				!call.callee.computed &&
+				['safeParse', 'safeParseAsync'].includes(call.callee.property.name) &&
+				isSchemaExpression(ctx, call.callee.object)
+			)
+				addManual(ctx, unit, node, 'zod-introspection')
+		})
 	for (const unit of units) scanConsumers(ctx, unit)
 	walk(program, (node) => {
 		const value =

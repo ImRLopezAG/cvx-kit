@@ -54,3 +54,15 @@ it.each(['z.object({ a: z.string() }).and(z.object({ b: z.string() }))', 'z.inte
 		})
 	},
 )
+
+it('includes safeParse error consumers in test directories in the migration report', () => {
+	migrate({
+		'convex/schema.ts': "import { z } from 'zod'\nexport const schema = z.string()",
+		'test/schema.test.ts': "import { schema } from '../convex/schema'\nconst result = schema.safeParse(123)\nif (!result.success) expect(result.error.issues).toHaveLength(1)",
+	}, (root) => {
+		const { report } = run(['convex', 'test', '--write'], root)
+		expect(report.files.find(({ path }) => path === 'test/schema.test.ts').skipped).toContainEqual(
+			expect.objectContaining({ line: 3, text: 'result.error', code: 'zod-introspection' }),
+		)
+	})
+})

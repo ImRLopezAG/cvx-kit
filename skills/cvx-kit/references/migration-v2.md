@@ -230,6 +230,8 @@ const result = schema.safeParse(input)
 if (!result.success) log(result.issues)
 ```
 
+Include test directories in the codemod run. Assertions such as `expect(result.error.issues)` need `expect(result.issues)` after migration too; the codemod reports `zod-introspection` for these consumers instead of guessing how an assertion should change.
+
 ### Unknown keys
 
 `k.object` strips unknown keys when application code calls `parse`, `safeParse` or Standard Schema `validate`, like `z.object`. Function `args` and `returns`, table fields and writes, `kContract`, contract inputs and results of the command and query registries (Effect ones included), CRUD masks, filters and cursors still reject unknown keys. Native Convex object validators remain closed.
@@ -664,15 +666,15 @@ The codemod rewrites the mechanical majority of call sites and reports every sit
 
 ```sh
 # 1. Dry run: writes nothing except the optional report
-npx cvx-kit-codemod-v2 convex src --report codemod-report.json
+npx cvx-kit-codemod-v2 convex src test --report codemod-report.json
 
 # 2. Review the summary and the report, then write
-npx cvx-kit-codemod-v2 convex src --write --report codemod-report.json
+npx cvx-kit-codemod-v2 convex src test --write --report codemod-report.json
 ```
 
 From a cvx-kit checkout, `node path/to/cvx-kit/tools/codemod-v2/index.mjs` is the same program.
 
-Options: `--write` writes the files (without it nothing is written), `--report <file>` writes the JSON report, `--ext ts,tsx,mts` sets the extensions, `--no-getters` keeps function `args` and `returns` as data properties, `--native-number-bounds` omits the added `.finite()` on `k.number()` (see [Numbers](#numbers-accept-nan-and-infinity)), `--ignore <glob…>` skips paths, `--include-packages-without-kit` also rewrites packages that do not depend on cvx-kit, and `--help` prints the options. `node_modules`, `dist`, `build`, `.next`, `_generated`, `.git` and `.d.ts` files are always skipped. Run it on a clean working tree so the diff is reviewable. Running it twice changes nothing the second time. Pass every directory of the app in one run: the codemod reads all the files twice, so type helpers on imported schemas are judged with the whole run in view. `--no-strip-parsed` is accepted as a deprecated no-op and prints one line to stderr; it is omitted from help.
+Options: `--write` writes the files (without it nothing is written), `--report <file>` writes the JSON report, `--ext ts,tsx,mts` sets the extensions, `--no-getters` keeps function `args` and `returns` as data properties, `--native-number-bounds` omits the added `.finite()` on `k.number()` (see [Numbers](#numbers-accept-nan-and-infinity)), `--ignore <glob…>` skips paths, `--include-packages-without-kit` also rewrites packages that do not depend on cvx-kit, and `--help` prints the options. `node_modules`, `dist`, `build`, `.next`, `_generated`, `.git` and `.d.ts` files are always skipped. Run it on a clean working tree so the diff is reviewable. Running it twice on unchanged migrated source makes no further edits; unresolved manual sites remain reported until fixed. Manual edits can enable more conversion on the next run. Pass every directory of the app, including tests (`test`, `tests` or your project's equivalent), in one run: the codemod reads all the files twice, so type helpers on imported schemas are judged with the whole run in view. `--no-strip-parsed` is accepted as a deprecated no-op and prints one line to stderr; it is omitted from help.
 
 By default each file uses its nearest ancestor `package.json`, including one above the working directory. Packages must list `cvx-kit` in `dependencies`, `devDependencies`, `peerDependencies` or `optionalDependencies`, or be named `cvx-kit`. A package whose files import only client entries of the kit (`cvx-kit/react`, `cvx-kit/client`) is treated the same way, because its Zod (forms, API clients) does not reach Convex. Other packages are left `untouched`, with one informational `package-without-cvx-kit` entry per file and a unique `packagesWithoutKit` directory list in the report and summary. Pass `--include-packages-without-kit` to include them. Files with no manifest within that boundary are processed as before. This boundary does not apply to `--restore-strict`.
 

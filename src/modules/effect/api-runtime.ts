@@ -120,8 +120,9 @@ export function wrapEffectBuilder(
 		return builder(typeof definition === 'function' ? handler : withHandler(definition, handler))
 	}
 	return registerBuilderCompletion(wrapped, async (result, commit) => {
-		if (Effect.isEffect(result)) return result.pipe(Effect.tap(() => Effect.promise(commit)))
-		await commit()
+		if (Effect.isEffect(result))
+			return result.pipe(Effect.tap((value) => Effect.promise(() => commit(value))))
+		await commit(result)
 		return result
 	})
 }

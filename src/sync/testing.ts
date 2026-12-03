@@ -179,6 +179,12 @@ export function testKit<
 				}
 			},
 			sync: {
+				nextRequestId: 0,
+				requestManager: {
+					inflightRequests: new Map(),
+					removeCompleted: () => new Map(),
+				},
+				notifyOnQueryResultChanges: () => {},
 				hasSyncedPastLastReconnect: () => confirmed,
 				addOnTransitionHandler: (listener: () => void) => {
 					connections.add(listener)
@@ -194,6 +200,7 @@ export function testKit<
 					hasAuth: () => confirmed,
 				},
 				remoteQuerySet: {
+					timestamp: () => ({ lessThanOrEqual: () => true }),
 					get version() {
 						return { identity: options.auth && confirmed ? 1 : 0 }
 					},

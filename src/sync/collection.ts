@@ -1,4 +1,5 @@
 import { SyncError } from './errors'
+import type { WriteTrace } from './write-trace'
 import { normalizeError } from '../normalize-error'
 import { eraseOnProtocolMismatch } from './storage-protocol'
 import type { StorageErasureResult } from './persistence'
@@ -210,6 +211,8 @@ export type KitOptions = {
 		write: UncertainWrite,
 	) => void | 'retry' | 'discard' | Promise<void | 'retry' | 'discard'>
 	writes?: {
+		/** Opt-in, in-memory write metadata diagnostics; dump explicitly through this handle. */
+		trace?: WriteTrace
 		maxEntries?: number
 		maxBytes?: number
 		retryMs?: number
@@ -1683,10 +1686,8 @@ function collectionForSession<
 		if (stopped || runtime.closed) return
 		publicationGeneration++
 		if (options.isRefusal?.(cause) ?? queryRefusal(cause)) {
-			// Plain SDK errors include execution failures: hide this client's rows
-			// without revoking peers' independently confirmed answers or shared storage.
-			const structured = cause !== null && typeof cause === 'object' && 'data' in cause
-			runtime.deny(refusal, cause, structured, structured)
+			const plain = !(cause !== null && typeof cause === 'object' && 'data' in cause)
+			runtime.deny(refusal, cause, true, true, plain)
 			if (!options.pending) recovery.failed(cause)
 		} else {
 			error = stateError(cause)
@@ -2458,10 +2459,11 @@ function session(
 	function broadcast(
 		identity: string | null,
 		kind: 'invalidate' | 'evict' | 'recover' = 'invalidate',
+		refresh = false,
 	) {
 		if (kind === 'recover') {
 			if (identity !== null) channel?.publish({ scope, identity, kind, origin })
-		} else channel?.publish({ scope, identity, kind, origin })
+		} else channel?.publish({ scope, identity, kind, origin, refresh })
 	}
 	const store = retainedStore(adapter, scope, options.retention ?? {}, Date.now, (key, kind) => {
 		if (kind === 'evict') for (const s of sources) if (s.key === key) s.evict()
@@ -2491,6 +2493,8 @@ function session(
 	const rowKeys = new Map<string, string>()
 	const queue = deliveryQueue({
 		retainOutcomes: true,
+		traceClient: options.client,
+		traceStorageDeferred: true,
 		observeClose: (listener) => subscribeClientClose(client, listener),
 		storage: adapter,
 		scopeEpoch,
@@ -2536,16 +2540,17 @@ function session(
 		...options.writes,
 	})
 
-	function deny(identity: string, error: unknown, publish = true, durable = true) {
+	function deny(identity: string, error: unknown, publish = true, durable = true, plain = false) {
+		const announce = !fence.has(identity)
 		denyClientQueryReceipts(client, identity)
 		fence.deny(identity)
 		const marking = durable
 			? ledger.run('mark:' + identity, 'invalidation', undefined, () =>
-					store.mark([identity], false),
+					plain ? store.markPlain(identity, origin) : store.mark([identity], false),
 				)
 			: undefined
 		for (const s of sources) if (s.refusal === identity) s.stop(error, true)
-		if (publish) broadcast(identity)
+		if (publish && announce) broadcast(identity, 'invalidate', plain)
 		if (marking)
 			void enqueue('refuse:' + identity, 'invalidation', () =>
 				store.finishRefusal(identity, marking),
@@ -2579,12 +2584,12 @@ function session(
 		const identity = isRefusalMarker(message.identity)
 			? message.identity
 			: refusalForStorage(message.identity)
-		if (identity)
-			deny(
-				identity,
-				Object.assign(restoredRefusalError(), { message: 'Access refused by a peer' }),
-				false,
-			)
+		if (identity) {
+			const fresh = !fence.has(identity)
+			deny(identity, Object.assign(restoredRefusalError(), { message: 'Access refused by a peer' }), false, !message.refresh)
+			if (message.kind === 'invalidate' && message.refresh && fresh)
+				for (const source of sources) if (source.refusal === identity) source.recover()
+		}
 	})
 	let confirming = false
 	let confirmation: Promise<void> | undefined
@@ -2778,7 +2783,7 @@ function session(
 					recovery: recoveringRefusal || acks.get(permit.key)?.recovery === true,
 					allows: permit.allows,
 					async complete() {
-						await acknowledge()
+						if (!(await acknowledge())) return
 						if (ack.recovery && acks.get(permit.key) === ack && ack.allows() && !closed) {
 							// A peer may own a newer durable marker for this same refusal.
 							// Request its own answer even when our conditional acknowledgement

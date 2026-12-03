@@ -21,6 +21,7 @@ function random(seed: number) {
 		return (state >>> 0) % max
 	}
 }
+type ReplayAcknowledgement = { _sync: string; clientId: string; seq: number; result?: Value }
 interface Observed {
 	count: number
 	value?: unknown
@@ -62,6 +63,9 @@ for (const sdk of ['simple', 'react'] as const)
 						lateReplies: 0,
 						stranded: 0,
 						forcedRetirements: 0,
+						ledgerAcks: 0,
+						exactAcks: 0,
+						unknownAcks: 0,
 					}
 				try {
 					for (
@@ -201,8 +205,17 @@ for (const sdk of ['simple', 'react'] as const)
 							const forcedRetirement = tabs === 2 && seed % 4 === 3
 							const late = seed % 4 === 1 || forcedRetirement
 							owner.net.resolveMutation(originalIds[1], commitTimes.get(`0:${originalIds[1]}`)!)
-							if (!late)
-								owner.net.resolveMutation(originalIds[0], commitTimes.get(`0:${originalIds[0]}`)!)
+							const ackResult = seed % 3 === 0 ? 'exact' : seed % 3 === 1 ? 'legacy' : 'oversize'
+							function answerKitReplay() {
+								if (serverLedger) {
+									owner.net.acknowledgeMutation(originalIds[0]!, ackResult)
+									coverage.ledgerAcks++
+									if (ackResult === 'exact') coverage.exactAcks++
+									else coverage.unknownAcks++
+								} else
+									owner.net.resolveMutation(originalIds[0], commitTimes.get(`0:${originalIds[0]}`)!)
+							}
+							if (!late) answerKitReplay()
 							for (let tab = 0; tab < tabs; tab++) answer(tab)
 							for (let tick = 0; tick < 1 + choose(12); tick++) await pump()
 							if (forcedRetirement) {
@@ -214,8 +227,8 @@ for (const sdk of ['simple', 'react'] as const)
 								const resumed = observe(owner.rows.utils.resumeWrites())
 								await vi.advanceTimersByTimeAsync(250)
 								await until(
-									() => owner.rows.utils.getWriteState().pendingCount === 0,
-									`seed${seed}: forced durable retirement before reply`,
+									() => owner.rows.utils.getWriteState().pendingCount > 0,
+									`seed${seed}: retired queue still exposes unresolved caller`,
 								)
 								expect(caller.count).toBe(0)
 								expect(resumed.error).toBeUndefined()
@@ -223,7 +236,7 @@ for (const sdk of ['simple', 'react'] as const)
 							}
 							if (late) {
 								coverage.lateReplies++
-								owner.net.resolveMutation(originalIds[0], commitTimes.get(`0:${originalIds[0]}`)!)
+								answerKitReplay()
 							}
 							// No later server transition is sent in the late-reply branch.
 							for (let tick = 0; tick < 40; tick++) await pump()
@@ -240,9 +253,15 @@ for (const sdk of ['simple', 'react'] as const)
 								plain: { ...plain },
 								state: owner.rows.utils.getWriteState(),
 							})
-							expect
-								.soft({ ...caller }, diagnostic)
-								.toEqual({ count: 1, value: `server-result:${originalIds[0]}` })
+							if (serverLedger && ackResult !== 'exact') {
+								expect.soft(caller.count, diagnostic).toBe(1)
+								expect
+									.soft(caller.error, diagnostic)
+									.toMatchObject({ code: 'WRITE_OUTCOME_UNKNOWN' })
+							} else
+								expect
+									.soft({ ...caller }, diagnostic)
+									.toEqual({ count: 1, value: `server-result:${originalIds[0]}` })
 							expect
 								.soft({ ...plain }, diagnostic)
 								.toEqual({ count: 1, value: `server-result:${originalIds[1]}` })
@@ -355,6 +374,28 @@ function replayClient(kind: 'simple' | 'react') {
 					success: true,
 					result: `server-result:${message.requestId}`,
 					ts: timestamp(commitTick),
+					logLines: [],
+				}),
+			})
+		},
+		acknowledgeMutation(requestId: number, mode: 'exact' | 'legacy' | 'oversize') {
+			// SAFETY: the fixture only sends mutations with this Convex argument envelope.
+			const message = socket.sent.findLast(
+				(m) => m.type === 'Mutation' && m.requestId === requestId,
+			)! as Message & { args: { _sync: { clientId: string; seq: number } }[] }
+			const data: ReplayAcknowledgement = {
+				_sync: 'already-applied',
+				...message.args[0]!._sync,
+			}
+			if (mode !== 'legacy')
+				data.result = mode === 'exact' ? `server-result:${requestId}` : 'x'.repeat(8193)
+			socket.onmessage?.({
+				data: JSON.stringify({
+					type: 'MutationResponse',
+					requestId,
+					success: false,
+					result: 'Server Error Uncaught ConvexError: already-applied',
+					errorData: convexToJson(data),
 					logLines: [],
 				}),
 			})
@@ -483,7 +524,12 @@ for (const sdk of ['simple', 'react'] as const)
 	test(`${sdk}: a replayed plain mutation does not block kit handoff after query resync`, async () => {
 		vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
 		const net = replayClient(sdk)
-		const kit = createKit({ client: net.client, adapter: memoryAdapter(), scope: 'latency', auth: false })
+		const kit = createKit({
+			client: net.client,
+			adapter: memoryAdapter(),
+			scope: 'latency',
+			auth: false,
+		})
 		const rows = kit.collection({ id: 'rows', query, mutations: { write: mutation } })
 		try {
 			void rows.preload().catch(() => {})
@@ -501,11 +547,14 @@ for (const sdk of ['simple', 'react'] as const)
 			for (let tick = 0; tick < 20 && net.connections() === opened; tick++)
 				await vi.advanceTimersByTimeAsync(500)
 			await net.reconnect()
-			expect(net.mutations().map(m => m.requestId)).toEqual([original])
+			expect(net.mutations().map((m) => m.requestId)).toEqual([original])
 			for (let tick = 0; tick < 20; tick++) await pump()
 			expect(net.mutations()).toHaveLength(1)
 			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', n: 1 }])
-			await until(() => net.mutations().length === 2, 'kit handoff must not wait for unrelated replay reply')
+			await until(
+				() => net.mutations().length === 2,
+				'kit handoff must not wait for unrelated replay reply',
+			)
 			expect(plain.count).toBe(0)
 			net.resolveMutation(original)
 			net.resolveMutation(net.mutations()[1]!.requestId)
@@ -517,3 +566,69 @@ for (const sdk of ['simple', 'react'] as const)
 			vi.useRealTimers()
 		}
 	})
+
+for (const sdk of ['simple', 'react'] as const)
+	for (const mode of ['exact', 'legacy', 'oversize'] as const)
+		test(`${sdk}: first socket restart already-applied ${mode} settles before a later transition or plain poke`, async () => {
+			vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+			const net = replayClient(sdk),
+				adapter = memoryAdapter()
+			const kit = createKit({
+				client: net.client,
+				adapter,
+				scope: 'accord-first-restart',
+				auth: false,
+				serverLedger: true,
+			})
+			const rows = kit.collection({ id: 'rows', query, mutations: { write: mutation } })
+			let opened = 0
+			try {
+				void rows.preload().catch(() => {})
+				await pump()
+				net.open()
+				opened = net.connections()
+				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', n: 0 }])
+				await until(() => rows.utils.getState().status === 'live', 'first page query ready')
+				const reply = rows.mutations.write({ n: 1 }),
+					caller = observe(reply)
+				await until(() => net.mutations().length === 1, 'original write handed to SDK')
+				const id = net.mutations()[0]!.requestId!
+				// Server applied the first send, but its success response was lost.
+				net.disconnect()
+				for (let tick = 0; tick < 20 && net.connections() === opened; tick++)
+					await vi.advanceTimersByTimeAsync(500)
+				await net.reconnect()
+				opened = net.connections()
+				expect(net.mutations().map((message) => message.requestId)).toEqual([id])
+				expect(caller.count).toBe(0)
+				expect(rows.utils.getWriteState().pendingCount).toBeGreaterThan(0)
+				net.acknowledgeMutation(id, mode)
+				await until(() => caller.count === 1, 'already-applied settles caller without Transition')
+				if (mode === 'exact') expect(caller).toEqual({ count: 1, value: `server-result:${id}` })
+				else expect(caller.error).toMatchObject({ code: 'WRITE_OUTCOME_UNKNOWN' })
+				// SAFETY: both installed SDKs expose their base client for inspection only.
+				const internals = net.client as unknown as { sync?: unknown; client?: unknown }
+				// SAFETY: both base clients own the same real request manager shape.
+				const base = (internals.sync ?? internals.client) as {
+					requestManager: { inflightRequests: Map<number, unknown> }
+				}
+				expect(base.requestManager.inflightRequests.has(id)).toBe(false)
+				await until(() => rows.utils.getWriteState().pendingCount === 0, 'logical caller retired')
+				expect(await adapter.outbox!('accord-first-restart', (state) => state.entries)).toEqual([])
+				for (let tick = 0; tick < 5; tick++)
+					net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', n: 1 }])
+				const plain = observe(net.client.mutation(mutation, { n: 2 }))
+				const plainId = net.mutations().at(-1)!.requestId!
+				net.resolveMutation(plainId)
+				net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'one', n: 2 }])
+				await until(() => plain.count === 1, 'plain poke settles')
+				expect(caller.count).toBe(1)
+			} finally {
+				await kit.close().catch(() => {})
+				const closing = net.client.close()
+				if (net.connections() > opened) net.open()
+				await closing
+				expect(vi.getTimerCount()).toBe(0)
+				vi.useRealTimers()
+			}
+		})

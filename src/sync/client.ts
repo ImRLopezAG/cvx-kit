@@ -230,12 +230,12 @@ type NativeRequest = {
 	status: { status: string; ts?: NativeTimestamp }
 }
 type NativeSync = {
-	nextRequestId?: number
-	requestManager?: {
-		inflightRequests?: Map<number, NativeRequest>
-		removeCompleted?(timestamp: NativeTimestamp): Map<number, unknown>
+	nextRequestId: number
+	requestManager: {
+		inflightRequests: Map<number, NativeRequest>
+		removeCompleted(timestamp: NativeTimestamp): Map<number, unknown>
 	}
-	notifyOnQueryResultChanges?(completed: Map<number, unknown>): void
+	notifyOnQueryResultChanges(completed: Map<number, unknown>): void
 	webSocketManager?: { stop(): Promise<void>; tryRestart(): void }
 
 	hasSyncedPastLastReconnect(): boolean
@@ -250,7 +250,7 @@ type NativeSync = {
 		queryId(name: string, args: DefaultFunctionArgs): number | null
 	}
 	remoteQuerySet: {
-		timestamp?(): NativeTimestamp
+		timestamp(): NativeTimestamp
 		version: { identity: number }
 		remoteQueryResults(): Map<number, { success: boolean; value?: Value }>
 	}
@@ -668,6 +668,25 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 			new Promise((resolve, reject) => {
 				let timer: ReturnType<typeof setTimeout> | undefined
 				let reconciliation: object | undefined
+				const report = (cause: unknown) => {
+					reconciliation ??= {}
+					const error = new LocalClientError(
+						'Failed to reconcile a completed native mutation',
+						'NATIVE_RECONCILIATION_FAILED',
+						{ cause },
+					)
+					if (!failures.reconciliations.has(reconciliation)) {
+						failures.reconciliations.set(reconciliation, error)
+						for (const listener of failures.listeners) {
+							try {
+								listener()
+							} catch {
+								/* Isolate host observers. */
+							}
+						}
+					}
+					return error
+				}
 				const clear = () => {
 					if (timer) clearTimeout(timer)
 					closers.delete(cancel)
@@ -696,10 +715,15 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 				closers.add(cancel)
 				try {
 					const base = native ? nativeSync(client) : undefined
+					if (native && !base) {
+						closers.delete(cancel)
+						reject(report(new Error('The installed Convex SDK lacks native reconciliation hooks')))
+						return
+					}
 					const id = base?.nextRequestId
 					const pending = mutation(ref, args)
 					const manager = base?.requestManager
-					const request = id === undefined ? undefined : manager?.inflightRequests?.get(id)
+					const request = id === undefined ? undefined : manager?.inflightRequests.get(id)
 					reconciliation = request
 					// A replayed reply can follow a transition already covering its commit.
 					// Convex 1.51 only drains Completed requests on the next transition.
@@ -707,44 +731,38 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 					// or advance the SDK's timestamp from a mutation response.
 					if (
 						base &&
+						manager &&
 						Number.isSafeInteger(id) &&
 						request?.message.type === 'Mutation' &&
 						request.message.requestId === id &&
-						request.message.udfPath === getFunctionName(ref) &&
-						typeof manager?.removeCompleted === 'function' &&
-						typeof base.notifyOnQueryResultChanges === 'function' &&
-						typeof base.remoteQuerySet.timestamp === 'function'
+						request.message.udfPath === getFunctionName(ref)
 					) {
 						const inspect = () => {
-							if (closed || manager.inflightRequests?.get(id!) !== request) return
+							if (closed) return
 							try {
+								if (nativeSync(client) !== base || base.requestManager !== manager)
+									throw new Error('The installed Convex SDK lacks native reconciliation hooks')
+								if (manager.inflightRequests.get(id!) !== request) return
 								const status = request.status
-								const timestamp = base.remoteQuerySet.timestamp!()
+								const timestamp = base.remoteQuerySet.timestamp()
+								if (typeof timestamp?.lessThanOrEqual !== 'function')
+									throw new Error('The native remote timestamp is unsupported')
+								if (
+									status.status === 'Completed' &&
+									typeof status.ts?.lessThanOrEqual !== 'function'
+								)
+									throw new Error('The completed native mutation timestamp is unsupported')
 								if (
 									status.status === 'Completed' &&
 									typeof status.ts?.lessThanOrEqual === 'function' &&
 									status.ts.lessThanOrEqual(timestamp)
 								) {
-									const completed = manager.removeCompleted!(timestamp)
-									if (completed.size) base.notifyOnQueryResultChanges!(completed)
+									const completed = manager.removeCompleted(timestamp)
+									if (completed.size) base.notifyOnQueryResultChanges(completed)
 									return
 								}
 							} catch (cause) {
-								failures.reconciliations.set(
-									request,
-									new LocalClientError(
-										'Failed to reconcile a completed native mutation',
-										'NATIVE_RECONCILIATION_FAILED',
-										{ cause },
-									),
-								)
-								for (const listener of failures.listeners) {
-									try {
-										listener()
-									} catch {
-										/* Isolate host observers. */
-									}
-								}
+								report(cause)
 								return
 							}
 							timer = setTimeout(inspect, 250)
@@ -752,7 +770,10 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 						}
 						timer = setTimeout(inspect, 250)
 						timer.unref?.()
-					}
+					// A host override can return its own promise without allocating an SDK request.
+					// Only an actual allocation with an incompatible identity is a replay failure.
+					} else if (native && (base?.nextRequestId !== id || request))
+						report(new Error('The native mutation request identity is unsupported'))
 					pending.then(resolve, reject).finally(clear)
 				} catch (cause) {
 					clear()
@@ -875,6 +896,7 @@ function recoveryGuard(client: KitClient) {
 		automatic = false,
 		attempts = 0,
 		exhausted = false
+	let lastCycle = -Infinity
 	let timer: ReturnType<typeof setTimeout> | undefined
 	const retries = new Set<() => void>()
 	const cancel = () => {
@@ -884,7 +906,8 @@ function recoveryGuard(client: KitClient) {
 	// Exhaustion has no recurring timer. A real lifecycle signal can start a
 	// new bounded cycle, but ordinary SDK state notifications cannot replenish it.
 	const resume = (retry: boolean) => {
-		if (!refused || !automatic || !exhausted) return
+		if (!refused || !automatic || !exhausted || Date.now() - lastCycle < 60000) return
+		lastCycle = Date.now()
 		exhausted = false
 		attempts = 0
 		requested = false
@@ -947,6 +970,7 @@ function recoveryGuard(client: KitClient) {
 			}
 			if (!started) {
 				started = automatic = true
+				lastCycle = Date.now()
 			}
 			const delay = [1000, 5000, 30000][attempts]
 			if (automatic && delay === undefined) exhausted = true
@@ -970,6 +994,11 @@ function nativeSync(client: KitClient): NativeSync | undefined {
 		const sync = base as NativeSync
 		const state = client.connectionState?.()
 		if (
+			Number.isSafeInteger(sync.nextRequestId) &&
+			sync.requestManager?.inflightRequests instanceof Map &&
+			typeof sync.requestManager.removeCompleted === 'function' &&
+			typeof sync.notifyOnQueryResultChanges === 'function' &&
+			typeof sync.remoteQuerySet?.timestamp === 'function' &&
 			typeof sync.hasSyncedPastLastReconnect === 'function' &&
 			typeof sync.addOnTransitionHandler === 'function' &&
 			typeof sync.state?.queryId === 'function' &&

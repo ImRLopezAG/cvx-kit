@@ -403,14 +403,14 @@
 			"esbuild": {
 				"baselineMin": 1325,
 				"baselineGzip": 750,
-				"maxMin": 1648,
-				"maxGzip": 916
+				"maxMin": 1792,
+				"maxGzip": 1024
 			},
 			"rollup": {
 				"baselineMin": 1327,
 				"baselineGzip": 747,
-				"maxMin": 1650,
-				"maxGzip": 913
+				"maxMin": 1792,
+				"maxGzip": 1024
 			}
 		},
 		"./effect[]#bindOperationExecutor": {
@@ -1537,7 +1537,7 @@
 			"esbuild": {
 				"baselineMin": 13493,
 				"baselineGzip": 5166,
-				"maxMin": 17152,
+				"maxMin": 17408,
 				"maxGzip": 6272
 			},
 			"rollup": {
@@ -1593,14 +1593,14 @@
 			"esbuild": {
 				"baselineMin": 1548,
 				"baselineGzip": 842,
-				"maxMin": 1882,
-				"maxGzip": 1013
+				"maxMin": 2048,
+				"maxGzip": 1088
 			},
 			"rollup": {
 				"baselineMin": 1404,
 				"baselineGzip": 776,
-				"maxMin": 1731,
-				"maxGzip": 943
+				"maxMin": 1792,
+				"maxGzip": 1024
 			}
 		},
 		"./sync/server[]#cleanupSyncEngine": {
@@ -1705,14 +1705,14 @@
 			"esbuild": {
 				"baselineMin": 88550,
 				"baselineGzip": 30957,
-				"maxMin": 109824,
-				"maxGzip": 38144
+				"maxMin": 112384,
+				"maxGzip": 38976
 			},
 			"rollup": {
 				"baselineMin": 87868,
 				"baselineGzip": 30759,
-				"maxMin": 108800,
-				"maxGzip": 37760
+				"maxMin": 111360,
+				"maxGzip": 38592
 			}
 		},
 		"./sync[]#ScopeRetiredError": {
@@ -1789,14 +1789,14 @@
 			"esbuild": {
 				"baselineMin": 99928,
 				"baselineGzip": 34385,
-				"maxMin": 124416,
-				"maxGzip": 42816
+				"maxMin": 126976,
+				"maxGzip": 43584
 			},
 			"rollup": {
 				"baselineMin": 97956,
 				"baselineGzip": 34347,
-				"maxMin": 122368,
-				"maxGzip": 42496
+				"maxMin": 124672,
+				"maxGzip": 43264
 			}
 		},
 		"./sync[]#createMemoryInvalidationChannel": {
@@ -1817,14 +1817,14 @@
 			"esbuild": {
 				"baselineMin": 99942,
 				"baselineGzip": 34389,
-				"maxMin": 124416,
-				"maxGzip": 42816
+				"maxMin": 126976,
+				"maxGzip": 43584
 			},
 			"rollup": {
 				"baselineMin": 98288,
 				"baselineGzip": 34457,
-				"maxMin": 122624,
-				"maxGzip": 42560
+				"maxMin": 124928,
+				"maxGzip": 43328
 			}
 		},
 		"./sync[]#lastKnownScope": {
@@ -1866,7 +1866,7 @@
 				"baselineMin": 5152,
 				"baselineGzip": 2165,
 				"maxMin": 8192,
-				"maxGzip": 3200
+				"maxGzip": 3264
 			}
 		},
 		"./sync[]#snapshotRefusalIdentity": {
@@ -3295,6 +3295,20 @@
 				"baselineGzip": 218,
 				"maxMin": 539,
 				"maxGzip": 357
+			}
+		},
+		"./sync[]#createWriteTrace": {
+			"esbuild": {
+				"baselineMin": 2556,
+				"baselineGzip": 1128,
+				"maxMin": 2940,
+				"maxGzip": 1313
+			},
+			"rollup": {
+				"baselineMin": 2556,
+				"baselineGzip": 1128,
+				"maxMin": 2940,
+				"maxGzip": 1313
 			}
 		}
 	}

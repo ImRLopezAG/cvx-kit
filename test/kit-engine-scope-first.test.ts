@@ -191,6 +191,7 @@ test('a runtime order that disagrees with the schema rejects before the handler 
 
 test('a host tenantTable declaration can supply the same ledger schema contract', async () => {
 	const hostLedger = tenantTable('sync_engine', {
+		results: k.array(k.object({ seq: k.number(), result: k.any().optional() })).optional(),
 		organizationId: k.string(),
 		subject: k.string(),
 		clientId: k.string(),

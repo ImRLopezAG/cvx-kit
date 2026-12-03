@@ -1,0 +1,10 @@
+import { defineSchema, defineTable } from 'convex/server'
+import { v } from 'convex/values'
+import { syncEngineTable } from '../lib/sync/server'
+export default defineSchema({
+	applications: defineTable({ run: v.string(), index: v.number(), kind: v.string() }).index(
+		'by_run',
+		['run'],
+	),
+	sync_engine: syncEngineTable(),
+})

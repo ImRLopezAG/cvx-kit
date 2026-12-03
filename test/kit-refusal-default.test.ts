@@ -50,10 +50,10 @@ const failures = [
 	{ error: new Error('ordinary server failure'), shared: false },
 ]
 for (const kind of storageKinds)
-	test(`${kind}: query failures hide local rows; only structured refusals fence saved rows; queued writes survive`, async () => {
+	test(`${kind}: query failures hide local rows; every server refusal fences saved rows; queued writes survive`, async () => {
 		const storage = await testStorage(kind)
 		try {
-			for (const [n, { error, shared }] of failures.entries()) {
+			for (const [n, { error }] of failures.entries()) {
 				const scope = `refusal-${n}`,
 					net = network()
 				const c = kitCollection({
@@ -89,8 +89,10 @@ for (const kind of storageKinds)
 				refused.fail(error)
 				await expect.poll(() => warm.toArray.length).toBe(0)
 				await warm.utils.close()
-				expect((await storage.store.pending(scope)).some((key) => key?.startsWith('refusal:'))).toBe(shared)
-				expect(await storage.store.entries(scope)).toHaveLength(shared ? 0 : 1)
+				expect(
+					(await storage.store.pending(scope)).some((key) => key?.startsWith('refusal:')),
+				).toBe(true)
+				expect(await storage.store.entries(scope)).toHaveLength(0)
 				expect((await storage.store.outbox!(scope, (s) => s.entries)).length).toBe(1)
 				expect(await storage.store.outbox!(scope, (s) => s.held)).toBe(false)
 				const offline = kitCollection({
@@ -101,14 +103,8 @@ for (const kind of storageKinds)
 					adapter: storage.store,
 				})
 				void offline.preload()
-				if (shared) {
-					await new Promise((r) => setImmediate(r))
-					expect(offline.toArray).toEqual([])
-				} else {
-					await expect
-						.poll(() => offline.toArray.map(({ _id, name }) => ({ _id, name })))
-						.toEqual([{ _id: 'one', name: 'private' }])
-				}
+				await new Promise((r) => setImmediate(r))
+				expect(offline.toArray).toEqual([])
 				await offline.utils.close()
 			}
 		} finally {

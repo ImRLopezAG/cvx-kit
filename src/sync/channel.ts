@@ -4,7 +4,7 @@ export type SyncInvalidation = Readonly<
 		scope: string
 		origin: string
 	} & (
-		| { kind: 'invalidate' | 'evict'; identity: string | null }
+		| { kind: 'invalidate' | 'evict'; identity: string | null; refresh?: boolean }
 		| { kind: 'recover'; identity: string }
 		| { kind: 'queue'; identity: null }
 		/** Retirement targets lifetimes bound before this durable epoch. */
@@ -65,6 +65,7 @@ export function validInvalidation(message: unknown, scope: string): message is S
 			message.epoch < 1)
 	)
 		return false
+	if ('refresh' in message && typeof message.refresh !== 'boolean') return false
 	if (!('identity' in message)) return false
 	if (message.identity === null)
 		return message.kind === 'invalidate' || message.kind === 'retire' || message.kind === 'queue'

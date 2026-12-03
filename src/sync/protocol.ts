@@ -1,8 +1,13 @@
 /* oxlint-disable anti-slop/no-runtime-typeof -- Decode the narrow control envelope at the Convex error boundary. */
-import { ConvexError } from 'convex/values'
+import { ConvexError, type Value } from 'convex/values'
 
-/** A duplicate has no stored result. The application mutation's result type stays unchanged. */
-export type SyncEngineAcknowledgement = { _sync: 'already-applied'; clientId: string; seq: number }
+/** A duplicate may include its exact retained result; older servers omit it. */
+export type SyncEngineAcknowledgement = {
+	_sync: 'already-applied'
+	clientId: string
+	seq: number
+	result?: Value
+}
 
 export function isSyncEngineAcknowledgement(
 	error: unknown,

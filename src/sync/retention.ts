@@ -19,6 +19,12 @@ export function retainedStore(
 	now: () => number,
 	notify: (key: string | null, kind?: 'invalidate' | 'evict') => void,
 ) {
+	// Plain-cycle receipts are deliberately not adopted by a new session. If an
+	// originating session disappears while refused, historical caching stays fenced.
+	const cyclePrefix = (key: string) => 'plain-refusal:' + JSON.stringify(key) + ':'
+	const cycles = new Map<string, string>()
+	const cycleMarkings = new Map<string, Promise<void>>()
+	let cycleSequence = 0
 	const policy = { ...defaultRetention, ...retention }
 	for (const [name, value] of Object.entries(policy)) {
 		if (!Number.isSafeInteger(value) || value < 0)
@@ -51,6 +57,7 @@ export function retainedStore(
 		for (const key of keys) {
 			if (key === null) {
 				await driver.purge(scope)
+				cycles.clear()
 				// Keep the scope marker until every covered invalidation is acknowledged.
 				for (const covered of new Set([...pending, ...(await markers.pending())])) {
 					if (covered === null) continue
@@ -80,9 +87,16 @@ export function retainedStore(
 		}
 		// Purge supersedes individual invalidations, but each marker needs acknowledgement.
 		if (pending.has(null)) await eraseMany([null], true, true)
+		// Retry must persist the origin receipt too. Otherwise another client's
+		// success could release the shared refusal after only its identity was saved.
+		for (const [key, cycle] of cycles) {
+			const writing = cycleMarkings.get(cycle)
+			if (writing) await writing
+			if (unrecorded.has(cycle)) await mark([key, cycle], false)
+		}
 		for (const key of new Set(refusals)) await finishRefusal(key)
 		for (const key of pending)
-			if (!isRefusalMarker(key)) {
+			if (!key?.startsWith('plain-refusal:') && !isRefusalMarker(key)) {
 				if (key !== null) notify(key, 'evict')
 				await eraseMany([key], false, true)
 			}
@@ -107,6 +121,19 @@ export function retainedStore(
 				: undefined
 		},
 		mark,
+		markPlain(key: string, origin: string) {
+			const existing = cycles.get(key)
+			const writing = existing ? cycleMarkings.get(existing) : undefined
+			if (writing) return writing
+			if (existing && !unrecorded.has(existing)) return Promise.resolve()
+			const cycle = existing ?? cyclePrefix(key) + origin + ':' + ++cycleSequence
+			cycles.set(key, cycle)
+			const marking = mark([key, cycle], false)
+			cycleMarkings.set(cycle, marking)
+			const clear = () => cycleMarkings.delete(cycle)
+			void marking.then(clear, clear)
+			return marking
+		},
 		finishRefusal,
 		async prepareGrant(key: string) {
 			if (refusals.has(key)) await finishRefusal(key)
@@ -114,12 +141,26 @@ export function retainedStore(
 		needsGrant: (key: string) => pending.has(key),
 		grantAcknowledgement(key: string) {
 			const acknowledge = markers.acknowledgement(key)
+			const cycle = cycles.get(key)
+			const releaseCycle = cycle ? markers.acknowledgement(cycle) : undefined
 			return async () => {
+				// Detach before any await: a later refusal belongs to a new cycle,
+				// whose receipt this older answer cannot acknowledge.
+				if (cycle && cycles.get(key) === cycle) cycles.delete(key)
+				if (releaseCycle) {
+					await releaseCycle()
+					pending.delete(cycle!)
+				}
+				// A peer's success grants its live answer, not the failing origin's
+				// historical cache. Repeated failures never replace this receipt.
+				if ((await driver.pending(scope)).some((marker) => marker?.startsWith(cyclePrefix(key))))
+					return false
 				await acknowledge()
 				// Conditional unmark may intentionally leave a newer or previously unobserved marker.
 				if ((await driver.markerVersions(scope)).some((marker) => marker.key === key))
 					pending.add(key)
 				else pending.delete(key)
+				return true
 			}
 		},
 		removeMany: eraseMany,

@@ -5,7 +5,7 @@ import type {
 	GenericDatabaseWriter,
 	IndexRangeBuilder,
 } from 'convex/server'
-import { ConvexError } from 'convex/values'
+import { ConvexError, convexToJson, jsonToConvex } from 'convex/values'
 import type { KArgField } from '../registration'
 import type { Value } from 'convex/values'
 import type {
@@ -16,10 +16,16 @@ import type {
 } from './server'
 
 export const SYNC_ENGINE_TABLE = 'sync_engine'
+// Per authenticated subject/client/scope row: at most 64 KiB of encoded results.
+const RESULT_HISTORY_LENGTH = 8
+const RESULT_MAX_BYTES = 8 * 1024
+type ResultEntry = { seq: number; result?: Value }
+type ResultAcknowledgement = SyncEngineEnvelope & { _sync: 'already-applied'; result?: Value }
 const reserved = new Set([
 	'subject',
 	'clientId',
 	'lastSeq',
+	'results',
 	'updatedAt',
 	'createdAt',
 	'archivedAt',
@@ -80,10 +86,28 @@ export async function prepare(
 			return range
 		})
 		.unique()
-	if (row && envelope.seq <= row.lastSeq)
-		throw new ConvexError({ _sync: 'already-applied', ...envelope })
-	return async () => {
-		const fields = { lastSeq: envelope.seq, updatedAt: Date.now() }
+	if (row && envelope.seq <= row.lastSeq) {
+		const entry = row.results?.find((entry: ResultEntry) => entry.seq === envelope.seq)
+		const data: ResultAcknowledgement = {
+			_sync: 'already-applied',
+			...envelope,
+		}
+		if (entry && Object.hasOwn(entry, 'result')) data.result = entry.result
+		throw new ConvexError(data)
+	}
+	// oxlint-disable-next-line anti-slop/no-unknown-parameters -- Builder output is heterogeneous; convexToJson validates the Convex value at this boundary.
+	return async (result: unknown) => {
+		// Convex returns undefined as null. Round-trip its encoding to snapshot precisely
+		// the wire value (including int64, bytes and special floats), never an Effect.
+		// SAFETY: convexToJson checks supported runtime values and throws for invalid handler outputs.
+		const encoded = convexToJson((result === undefined ? null : result) as Value)
+		const retained =
+			new TextEncoder().encode(JSON.stringify(encoded)).byteLength <= RESULT_MAX_BYTES
+		const entry: ResultEntry = { seq: envelope.seq }
+		if (retained) entry.result = jsonToConvex(encoded)
+		// Oversized results consume a slot too, keeping retention tied to applied writes.
+		const results = [...(row?.results ?? []), entry].slice(-RESULT_HISTORY_LENGTH)
+		const fields = { lastSeq: envelope.seq, updatedAt: Date.now(), results }
 		if (row) await db.patch(row._id, fields)
 		else
 			await db.insert(SYNC_ENGINE_TABLE, {

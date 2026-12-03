@@ -10,6 +10,8 @@ export function applySyncEngineEffect<Result, Error, Services>(
 	options: { scope?: SyncEngineScope; scopeFirst?: boolean } = {},
 ): Effect.Effect<Result, Error, Services> {
 	return Effect.promise(() => prepare(ctx, envelope, options.scope ?? {}, options.scopeFirst)).pipe(
-		Effect.flatMap((commit) => command.pipe(Effect.tap(() => Effect.promise(commit)))),
+		Effect.flatMap((commit) =>
+			command.pipe(Effect.tap((result) => Effect.promise(() => commit(result)))),
+		),
 	)
 }

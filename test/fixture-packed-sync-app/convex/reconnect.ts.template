@@ -1,0 +1,18 @@
+import { mutation, query, type MutationCtx } from './_generated/server'
+import { v } from 'convex/values'
+import { syncEngineMutation } from '../lib/sync/server'
+const args = { run: v.string(), index: v.number(), kind: v.string() }
+const handler = async (ctx: MutationCtx, input: { run: string; index: number; kind: string }) => {
+	await ctx.db.insert('applications', input)
+	return input.index
+}
+export const plain = mutation({ args, returns: v.number(), handler })
+export const ledger = syncEngineMutation(mutation)({ args, returns: v.number(), handler })
+export const rows = query({
+	args: { run: v.string() },
+	handler: (ctx, { run }) =>
+		ctx.db
+			.query('applications')
+			.withIndex('by_run', (q) => q.eq('run', run))
+			.take(100),
+})

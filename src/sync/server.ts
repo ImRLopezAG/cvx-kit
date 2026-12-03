@@ -58,6 +58,7 @@ export function syncEngineTable<F extends PropertyValidators = {}>(
 			clientId: v.string(),
 			lastSeq: v.number(),
 			updatedAt: v.number(),
+			results: v.optional(v.array(v.object({ seq: v.number(), result: v.optional(v.any()) }))),
 		})
 			// SAFETY: keys came from this table's checked field declaration.
 			.index('by_subject_and_clientId', lookup as never)
@@ -76,7 +77,13 @@ export function syncEngineKTable<F extends KFields = {}>(
 	const lookup = options.scopeFirst
 		? [...keys, 'subject', 'clientId']
 		: ['subject', 'clientId', ...keys]
-	const engineFields = { ...fields, subject: k.string(), clientId: k.string(), lastSeq: k.number() }
+	const engineFields = {
+		...fields,
+		subject: k.string(),
+		clientId: k.string(),
+		lastSeq: k.number(),
+		results: k.array(k.object({ seq: k.number(), result: k.any().optional() })).optional(),
+	}
 	// SAFETY: reserved host fields were rejected above, before declaring the boundary.
 	const table = kTable<typeof SYNC_ENGINE_TABLE, typeof engineFields>(
 		SYNC_ENGINE_TABLE,
@@ -112,7 +119,7 @@ export async function applySyncEngine<Result>(
 ): Promise<Result> {
 	const commit = await prepare(ctx, envelope, options.scope ?? {}, options.scopeFirst)
 	const result = await handler()
-	await commit()
+	await commit(result)
 	return result
 }
 

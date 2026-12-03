@@ -1,5 +1,7 @@
 // @vitest-environment node
 import { expect, test, vi } from 'vite-plus/test'
+import { ConvexError } from 'convex/values'
+import { k } from '../src/k'
 import { deliveryQueue, type DeliveryDefinition, type DeliveryWrite } from '../src/sync/delivery'
 import { storageKinds, testStorage } from './fixture-sync/stores'
 const definition: DeliveryDefinition = {
@@ -210,6 +212,8 @@ for (const kind of storageKinds)
 				peer.register('rows\nwrite', { ...definition, landed: async () => true })
 				await peer.flush()
 				expect(peer.state().pendingCount).toBe(0)
+				expect(origin.state().pendingCount).toBe(1)
+				expect(await fixture.store.outbox!('A', (s) => s.entries[0]?.settled?.unknown)).toBe(true)
 				release('real-delayed-peer-result')
 				let result: unknown
 				void reply.then(
@@ -233,6 +237,66 @@ for (const kind of storageKinds)
 				await fixture.cleanup()
 			}
 		})
+
+for (const kind of storageKinds)
+	test(`${kind}: sole ledger ACK settles unknown during hold and refreshes only after resume`, async () => {
+		const fixture = await testStorage(kind)
+		let acknowledge!: () => void,
+			presentations = 0,
+			confirmations = 0
+		const q = deliveryQueue({
+			storage: fixture.store,
+			scope: 'held-ack',
+			retainOutcomes: true,
+			serverLedger: true,
+			online: () => true,
+			ledger: (action) => action(),
+			execute: (_ref, args) =>
+				new Promise((_resolve, reject) => {
+					const { clientId, seq } = k
+						.object({ clientId: k.string(), seq: k.number() })
+						.parse(args._sync)
+					acknowledge = () =>
+						reject(
+							new ConvexError({
+								_sync: 'already-applied',
+								clientId,
+								seq,
+							}),
+						)
+				}),
+		})
+		q.register('rows\nwrite', {
+			...definition,
+			activate: async (_args, _id, answer) => {
+				const result = await answer()
+				presentations++
+				return result
+			},
+			confirmed() {
+				confirmations++
+			},
+		})
+		try {
+			const reply = q.enqueue('rows\nwrite', 'x:write', {})
+			void reply.catch(() => {})
+			await expect.poll(() => !!acknowledge).toBe(true)
+			q.hold()
+			acknowledge()
+			await expect(reply).rejects.toMatchObject({ code: 'WRITE_OUTCOME_UNKNOWN' })
+			await q.flush()
+			expect(presentations).toBe(0)
+			expect(confirmations).toBe(0)
+			expect(await fixture.store.outbox!('held-ack', (s) => s.entries)).toEqual([])
+			await q.resume()
+			await expect.poll(() => presentations).toBe(1)
+			expect(confirmations).toBe(0)
+		} finally {
+			q.closeStoredCallers()
+			await q.close()
+			await fixture.cleanup()
+		}
+	})
 
 for (const kind of storageKinds)
 	for (const policy of ['default', 'zero', 'age', 'count', 'clear'] as const)

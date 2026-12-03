@@ -61,6 +61,7 @@ import { makeFunctionReference, type DefaultFunctionArgs } from 'convex/server'
 import { convexToJson, jsonToConvex, type Value } from 'convex/values'
 import { outboxCharge, type OutboxSelection } from './outbox-records'
 import type { SyncPersistence } from './persistence'
+import type { WriteTrace } from './write-trace'
 import type {
 	SyncQueuedWrite,
 	SyncFailedWrite,
@@ -186,6 +187,9 @@ type RegistryItem = {
 }
 export function deliveryQueue(config: {
 	storage: SyncPersistence
+	trace?: WriteTrace
+	traceClient?: object
+	traceStorageDeferred?: boolean
 	callerOwner?: object
 	/** Retain native outcomes for receipts issued by public kit sessions. */
 	retainOutcomes?: boolean
@@ -252,7 +256,7 @@ export function deliveryQueue(config: {
 			if (scopes?.get(config.scope)?.size === 0) scopes.delete(config.scope)
 		}
 	}
-	let storageIdentity: object = config.storage
+	let storageIdentity: SyncPersistence = config.storage
 	let callerOwner = config.callerOwner ?? {}
 	let { receipts, calls, listeners: outcomeListeners } = logicalScope(callerOwner)
 	let terminalSets = [...new Set([config.storage, storageIdentity, callerOwner])].map(terminalScope)
@@ -473,10 +477,12 @@ export function deliveryQueue(config: {
 			}
 			if (
 				row.settled.unknown &&
-				(receipt?.issuedBy || calls.get(row.id)?.some((call) => call.status === 'pending'))
+				// Fallback landed evidence retires delivery, but the external sender
+				// can still replace this marker with its actual native outcome.
+				((receipt?.issuedBy && !('engine' in row && row.engine)) ||
+					calls.get(row.id)?.some((call) => call.status === 'pending'))
 			) {
 				item.queueRetired = true
-				item.answer.resolve(acknowledgedWithoutResult)
 				continue
 			}
 			if (receipt?.issuedBy) {
@@ -492,7 +498,9 @@ export function deliveryQueue(config: {
 					row.sentBy === own.sender &&
 					row.sentAttempt === own.attempt
 					? own
-					: decodeOutcome(row.settled),
+					: row.settled.unknown
+						? { result: null, resultUnavailable: true }
+						: decodeOutcome(row.settled),
 			)
 		}
 		if (ids.length) void transact(() => {}, { ids }).catch(() => {})
@@ -606,6 +614,14 @@ export function deliveryQueue(config: {
 				!item.terminal && calls.get(item.entry.id)?.some((call) => call.status === 'fulfilled'),
 		)
 	}
+	function rejectUnavailableResult(item: RegistryItem, call: NativeCall) {
+		if (
+			call.resultUnavailable &&
+			!item.terminal &&
+			!calls.get(item.entry.id)?.some((other) => other.status === 'pending')
+		)
+			receipts.get(item.entry.id)?.reply.reject(unavailableResult())
+	}
 	// Acknowledgement consumes proof of logical success, not permission to send.
 	// Hold/connectivity/lease/definition gates cannot mask that proof; presentation
 	// remains separately fenced by reconcile(). Discard/purge/close still retire it.
@@ -630,7 +646,12 @@ export function deliveryQueue(config: {
 				return true
 			},
 			{ ids: [entry.id] },
-		)
+		).then((acknowledged) => {
+			// The transaction picks up exact peer outcomes before committing an
+			// unknown marker. Only then can a sole ACK exhaust this caller's result.
+			rejectUnavailableResult(item, call)
+			return acknowledged
+		})
 	}
 	async function acknowledgeKnownSuccesses() {
 		for (const item of items.values()) {
@@ -732,9 +753,11 @@ export function deliveryQueue(config: {
 						if (config.serverLedger && !state.engine)
 							state.engine = { clientId: crypto.randomUUID(), next: 1 }
 						const collected = new Map<string, SettledWrite>()
+						// Ledger ACKs exhaust the retained result. Fallback landed markers
+						// remain writable until the external native sender supplies its reply.
 						const picked = (row: SyncQueuedWrite | SyncFailedWrite) =>
 							row.settled &&
-							!row.settled.unknown &&
+							(!row.settled.unknown || ('engine' in row && row.engine)) &&
 							row.issuedBy &&
 							(pickups.get(row.id) === row.issuedBy ||
 								receipts.get(row.id)?.issuedBy === row.issuedBy)
@@ -922,6 +945,8 @@ export function deliveryQueue(config: {
 				settlePurged(item)
 				continue
 			}
+			if (item.queueRetired && !item.terminal && !closed && !held && !cached.held)
+				item.answer.resolve(acknowledgedWithoutResult)
 			if (!item.terminal && (!touched || touched.has(item.entry.id))) {
 				const row = cached.entries.find((row) => row.id === item.entry.id)
 				if (
@@ -952,7 +977,7 @@ export function deliveryQueue(config: {
 					if (
 						!failure &&
 						!discarding.has(item.entry.id) &&
-						(!own || !('result' in own)) &&
+						(!own || !('result' in own) || own.resultUnavailable) &&
 						calls.get(item.entry.id)?.some((call) => call.status === 'pending')
 					) {
 						if (!item.queueRetired) {
@@ -1113,7 +1138,7 @@ export function deliveryQueue(config: {
 			const own = item.outcome ?? receipts.get(item.entry.id)?.outcome
 			if (
 				!failure &&
-				(!own || !('result' in own)) &&
+				(!own || !('result' in own) || own.resultUnavailable) &&
 				calls.get(item.entry.id)?.some((call) => call.status === 'pending')
 			) {
 				item.queueRetired = true
@@ -1153,6 +1178,11 @@ export function deliveryQueue(config: {
 				state.held = false
 				delete state.holdCause
 			}
+			// Ledger ACKs from an earlier page have no result left to deliver.
+			// Fallback landed evidence may still be awaiting an external sender.
+			state.entries = state.entries.filter(
+				(row) => !row.settled?.unknown || !('engine' in row && row.engine),
+			)
 			return state.entries
 		}).then(() => {
 			loaded = true
@@ -1356,14 +1386,8 @@ export function deliveryQueue(config: {
 			if ('error' in value && value.error instanceof WriteOutcomeUnknownError) {
 				receipt?.reply.reject(value.error)
 			}
-			if ('result' in value && receipt) {
-				if (value.resultUnavailable) {
-					// An acknowledgement carries no typed result. Only an actual pending
-					// native attempt can still provide one to this caller.
-					if (!calls.get(entry.id)?.some((other) => other.status === 'pending'))
-						receipt.reply.reject(unavailableResult())
-				} else receipt.reply.resolve(value.result)
-			}
+			if ('result' in value && receipt && !value.resultUnavailable)
+				receipt.reply.resolve(value.result)
 			if (receipt && calls.get(entry.id)?.includes(call)) {
 				for (const listener of outcomeListeners) {
 					if (listener === nativeChanged) continue
@@ -1449,18 +1473,24 @@ export function deliveryQueue(config: {
 					stops.add(stop)
 					const retry = () => {
 						if (stopped || items.get(entry.id) !== item) return
-						void repair().then(stop, (cause) => {
-							if (stopped || items.get(entry.id) !== item) return
-							if (cause instanceof ScopeRetiredError) {
-								finish(item, value)
-								return
-							}
-							repairTimer = setTimeout(
-								retry,
-								Math.min(30000, (config.retryMs ?? 250) * 2 ** Math.min(retries++, 7)),
-							)
-							repairTimer.unref?.()
-						})
+						void repair().then(
+							() => {
+								rejectUnavailableResult(item, call)
+								stop()
+							},
+							(cause) => {
+								if (stopped || items.get(entry.id) !== item) return
+								if (cause instanceof ScopeRetiredError) {
+									finish(item, value)
+									return
+								}
+								repairTimer = setTimeout(
+									retry,
+									Math.min(30000, (config.retryMs ?? 250) * 2 ** Math.min(retries++, 7)),
+								)
+								repairTimer.unref?.()
+							},
+						)
 					}
 					retry()
 				}
@@ -1471,8 +1501,13 @@ export function deliveryQueue(config: {
 			(error) => outcome({ error }),
 		)
 		try {
+			const pending = config.trace
+				? config.trace.invoke(entry.id, owner, call.attempt, entry.name, () =>
+						config.execute(ref, args),
+					)
+				: config.execute(ref, args)
 			result.resolve(
-				config.execute(ref, args).catch((cause) => {
+				pending.catch((cause) => {
 					if (
 						config.serverLedger &&
 						entry.engine &&
@@ -1480,6 +1515,11 @@ export function deliveryQueue(config: {
 						cause.data.clientId === entry.engine.clientId &&
 						cause.data.seq === entry.engine.seq
 					) {
+						// Presence matters: null, false, zero and empty strings are exact results.
+						if (Object.hasOwn(cause.data, 'result')) {
+							const value = cause.data.result
+							if (value !== undefined && outcomeBytes(convexToJson(value)) <= 8 * 1024) return value
+						}
 						// Null is internal refresh signalling only, never a fabricated typed caller result.
 						call.resultUnavailable = true
 						return null
@@ -1792,6 +1832,7 @@ export function deliveryQueue(config: {
 			for (const observers of terminalSets) observers.delete(observeTerminal)
 			callerOwner = owner
 			storageIdentity = storage ?? storageIdentity
+			if (storage) config.trace?.bindStorage(config.storage, storage)
 			;({ receipts, calls, listeners: outcomeListeners } = logical)
 			terminalSets = [...new Set([config.storage, storageIdentity, callerOwner])].map(terminalScope)
 			if (observing) for (const observers of terminalSets) observers.add(observeTerminal)
@@ -1853,6 +1894,16 @@ export function deliveryQueue(config: {
 				admittedIn = admissionGeneration
 			if (admission) receipts.set(id, { reply: deferred<Value>(), admission })
 			const item = activate(entry)!
+			config.trace?.track(
+				id,
+				config.scope,
+				config.traceClient ?? callerOwner,
+				config.storage,
+				config.traceStorageDeferred && storageIdentity === config.storage
+					? undefined
+					: storageIdentity,
+				item.reply.promise,
+			)
 			item.owner = 'saving'
 			// Prediction may declare explicit cross-collection targets synchronously during activation.
 			entry.targets = [...definition.targets]
@@ -2072,12 +2123,7 @@ export function deliveryQueue(config: {
 				]),
 			)
 			for (const item of items.values())
-				if (
-					!item.purged &&
-					(!item.terminal || !item.entry.issuedBy) &&
-					!rows.has(item.entry.id) &&
-					!cached.entries.some((row) => row.id === item.entry.id && row.settled)
-				)
+				if (!item.purged && (!item.terminal || !item.entry.issuedBy) && !rows.has(item.entry.id))
 					rows.set(item.entry.id, {
 						...publicWrite(item.entry),
 						status: item.owner === 'saving' ? 'saving' : 'confirming',

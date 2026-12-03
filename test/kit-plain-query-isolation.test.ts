@@ -11,8 +11,8 @@ const settle = async () => {
 }
 for (const sdk of ['simple', 'react'] as const)
 	for (const count of [2, 4])
-		for (const structured of [false, true])
-			test(`${sdk}: ${count} clients isolate plain failures; structured=${structured}`, async () => {
+		for (const mode of ['plain-once', 'plain-persistent', 'structured'] as const)
+			test(`${sdk}: ${count} clients refresh once per plain cycle; ${mode}`, async () => {
 				const nets = Array.from({ length: count }, () => retryWire(sdk))
 				const adapter = memoryAdapter(),
 					channel = createMemoryInvalidationChannel()
@@ -38,29 +38,52 @@ for (const sdk of ['simple', 'react'] as const)
 					await Promise.all(ready)
 					await Promise.all(rows.map((row) => row.utils.awaitSync()))
 					vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
-					nets[0]!.fail(nets[0]!.adds()[0]!.queryId, structured)
+					nets[0]!.fail(nets[0]!.adds()[0]!.queryId, mode === 'structured')
 					await settle()
-					if (!structured) {
+					for (let i = 1; i < count; i++) {
+						expect(rows[i]!.toArray).toEqual([])
+						expect(nets[i]!.connections()).toBe(mode === 'structured' ? 1 : 2)
+						if (mode !== 'structured') {
+							nets[i]!.open()
+							nets[i]!.answer(nets[i]!.adds()[0]!.queryId)
+						}
+					}
+					await settle()
+					if (mode !== 'structured') {
 						for (const delay of [1000, 5000, 30000]) {
 							await vi.advanceTimersByTimeAsync(delay)
 							await settle()
 							nets[0]!.open()
-							nets[0]!.fail(nets[0]!.adds()[0]!.queryId)
+							if (mode === 'plain-persistent') nets[0]!.fail(nets[0]!.adds()[0]!.queryId)
+							else nets[0]!.answer(nets[0]!.adds()[0]!.queryId)
 							await settle()
-							for (const row of rows.slice(1))
-								expect(row.toArray.map((row) => row._id)).toEqual(['own-answer'])
+							if (mode === 'plain-once') break
 						}
-						await vi.advanceTimersByTimeAsync(36001)
-						expect(nets[0]!.connections()).toBe(4)
+						for (let i = 1; i < count; i++) {
+							expect(nets[i]!.connections()).toBe(2)
+							expect(rows[i]!.toArray.map((row) => row._id)).toEqual(['own-answer'])
+						}
 					}
-					expect(rows[0]!.toArray).toEqual([])
-					expect(rows[0]!.utils.getState().status).toBe('error')
-					for (const row of rows.slice(1))
-						expect(row.toArray.map((row) => row._id)).toEqual(structured ? [] : ['own-answer'])
-					expect(messages.some((message) => message.kind === 'invalidate')).toBe(structured)
+					expect(messages.filter((message) => message.kind === 'invalidate')).toHaveLength(1)
+					const fenced = mode !== 'plain-once'
 					expect((await adapter.pending('A')).some((key) => key?.startsWith('refusal:'))).toBe(
-						structured,
+						fenced,
 					)
+					if (fenced) {
+						expect(await adapter.entries('A')).toEqual([])
+						const fresh = retryWire(sdk),
+							reload = createKit({ client: fresh.client, adapter, scope: 'A' })
+						const restored = reload.collection({
+							id: 'rows',
+							query: makeFunctionReference<'query', {}, { _id: string }[]>('retry:isolation'),
+						})
+						void restored.preload().catch(() => {})
+						await settle()
+						expect(restored.toArray).toEqual([])
+						await reload.close()
+						fresh.finish()
+						await fresh.client.close()
+					}
 				} finally {
 					vi.useRealTimers()
 					off()
@@ -133,6 +156,48 @@ for (const sdk of ['simple', 'react'] as const)
 				vi.unstubAllGlobals()
 			}
 		})
+test('rapid online flapping cannot rearm a plain cycle within sixty seconds', async () => {
+	const events = new EventTarget()
+	vi.stubGlobal('addEventListener', events.addEventListener.bind(events))
+	vi.stubGlobal('removeEventListener', events.removeEventListener.bind(events))
+	const net = retryWire('simple'),
+		kit = createKit({ client: net.client, adapter: memoryAdapter(), scope: 'flap' })
+	const rows = kit.collection({
+		id: 'rows',
+		query: makeFunctionReference<'query', {}, { _id: string }[]>('retry:flap'),
+	})
+	try {
+		const ready = rows.preload()
+		net.client.setAuth(async () => 'viewer-A')
+		await new Promise((resolve) => setTimeout(resolve, 10))
+		net.open()
+		net.answer(net.adds()[0]!.queryId)
+		await ready
+		vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+		net.fail(net.adds()[0]!.queryId)
+		await settle()
+		for (const delay of [1000, 5000, 30000]) {
+			await vi.advanceTimersByTimeAsync(delay)
+			await settle()
+			net.open()
+			net.fail(net.adds()[0]!.queryId)
+			await settle()
+		}
+		for (let i = 0; i < 30; i++) events.dispatchEvent(new Event('online'))
+		await settle()
+		expect(net.connections()).toBe(4)
+		await vi.advanceTimersByTimeAsync(24000)
+		events.dispatchEvent(new Event('online'))
+		await settle()
+		expect(net.connections()).toBe(5)
+	} finally {
+		vi.useRealTimers()
+		await kit.close()
+		net.finish()
+		await net.client.close()
+		vi.unstubAllGlobals()
+	}
+})
 /** A QueryFailed without errorData is the SDK's plain/server-error path. */
 function retryWire(kind: 'simple' | 'react') {
 	type Message = {

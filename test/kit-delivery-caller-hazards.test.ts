@@ -97,43 +97,158 @@ test('a peer outcome observer cannot lose native success or throw an unhandled r
 	}
 })
 
-test('an issued ledger duplicate with no original native call rejects unknown instead of hanging', async () => {
-	let calls = 0
-	const outcome: Observed = {}
-	const q = deliveryQueue({
-		storage: memoryAdapter(),
-		scope: 'ack-only',
-		retainOutcomes: true,
-		serverLedger: true,
-		online: () => true,
-		ledger: (action) => action(),
-		execute: async (_ref, args) => {
-			calls++
-			return acknowledge(args._sync)
-		},
+for (const lifecycle of ['active', 'closed'] as const)
+	test(`an issued ledger duplicate with no original native call rejects unknown while ${lifecycle}`, async () => {
+		let calls = 0
+		const outcome: Observed = {},
+			storage = memoryAdapter(),
+			native = deferred<void>()
+		const q = deliveryQueue({
+			storage,
+			scope: 'ack-only',
+			retainOutcomes: true,
+			serverLedger: true,
+			online: () => true,
+			ledger: (action) => action(),
+			execute: async (_ref, args) => {
+				calls++
+				await native.promise
+				return acknowledge(args._sync)
+			},
+		})
+		q.register('write', definition())
+		try {
+			await q.flush()
+			const reply = q.enqueue('write', 'hazards:write', {})
+			void reply.then(
+				(value) => {
+					outcome.value = value
+				},
+				(error) => {
+					outcome.error = error
+				},
+			)
+			await reply.stored
+			await until(() => calls === 1)
+			if (lifecycle === 'closed') await q.close()
+			native.resolve()
+			for (let tick = 0; tick < 100; tick++) await pump()
+			expect(outcome.error).toMatchObject({ code: 'WRITE_OUTCOME_UNKNOWN' })
+			expect(await storage.outbox!('ack-only', (state) => state.entries)).toEqual([])
+			expect(calls).toBe(1)
+		} finally {
+			native.resolve()
+			await q.close()
+			q.closeStoredCallers()
+		}
 	})
-	q.register('write', definition())
-	try {
-		await q.flush()
-		const reply = q.enqueue('write', 'hazards:write', {})
-		void reply.then(
-			(value) => {
-				outcome.value = value
-			},
-			(error) => {
-				outcome.error = error
-			},
-		)
-		await reply.stored
-		await until(() => calls === 1)
-		for (let tick = 0; tick < 100; tick++) await pump()
-		expect(outcome.error).toMatchObject({ code: 'WRITE_OUTCOME_UNKNOWN' })
-		expect(calls).toBe(1)
-	} finally {
-		await q.close()
-		q.closeStoredCallers()
-	}
-})
+
+for (const terminal of ['success', 'rejection'] as const)
+	for (const timing of ['before ACK', 'during ACK pickup', 'after close'] as const)
+		test(`a sole ledger ACK picks up peer ${terminal} stored ${timing}`, async () => {
+			const storage = memoryAdapter(),
+				native = deferred<void>(),
+				pickup = deferred<void>(),
+				outcome: Observed = {}
+			let calls = 0,
+				blockPickup = false,
+				pickupWaiting = false,
+				settlements = 0
+			const scope = `peer-${terminal}-${timing}`
+			const adapter: SyncPersistence = {
+				...storage,
+				async outbox(scope, change, select) {
+					if (blockPickup) {
+						blockPickup = false
+						pickupWaiting = true
+						await pickup.promise
+					}
+					return storage.outbox!(scope, change, select)
+				},
+			}
+			const q = deliveryQueue({
+				storage: adapter,
+				scope,
+				retainOutcomes: true,
+				serverLedger: true,
+				online: () => true,
+				ledger: (action) => action(),
+				execute: async (_ref, args) => {
+					calls++
+					await native.promise
+					return acknowledge(args._sync)
+				},
+			})
+			q.register('write', definition())
+			try {
+				await q.flush()
+				const reply = q.enqueue('write', 'hazards:write', {})
+				void reply.then(
+					(value) => {
+						settlements++
+						outcome.value = value
+					},
+					(error) => {
+						settlements++
+						outcome.error = error
+					},
+				)
+				await reply.stored
+				await until(() => calls === 1)
+				if (timing === 'after close') await q.close()
+				if (timing === 'during ACK pickup') {
+					blockPickup = true
+					native.resolve()
+					await until(() => pickupWaiting)
+					expect(outcome).toEqual({})
+				}
+				await storage.outbox!(scope, (state) => {
+					const row = state.entries[0]!
+					if (terminal === 'success')
+						row.settled = { at: Date.now(), result: JSON.stringify('real-peer-result') }
+					else {
+						state.entries = state.entries.filter((entry) => entry.id !== row.id)
+						state.failed.push({
+							id: row.id,
+							name: row.name,
+							args: row.args,
+							createdAt: row.createdAt,
+							failedAt: Date.now(),
+							message: 'real peer refusal',
+							issuedBy: row.issuedBy,
+							settled: {
+								at: Date.now(),
+								error: {
+									code: 'PEER_REJECTED',
+									message: 'real peer refusal',
+									data: JSON.stringify({ reason: 'denied' }),
+								},
+							},
+						})
+					}
+					delete row.owner
+					delete row.leaseUntil
+				})
+				native.resolve()
+				pickup.resolve()
+				await until(() => settlements === 1)
+				if (terminal === 'success') expect(outcome).toEqual({ value: 'real-peer-result' })
+				else
+					expect(outcome.error).toMatchObject({
+						code: 'PEER_REJECTED',
+						message: 'real peer refusal',
+						data: { reason: 'denied' },
+					})
+				for (let tick = 0; tick < 10; tick++) await pump()
+				expect(settlements).toBe(1)
+				expect(calls).toBe(1)
+			} finally {
+				native.resolve()
+				pickup.resolve()
+				await q.close()
+				q.closeStoredCallers()
+			}
+		})
 
 test('a recovered ledger duplicate preserves an original pending native result', async () => {
 	const storage = memoryAdapter(),
@@ -193,6 +308,8 @@ test('a recovered ledger duplicate preserves an original pending native result',
 		await until(() => calls === 2)
 		for (let tick = 0; tick < 40; tick++) await pump()
 		expect(outcome).toEqual({})
+		expect(b.state().pendingCount).toBeGreaterThan(0)
+		expect(b.state().pending).toHaveLength(1)
 		native.resolve('original real result')
 		await expect(reply).resolves.toBe('original real result')
 		expect(calls).toBe(2)
@@ -260,5 +377,106 @@ for (const terminal of ['purge', 'close', 'retired close'] as const)
 			await q.close()
 			vi.clearAllTimers()
 			vi.useRealTimers()
+		}
+	})
+
+for (const result of [null, false, 0, '', { exact: [1, 'two'] }])
+	test(`a matching ledger ACK returns its exact retained result ${JSON.stringify(result)}`, async () => {
+		const q = deliveryQueue({
+			storage: memoryAdapter(),
+			scope: 'ack-result',
+			retainOutcomes: true,
+			serverLedger: true,
+			online: () => true,
+			ledger: (action) => action(),
+			execute: async (_ref, args) => {
+				// SAFETY: serverLedger constructed the envelope for this fixture.
+				const engine = args._sync as { clientId: string; seq: number }
+				throw new ConvexError({
+					_sync: 'already-applied',
+					...engine,
+					result,
+				})
+			},
+		})
+		q.register('write', definition())
+		try {
+			await q.flush()
+			await expect(q.enqueue('write', 'hazards:write', {})).resolves.toEqual(result)
+		} finally {
+			await q.close()
+			q.closeStoredCallers()
+		}
+	})
+
+test('opening a queue removes stale unknown records without resending them', async () => {
+	const storage = memoryAdapter()
+	await storage.outbox!('stale-unknown', (state) => {
+		const row = {
+			id: 'old',
+			name: 'hazards:write',
+			args: '{}',
+			fingerprint: 'write',
+			createdAt: Date.now(),
+			issuedBy: 'previous-page',
+			settled: { at: Date.now(), unknown: true },
+			collectionId: 'write',
+			targets: ['rows'],
+			delivery: 'sent',
+			sentBy: 'previous-page',
+			engine: { clientId: 'old', seq: 1 },
+		}
+		state.entries.push(row)
+	})
+	const execute = vi.fn(async () => 'must not send')
+	const q = deliveryQueue({
+		storage,
+		scope: 'stale-unknown',
+		serverLedger: true,
+		online: () => true,
+		ledger: (action) => action(),
+		execute,
+	})
+	q.register('write', definition())
+	try {
+		await q.flush()
+		expect(await storage.outbox!('stale-unknown', (state) => state.entries)).toEqual([])
+		expect(execute).not.toHaveBeenCalled()
+	} finally {
+		await q.close()
+	}
+})
+
+for (const mismatch of ['clientId', 'seq', 'ledger disabled'] as const)
+	test(`an ACK with ${mismatch} cannot supply a successful typed result`, async () => {
+		let cause: ConvexError<Value> | undefined
+		const q = deliveryQueue({
+			storage: memoryAdapter(),
+			scope: 'ack-mismatch',
+			retainOutcomes: true,
+			serverLedger: mismatch !== 'ledger disabled',
+			online: () => true,
+			ledger: (action) => action(),
+			execute: async (_ref, args) => {
+				// SAFETY: only the fixture ledger may add this argument.
+				const engine = args._sync as { clientId: string; seq: number } | undefined
+				cause = new ConvexError({
+					_sync: 'already-applied',
+					clientId: mismatch === 'clientId' ? 'foreign' : (engine?.clientId ?? 'none'),
+					seq: mismatch === 'seq' ? engine!.seq + 1 : (engine?.seq ?? 1),
+					result: 'must not become success',
+				})
+				throw cause
+			},
+		})
+		q.register('write', definition())
+		try {
+			await q.flush()
+			const reply = q.enqueue('write', 'hazards:write', {})
+			await expect(reply).rejects.toBeInstanceOf(ConvexError)
+			expect(cause).toBeDefined()
+		} finally {
+			await q.close()
+			q.closeStoredCallers()
 		}
 	})

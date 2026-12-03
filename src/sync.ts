@@ -1,5 +1,7 @@
 /** Local TanStack DB collections synchronized by ordinary Convex functions. Import only in clients. */
 export { checkPersistence } from './sync/persistence'
+export { createWriteTrace } from './sync/write-trace'
+export type { WriteTrace, WriteTraceSnapshot } from './sync/write-trace'
 export type { SyncRetention } from './sync/retention'
 export type {
 	SyncPersistence,

@@ -707,7 +707,7 @@ try {
      globalThis.registryRecovery={raw,registry,kit,rows,dependent,subscription,old,calls:()=>calls,repair:()=>{repair=true}}
     },{name,serverLedger,prepared})
     await peer.evaluate(async({name,mode})=>{
-     const request=mode==='delete'?indexedDB.deleteDatabase(name):indexedDB.open(name,3)
+     const request=mode==='delete'?indexedDB.deleteDatabase(name):indexedDB.open(name,4)
      if(mode==='upgrade')request.onupgradeneeded=()=>request.result.createObjectStore('future')
      await new Promise((yes,no)=>{request.onsuccess=()=>{if(mode==='upgrade')request.result.close();yes()};request.onerror=()=>no(request.error)})
     },{name,mode})

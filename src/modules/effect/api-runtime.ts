@@ -1,5 +1,5 @@
 import { Cause, Context, Effect, Exit } from 'effect'
-import { registerBuilderCompletion } from '../../registration-completion'
+import { registerBuilderCompletion, carryBuilderArgs } from '../../registration-completion'
 import type { Scope } from 'effect'
 import { ConvexError, type Value } from 'convex/values'
 import { isSyncEngineAcknowledgement } from '../../sync/protocol'
@@ -81,12 +81,14 @@ export function wrapEffectBuilder(
 									if (key in originalContext)
 										throw Error(`Effect API context cannot replace ${String(key)}`)
 								}
-								return options.context
+								const context = options.context
 									? Object.create(Object.getPrototypeOf(originalContext), {
 											...Object.getOwnPropertyDescriptors(originalContext),
 											...Object.getOwnPropertyDescriptors(added),
 										})
-									: ctx
+									: originalContext
+								carryBuilderArgs(originalContext, context)
+								return context
 							}),
 						),
 						Effect.flatMap((context) => normalizeEffect(() => original(context, ...args))),

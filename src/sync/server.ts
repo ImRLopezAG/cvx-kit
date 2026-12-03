@@ -16,7 +16,7 @@ import { NoOp } from 'convex-helpers/server/customFunctions'
 import { kCustomMutation, type KCustomBuilder } from '../registration'
 import type { EffectApiBuilder } from '../modules/effect/api'
 import { KObject } from '../k/object'
-import { completeBuilderResult } from '../registration-completion'
+import { canonicalBuilderArgs, completeBuilderResult, rawBuilderArgs } from '../registration-completion'
 import { k, type KFields } from '../k'
 import { kTable } from '../table'
 
@@ -33,9 +33,13 @@ export const syncEngineArgs = {
 	_sync: v.optional(v.object({ clientId: v.string(), seq: v.number() })),
 }
 export type SyncEngineEnvelope = { clientId: string; seq: number }
-export type SyncEngineContext = Pick<GenericMutationCtx<GenericDataModel>, 'db' | 'auth'>
+export type SyncEngineContext = Pick<GenericMutationCtx<GenericDataModel>, 'db' | 'auth'> & {
+	meta?: { getFunctionMetadata(): Promise<{ name: string; componentPath: string }> }
+}
 export type SyncEngineScope = Readonly<Record<string, Value>>
 type EngineOptions<Ctx> = {
+	/** Retain successful results for identical retries for up to 60 seconds. */
+	retainResults?: boolean
 	scope?: (ctx: Ctx) => SyncEngineScope | Promise<SyncEngineScope>
 	/** Match the schema helper's scope-first index order. */
 	scopeFirst?: boolean
@@ -58,7 +62,17 @@ export function syncEngineTable<F extends PropertyValidators = {}>(
 			clientId: v.string(),
 			lastSeq: v.number(),
 			updatedAt: v.number(),
-			results: v.optional(v.array(v.object({ seq: v.number(), result: v.optional(v.any()) }))),
+			results: v.optional(
+				v.array(
+					v.object({
+						seq: v.number(),
+						result: v.optional(v.any()),
+						functionName: v.optional(v.string()),
+						argsHash: v.optional(v.string()),
+						appliedAt: v.optional(v.number()),
+					}),
+				),
+			),
 		})
 			// SAFETY: keys came from this table's checked field declaration.
 			.index('by_subject_and_clientId', lookup as never)
@@ -82,7 +96,17 @@ export function syncEngineKTable<F extends KFields = {}>(
 		subject: k.string(),
 		clientId: k.string(),
 		lastSeq: k.number(),
-		results: k.array(k.object({ seq: k.number(), result: k.any().optional() })).optional(),
+		results: k
+			.array(
+				k.object({
+					seq: k.number(),
+					result: k.any().optional(),
+					functionName: k.string().optional(),
+					argsHash: k.string().optional(),
+					appliedAt: k.number().optional(),
+				}),
+			)
+			.optional(),
 	}
 	// SAFETY: reserved host fields were rejected above, before declaring the boundary.
 	const table = kTable<typeof SYNC_ENGINE_TABLE, typeof engineFields>(
@@ -115,9 +139,14 @@ export async function applySyncEngine<Result>(
 	ctx: SyncEngineContext,
 	envelope: SyncEngineEnvelope | undefined,
 	handler: () => Result | PromiseLike<Result>,
-	options: { scope?: SyncEngineScope; scopeFirst?: boolean } = {},
+	options: {
+		scope?: SyncEngineScope
+		scopeFirst?: boolean
+		args?: Readonly<Record<string, Value>>
+		retainResults?: boolean
+	} = {},
 ): Promise<Result> {
-	const commit = await prepare(ctx, envelope, options.scope ?? {}, options.scopeFirst)
+	const commit = await prepare(ctx, envelope, options.scope ?? {}, options.scopeFirst, options)
 	const result = await handler()
 	await commit(result)
 	return result
@@ -200,6 +229,12 @@ export function syncEngineMutation(builder: Function, options: EngineOptions<any
 					_sync,
 					_sync ? ((await options.scope?.(ctx)) ?? {}) : {},
 					options.scopeFirst,
+					{
+						// SAFETY: registration captured native Convex invocation arguments; fingerprint encodes and validates them before hashing.
+						args: rawBuilderArgs(ctx) as Readonly<Record<string, Value>> | undefined,
+						canonicalArgs: canonicalBuilderArgs(ctx),
+						retainResults: options.retainResults,
+					},
 				)
 				const result = await definition.handler(ctx, caller)
 				return completeBuilderResult(builder, result, commit)

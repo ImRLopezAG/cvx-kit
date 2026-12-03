@@ -36,6 +36,17 @@ for (const sdk of ['simple', 'react']) {
 					e.message.requestId === pair[0].message.requestId,
 			)
 			assert.equal(replies.length, 1)
+			const applied = data.events.find(
+				(e) =>
+					e.type === 'receive-backend' &&
+					e.connection === pair[0].connection &&
+					e.message.type === 'MutationResponse' &&
+					e.message.requestId === pair[0].message.requestId &&
+					e.message.success,
+			)
+			const cut = data.events.find((e) => e.type === 'cut' && e.connection === pair[0].connection)
+			if (data.faultMode === 'applied-response')
+				assert.ok(applied && cut && applied.at <= cut.at, `index ${index} must commit before cut`)
 			const failure = late && ledger && index === 5
 			assert.equal(replies[0].message.success, !failure)
 			if (failure) {
@@ -72,10 +83,96 @@ for (const sdk of ['simple', 'react']) {
 			mode,
 			applications: data.snapshots.at(-1).server.length,
 			failed,
-			connects: connects.map((e) => ({ at: e.at, connection: e.connection, ...e.message })),
+			connects: connects.map((e) => ({
+				at: e.at,
+				connection: e.connection,
+				...e.message,
+			})),
 			replays,
 		})
 	}
 }
 writeFileSync(join(directory, 'verified-summary.json'), JSON.stringify(summary, null, 2))
 console.log(`PASS: ${mode}; both SDKs, ledger/no-ledger, three restarts, 156 calls. ${directory}`)
+if (process.argv.includes('--security')) {
+	const data = JSON.parse(readFileSync(join(directory, 'security.json'), 'utf8'))
+	const unsafe = process.argv.includes('--expect-unsafe')
+	const byName = Object.fromEntries(data.probes.map((probe) => [probe.name, probe]))
+	if (!unsafe) {
+		assert.equal(
+			data.metadata.supported,
+			true,
+			`Pinned backend metadata syscall unsupported: ${data.metadata.error}`,
+		)
+		assert.equal(data.metadata.name, 'reconnect:metadataSupport')
+		assert.equal(
+			data.bindingLedger.results[0].functionName,
+			JSON.stringify([data.metadata.componentPath, 'reconnect:ledger']),
+		)
+		assert.match(data.bindingLedger.results[0].argsHash, /^[a-f0-9]{64}$/)
+		assert.ok(Number.isFinite(data.bindingLedger.results[0].appliedAt))
+		assert.deepEqual(
+			data.optoutCaller.outcomes
+				.filter((o) => o.status !== 'resolved')
+				.map((o) => [o.index, o.code]),
+			[[5, 'WRITE_OUTCOME_UNKNOWN']],
+		)
+		const ack = data.optoutCaller.events.find(
+			(e) => e.type === 'receive-sdk' && e.message.errorData?._sync === 'already-applied',
+		)
+		assert.ok(ack)
+		assert.equal(Object.hasOwn(ack.message.errorData, 'result'), false)
+		assert.equal(data.optoutCaller.snapshots[0].server.length, 13)
+		assert.deepEqual(
+			data.optoutCaller.snapshots[0].server.map((row) => row.index).sort((a, b) => a - b),
+			Array.from({ length: 13 }, (_, index) => index),
+		)
+		assert.ok(byName.optout.ledger.results.every((entry) => !Object.hasOwn(entry, 'result')))
+	}
+	if (byName['nested-customization']) {
+		assert.equal(byName['nested-customization'].original.result, 711)
+		assert.equal(byName['nested-customization'].replay.data?._sync, 'already-applied')
+		assert.equal(Object.hasOwn(byName['nested-customization'].replay.data, 'result'), unsafe)
+		assert.equal(data.applications.nested.length, 1)
+	}
+	for (const name of [
+		'cross-function',
+		'different-args',
+		'optout',
+		'legacy',
+		'expired-permission',
+	]) {
+		const probe = byName[name]
+		assert.equal(probe.replay.status, 'rejected', name)
+		assert.equal(probe.replay.data?._sync, 'already-applied', name)
+		assert.equal(Object.hasOwn(probe.replay.data, 'result'), unsafe, `${name}: result disclosure`)
+	}
+	assert.equal(byName.identical.original.result, 701)
+	assert.equal(byName.identical.replay.data.result, 701)
+	assert.equal(byName.optout.original.result, 901)
+	assert.equal(byName['expired-permission'].original.result, 801)
+	assert.equal(byName['expired-permission'].permissionFresh.status, 'rejected')
+	assert.match(byName['expired-permission'].permissionFresh.message, /permission revoked/)
+	assert.ok(byName['expired-permission'].elapsedMs > 60000)
+	for (const name of ['binding', 'optout', 'permission'])
+		assert.equal(data.applications[name].length, 1, name)
+	assert.equal(data.applications.legacy.length, 0)
+	const acks = data.events.filter(
+		(event) => event.type === 'MutationResponse' && event.errorData?._sync === 'already-applied',
+	)
+	assert.equal(
+		acks.length,
+		data.probes.some((probe) => probe.name === 'nested-customization') ? 7 : 6,
+	)
+	assert.equal(
+		acks.filter((event) => Object.hasOwn(event.errorData, 'result')).length,
+		unsafe ? acks.length : 1,
+	)
+	writeFileSync(
+		join(directory, 'security-summary.json'),
+		JSON.stringify({ unsafe, probes: data.probes, acknowledgementCount: acks.length }, null, 2),
+	)
+	console.log(
+		`PASS: real backend ${unsafe ? 'baseline result leaks reproduced' : 'binding, optout, legacy, permission expiry protected'}; raw ACKs verified.`,
+	)
+}

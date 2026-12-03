@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { expect, test } from 'vite-plus/test'
+import { expect, test, vi } from 'vite-plus/test'
 import { convexTest } from 'convex-test'
 import {
 	defineSchema,
@@ -51,9 +51,113 @@ const effect = syncEngineMutation(effectApiBuilder(mutationGeneric, {}))({
 })
 const direct = mutationGeneric({
 	args,
-	handler: (ctx, input) => applySyncEngine(ctx, input._sync, () => handler(ctx, input)),
+	handler: (ctx, input) =>
+		applySyncEngine(ctx, input._sync, () => handler(ctx, input), { args: input }),
 })
 const bridge = effectApiBuilder(
+	mutationGeneric,
+	{},
+)({
+	args,
+	handler: (ctx, input) =>
+		applySyncEngineEffect(
+			ctx,
+			input._sync,
+			Effect.promise(() => handler(ctx, input)),
+			{ args: input },
+		),
+})
+const consumedBuilder = kCustomMutation(mutationGeneric, {
+	args: { token: v.object({ code: v.string() }) },
+	input: async (_ctx, args) => {
+		args.token.code = args.token.code.trim()
+		return { ctx: {}, args: {} }
+	},
+})
+const consumed = syncEngineMutation(consumedBuilder)({ args: { value: v.any() }, handler })
+const consumedEffect = syncEngineMutation(
+	effectApiBuilder(consumedBuilder, { context: () => ({ extra: true }) }),
+)({ args: { value: v.any() }, handler: (ctx, input) => Effect.promise(() => handler(ctx, input)) })
+let retain = true
+let permission = true
+const controlled = syncEngineMutation(mutationGeneric, {
+	get retainResults() {
+		return retain
+	},
+})({
+	args: { value: v.any() },
+	handler: (ctx, input) => {
+		if (!permission) throw new Error('permission revoked')
+		return handler(ctx, input)
+	},
+})
+const noArgs = mutationGeneric({
+	args,
+	handler: (ctx, input) => applySyncEngine(ctx, input._sync, () => handler(ctx, input)),
+})
+const noMeta = mutationGeneric({
+	args,
+	handler: (ctx, input) =>
+		applySyncEngine({ db: ctx.db, auth: ctx.auth }, input._sync, () => handler(ctx, input), {
+			args: input,
+		}),
+})
+const unknownMeta = mutationGeneric({
+	args,
+	handler: (ctx, input) =>
+		applySyncEngine(
+			{
+				...ctx,
+				meta: {
+					getFunctionMetadata: async () => {
+						throw new Error('Unknown async operation 1.0/getFunctionMetadata')
+					},
+				},
+			},
+			input._sync,
+			() => handler(ctx, input),
+			{ args: input },
+		),
+})
+const brokenMeta = mutationGeneric({
+	args,
+	handler: (ctx, input) =>
+		applySyncEngine(
+			{
+				...ctx,
+				meta: {
+					getFunctionMetadata: async () => {
+						throw new Error('database unavailable')
+					},
+				},
+			},
+			input._sync,
+			() => handler(ctx, input),
+			{ args: input },
+		),
+})
+const directOff = mutationGeneric({
+	args,
+	handler: (ctx, input) =>
+		applySyncEngine(ctx, input._sync, () => handler(ctx, input), {
+			args: input,
+			retainResults: false,
+		}),
+})
+const bridgeOff = effectApiBuilder(
+	mutationGeneric,
+	{},
+)({
+	args,
+	handler: (ctx, input) =>
+		applySyncEngineEffect(
+			ctx,
+			input._sync,
+			Effect.promise(() => handler(ctx, input)),
+			{ args: input, retainResults: false },
+		),
+})
+const bridgeNoArgs = effectApiBuilder(
 	mutationGeneric,
 	{},
 )({
@@ -102,6 +206,16 @@ const modules = {
 	'./_generated/api.ts': async () => ({}),
 	'./results.ts': async () => ({
 		native,
+		consumed,
+		consumedEffect,
+		controlled,
+		noArgs,
+		noMeta,
+		unknownMeta,
+		brokenMeta,
+		directOff,
+		bridgeOff,
+		bridgeNoArgs,
 		custom,
 		effect,
 		direct,
@@ -147,9 +261,7 @@ for (const name of ['native', 'custom', 'effect', 'direct', 'bridge'])
 				list: [null, false, 0],
 			}
 			expect(await alice.mutation(ref(name), { value, _sync: envelope })).toEqual(value)
-			const ack = await acknowledgement(
-				alice.mutation(ref(name), { value: 'different', _sync: envelope }),
-			)
+			const ack = await acknowledgement(alice.mutation(ref(name), { value, _sync: envelope }))
 			expect(ack).toEqual({ _sync: 'already-applied', ...envelope, result: value })
 			expect(calls).toBe(1)
 			expect(await db.run((ctx) => ctx.db.query('writes').collect())).toHaveLength(1)
@@ -175,7 +287,7 @@ test('legacy rows and skipped sequences acknowledge without inventing a result',
 	for (const seq of [1, 2])
 		expect(
 			await acknowledgement(
-				alice.mutation(ref('native'), { value: 'ignored', _sync: { ...envelope, seq } }),
+				alice.mutation(ref('native'), { value: seq, _sync: { ...envelope, seq } }),
 			),
 		).not.toHaveProperty('result')
 })
@@ -188,7 +300,7 @@ test('rolling FIFO keeps the last eight applied sequences including oversized re
 		})
 	for (let seq = 1; seq <= 10; seq++) {
 		const ack = await acknowledgement(
-			alice.mutation(ref('native'), { value: 'ignored', _sync: { ...envelope, seq } }),
+			alice.mutation(ref('native'), { value: seq, _sync: { ...envelope, seq } }),
 		)
 		if (seq >= 3 && seq < 10) expect(ack.result).toBe(seq)
 		else expect(ack).not.toHaveProperty('result')
@@ -208,7 +320,7 @@ test('result byte limit uses serialized UTF-8 bytes and accepts exactly 8 KiB', 
 	] as const) {
 		expect(await alice.mutation(ref('native'), { value, _sync: { ...envelope, seq } })).toBe(value)
 		const ack = await acknowledgement(
-			alice.mutation(ref('native'), { value: '', _sync: { ...envelope, seq } }),
+			alice.mutation(ref('native'), { value, _sync: { ...envelope, seq } }),
 		)
 		expect(Object.hasOwn(ack, 'result')).toBe(retained)
 	}
@@ -238,11 +350,14 @@ test('same device and sequence cannot disclose another authenticated subject res
 	await alice.mutation(ref('native'), { value: 'alice private', _sync: envelope })
 	await bob.mutation(ref('native'), { value: 'bob private', _sync: envelope })
 	expect(
-		(await acknowledgement(alice.mutation(ref('native'), { value: 'ignored', _sync: envelope })))
-			.result,
+		(
+			await acknowledgement(
+				alice.mutation(ref('native'), { value: 'alice private', _sync: envelope }),
+			)
+		).result,
 	).toBe('alice private')
 	expect(
-		(await acknowledgement(bob.mutation(ref('native'), { value: 'ignored', _sync: envelope })))
+		(await acknowledgement(bob.mutation(ref('native'), { value: 'bob private', _sync: envelope })))
 			.result,
 	).toBe('bob private')
 })
@@ -264,9 +379,181 @@ test('a failed later sequence preserves the earlier committed result and high-wa
 		alice.mutation(ref('hookFailure'), { _sync: { ...envelope, seq: 2 } }),
 	).rejects.toThrow('hook refused')
 	expect(
-		(await acknowledgement(alice.mutation(ref('native'), { value: '', _sync: envelope }))).result,
+		(await acknowledgement(alice.mutation(ref('native'), { value: 'committed', _sync: envelope })))
+			.result,
 	).toBe('committed')
 	const rows = await db.run((ctx) => ctx.db.query('sync_engine').collect())
 	expect(rows[0].lastSeq).toBe(1)
 	expect(await db.run((ctx) => ctx.db.query('writes').collect())).toHaveLength(1)
 })
+
+for (const name of ['native', 'custom', 'effect', 'direct', 'bridge'])
+	test(`${name}: mismatched arguments never replay a result`, async () => {
+		const { alice } = backend()
+		await alice.mutation(ref(name), { value: 'private', _sync: envelope })
+		expect(
+			await acknowledgement(alice.mutation(ref(name), { value: 'other', _sync: envelope })),
+		).not.toHaveProperty('result')
+	})
+test('same sequence on a different server function never replays a result', async () => {
+	const { alice } = backend()
+	await alice.mutation(ref('native'), { value: 'private', _sync: envelope })
+	expect(
+		await acknowledgement(alice.mutation(ref('custom'), { value: 'private', _sync: envelope })),
+	).not.toHaveProperty('result')
+})
+test('retained results expire at sixty seconds while deduplication survives', async () => {
+	const clock = vi.spyOn(Date, 'now').mockReturnValue(100000)
+	try {
+		const { alice } = backend()
+		const input = { value: 'private', _sync: envelope }
+		await alice.mutation(ref('native'), input)
+		clock.mockReturnValue(159999)
+		expect(await acknowledgement(alice.mutation(ref('native'), input))).toHaveProperty(
+			'result',
+			'private',
+		)
+		clock.mockReturnValue(160000)
+		expect(await acknowledgement(alice.mutation(ref('native'), input))).not.toHaveProperty('result')
+	} finally {
+		clock.mockRestore()
+	}
+})
+test('legacy sequence-only payload is never replayed and is pruned on a successful write', async () => {
+	const { db, alice } = backend()
+	await db.run((ctx) =>
+		ctx.db.insert('sync_engine', {
+			subject: 'alice',
+			clientId: 'device',
+			lastSeq: 1,
+			updatedAt: 0,
+			results: [{ seq: 1, result: 'legacy private' }],
+		}),
+	)
+	expect(
+		await acknowledgement(
+			alice.mutation(ref('native'), { value: 'legacy private', _sync: envelope }),
+		),
+	).not.toHaveProperty('result')
+	await alice.mutation(ref('native'), { value: 'new', _sync: { ...envelope, seq: 2 } })
+	const rows = await db.run((ctx) => ctx.db.query('sync_engine').collect())
+	expect(rows[0].results?.[0]).toEqual({ seq: 1 })
+	expect(rows[0].lastSeq).toBe(2)
+})
+
+test('canonical arguments ignore key order and preserve Convex int64 and bytes', async () => {
+	const { alice } = backend()
+	const value = { z: { b: 7n, a: new Uint8Array([1, 255]).buffer }, a: [NaN, -0, Infinity] }
+	await alice.mutation(ref('native'), { value, _sync: envelope })
+	const reordered = { a: [NaN, -0, Infinity], z: { a: new Uint8Array([1, 255]).buffer, b: 7n } }
+	expect(
+		await acknowledgement(alice.mutation(ref('native'), { value: reordered, _sync: envelope })),
+	).toHaveProperty('result', value)
+	expect(
+		await acknowledgement(
+			alice.mutation(ref('native'), {
+				value: { ...reordered, z: { ...reordered.z, b: 8n } },
+				_sync: envelope,
+			}),
+		),
+	).not.toHaveProperty('result')
+	expect(
+		await acknowledgement(
+			alice.mutation(ref('native'), {
+				value: { ...reordered, z: { ...reordered.z, a: new Uint8Array([2, 255]).buffer } },
+				_sync: envelope,
+			}),
+		),
+	).not.toHaveProperty('result')
+})
+for (const name of ['noArgs', 'noMeta', 'unknownMeta', 'directOff', 'bridgeOff', 'bridgeNoArgs'])
+	test(`${name}: failclosed retention preserves deduplication`, async () => {
+		const { db, alice } = backend()
+		const input = { value: 'private', _sync: envelope }
+		await alice.mutation(ref(name), input)
+		expect(await acknowledgement(alice.mutation(ref(name), input))).not.toHaveProperty('result')
+		expect(await db.run((ctx) => ctx.db.query('writes').collect())).toHaveLength(1)
+		expect((await db.run((ctx) => ctx.db.query('sync_engine').collect()))[0].results).toEqual([
+			{ seq: 1 },
+		])
+	})
+test('optout refuses payload retained while enabled', async () => {
+	const { alice } = backend()
+	const input = { value: 'private', _sync: envelope }
+	try {
+		retain = true
+		await alice.mutation(ref('controlled'), input)
+		retain = false
+		expect(await acknowledgement(alice.mutation(ref('controlled'), input))).not.toHaveProperty(
+			'result',
+		)
+	} finally {
+		retain = true
+	}
+})
+test('revoked handler permission permits identical retry only inside the fixed result window', async () => {
+	const clock = vi.spyOn(Date, 'now').mockReturnValue(100000)
+	try {
+		const { alice } = backend()
+		const input = { value: 'private', _sync: envelope }
+		permission = true
+		await alice.mutation(ref('controlled'), input)
+		permission = false
+		clock.mockReturnValue(159999)
+		expect(await acknowledgement(alice.mutation(ref('controlled'), input))).toHaveProperty(
+			'result',
+			'private',
+		)
+		clock.mockReturnValue(160000)
+		expect(await acknowledgement(alice.mutation(ref('controlled'), input))).not.toHaveProperty(
+			'result',
+		)
+		await expect(
+			alice.mutation(ref('controlled'), { ...input, _sync: { ...envelope, seq: 2 } }),
+		).rejects.toThrow('permission revoked')
+	} finally {
+		permission = true
+		clock.mockRestore()
+	}
+})
+test('expired payloads are pruned only on the next successful write', async () => {
+	const clock = vi.spyOn(Date, 'now').mockReturnValue(100000)
+	try {
+		const { db, alice } = backend()
+		await alice.mutation(ref('native'), { value: 'private', _sync: envelope })
+		clock.mockReturnValue(160000)
+		await acknowledgement(alice.mutation(ref('native'), { value: 'private', _sync: envelope }))
+		expect(
+			(await db.run((ctx) => ctx.db.query('sync_engine').collect()))[0].results?.[0],
+		).toHaveProperty('result', 'private')
+		await alice.mutation(ref('native'), { value: 'fresh', _sync: { ...envelope, seq: 2 } })
+		const row = (await db.run((ctx) => ctx.db.query('sync_engine').collect()))[0]
+		expect(row.results?.[0]).toEqual({ seq: 1 })
+		expect(row.results?.[1]).toHaveProperty('result', 'fresh')
+		expect(row.lastSeq).toBe(2)
+	} finally {
+		clock.mockRestore()
+	}
+})
+test('metadata failures other than unsupported syscall abort without ledger or business writes', async () => {
+	const { db, alice } = backend()
+	await expect(
+		alice.mutation(ref('brokenMeta'), { value: 'private', _sync: envelope }),
+	).rejects.toThrow('database unavailable')
+	expect(await db.run((ctx) => ctx.db.query('writes').collect())).toEqual([])
+	expect(await db.run((ctx) => ctx.db.query('sync_engine').collect())).toEqual([])
+})
+
+for (const name of ['consumed', 'consumedEffect'])
+	test(`${name}: nested normalization preserves the original wire argument binding`, async () => {
+		const { alice } = backend()
+		const input = { value: 'private', token: { code: 'one ' }, _sync: envelope }
+		await alice.mutation(ref(name), input)
+		expect(await acknowledgement(alice.mutation(ref(name), input))).toHaveProperty(
+			'result',
+			'private',
+		)
+		expect(
+			await acknowledgement(alice.mutation(ref(name), { ...input, token: { code: 'one' } })),
+		).not.toHaveProperty('result')
+	})

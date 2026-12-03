@@ -1,8 +1,9 @@
 // Real local Convex ledger replay; browser driver: fixture-packed-sync-app/reconnect-browser.mjs.
 // Automatic regression: node scripts/test-real-sync-reconnect.mjs <evidence-dir> working --run
-// Archived red control: replace working with the baseline revision and add --expect-red.
+// Pre-result baseline0d6c3d27: replace working with that revision and add --expect-red.
+// Security baseline316a2329: --security --expect-unsafe (reconnect matrix remains green).
 // Without --run, open the printed URL and call window.run(sdk, ledger) for interactive inspection.
-import { generateKeyPairSync, sign } from 'node:crypto'
+import { generateKeyPairSync, sign, createHash } from 'node:crypto'
 import { spawn, execFileSync } from 'node:child_process'
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, symlinkSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -45,7 +46,11 @@ cpSync(
 )
 writeFileSync(
 	join(fixture, 'package.json'),
-	JSON.stringify({ private: true, type: 'module', dependencies: { convex: '1.51.0' } }),
+	JSON.stringify({
+		private: true,
+		type: 'module',
+		dependencies: { convex: '1.51.0' },
+	}),
 )
 writeFileSync(
 	join(fixture, 'convex.json'),
@@ -64,8 +69,15 @@ writeFileSync(
 		include: ['convex/**/*.ts'],
 	}),
 )
-const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
-const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'fixture', alg: 'RS256', use: 'sig' }
+const { privateKey, publicKey } = generateKeyPairSync('rsa', {
+	modulusLength: 2048,
+})
+const jwk = {
+	...publicKey.export({ format: 'jwk' }),
+	kid: 'fixture',
+	alg: 'RS256',
+	use: 'sig',
+}
 const authServer = createServer((req, res) => {
 	res.setHeader('Content-Type', 'application/json')
 	res.end(JSON.stringify({ keys: [jwk] }))
@@ -145,6 +157,30 @@ try {
 			2,
 		),
 	)
+	if (process.argv.includes('--fixture-tsc')) {
+		writeFileSync(
+			join(output, 'fixture-tsc.log'),
+			execFileSync(join(root, 'node_modules/.bin/tsc'), ['--noEmit'], {
+				cwd: fixture,
+				encoding: 'utf8',
+			}),
+		)
+	}
+	writeFileSync(
+		join(output, 'source-sha256.json'),
+		JSON.stringify(
+			Object.fromEntries(
+				['server.ts', 'server-ledger.ts'].map((name) => [
+					name,
+					createHash('sha256')
+						.update(readFileSync(join(fixture, 'lib/sync', name)))
+						.digest('hex'),
+				]),
+			),
+			null,
+			2,
+		),
+	)
 	const bundle = await build({
 		entryPoints: [join(fixture, 'browser.mjs')],
 		bundle: true,
@@ -163,6 +199,11 @@ try {
 			let body = ''
 			for await (const chunk of req) body += chunk
 			const data = JSON.parse(body)
+			if (data.kind === 'security') {
+				writeFileSync(join(output, 'security.json'), JSON.stringify(data, null, 2))
+				res.end('ok')
+				return
+			}
 			const counts = new Map()
 			for (const row of data.snapshots.at(-1).server)
 				counts.set(row.index, (counts.get(row.index) ?? 0) + 1)
@@ -183,12 +224,17 @@ try {
 		res.end(
 			req.url === '/browser.js'
 				? js
-				: `<html><body>Real Convex reconnect fixture<script type="module">import {runReconnect} from '/browser.js';window.run=async(sdk,ledger)=>{const result=await runReconnect({...${JSON.stringify(configuration)},sdk,ledger});await fetch('/',{method:'POST',body:JSON.stringify(result)});return {sdk,ledger,pending:result.outcomes.filter(x=>x.status==='pending'),rejected:result.outcomes.filter(x=>x.status==='rejected'),applications:result.snapshots.at(-1).server.length};};</script></body></html>`,
+				: `<html><body>Real Convex reconnect fixture<script type="module">import {runReconnect,runSecurity} from '/browser.js';window.security=async()=>{const result=await runSecurity(${JSON.stringify(configuration)});await fetch('/',{method:'POST',body:JSON.stringify(result)});return result.probes;};window.run=async(sdk,ledger)=>{const result=await runReconnect({...${JSON.stringify(configuration)},sdk,ledger});await fetch('/',{method:'POST',body:JSON.stringify(result)});return {sdk,ledger,pending:result.outcomes.filter(x=>x.status==='pending'),rejected:result.outcomes.filter(x=>x.status==='rejected'),applications:result.snapshots.at(-1).server.length};};</script></body></html>`,
 		)
 	})
 	await new Promise((r) => server.listen(0, '127.0.0.1', r))
 	console.log(
-		JSON.stringify({ url: `http://127.0.0.1:${server.address().port}`, fixture, output, revision }),
+		JSON.stringify({
+			url: `http://127.0.0.1:${server.address().port}`,
+			fixture,
+			output,
+			revision,
+		}),
 	)
 	for (const signal of ['SIGTERM', 'SIGINT'])
 		process.on(signal, () => {
@@ -201,16 +247,28 @@ try {
 		const { chromium } = await import('@playwright/test')
 		const browser = await chromium.launch({ headless: true })
 		try {
+			const security = process.argv.includes('--security')
+				? (async () => {
+						const page = await browser.newPage()
+						await page.goto(`http://127.0.0.1:${server.address().port}`)
+						await page.waitForFunction(() => !!window.security)
+						return page.evaluate(() => window.security())
+					})()
+				: Promise.resolve()
 			const results = await Promise.all(
 				['simple', 'react'].flatMap((sdk) =>
 					[true, false].map(async (ledger) => {
 						const page = await browser.newPage()
 						await page.goto(`http://127.0.0.1:${server.address().port}`)
 						await page.waitForFunction(() => !!window.run)
-						return page.evaluate(({ sdk, ledger }) => window.run(sdk, ledger), { sdk, ledger })
+						return page.evaluate(({ sdk, ledger }) => window.run(sdk, ledger), {
+							sdk,
+							ledger,
+						})
 					}),
 				),
 			)
+			await security
 			writeFileSync(
 				join(output, 'automatic-browser-results.json'),
 				JSON.stringify(results, null, 2),
@@ -222,6 +280,12 @@ try {
 						join(root, 'scripts/check-real-sync-reconnect.mjs'),
 						output,
 						process.argv.includes('--expect-red') ? 'red' : 'green',
+						...(process.argv.includes('--security')
+							? [
+									'--security',
+									...(process.argv.includes('--expect-unsafe') ? ['--expect-unsafe'] : []),
+								]
+							: []),
 					],
 					{ encoding: 'utf8' },
 				),

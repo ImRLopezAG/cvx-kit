@@ -1,4 +1,5 @@
 import { SyncError } from './errors'
+import { canonicalNative } from '../querying/shared/native-json'
 import type {
 	DataModelFromSchemaDefinition,
 	SchemaDefinition,
@@ -19,7 +20,20 @@ export const SYNC_ENGINE_TABLE = 'sync_engine'
 // Per authenticated subject/client/scope row: at most 64 KiB of encoded results.
 const RESULT_HISTORY_LENGTH = 8
 const RESULT_MAX_BYTES = 8 * 1024
-type ResultEntry = { seq: number; result?: Value }
+const RESULT_TTL_MS = 60_000
+type ResultEntry = {
+	seq: number
+	result?: Value
+	functionName?: string
+	argsHash?: string
+	appliedAt?: number
+}
+type RetentionOptions = {
+	args?: Readonly<Record<string, Value>>
+	canonicalArgs?: string
+	retainResults?: boolean
+}
+
 type ResultAcknowledgement = SyncEngineEnvelope & { _sync: 'already-applied'; result?: Value }
 const reserved = new Set([
 	'subject',
@@ -51,6 +65,7 @@ export async function prepare(
 	envelope: SyncEngineEnvelope | undefined,
 	scope: SyncEngineScope,
 	scopeFirst = false,
+	options: RetentionOptions = {},
 ) {
 	if (!envelope) return async () => {}
 	if (
@@ -86,13 +101,22 @@ export async function prepare(
 			return range
 		})
 		.unique()
+	const binding = await fingerprint(ctx, options)
 	if (row && envelope.seq <= row.lastSeq) {
 		const entry = row.results?.find((entry: ResultEntry) => entry.seq === envelope.seq)
 		const data: ResultAcknowledgement = {
 			_sync: 'already-applied',
 			...envelope,
 		}
-		if (entry && Object.hasOwn(entry, 'result')) data.result = entry.result
+		if (
+			entry &&
+			binding &&
+			fresh(entry, Date.now()) &&
+			entry.functionName === binding.functionName &&
+			entry.argsHash === binding.argsHash &&
+			Object.hasOwn(entry, 'result')
+		)
+			data.result = entry.result
 		throw new ConvexError(data)
 	}
 	// oxlint-disable-next-line anti-slop/no-unknown-parameters -- Builder output is heterogeneous; convexToJson validates the Convex value at this boundary.
@@ -104,9 +128,14 @@ export async function prepare(
 		const retained =
 			new TextEncoder().encode(JSON.stringify(encoded)).byteLength <= RESULT_MAX_BYTES
 		const entry: ResultEntry = { seq: envelope.seq }
-		if (retained) entry.result = jsonToConvex(encoded)
+		const now = Date.now()
+		if (retained && binding)
+			Object.assign(entry, binding, { appliedAt: now, result: jsonToConvex(encoded) })
 		// Oversized results consume a slot too, keeping retention tied to applied writes.
-		const results = [...(row?.results ?? []), entry].slice(-RESULT_HISTORY_LENGTH)
+		const results = [
+			...(row?.results ?? []).map((old: ResultEntry) => (fresh(old, now) ? old : { seq: old.seq })),
+			entry,
+		].slice(-RESULT_HISTORY_LENGTH)
 		const fields = { lastSeq: envelope.seq, updatedAt: Date.now(), results }
 		if (row) await db.patch(row._id, fields)
 		else
@@ -117,4 +146,48 @@ export async function prepare(
 				...fields,
 			})
 	}
+}
+
+async function fingerprint(ctx: SyncEngineContext, options: RetentionOptions) {
+	if (
+		options.retainResults === false ||
+		(options.canonicalArgs === undefined && options.args === undefined) ||
+		!ctx.meta
+	)
+		return
+	let metadata
+	try {
+		metadata = await ctx.meta.getFunctionMetadata()
+	} catch (error) {
+		// Older Convex hosts do not implement this syscall. Other failures must abort.
+		if (
+			error instanceof Error &&
+			/^Unknown async operation ["']?1\.0\/getFunctionMetadata["']?$/.test(error.message)
+		)
+			return
+		throw error
+	}
+	// oxlint-disable-next-line anti-slop/no-runtime-typeof -- Older host metadata is a runtime boundary; incomplete metadata must never enable retention.
+	if (typeof metadata?.name !== 'string' || typeof metadata?.componentPath !== 'string') return
+	const { _sync: _envelope, ...args } = options.args ?? {}
+	// SAFETY: trusted host arguments are Convex values; the encoder validates them.
+	const canonical = options.canonicalArgs ?? canonicalNative(convexToJson(args as Value))
+	const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonical))
+	return {
+		functionName: JSON.stringify([metadata.componentPath, metadata.name]),
+		argsHash: Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join(
+			'',
+		),
+	}
+}
+
+function fresh(entry: ResultEntry, now: number) {
+	return (
+		entry.functionName !== undefined &&
+		entry.argsHash !== undefined &&
+		entry.appliedAt !== undefined &&
+		Number.isFinite(entry.appliedAt) &&
+		entry.appliedAt <= now &&
+		now - entry.appliedAt < RESULT_TTL_MS
+	)
 }

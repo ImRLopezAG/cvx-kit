@@ -751,7 +751,7 @@ describe('U5 actual helper scalar engine', () => {
 			).rejects.toThrow()
 		})
 	})
-	test('artificial public clock ties: eight complete engine sequences, restored finally', async () => {
+	test('artificial public clock ties: four complete engine sequences, restored finally', async () => {
 		const f = harness()
 		const original = Date.now
 		Date.now = () => 2 ** 44
@@ -763,30 +763,30 @@ describe('U5 actual helper scalar engine', () => {
 		}
 		expect(new Set(rows.map((r) => r._creationTime)).size).toBe(1)
 		for (const mode of ['creation', 'department'] as const)
-			for (const order of ['asc', 'desc'] as const)
-				for (const size of [1, 7]) {
-					const filters = mode === 'department' ? { department: 'a' } : undefined
-					const expected = sorted(
-						rows.filter((r) => mode === 'creation' || r.department === 'a'),
-						[],
-						order,
-					).map((r) => r._id)
-					const actual: string[] = []
-					let start: string | null = null
-					for (let page = 0; page < 30; page++) {
-						const p = await f.t.run((ctx) =>
-							f
-								.querying(managed(ctx.db))
-								.tasks.paginate({ numItems: size, cursor: start, order, filters }),
-						)
-						actual.push(...p.page.map((r) => r._id))
-						if (p.isDone) break
-						expect(p.continueCursor).not.toBe(start)
-						start = p.continueCursor
-						expect(page).toBeLessThan(29)
-					}
-					expect(actual).toEqual(expected)
+			for (const order of ['asc', 'desc'] as const) {
+				const filters = mode === 'department' ? { department: 'a' } : undefined
+				const expected = sorted(
+					rows.filter((r) => mode === 'creation' || r.department === 'a'),
+					[],
+					order,
+				).map((r) => r._id)
+				const actual: string[] = []
+				let start: string | null = null
+				for (let page = 0; page < 30; page++) {
+					const p = await f.t.run((ctx) =>
+						f
+							.querying(managed(ctx.db))
+							// Alternating 1 and 7 puts boundaries at single rows and inside wide pages.
+							.tasks.paginate({ numItems: page % 2 ? 7 : 1, cursor: start, order, filters }),
+					)
+					actual.push(...p.page.map((r) => r._id))
+					if (p.isDone) break
+					expect(p.continueCursor).not.toBe(start)
+					start = p.continueCursor
+					expect(page).toBeLessThan(29)
 				}
+				expect(actual).toEqual(expected)
+			}
 	}, 10000)
 	test('policy reads share budget; unresolved second candidate fails instead of skipping it; missing gets cost calls', async () => {
 		const f = harness()

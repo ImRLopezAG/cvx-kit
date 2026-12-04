@@ -18,7 +18,8 @@ import {
 } from '../../src/querying/cursors'
 import { kCustomQuery, type KArgs } from '../../src/registration'
 import { kTable, paginated } from '../../src/table'
-import { toSnapshot, validatorJson, type Snapshot } from './helpers'
+import type { GenericValidator } from 'convex/values'
+import { toSnapshot, type Snapshot } from './helpers'
 const SNAPSHOT_FILE = new URL('./v1-pagination.snapshot.json', import.meta.url)
 type Registered = {
 	isConvexFunction: true
@@ -39,13 +40,34 @@ function exported(fn: Registered): Exported {
 		returns: digest(JSON.parse(raw.exportReturns())),
 	}
 }
+/** A validator's wire JSON, exactly as Convex stores it (`json` is internal in the declarations). */
+function nativeJson(validator: GenericValidator): Snapshot {
+	// SAFETY: every Convex validator exposes its plain-JSON wire form at runtime.
+	return (validator as GenericValidator & { readonly json: Snapshot }).json
+}
+/**
+ * Key-sorted JSON text of a plain JSON value, byte-identical to `JSON.stringify(toSnapshot(value))`
+ * for the inputs here (parsed JSON and validator wire JSON hold no `undefined` or bigint). Built
+ * directly because `toSnapshot`'s replacer costs seconds on a megabyte validator under load. Any
+ * `undefined` or bigint would make the text invalid or throw, so the frozen digests cannot match by
+ * accident.
+ */
+function sortedJson(value: Snapshot): string {
+	if (Array.isArray(value)) return `[${value.map(sortedJson).join(',')}]`
+	if (value instanceof Object)
+		return `{${Object.keys(value)
+			.sort()
+			.map((key) => `${JSON.stringify(key)}:${sortedJson(value[key])}`)
+			.join(',')}}`
+	return JSON.stringify(value)
+}
 /**
  * Full filter validators run to megabytes (the reason the compact boundary exists), so the snapshot
  * keeps the size and SHA-256 of their key-sorted JSON; small values are kept as they are.
  */
 export function digest(value: Snapshot): Snapshot {
-	const text = JSON.stringify(toSnapshot(value))
-	if (text.length <= 4096) return toSnapshot(value)
+	const text = sortedJson(value)
+	if (text.length <= 4096) return JSON.parse(text)
 	return { bytes: text.length, sha256: createHash('sha256').update(text).digest('hex') }
 }
 const contractFields = {
@@ -130,15 +152,15 @@ async function v2Observations(): Promise<Snapshot> {
 	return toSnapshot({
 		paginationOpts: {
 			tasks: {
-				validator: digest(validatorJson(taskOpts.validator)),
+				validator: digest(nativeJson(taskOpts.validator)),
 				registered: register(taskOpts),
 			},
 			members: {
-				validator: digest(validatorJson(memberOpts.validator)),
+				validator: digest(nativeJson(memberOpts.validator)),
 				registered: register(memberOpts),
 			},
 			tasksCompact: {
-				validator: digest(validatorJson(compactOpts.validator)),
+				validator: digest(nativeJson(compactOpts.validator)),
 				registered: register(compactOpts),
 			},
 			nested: register({ paginationOpts: taskOpts }),
@@ -148,7 +170,7 @@ async function v2Observations(): Promise<Snapshot> {
 			result: register({}, page.result).returns,
 		},
 		contract: {
-			schema: digest(validatorJson(contract.schema.validator)),
+			schema: digest(nativeJson(contract.schema.validator)),
 			native: contract.native,
 			describe: contract.describe(),
 			registered: register({ filters: contract.schema.optional() }),
@@ -163,20 +185,27 @@ async function v2Observations(): Promise<Snapshot> {
 function kQuery() {
 	return kCustomQuery(queryGeneric, NoOp)
 }
+/** Both tests read the same observations; building them is the slow part, so it runs once. */
+let observations: Promise<Snapshot> | undefined
+function observe(): Promise<Snapshot> {
+	observations ??= v2Observations()
+	return observations
+}
 export function readPaginationSnapshot(): Snapshot {
 	return JSON.parse(readFileSync(SNAPSHOT_FILE, 'utf8'))
 }
-describe('v2 pagination, filter and cursor wire forms', () => {
+// Building the observations stays well under a second alone; the limit covers a loaded CI runner.
+describe('v2 pagination, filter and cursor wire forms', { timeout: 20_000 }, () => {
 	test('preserve v1 validators while issuing new-format cursors', async () => {
 		// SAFETY: these observations are the dictionary returned above.
-		const { cursors, ...current } = (await v2Observations()) as Record<string, Snapshot>
+		const { cursors, ...current } = (await observe()) as Record<string, Snapshot>
 		// SAFETY: the frozen snapshot is a top-level dictionary.
 		const { cursors: previous, ...baseline } = readPaginationSnapshot() as Record<string, Snapshot>
 		expect(current).toEqual(baseline)
 		expect(cursors).not.toEqual(previous)
 	})
 	test('reject v1 tokens and open new tokens while rejecting tampering', async () => {
-		const recorded = await v2Observations()
+		const recorded = await observe()
 		// SAFETY: the frozen snapshot records these tokens as strings.
 		const tokens = (
 			recorded as {

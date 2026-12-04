@@ -23,6 +23,7 @@ export type FixtureSnapshot = {
 }
 
 const UNDEFINED = '$undefined'
+const INT64 = k.int64()
 
 /** Parsed v1 snapshot, keyed by fixture name. */
 export function readV1Snapshot(): Record<string, FixtureSnapshot> {
@@ -34,11 +35,15 @@ export function toSnapshot<Value>(value: Value): Snapshot {
 	return JSON.parse(
 		JSON.stringify(value, (_key, current) => {
 			if (current === undefined) return UNDEFINED
-			if (k.int64().safeParse(current).success) return `$bigint:${String(current)}`
-			if (current instanceof Object && !Array.isArray(current))
-				return Object.fromEntries(
-					Object.entries(current).sort(([left], [right]) => (left < right ? -1 : 1)),
-				)
+			// Objects first: a bigint is never an Object, and skipping the parse for every container
+			// keeps the megabyte filter validators cheap to normalise.
+			if (current instanceof Object)
+				return Array.isArray(current)
+					? current
+					: Object.fromEntries(
+							Object.entries(current).sort(([left], [right]) => (left < right ? -1 : 1)),
+						)
+			if (INT64.safeParse(current).success) return `$bigint:${String(current)}`
 			return current
 		}),
 	)

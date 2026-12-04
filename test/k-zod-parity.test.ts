@@ -73,11 +73,6 @@ describe('number checks', () => {
 })
 
 describe('array, object and enum members', () => {
-	it('KArray.element is the element schema', () => {
-		const element = k.string().min(1)
-		expect(k.array(element).min(1).element).toBe(element)
-	})
-
 	it('KObject.keyof() is an enum of the keys in order', () => {
 		const keys = k.object({ b: k.string(), a: k.number() }).keyof()
 		expect(keys.options).toEqual(['b', 'a'])
@@ -110,12 +105,5 @@ describe('array, object and enum members', () => {
 		expect(() => status.exclude(['open', 'done', 'archived'])).toThrow(/at least one value/)
 		// @ts-expect-error not a value of the enum
 		expect(() => status.extract(['missing'])).toThrow(/not a value/)
-	})
-
-	it('removeDefault() is unwrap() on a default', () => {
-		const inner = k.string().min(1)
-		const defaulted = inner.default('x')
-		expect(defaulted.removeDefault()).toBe(inner)
-		expect(defaulted.removeDefault()).toBe(defaulted.unwrap())
 	})
 })

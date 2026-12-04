@@ -656,30 +656,27 @@ describe('kTable paginationOpts boundary', () => {
 		},
 	)
 
-	test.each(['describe', 'refine'] as const)(
-		'retains preflight through inner %s and outer composition',
-		(method) => {
-			const inner = innerFilters()
-			const composed = method === 'describe' ? inner.describe('filters') : inner.refine(() => true)
-			const filters = { and: Array.from({ length: 200 }, () => ({ count: 1 })) }
-			const result = composed.safeParse(filters)
-			expect(result.success).toBe(false)
-			if (!result.success) expect(result.issues).toHaveLength(1)
-			const outer = k
-				.object({ filters: composed.optional() })
-				.describe('options')
-				.refine(() => true)
-			expect(outer.safeParse({ filters }).success).toBe(false)
-			expect(outer.parse({ filters: { count: { in: [1] } } })).toEqual({
-				filters: { count: { in: [1] } },
-			})
-			const cycle: { not: object } = { not: {} }
-			cycle.not = cycle
-			const cyclic = composed.safeParse(cycle)
-			expect(cyclic.success).toBe(false)
-			if (!cyclic.success) expect(cyclic.issues).toHaveLength(1)
-		},
-	)
+	// `describe` and `refine` derive through the same KSchema.link step; `refine` stands for both.
+	test.each(['refine'] as const)('retains preflight through inner %s and outer composition', () => {
+		const composed = innerFilters().refine(() => true)
+		const filters = { and: Array.from({ length: 200 }, () => ({ count: 1 })) }
+		const result = composed.safeParse(filters)
+		expect(result.success).toBe(false)
+		if (!result.success) expect(result.issues).toHaveLength(1)
+		const outer = k
+			.object({ filters: composed.optional() })
+			.describe('options')
+			.refine(() => true)
+		expect(outer.safeParse({ filters }).success).toBe(false)
+		expect(outer.parse({ filters: { count: { in: [1] } } })).toEqual({
+			filters: { count: { in: [1] } },
+		})
+		const cycle: { not: object } = { not: {} }
+		cycle.not = cycle
+		const cyclic = composed.safeParse(cycle)
+		expect(cyclic.success).toBe(false)
+		if (!cyclic.success) expect(cyclic.issues).toHaveLength(1)
+	})
 
 	test('checks nested layouts without invoking array or predicate accessors', () => {
 		let reads = 0
@@ -865,17 +862,12 @@ describe('kTable paginationOpts boundary', () => {
 		expect(() => native.paginationOpts({ anything: true })).toThrow()
 	})
 
-	test.each(['original', 'describe', 'refine'] as const)(
+	test.each(['original', 'refine'] as const)(
 		'retains %s id metadata and rejects wrong domains in every predicate branch',
 		async (method) => {
 			const boundary = kTable('records', { owner: k.id('users').nullable() })
 			const inner = boundary.paginationOpts({ owner: true }).shape.filters.unwrap()
-			const filtersSchema =
-				method === 'describe'
-					? inner.describe('filters')
-					: method === 'refine'
-						? inner.refine(() => true)
-						: inner
+			const filtersSchema = method === 'refine' ? inner.refine(() => true) : inner
 			const options = k
 				.object({
 					numItems: k.number(),
@@ -939,16 +931,11 @@ describe('kTable paginationOpts boundary', () => {
 		).toBe(false)
 	})
 
-	test.each(['original', 'describe', 'refine'] as const)(
+	test.each(['original', 'refine'] as const)(
 		'accepts namespaced membership at the exact boolean depth boundary through %s',
 		(method) => {
 			const inner = tasks.paginationOpts({ title: true }).shape.filters.unwrap()
-			const composed =
-				method === 'describe'
-					? inner.describe('filters')
-					: method === 'refine'
-						? inner.refine(() => true)
-						: inner
+			const composed = method === 'refine' ? inner.refine(() => true) : inner
 			type Nested = {
 				title?: { in: string[] }
 				fields?: { title: { in: string[] } }

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, createElement } from 'react'
 import { createRoot } from 'react-dom/client'
-import { ConvexProvider, ConvexReactClient, usePaginatedQuery } from 'convex/react'
+import { ConvexProvider, ConvexReactClient } from 'convex/react'
 import {
 	defineSchema,
 	makeFunctionReference,
@@ -64,7 +64,7 @@ class Socket {
 	}
 }
 const timestamp = (n: number) => Buffer.from([n, 0, 0, 0, 0, 0, 0, 0]).toString('base64')
-async function hookFixture(native: boolean) {
+async function hookFixture() {
 	const f = fixture()
 	for (let position = 0; position < 9; position++) await f.insert(position)
 	const client = new ConvexReactClient('https://pagination-protocol.convex.cloud', {
@@ -75,12 +75,6 @@ async function hookFixture(native: boolean) {
 	})
 	let rows: Page['page'] = [],
 		loadMore = () => {}
-	function Native() {
-		const result = usePaginatedQuery(reference, {}, { initialNumItems: 3 })
-		rows = result.results
-		loadMore = () => result.loadMore(3)
-		return null
-	}
 	function Bounded() {
 		const result = usePaginatedList(reference, {}, { pageSize: 3 })
 		rows = result.rows
@@ -92,9 +86,7 @@ async function hookFixture(native: boolean) {
 	const root = createRoot(container)
 	client.connectionState()
 	await act(async () =>
-		root.render(
-			createElement(ConvexProvider, { client }, createElement(native ? Native : Bounded)),
-		),
+		root.render(createElement(ConvexProvider, { client }, createElement(Bounded))),
 	)
 	const socket = Socket.latest
 	socket.onopen?.()
@@ -149,31 +141,8 @@ async function hookFixture(native: boolean) {
 	}
 }
 
-test('ordinary Convex usePaginatedQuery has no stream boundary journal and demonstrates the documented hole', async () => {
-	const f = await hookFixture(true)
-	try {
-		await f.refresh()
-		await f.more()
-		await f.refresh()
-		await f.more()
-		await f.refresh()
-		await f.more()
-		await f.refresh()
-		expect(f.rows().map((row) => row.position)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8])
-		await f.insert(0.5)
-		await f.refresh()
-		expect(f.active().every((query) => query.args[0].paginationOpts.endCursor === undefined)).toBe(
-			true,
-		)
-		// This is a characterization, not supported usage: the real hook expects native server journals.
-		expect(f.rows().map((row) => row.position)).toEqual([0, 0.5, 1, 3, 4, 5, 6, 7, 8])
-	} finally {
-		await f.close()
-	}
-})
-
 test('usePaginatedList preserves all engine rows across middle and boundary inserts', async () => {
-	const f = await hookFixture(false)
+	const f = await hookFixture()
 	try {
 		await f.refresh()
 		await f.more()

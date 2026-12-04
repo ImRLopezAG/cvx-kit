@@ -10,9 +10,7 @@ minor release. Minor releases add compatible features; patches contain
 compatible fixes. Every release tag
 gets a GitHub Release whose notes are this file's matching section.
 
-## [Unreleased]
-
-### 2.0.1 draft
+## [2.0.1] - 2026-12-04
 
 This is the first stable 2.x release. **2.0.0 is skipped.**
 

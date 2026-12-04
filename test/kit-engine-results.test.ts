@@ -226,10 +226,10 @@ const modules = {
 		invalidResult,
 	}),
 }
-function backend(kit = false) {
+function backend(kit = false, rc23Results = false) {
 	const db = convexTest(
 		defineSchema({
-			sync_engine: kit ? syncEngineKTable().table : syncEngineTable(),
+			sync_engine: kit ? syncEngineKTable().table : syncEngineTable({ rc23Results }),
 			writes: defineTable({ value: v.any() }),
 		}),
 		modules,
@@ -420,8 +420,8 @@ test('retained results expire at sixty seconds while deduplication survives', as
 	}
 })
 test('an rc.23 row with a bound result payload is never replayed and is rewritten on the next write', async () => {
-	// rc.23 stored `result` as a Convex value; syncEngineTable() still accepts that entry shape.
-	const { db, alice } = backend()
+	// rc.23 stored `result` as a Convex value; syncEngineTable({ rc23Results: true }) accepts it.
+	const { db, alice } = backend(false, true)
 	const input = { value: 'legacy private', _sync: envelope }
 	await alice.mutation(ref('native'), input)
 	await db.run(async (ctx) => {

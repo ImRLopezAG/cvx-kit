@@ -40,22 +40,29 @@ const tenantWrite = mutationGeneric({
 			scopeFirst: true,
 		}),
 })
-// The cleanup mutation from the sync guide, with the guide's page size lowered to 2.
-const clearRef = makeFunctionReference<'mutation', { cursor: string | null }, null>(
-	'upgrade:clearRc23Results',
-)
+// The cleanup mutation from the sync guide, with the guide's page size of 50 lowered to 2.
+const clearRef = makeFunctionReference<
+	'mutation',
+	{ cursor: string | null; cleaned?: number },
+	{ done: boolean; cleaned: number }
+>('upgrade:clearRc23Results')
 const clearRc23Results = internalMutationGeneric({
-	args: { cursor: v.union(v.string(), v.null()) },
-	handler: async (ctx, { cursor }) => {
+	args: { cursor: v.union(v.string(), v.null()), cleaned: v.optional(v.number()) },
+	handler: async (ctx, { cursor, cleaned = 0 }): Promise<{ done: boolean; cleaned: number }> => {
 		const page = await ctx.db.query('sync_engine').paginate({ cursor, numItems: 2 })
 		for (const row of page.page)
-			if (row.results?.some((entry: { seq: number }) => 'result' in entry))
+			if (row.results?.some((entry: { seq: number }) => 'result' in entry)) {
 				await ctx.db.patch(row._id, {
 					results: row.results.map((entry: { seq: number }) =>
 						'result' in entry ? { seq: entry.seq } : entry,
 					),
 				})
-		if (!page.isDone) await ctx.scheduler.runAfter(0, clearRef, { cursor: page.continueCursor })
+				cleaned++
+			}
+		if (page.isDone) console.log(`clearRc23Results done: ${cleaned} rows cleaned`)
+		else
+			await ctx.scheduler.runAfter(0, clearRef, { cursor: page.continueCursor, cleaned })
+		return { done: page.isDone, cleaned }
 	},
 })
 const modules = {
@@ -90,7 +97,10 @@ function handDeclared() {
 	return ledger
 }
 const declarations = {
-	'syncEngineTable()': () => ({ table: syncEngineTable(), fn: 'write' }),
+	'syncEngineTable({ rc23Results: true })': () => ({
+		table: syncEngineTable({ rc23Results: true }),
+		fn: 'write',
+	}),
 	'syncEngineKTable({ rc23Results: true })': () => ({
 		table: syncEngineKTable({ rc23Results: true }).table,
 		fn: 'write',
@@ -178,22 +188,30 @@ for (const [name, declare] of Object.entries(declarations))
 		)
 	})
 
-test('the final syncEngineKTable() declaration rejects an rc.23 row; the plain table and rc23Results accept it', async () => {
-	await expect(
-		backend(syncEngineKTable().table).db.run((ctx) =>
-			// SAFETY: the rc.23 entry shape is the invalid input this test submits.
-			ctx.db.insert('sync_engine', rc23Row('device') as never),
-		),
-	).rejects.toThrow(/result/)
-	for (const table of [syncEngineTable(), syncEngineKTable({ rc23Results: true }).table])
+test('the final declarations reject an rc.23 row; both rc23Results forms accept it', async () => {
+	for (const table of [syncEngineTable(), syncEngineKTable().table])
+		await expect(
+			backend(table).db.run((ctx) =>
+				// SAFETY: the rc.23 entry shape is the invalid input this test submits.
+				ctx.db.insert('sync_engine', rc23Row('device') as never),
+			),
+		).rejects.toThrow(/result/)
+	for (const table of [
+		syncEngineTable({ rc23Results: true }),
+		syncEngineKTable({ rc23Results: true }).table,
+	])
 		await backend(table).db.run((ctx) => ctx.db.insert('sync_engine', rc23Row('device')))
 })
 
-test('the transitional k declaration matches the plain table entry for entry', () => {
+test('the k and plain declarations match entry for entry, with and without rc23Results', () => {
 	expect(syncEngineKTable({ rc23Results: true }).table.validator.fields.results).toEqual(
+		syncEngineTable({ rc23Results: true }).validator.fields.results,
+	)
+	expect(syncEngineKTable().table.validator.fields.results).toEqual(
 		syncEngineTable().validator.fields.results,
 	)
 	expect(JSON.stringify(syncEngineKTable().table.validator)).not.toContain('"any"')
+	expect(JSON.stringify(syncEngineTable().validator)).not.toContain('"any"')
 })
 
 test('a registry that owns the transitional ledger while rc.23 rows exist keeps working, then owns it fully after cleanup', async () => {
@@ -211,8 +229,13 @@ test('a registry that owns the transitional ledger while rc.23 rows exist keeps 
 	expect(await acknowledgement(alice.mutation(ref('write'), replay))).not.toHaveProperty('result')
 	await alice.mutation(ref('write'), { value: 'kept', _sync: { clientId: 'b', seq: 2 } })
 
-	await db.mutation(clearRef, { cursor: null })
+	const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+	// Row b was already rewritten by its own write, so the first page (a, b) cleans one row.
+	expect(await db.mutation(clearRef, { cursor: null })).toEqual({ done: false, cleaned: 1 })
 	await db.finishAllScheduledFunctions(vi.runAllTimers)
+	// Completion is visible: the last page logs `done` with the count of rewritten rows.
+	expect(log).toHaveBeenCalledWith('clearRc23Results done: 4 rows cleaned')
+	log.mockRestore()
 	const rows = await db.run((ctx) => ctx.db.query('sync_engine').collect())
 	expect(rows.map((row) => [row.clientId, row.lastSeq, row.results])).toEqual([
 		['a', 1, [{ seq: 1 }]],

@@ -51,13 +51,15 @@ test('a registry query reads the sync ledger, including its results history', as
 	})
 })
 
-test('the k ledger declaration declares no any; the plain table also accepts rc.23 entries', () => {
+test('neither ledger declaration declares any unless rc23Results is set', () => {
 	const native = syncEngineTable().validator
 	const kit = syncEngineKTable().table.validator
 	expect(JSON.stringify(kit)).not.toContain('"any"')
+	expect(JSON.stringify(native)).not.toContain('"any"')
 	expect(JSON.stringify(kit.fields.results)).toContain('"resultJson"')
-	// The plain table is never owned by a registry, so it keeps rc.23's `result: any` for upgrades.
-	const { result, ...entry } = native.fields.results.element.fields
+	expect(kit.fields.results.element.fields).toEqual(native.fields.results.element.fields)
+	const { result, ...entry } = syncEngineTable({ rc23Results: true }).validator.fields.results
+		.element.fields
 	expect(result).toMatchObject({ kind: 'any', isOptional: 'optional' })
-	expect(kit.fields.results.element.fields).toEqual(entry)
+	expect(entry).toEqual(native.fields.results.element.fields)
 })

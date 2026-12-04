@@ -543,7 +543,7 @@ Stored replies have a separate budget from pending commands: at most 100 outcome
 
 The issuer deletes a successful outcome after pickup. A rejected outcome leaves diagnostics subject to the configured failure retention; disabling or clearing those diagnostics does not discard an uncollected reply. Outcome payloads are retained for at most five minutes to bound abandoned storage. Active queues remove expired payloads; storage opened later prunes them on its next operation. Pickup normally follows a channel notice, with a 250 ms point-read fallback while a local caller remains. An issuer suspended beyond that window can receive `WRITE_OUTCOME_UNKNOWN` instead of its original result. Purge deletes the outcome with the scope's other records. Queued commands from older versions migrate with their existing lease and recovery rules.
 
-A matching ledger `already-applied` acknowledgement proves application. The server retains the original result for the last **eight applied sequence numbers per ledger row**, for **60 seconds after application**, capped at **8 KiB UTF-8 Convex JSON per result** (about 64 KiB of result payload per row plus metadata). Each retained result is stored as the string `resultJson`, `JSON.stringify(convexToJson(result))`. `syncEngineKTable()` declares no `any`, so a `defineRelations` registry can own it. `syncEngineTable()`, which no registry owns, also keeps rc.23's optional `result: any` so an rc.23 deployment upgrades in one deploy. Oversized results succeed normally but occupy a sequence slot without a retained payload; `undefined` is retained as `null`. Expired payloads are pruned on the next successful write to that ledger row. Expiry does not reset the high-water mark or permit re-execution.
+A matching ledger `already-applied` acknowledgement proves application. The server retains the original result for the last **eight applied sequence numbers per ledger row**, for **60 seconds after application**, capped at **8 KiB UTF-8 Convex JSON per result** (about 64 KiB of result payload per row plus metadata). Each retained result is stored as the string `resultJson`, `JSON.stringify(convexToJson(result))`. Neither `syncEngineTable()` nor `syncEngineKTable()` declares `any` unless you pass `rc23Results: true` for an rc.23 upgrade (below), so a `defineRelations` registry can own the `k` form. Oversized results succeed normally but occupy a sequence slot without a retained payload; `undefined` is retained as `null`. Expired payloads are pruned on the next successful write to that ledger row. Expiry does not reset the high-water mark or permit re-execution.
 
 A retained result is bound to the server-reported function identity and a SHA-256 fingerprint of canonical Convex arguments, excluding `_sync`. The wrapper captures the original arguments before kit customizations transform or consume fields; an untracked builder disables retention. Object key order does not change the fingerprint. Convex's `ctx.meta.getFunctionMetadata()` supplies the component path and exported `module:function` name; neither comes from a caller argument. The entry stores their collision-free `JSON.stringify([componentPath, name])` pair as `functionName`, the lowercase SHA-256 hex as `argsHash`, and the server application time in milliseconds as `appliedAt`. A different function, different arguments, missing server metadata, an expired entry, or a legacy entry without the binding fields receives `already-applied` **without** `result`. Older backends without the metadata operation keep deduplication but cannot retain replay results. No result crosses function boundaries. The client first collects any exact durable peer outcome, then uses an available replay result. If neither exists, it promptly rejects `WRITE_OUTCOME_UNKNOWN`; application still succeeded. Terminal ledger unknown records are removed in the same pass for their issuer and cleaned on open after reload; they are never resent.
 
@@ -553,31 +553,39 @@ Redeploy the additive ledger schema **before or together with the updated mutati
 
 **Upgrading from 2.0.0-rc.23.** rc.23 stored each retained result as `result: any`. The current runtime writes `resultJson`, never reads `result`, and drops it from a row on that row's next write, so a result kept by rc.23 is never replayed. Writes made before the upgrade are acknowledged without a result (`WRITE_OUTCOME_UNKNOWN` for a caller that lost its reply). Never delete ledger rows: that drops `lastSeq` and lets queued writes apply twice.
 
-- `syncEngineTable()`: deploy as usual. It accepts both entry shapes, so the schema push passes with rc.23 rows, including rows rc.23 writes while the deploy runs.
-- `syncEngineKTable()`: deploy once with `syncEngineKTable({ ...options, rc23Results: true })`. That deploy behaves as rc.23 did: rc.23 rows pass, and a relations registry that owns the table still cannot compute its identity. To let the registry own it fully, run the cleanup below until it finishes, then remove `rc23Results` and deploy again.
+- `syncEngineTable()` or `syncEngineKTable()`: deploy once with `rc23Results: true` added to the options you already pass, for example `syncEngineTable({ ...options, rc23Results: true })`. That entry accepts both shapes, so the schema push passes with rc.23 rows, including rows rc.23 writes while the deploy runs. While it is set, `result` is typed `any` and a relations registry that owns the `k` table cannot compute its identity, as on rc.23. Then run the cleanup below until it finishes, remove `rc23Results` and deploy again.
 - A table declared by hand from rc.23 (for example a `tenantTable` with `result: k.any().optional()`): add `resultJson: k.string().optional()` (or `resultJson: v.optional(v.string())`) to the `results` entry next to `result`, keep `result`, and deploy. To remove `result` later, run the cleanup below until it finishes, then delete the `result` line and deploy again.
 
 ```ts
 // convex/syncLedgerUpgrade.ts. Start it once:
 // npx convex run syncLedgerUpgrade:clearRc23Results '{"cursor":null}'
+import { v } from 'convex/values'
+import { internal } from './_generated/api'
+import { internalMutation } from './_generated/server'
+
 export const clearRc23Results = internalMutation({
-	args: { cursor: v.union(v.string(), v.null()) },
-	handler: async (ctx, { cursor }) => {
-		const page = await ctx.db.query('sync_engine').paginate({ cursor, numItems: 100 })
+	args: { cursor: v.union(v.string(), v.null()), cleaned: v.optional(v.number()) },
+	handler: async (ctx, { cursor, cleaned = 0 }): Promise<{ done: boolean; cleaned: number }> => {
+		const page = await ctx.db.query('sync_engine').paginate({ cursor, numItems: 50 })
 		for (const row of page.page)
-			if (row.results?.some((entry) => 'result' in entry))
+			if (row.results?.some((entry) => 'result' in entry)) {
 				await ctx.db.patch(row._id, {
 					results: row.results.map((entry) => ('result' in entry ? { seq: entry.seq } : entry)),
 				})
-		if (!page.isDone)
+				cleaned++
+			}
+		if (page.isDone) console.log(`clearRc23Results done: ${cleaned} rows cleaned`)
+		else
 			await ctx.scheduler.runAfter(0, internal.syncLedgerUpgrade.clearRc23Results, {
 				cursor: page.continueCursor,
+				cleaned,
 			})
+		return { done: page.isDone, cleaned }
 	},
 })
 ```
 
-The cleanup walks the table once in creation order, 100 rows per transaction, and stops at the end. It keeps every `lastSeq` and every current entry. Once rc.23 code is no longer deployed nothing adds `result` again, so one pass is enough; if the final push still reports a `sync_engine` row holding `result`, run it again. To roll back to rc.23, declare the ledger by hand with both `result` and `resultJson` (the current `syncEngineTable()` entry shape), because rc.23's own helpers reject rows holding `resultJson`; rc.23 replays nothing from them.
+The cleanup walks the table once in creation order, 50 rows per transaction, and schedules the next page until the end. It keeps every `lastSeq` and every current entry that has no `result`. It has finished when the deployment logs show `clearRc23Results done: N rows cleaned`, and the last scheduled run returns `{ done: true }`. If that line never appears, a run failed (for example on repeated write conflicts under heavy traffic) and the chain stopped: start it again from `{"cursor":null}`. Once rc.23 code is no longer deployed nothing adds `result` again, so one complete pass is enough. Either way, the push without `rc23Results` (or without the `result` line) checks every row and reports any row the cleanup missed instead of deploying; run the cleanup again and push again. To roll back to rc.23, declare the ledger by hand with both `result` and `resultJson` (the `syncEngineTable({ rc23Results: true })` entry shape), because rc.23's own helpers reject rows holding `resultJson`; rc.23 replays nothing from them.
 
 When a peer has already removed the durable row, a local known success still settles with its own result. A pending local native call keeps its caller pending across reconnects and internal kit-session replacement; its eventual result settles the caller independently of queue progress. If no original result remains recoverable, the caller rejects with `WRITE_OUTCOME_UNKNOWN`, which does not claim that the server failed the write. Closing the native client is terminal: its pending results become unknown. Public `kit.close()` settles every caller: an unsent stored write rejects with `WRITE_STORED_ON_CLOSE` and remains recoverable on the next open; a sent write without its result rejects with `WRITE_OUTCOME_UNKNOWN`. A hold can defer presentation/refresh but cannot strand a caller after durable acknowledgement. Every local retirement (including peer acknowledgement/removal, discard, purge and close) interrupts the delivery continuation and restarts delivery of eligible successors. Queue progress does not wait for an abandoned SDK promise; a still-live caller can keep waiting for its result. The SDK call remains observed and its possible server effect is not cancelled. Uncertainty remains visible while fresh evidence is being rechecked; a probe alone does not clear it. Bounded backoff polling rechecks uncertain effects and peer-held metadata, so later positive fresh evidence or a peer resume can make progress without a manual retry. Absent/unknown effects stay held. Foreign claims use the same retry timer; missing mutation definitions wake on registration or peer-terminal polling. A blocked successor follows its predecessor’s wake-up source. Connectivity changes and local resume wake the remaining send gates.
 

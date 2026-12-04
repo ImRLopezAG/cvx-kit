@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 
+// Cells repeat every 12 runs (beforeDelay x registry x restored); 12 covers each once.
 const loads = () => {
-	const n = Number(process.env.SYNC_BROWSER_LOADS ?? 240)
+	const n = Number(process.env.SYNC_BROWSER_AUTONOMOUS_LOADS ?? 12)
 	assert.ok(Number.isInteger(n) && n > 0)
 	return n
 }
@@ -137,9 +138,11 @@ export async function interruptedStorageChecks({ context, ready, saveEvidence })
 		'markers',
 		'holds',
 		'engine-id',
-		...Array.from({ length: 24 }, (_, i) => 'fuzz-' + i),
+		// fuzz 0..5 already reach every schema version (1-3), each missing store, the missing
+		// id index, markers, holds and engine ids; higher seeds only recombine them.
+		...Array.from({ length: Number(process.env.SYNC_BROWSER_STORAGE_FUZZ ?? 6) }, (_, i) => 'fuzz-' + i),
 	]
-	const rounds = Number(process.env.SYNC_BROWSER_STORAGE_ROUNDS ?? 3)
+	const rounds = Number(process.env.SYNC_BROWSER_STORAGE_ROUNDS ?? 2)
 	for (const variant of variants) {
 		const name = 'interrupted-' + crypto.randomUUID()
 		const fuzz = variant.startsWith('fuzz-') ? Number(variant.slice(5)) : null

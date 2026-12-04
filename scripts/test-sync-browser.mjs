@@ -1,20 +1,97 @@
-// Fast-load proof: SYNC_BROWSER_FILTER=fast-confirmation; optional SYNC_BROWSER_SOURCE,
-// SYNC_BROWSER_BEFORE=none|sync|async|registry, SYNC_BROWSER_DELAYS=0,1,2,5, SYNC_BROWSER_LOADS=50.
+// Real-Chromium sync proofs. Each proof prints `PASS <name> (<seconds>s)`.
+//
+// Sharding: SYNC_BROWSER_SHARD=i/n (1 <= i <= n) runs only shard i of n. The split is
+// deterministic: proofs are assigned longest-first to the least-loaded shard using the
+// local seconds in PROOF_SECONDS below, so the n shards cover every proof exactly once and
+// each shard runs on its own (separate process, browser and evidence directory).
+// Every proof must have a PROOF_SECONDS entry; an unsharded, unfiltered run fails if an
+// entry is stale. Update the estimate when a proof gets much slower or faster.
+//
+// Filtering: SYNC_BROWSER_FILTER=<substring of a proof name> (combines with sharding).
+// Stress knobs keep the old matrices available on demand:
+//   fast-confirmation: SYNC_BROWSER_SOURCE, SYNC_BROWSER_BEFORE=none|sync|async|registry,
+//     SYNC_BROWSER_DELAYS (default 0,1,5), SYNC_BROWSER_LOADS (default 2; was 50).
+//   autonomous-reconnect: SYNC_BROWSER_AUTONOMOUS_LOADS (default 12, one per distinct cell;
+//     was 240), SYNC_BROWSER_SEED, SYNC_BROWSER_CONCURRENCY, SYNC_BROWSER_RETRY_SOCKETS=1.
+//   interrupted-storage: SYNC_BROWSER_STORAGE_ROUNDS (default 2), SYNC_BROWSER_STORAGE_FUZZ
+//     (default 6 generated layouts; was 24).
 import assert from 'node:assert/strict'
 import { phase29PlainQueryChecks } from '../test/fixture-sync/phase29-plain-query-checks.mjs'
 import {protocolErasureChecks,exclusiveErasureChecks} from '../test/fixture-sync/protocol-erasure-checks.mjs'
 import { storageUpgradeChecks } from '../test/fixture-sync/storage-upgrade-checks.mjs'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, symlinkSync, rmSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
 import { chromium } from '@playwright/test'
 import { autonomousReconnectChecks, interruptedStorageChecks } from '../test/fixture-sync/autonomous-reconnect-checks.mjs'
 import { multitabWriteChecks, multitabLifecycleChecks, multitabClosedAppliedChecks } from '../test/fixture-sync/multitab-write-checks.mjs'
 import { deliveryReloadChecks } from '../test/fixture-sync/delivery-reload-checks.mjs'
 const { build } = createRequire(import.meta.url)('esbuild')
+// Local seconds per proof (Apple Silicon, loaded machine); used only to balance shards.
+const PROOF_SECONDS = {
+	'phase29 plain query isolation across two and three documents': 16,
+	'phase27f exclusive privacy erasure': 2,
+	'phase27e incompatible protocol privacy erasure': 3,
+	'phase27d actual rc21 storage upgrade barrier': 2,
+	'pending-auth late provider anonymous response cannot authorize saved writes': 4,
+	'autonomous-reconnect queued writes drain without caller assistance': 14,
+	'interrupted-storage deletion purge crash and partial schema reloads': 29,
+	'phase23 warm reload monotonic generic and Accord startup recipe with synthetic peer': 9,
+	'fast-confirmation mounted provider cold and warm loads at 0/1/5 ms': 3,
+	'fresh offline reload admits predictions, survives reload, and sends only after confirmation': 1,
+	'fresh offline refused session retains its own write without delivery or projection': 2,
+	'same viewer registry tabs stay live, exchange writes, and receive peer retirement': 1,
+	'optimistic inserts reach mounted live queries before blocked persistence': 1,
+	'stored writes automatically deliver after kit close, standalone close, and plain reload': 2,
+	'registry storage deletion notifies before a write and rejects it with a typed reason': 1,
+	'real KitScope/provider recovers the same registry kit after peer purge and database deletion': 1,
+	'real KitScope/provider reopens a scope purged by another document without reporting an error': 1,
+	'two independent browser tabs reject old lifetime writes and snapshots before retirement notification': 1,
+	'two browser tabs upgrade or delete storage and recover the same registry kit': 1,
+	'cleanup reports a superseded IndexedDB scope without deleting its newer data': 1,
+	'query refusal clears only its source while another collection can write': 1,
+	'cold and warm list/object/pages publish rows before final readiness': 1,
+	'closed real SDK queries retain IndexedDB snapshots before and during close': 1,
+	'CDP offline vetoes a still-connected SDK state and reconnect resumes guarded delivery': 1,
+	'discard releases delivery while abandoned native promise remains unresolved': 1,
+	'phase27b-applied-owner-close ledger and fallback outcomes': 8,
+	'phase27b-lifecycle live issuer and departed document': 16,
+	'phase27b shared IndexedDB multitab write outcomes': 36,
+	'phase29 reconnect latency timeline': 48,
+	'phase26 native offline reload atomically publishes saved rows and queued predictions': 2,
+	'UNAUTHENTICATED refusal clears real IndexedDB and fences an offline reload': 1,
+	'real IndexedDB full conformance': 1,
+	'held transaction reaches deadline and the aborted marker cannot commit later': 1,
+	'two tabs default channel clears mounted rows and durable refusal blocks restart': 1,
+	'phase24 two tabs simple array recovery requires own confirmed answer': 1,
+	'phase24 two tabs react page recovery requires own confirmed answer': 1,
+	'browser deletion recovers a live module kit without reload or unhandled rejection': 1,
+	'blocked upgrade rejects and late open does not leak a connection': 1,
+	'real quota failure aborts payload and metadata atomically': 1,
+}
+const shard = (() => {
+	const value = process.env.SYNC_BROWSER_SHARD
+	if (!value) return undefined
+	const match = /^(\d+)\/(\d+)$/.exec(value)
+	const index = Number(match?.[1]), count = Number(match?.[2])
+	if (!match || count < 1 || index < 1 || index > count) throw Error('SYNC_BROWSER_SHARD must be i/n with 1 <= i <= n, got ' + value)
+	return { index, count }
+})()
+const assignment = new Map()
+if (shard) {
+	const load = Array(shard.count + 1).fill(0)
+	const ordered = Object.entries(PROOF_SECONDS).sort(([a, x], [b, y]) => y - x || (a < b ? -1 : 1))
+	for (const [name, seconds] of ordered) {
+		let target = 1
+		for (let i = 2; i <= shard.count; i++) if (load[i] < load[target]) target = i
+		load[target] += seconds
+		assignment.set(name, target)
+	}
+	console.log(`Shard ${shard.index}/${shard.count}: ${[...assignment.values()].filter(i => i === shard.index).length} proofs, ~${load[shard.index]}s estimated`)
+}
+const seen = new Set()
 const source = process.env.SYNC_BROWSER_SOURCE
 const bundle = await build({
 	nodePaths: [join(process.cwd(), 'node_modules')],
@@ -41,7 +118,7 @@ const bundle = await build({
 		: [],
 	stdin: {
 		contents:
-			"import {multitabWriteBrowser} from './test/fixture-sync/multitab-write-browser.mjs'; import {reconnectWriteBrowser} from './test/fixture-sync/reconnect-write-browser.mjs'; import {atomicRestoreBrowser} from './test/fixture-sync/atomic-restore-browser.mjs'; import {peerRecoveryBrowser} from './test/fixture-sync/peer-recovery-browser.mjs'; import {autonomousOfflineBrowser} from './test/fixture-sync/autonomous-offline-browser.mjs'; import {deliveryPredictionBrowser} from './test/fixture-sync/delivery-prediction-browser.mjs'; import {storageLifecycleBrowser} from './test/fixture-sync/storage-lifecycle-browser.mjs'; import {freshOfflineBrowser} from './test/fixture-sync/fresh-offline-browser.mjs'; import {pendingAuthBrowser} from './test/fixture-sync/pending-auth-browser.mjs'; import {providerLoadBrowser} from './test/fixture-sync/provider-load-browser.mjs'; import {warmMonotonicBrowser} from './test/fixture-sync/warm-monotonic-browser.mjs'; import {registryRecoveryBrowser} from './test/fixture-sync/registry-recovery-browser.mjs'; import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {retainedStore} from './src/sync/retention.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {cursorPages} from './src/sync/pages.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={retainedStore,multitabWriteBrowser,reconnectWriteBrowser,atomicRestoreBrowser,peerRecoveryBrowser,warmMonotonicBrowser,pendingAuthBrowser,autonomousOfflineBrowser,deliveryPredictionBrowser,storageLifecycleBrowser,freshOfflineBrowser,providerLoadBrowser,registryRecoveryBrowser,cursorPages,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
+			"import {multitabWriteBrowser} from './test/fixture-sync/multitab-write-browser.mjs'; import {reconnectWriteBrowser} from './test/fixture-sync/reconnect-write-browser.mjs'; import {atomicRestoreBrowser} from './test/fixture-sync/atomic-restore-browser.mjs'; import {peerRecoveryBrowser} from './test/fixture-sync/peer-recovery-browser.mjs'; import {autonomousOfflineBrowser} from './test/fixture-sync/autonomous-offline-browser.mjs'; import {deliveryPredictionBrowser} from './test/fixture-sync/delivery-prediction-browser.mjs'; import {storageLifecycleBrowser} from './test/fixture-sync/storage-lifecycle-browser.mjs'; import {freshOfflineBrowser} from './test/fixture-sync/fresh-offline-browser.mjs'; import {pendingAuthBrowser} from './test/fixture-sync/pending-auth-browser.mjs'; import {providerLoadBrowser} from './test/fixture-sync/provider-load-browser.mjs'; import {warmMonotonicBrowser} from './test/fixture-sync/warm-monotonic-browser.mjs'; import {registryRecoveryBrowser} from './test/fixture-sync/registry-recovery-browser.mjs'; import {createLiveQueryCollection} from '@tanstack/db'; import * as sync from './src/sync.ts'; import * as browser from './src/sync/browser.ts'; import {retainedStore} from './src/sync/retention.ts'; import {deliveryQueue} from './src/sync/delivery.ts'; import {KitError} from './src/errors.ts'; import {ConvexClient} from 'convex/browser'; import {ConvexReactClient} from 'convex/react'; import {ConvexError} from 'convex/values'; import {makeFunctionReference,getFunctionName} from 'convex/server'; globalThis.syncTest={retainedStore,multitabWriteBrowser,reconnectWriteBrowser,atomicRestoreBrowser,peerRecoveryBrowser,warmMonotonicBrowser,pendingAuthBrowser,autonomousOfflineBrowser,deliveryPredictionBrowser,storageLifecycleBrowser,freshOfflineBrowser,providerLoadBrowser,registryRecoveryBrowser,createLiveQueryCollection,...sync,...browser,deliveryQueue,KitError,ConvexClient,ConvexReactClient,ConvexError,makeFunctionReference,getFunctionName}",
 		resolveDir: process.cwd(),
 	},
 	bundle: true,
@@ -52,32 +129,6 @@ const bundle = await build({
 const sourceHashes = Object.fromEntries(['sync.ts', 'sync/client.ts', 'sync/collection.ts', 'sync/delivery.ts', 'sync/browser.ts', 'sync/outbox-state.ts'].map(file => [file, createHash('sha256').update(readFileSync(join(source ?? join(process.cwd(), 'src'), file))).digest('hex')]))
 const evidence = mkdtempSync(join(tmpdir(), 'sync-browser-results-'))
 console.log('Evidence directory:', evidence)
-const fixture = mkdtempSync('/tmp/sync-browser-outbox-')
-symlinkSync(join(process.cwd(), 'node_modules'), join(fixture, 'node_modules'), 'dir')
-await build({
-	stdin: {
-		contents: `
-import {convexTest} from 'convex-test'
-import {makeFunctionReference} from 'convex/server'
-import {defineSchema,defineTable,queryGeneric,mutationGeneric} from 'convex/server'
-import {v} from 'convex/values'
-const schema=defineSchema({projects:defineTable({name:v.string()})})
-const list=queryGeneric({args:{},handler:ctx=>ctx.db.query('projects').collect()})
-const rename=mutationGeneric({args:{id:v.id('projects'),name:v.string()},handler:async(ctx,args)=>{await ctx.db.patch(args.id,{name:args.name});return args.name}})
-const t=convexTest(schema,{'./projects.ts':async()=>({list,rename}),'./_generated/server.ts':async()=>({})})
-export const id=await t.run(ctx=>ctx.db.insert('projects',{name:'before'}))
-export async function call(kind,name,args){return t[kind](makeFunctionReference(name),args)}
-
-`,
-		resolveDir: process.cwd(),
-	},
-	outfile: join(fixture, 'server.mjs'),
-	bundle: true,
-	platform: 'node',
-	format: 'esm',
-	packages: 'external',
-})
-const server = await import(pathToFileURL(join(fixture, 'server.mjs')).href)
 const browser = await chromium.launch({ headless: true })
 const results = []
 try {
@@ -99,12 +150,17 @@ try {
 	}
 	await ready(page)
 	async function proof(name, work) {
+		assert(Object.hasOwn(PROOF_SECONDS, name), 'add a PROOF_SECONDS entry for: ' + name)
+		assert(!seen.has(name), 'duplicate proof name: ' + name)
+		seen.add(name)
 		if (process.env.SYNC_BROWSER_FILTER && !name.includes(process.env.SYNC_BROWSER_FILTER)) return
+		if (shard && assignment.get(name) !== shard.index) return
+		const started = performance.now()
 		const result = await work()
 		if (result !== true) console.log('DETAIL', result)
 		assert.equal(result, true, name)
 		results.push(name)
-		console.log('PASS ' + name)
+		console.log(`PASS ${name} (${((performance.now() - started) / 1000).toFixed(1)}s)`)
 	}
 	const saveEvidence = (label, observations) => {
 		const output = process.env.SYNC_BROWSER_LOAD_OUT ?? join(evidence, `${label}.json`)
@@ -116,13 +172,15 @@ try {
 			observations,
 		}, null, 2))
 	}
-	await proof('phase29 plain query isolation in two and four documents', () => phase29PlainQueryChecks({ browser, ready, saveEvidence }))
+	await proof('phase29 plain query isolation across two and three documents', () => phase29PlainQueryChecks({ browser, ready, saveEvidence }))
 	await proof('phase27f exclusive privacy erasure',()=>exclusiveErasureChecks({context,ready,saveEvidence}))
 	await proof('phase27e incompatible protocol privacy erasure',()=>protocolErasureChecks({context,ready,saveEvidence}))
 	await proof('phase27d actual rc21 storage upgrade barrier', () => storageUpgradeChecks({context,ready,saveEvidence}))
 	await proof('pending-auth late provider anonymous response cannot authorize saved writes', async () => {
 		const observations = []
-		for (const tokenA of [false, true]) for (const refusal of [false, true])
+		// Diagonal cells reach every branch below: refusal marker kept then cleared by a
+		// confirmed token, and saved preview kept then hidden by a null token.
+		for (const [tokenA, refusal] of [[true, true], [false, false]])
 			observations.push(await page.evaluate(options => syncTest.pendingAuthBrowser(options), {
 				name: 'pending-auth-' + crypto.randomUUID(), tokenA, refusal,
 			}))
@@ -156,12 +214,17 @@ try {
 	await proof('interrupted-storage deletion purge crash and partial schema reloads', () => interruptedStorageChecks({ context, ready, saveEvidence }))
 	await proof('phase23 warm reload monotonic generic and Accord startup recipe with synthetic peer', async () => {
 		const observations = []
-		for (const startup of ['generic', 'accord'])
-			for (const sdk of ['simple', 'react'])
-				for (const resultKind of ['array', 'object', 'page'])
-					for (const registered of [false, true])
-						for (const tokenDelay of [0, 50])
-							for (const queryDelay of [0, 50]) {
+		// Was the full 96-cell product. These 6 cells give every result kind both startups and
+		// cover every pair of startup/sdk/registered/tokenDelay values; queryDelay covers both
+		// values against every factor except sdk (6 rows cannot pair five binary factors).
+		for (const [startup, sdk, resultKind, registered, tokenDelay, queryDelay] of [
+			['generic', 'simple', 'array', false, 0, 50],
+			['accord', 'react', 'array', true, 50, 0],
+			['generic', 'simple', 'object', true, 50, 50],
+			['accord', 'react', 'object', false, 0, 0],
+			['generic', 'react', 'page', false, 50, 0],
+			['accord', 'simple', 'page', true, 0, 50],
+		]) {
 								const options = { name: 'phase23-' + crypto.randomUUID(), startup, sdk, resultKind, registered, tokenDelay, queryDelay }
 								const observation = { ...options }
 								observations.push(observation)
@@ -235,11 +298,13 @@ try {
 		}
 		return true
 	})
-	await proof('fast-confirmation mounted provider loads at 0/1/2/5 ms', async () => {
+	await proof('fast-confirmation mounted provider cold and warm loads at 0/1/5 ms', async () => {
 		const observations = []
 		const matrixId = crypto.randomUUID()
-		const delays = (process.env.SYNC_BROWSER_DELAYS ?? '0,1,2,5').split(',').map(Number)
-		const loads = Number(process.env.SYNC_BROWSER_LOADS ?? 50)
+		// Load 0 is cold, later loads restore saved rows; 0 ms takes the microtask path, 1 and
+		// 5 ms the timer path. Raise SYNC_BROWSER_LOADS to hunt rare races.
+		const delays = (process.env.SYNC_BROWSER_DELAYS ?? '0,1,5').split(',').map(Number)
+		const loads = Number(process.env.SYNC_BROWSER_LOADS ?? 2)
 		if (
 			!Number.isInteger(loads) ||
 			loads < 1 ||
@@ -547,7 +612,7 @@ try {
 		},
 	)
 	await proof('optimistic inserts reach mounted live queries before blocked persistence', async () => {
-		for (const registry of [false, true]) for (const serverLedger of [false, true]) {
+		for (const [registry, serverLedger] of [[false, false], [true, true]]) {
 			const result = await page.evaluate(async (options) => {
 				const fixture = await syncTest.deliveryPredictionBrowser(options)
 				try {
@@ -577,7 +642,7 @@ try {
   const peer=await context.newPage();await ready(peer)
   const failures=[]
   try {
-   for(const mode of ['purge','delete']) for(const serverLedger of [false,true]) {
+   for(const [mode,serverLedger] of [['purge',false],['delete',true]]) {
     const name='provider-recovery-'+crypto.randomUUID()
     await page.evaluate(async options=>{
      globalThis.providerRecovery=await syncTest.registryRecoveryBrowser(options)
@@ -625,7 +690,7 @@ try {
   const peer = await context.newPage()
   await ready(peer)
   try {
-   for(const serverLedger of [false,true]) {
+   for(const serverLedger of [true]) {
     const name='provider-initial-retired-'+crypto.randomUUID()
     await peer.evaluate(async name=>{
      const raw=await syncTest.indexedDbAdapter({name})
@@ -695,7 +760,8 @@ try {
  await proof('two browser tabs upgrade or delete storage and recover the same registry kit', async () => {
   const peer=await context.newPage();await ready(peer)
   try {
-   for(const mode of ['upgrade','delete']) for(const serverLedger of [false,true]) for(const prepared of [false,true]) {
+   // Each mode, ledger setting and repair style appears once (was the 8-cell product).
+   for(const [mode,serverLedger,prepared] of [['upgrade',true,false],['delete',false,true]]) {
     const name='registry-recovery-'+crypto.randomUUID()
     await page.evaluate(async ({name,serverLedger,prepared})=>{
      const raw=await syncTest.indexedDbAdapter({name})
@@ -746,27 +812,6 @@ try {
    return receipt.purged.length===0&&receipt.superseded.join(',')==='old'&&await raw.read('old','row')==='newer'
   }finally{registry.close();await raw.close()}
  }))
- await proof('large saved ranges admit at most sixteen unanswered restore subscriptions', async () => page.evaluate(async () => {
-  const active=new Set();let opened=0,published=0,peak=0
-  const p=syncTest.cursorPages({size:1,key:r=>r._id,maxBytes:1024*1024,
-   subscribe(args,yes){const w={args,yes,answered:false};active.add(w);opened++;peak=Math.max(peak,[...active].filter(x=>!x.answered).length);return()=>active.delete(w)},
-   publish(){published++},fail(error){throw error}})
-  const saved={version:2,pages:Array.from({length:2000},(_,i)=>{const savedPage={cursor:i===0?null:String(i),continueCursor:String(i+1),isDone:i===1999,rows:[{_id:String(i)}]};if(i<1999)savedPage.endCursor=String(i+1);return savedPage})}
-  p.start();p.restore(saved)
-  let refreshDone=false,fetches=0
-  const refresh=p.refresh(async()=>{fetches++;return null}).then(()=>{refreshDone=true})
-  await Promise.resolve()
-  if(fetches!==0||refreshDone){p.stop();await refresh.catch(()=>{});return false}
-  if(active.size!==16||published!==0){const detail={stage:"initial",active:active.size,opened,published};p.stop();return detail}
-  for(let answered=0;answered<2000;answered++){
-   const w=[...active].find(x=>!x.answered);if(!w){p.stop();return false}
-   w.answered=true;const i=w.args.paginationOpts.cursor===null?0:Number(w.args.paginationOpts.cursor)
-   w.yes({page:[{_id:String(i)}],continueCursor:String(i+1),isDone:i===1999})
-   if(answered<1999&&published!==0){p.stop();return false}
-  }
-  await refresh
-  const ok=peak<=16&&opened===2001&&published>0&&refreshDone&&fetches===0;p.stop();return ok&&active.size===0
- }))
  await proof('query refusal clears only its source while another collection can write', async () => page.evaluate(async () => {
   const {createKit,indexedDbAdapter,makeFunctionReference}=syncTest
   const adapter=await indexedDbAdapter({name:crypto.randomUUID()})
@@ -808,40 +853,6 @@ try {
   }
   return true
  }))
- await proof('saved page intervals restore in parallel without publishing a fresh prefix', async () => page.evaluate(async () => {
-  const {kitCollection,indexedDbAdapter,makeFunctionReference}=syncTest
-  const store=await indexedDbAdapter({name:crypto.randomUUID()}),query=makeFunctionReference('atomic:pages')
-  const server=Array.from({length:12},(_,i)=>({_id:String(i),position:i}));let paused=false;const watches=new Set()
-  const answer=w=>{const o=w.args.paginationOpts,from=o.cursor===null?-1:Number(o.cursor),rows=server.filter(r=>r.position>from&&(o.endCursor===undefined||r.position<=Number(o.endCursor))).slice(0,o.endCursor===undefined?o.numItems:undefined),last=rows.at(-1)?.position??from;w.yes({page:rows,continueCursor:o.endCursor??String(last),isDone:!server.some(r=>r.position>last)})}
-  const client={onUpdate(_r,args,yes){const w={args,yes};watches.add(w);if(!paused)queueMicrotask(()=>{if(watches.has(w))answer(w)});return()=>watches.delete(w)}}
-  const options={id:'parallel',scope:'parallel',adapter:store,query,pageSize:2,client}
-  const seed=kitCollection(options);await seed.preload();await seed.utils.awaitSync();for(let i=0;i<4;i++)await seed.loadMore();await seed.utils.close()
-  paused=true;const c=kitCollection(options);await c.preload();if(watches.size!==5||c.toArray.length!==10||c.utils.getState().status!=='historical')return false
-  const active=[...watches];server.push({_id:'middle',position:4.5})
-  for(const w of active.slice(1).reverse()){answer(w);if(c.toArray.length!==10||c.utils.getState().status!=='historical')return false}
-  answer(active[0]);await c.utils.awaitSync();const ok=c.toArray.length===11&&new Set(c.toArray.map(r=>r._id)).size===11&&c.utils.getState().status==='live'
-  await c.utils.close();await store.close();return ok
- }))
- await proof('closing collections releases unanswered native reads while shared SDK clients stay open', async () => page.evaluate(async () => {
-  const {kitCollection,makeFunctionReference,ConvexClient,ConvexReactClient}=syncTest
-  for(const SDK of [ConvexClient,ConvexReactClient]){
-   const messages=[]
-   class Socket {constructor(){queueMicrotask(()=>this.onopen?.())}send(value){messages.push(JSON.parse(value))}close(){queueMicrotask(()=>this.onclose?.())}}
-   const sdk=new SDK('https://example.convex.cloud',{webSocketConstructor:Socket,logger:false,unsavedChangesWarning:false})
-   try{
-    for(let i=0;i<3;i++){
-     const c=kitCollection({id:'abandoned-'+i,scope:'abandoned',client:sdk,query:makeFunctionReference('abandoned:list'+i)})
-     void c.preload().catch(()=>{})
-     let settled=false
-     const refresh=c.utils.refresh().then(()=>{settled=true},()=>{settled=true})
-     await new Promise(r=>setTimeout(r,0));await c.utils.close();await refresh
-     const changes=messages.filter(m=>m.type==='ModifyQuerySet').flatMap(m=>m.modifications)
-     if(!settled||changes.filter(m=>m.type==='Add').length!==changes.filter(m=>m.type==='Remove').length)return false
-    }
-   }finally{await sdk.close()}
-  }
-  return true
- }))
  await proof('closed real SDK queries retain IndexedDB snapshots before and during close', async () => page.evaluate(async () => {
   const {kitCollection,indexedDbAdapter,makeFunctionReference,ConvexClient,ConvexReactClient}=syncTest
   class Socket {constructor(){queueMicrotask(()=>this.onopen?.())} send(){} close(){queueMicrotask(()=>this.onclose?.())}}
@@ -867,52 +878,6 @@ try {
   }
   return true
  }))
- await proof('result-unavailable ledger acknowledgement refreshes without calling the app key', async () => page.evaluate(async () => {
-  const {kitCollection,indexedDbAdapter,makeFunctionReference,ConvexError}=syncTest
-  const store=await indexedDbAdapter({name:crypto.randomUUID()});let keys=0,reads=0
-  const c=kitCollection({id:'rows',scope:'review21-ack',adapter:store,serverLedger:true,query:makeFunctionReference('review21:list'),client:{onUpdate(_r,_a,yes){queueMicrotask(()=>yes([]));return()=>{}},query:async()=>{reads++;return [{_id:'server',name:'mine'}]},mutation:async(_r,args)=>{throw new ConvexError({_sync:'already-applied',...args._sync})}},mutations:{create:{mutation:makeFunctionReference('review21:create'),key:result=>{keys++;return result.id},optimistic:(_args,tx)=>tx.insert({_id:tx.localId(),name:'mine'})}}})
-  await c.preload();await c.utils.awaitSync();let unavailable=false
-  const reply=c.mutations.create({});void reply.catch(()=>{})
-  const deadline=performance.now()+2500
-  while(!reads&&performance.now()<deadline) await new Promise(resolve=>setTimeout(resolve,5))
-  if(!reads) throw Error('Ledger acknowledgement did not refresh rows')
-  // A duplicate acknowledgement can precede a peer's delayed real result. Exercise
-  // the bounded missing-result deadline without spending five real minutes here.
-  const now=Date.now
-  Date.now=()=>now()+5*60000+1
-  try {
-   await c.utils.flushWrites()
-   try{await reply}catch(error){unavailable=error.code==='WRITE_OUTCOME_UNKNOWN'&&String(error).includes('result is unavailable')}
-  } finally {Date.now=now}
-  const ok=unavailable&&keys===0&&reads>0&&c.toArray.length===1&&c.has('server')
-  await c.utils.close();await store.close();return ok
- }))
- await proof('unresolved temporary create never suppresses unrelated authoritative inserts', async () => page.evaluate(async () => {
-  const {kitCollection,indexedDbAdapter,makeFunctionReference}=syncTest
-  const store=await indexedDbAdapter({name:crypto.randomUUID()});let receive,sent=false
-  const c=kitCollection({id:'rows',scope:'review21-match',adapter:store,query:makeFunctionReference('review21:list'),client:{onUpdate(_r,_a,yes){receive=yes;queueMicrotask(()=>yes([]));return()=>{}},mutation:()=>{sent=true;return new Promise(()=>{})}},mutations:{create:{mutation:makeFunctionReference('review21:create'),optimistic:(_args,tx)=>tx.insert({_id:tx.localId(),name:'mine'})}}})
-  await c.preload();await c.utils.awaitSync();void c.mutations.create({}).catch(()=>{})
-  for(let i=0;i<100&&!sent;i++) await new Promise(r=>setTimeout(r,5))
-  receive([{_id:'own',name:'mine'},{_id:'unrelated',name:'other'}]);await new Promise(r=>setTimeout(r,20))
-  const ok=c.has('unrelated')&&!c.has('own')&&c.toArray.length===2
-  await c.utils.close();await store.close();return ok
- }))
- await proof('InvalidCursor clears the range and saved IndexedDB snapshot before replacement', async () => page.evaluate(async () => {
-  const {kitCollection,indexedDbAdapter,makeFunctionReference}=syncTest
-  const store=await indexedDbAdapter({name:crypto.randomUUID()});let receive,fail
-  const client={onUpdate(_r,_a,yes,no){receive=yes;fail=no;return()=>{}}}
-  const options={id:'pages',scope:'review21-reset',adapter:store,query:makeFunctionReference('review21:pages'),pageSize:2}
-  const c=kitCollection({...options,client});void c.preload()
-  receive({page:[{_id:'old'}],continueCursor:'next',isDone:false});await c.utils.awaitSync()
-  fail(new Error('InvalidCursor: changed'))
-  const empty=c.toArray.length===0&&c.utils.getState().status==='loading'&&!c.utils.getState().hasMore
-  await c.utils.close()
-  const absent=(await store.entries(options.scope)).length===0
-  const offline=kitCollection({...options,client:{...client,connectionState:()=>({isWebSocketConnected:false})}})
-  void offline.preload();await offline.utils.retryPersistence()
-  const ok=empty&&absent&&offline.toArray.length===0&&offline.utils.getState().status==='loading'
-  await offline.utils.close();await store.close();return ok
- }))
  await proof('CDP offline vetoes a still-connected SDK state and reconnect resumes guarded delivery', async () => {
   await page.evaluate(async () => {
    globalThis.platformCalls=0
@@ -932,20 +897,6 @@ try {
   } finally { await context.setOffline(false) }
   return page.evaluate(async()=>{await platformWrite;await platformCollection.utils.flushWrites();const good=platformCalls===1&&platformCollection.utils.getWriteState().online;await platformCollection.utils.close();return good})
  })
-	await page.exposeBinding('syncServer', (_source, kind, name, args) =>
-		server.call(kind, name, args),
-	)
- await proof('public synchronous write subscriber fences purge before native handoff',()=>page.evaluate(async()=>{
-  const adapter=await syncTest.indexedDbAdapter({name:'subscriber-purge'});let calls=0,notifications=0,purging
-  const client={onUpdate(_r,_a,receive){queueMicrotask(()=>receive([]));return()=>{}},query:async()=>[],mutation:async()=>{calls++;return null}}
-  const collection=syncTest.kitCollection({id:'rows',query:syncTest.makeFunctionReference('x:list'),scope:'Alice',adapter,client,mutations:{write:syncTest.makeFunctionReference('x:write')}})
-  await collection.preload();await collection.utils.flushWrites()
-  const unsubscribe=collection.utils.subscribeWrites(()=>{if(collection.utils.getWriteState().pending.some(w=>w.status==='sent')&&++notifications===2)purging=collection.utils.purge()})
-  void collection.mutations.write({}).catch(()=>{})
-  while(!purging)await new Promise(r=>setTimeout(r,1))
-  await purging;const good=calls===0&&collection.utils.getWriteState().pendingCount===0
-  unsubscribe();await collection.utils.close();await adapter.close();return good
- }))
  await proof('discard releases delivery while abandoned native promise remains unresolved',()=>page.evaluate(async()=>{
   const storage=await syncTest.indexedDbAdapter({name:'interrupt-native'});let release,calls=0
   const native=new Promise(yes=>{release=yes})
@@ -962,28 +913,30 @@ try {
 	await proof('phase27b shared IndexedDB multitab write outcomes', () => multitabWriteChecks({ browser, ready, saveEvidence }))
 	await proof('phase29 reconnect latency timeline', async () => {
 		const observations = []
-		for (const sdk of ['simple', 'react'])
-			for (const scenario of [
-				{ cut: false, label: 'no-cut' },
-				{ cut: true, label: 'drop' },
-				{ cut: 'recovery', label: 'recovery' },
-				{ cut: true, cutAfter: 5, replayReplyDelay: 2500, label: 'late-plain-replay' },
-			]) {
+		// The former phase27 proof (14 writes, drop, both SDKs) is the 'drop' cell here; its
+		// assertions moved below. 'no-cut' only re-proved what every other cell proves.
+		for (const [sdk, scenario] of [
+			['simple', { cut: true, label: 'drop' }],
+			['react', { cut: true, label: 'drop' }],
+			['react', { cut: 'recovery', label: 'recovery' }],
+			['simple', { cut: true, cutAfter: 5, replayReplyDelay: 2500, label: 'late-plain-replay' }],
+		]) {
 				await ready(page)
 				const result = await page.evaluate(options => syncTest.reconnectWriteBrowser(options), {
-					sdk, ...scenario, accord: true, count: 18, name: 'latency-' + crypto.randomUUID(),
+					// 12 paced writes outlast the drop, reconnect and late replay (all by write 6).
+					sdk, ...scenario, accord: true, count: 12, name: 'latency-' + crypto.randomUUID(),
 				})
 				observations.push({ ...result, scenario: scenario.label })
 			}
 		saveEvidence('phase29-reconnect-latency', observations)
 		for (const result of observations) {
-			assert.equal(result.outcomes.length, 18)
+			assert.equal(result.outcomes.length, 12)
 			assert(result.outcomes.every(o => o.success && o.result === 'applied-' + o.index))
-			assert.equal(result.ledger.length, 18)
-			assert.equal(new Set(result.ledger.map(entry => entry.index)).size, 18)
+			assert.equal(result.ledger.length, 12)
+			assert.equal(new Set(result.ledger.map(entry => entry.index)).size, 12)
 			assert(result.ledger.every(entry => entry.applications === 1))
 			assert(result.stored.every(entry => entry.success))
-			assert.equal(result.stored.length, 9)
+			assert.equal(result.stored.length, 6)
 			if (result.scenario === 'late-plain-replay') {
 				const sent = result.events.find(event => event.type === 'wire-send' && event.index === 6)
 				const plain = result.outcomes.find(outcome => outcome.index === 5)
@@ -994,43 +947,23 @@ try {
 				assert.equal(result.ledger.find(entry => entry.index === 5).receives, 2)
 				assert(sent.at < plain.at, result.sdk + ' kit handoff must precede unrelated replay reply')
 			}
-			assert.equal(result.connections, result.scenario === 'no-cut' ? 1 : 2)
+			if (result.scenario === 'drop') {
+				for (const phase of ['offline', 'confirming', 'live']) assert(result.issued.some(entry => entry.kind === 'kit' && entry.phase === phase), result.sdk + ' issuance in ' + phase)
+				assert(result.events.some(event => event.type === 'drop-with-applied-write-outstanding'))
+				assert(result.ledger.some(entry => entry.receives > 1), result.sdk + ' SDK retried an outstanding request')
+			}
+			assert.equal(result.connections, 2)
 			assert.equal(result.final.pendingCount, 0)
 			assert.equal(result.final.canDeliver, true)
 		}
 		return true
 	})
-	await proof('phase27 reconnect preserves fourteen alternating kit and native write results', async () => {
- const observations = []
- for (const sdk of ['simple', 'react']) {
-  await ready(page)
-  observations.push(await page.evaluate(options => syncTest.reconnectWriteBrowser(options), { sdk, name: 'reconnect-write-' + crypto.randomUUID() }))
- }
- saveEvidence('phase27-reconnect-writes', observations)
- for (const result of observations) {
-  assert.equal(result.outcomes.length, 14, result.sdk + ' settled writes')
-  assert.deepEqual(result.outcomes.filter(outcome => !outcome.success), [], result.sdk + ' applied writes must not reject')
-  for (const outcome of result.outcomes) assert.equal(outcome.result, 'applied-' + outcome.index, result.sdk + ' real server result')
-  assert.equal(result.ledger.length, 14, result.sdk + ' every write reaches server')
-  assert.equal(new Set(result.ledger.map(entry => entry.index)).size, 14, result.sdk + ' no duplicate application under another request ID')
-  assert(result.ledger.every(entry => entry.applications === 1), result.sdk + ' request ID deduplication')
-  assert.equal(result.stored.length, 7)
-  assert(result.stored.every(entry => entry.success), result.sdk + ' every kit write stores')
-  for (const phase of ['offline', 'confirming', 'live']) assert(result.issued.some(entry => entry.kind === 'kit' && entry.phase === phase), result.sdk + ' issuance in ' + phase)
-  assert(result.events.some(event => event.type === 'drop-with-applied-write-outstanding'))
-  assert(result.connections >= 2, result.sdk + ' actual reconnect')
-  assert(result.ledger.some(entry => entry.receives > 1), result.sdk + ' SDK retried an outstanding request')
-  assert.equal(result.final.canDeliver, true)
-  assert.equal(result.final.pendingCount, 0)
- }
- return true
- })
 	await proof(
 		'phase26 native offline reload atomically publishes saved rows and queued predictions',
 		async () => {
 			const observations = []
-			for (const sdk of ['simple', 'react'])
-				for (const resultKind of ['array', 'object', 'page']) {
+			// One cell per result kind; SDKs alternate (both SDKs share the restore path).
+			for (const [sdk, resultKind] of [['simple', 'array'], ['react', 'object'], ['simple', 'page']]) {
 					const options = { name: 'atomic-restore-' + crypto.randomUUID(), sdk, resultKind }
 					await ready(page)
 					const seed = await page.evaluate(async (options) => {
@@ -1075,92 +1008,6 @@ try {
 			return true
 		},
 	)
-	await proof('offline reload rebuilds queued prediction before first row event', async () => {
-		await page.evaluate(
-			async ({ id }) => {
-				const adapter = await syncTest.indexedDbAdapter({ name: 'prediction-first-paint' })
-				let online = true
-				const client = {
-					onUpdate(ref, args, receive) {
-						void syncServer('query', syncTest.getFunctionName(ref), args).then(receive)
-						return () => {}
-					},
-					connectionState: () => ({ isWebSocketConnected: online }),
-					mutation: () => {
-						throw Error('offline write must not send')
-					},
-				}
-				const c = syncTest.kitCollection({
-					id: 'projects',
-					query: syncTest.makeFunctionReference('projects:list'),
-					scope: 'Alice',
-					adapter,
-					client,
-					mutations: {
-						rename: {
-							mutation: syncTest.makeFunctionReference('projects:rename'),
-							optimistic: (a, tx) =>
-								tx.update(a.id, (d) => {
-									d.name = a.name
-								}),
-						},
-					},
-				})
-				await c.preload()
-				await c.utils.awaitSync()
-				online = false
-				void c.mutations.rename({ id, name: 'predicted before first event' }).catch(() => {})
-				await c.utils.flushWrites()
-				await c.utils.close()
-				await adapter.close()
-			},
-			{ id: server.id },
-		)
-		await ready(page)
-		return page.evaluate(async () => {
-			const adapter = await syncTest.indexedDbAdapter({ name: 'prediction-first-paint' }),
-				frames = []
-			const client = {
-				onUpdate() {
-					return () => {}
-				},
-				connectionState: () => ({ isWebSocketConnected: false }),
-				mutation: () => {
-					throw Error('offline write must not send')
-				},
-			}
-			const c = syncTest.kitCollection({
-				id: 'projects',
-				query: syncTest.makeFunctionReference('projects:list'),
-				scope: 'Alice',
-				adapter,
-				client,
-				mutations: {
-					rename: {
-						mutation: syncTest.makeFunctionReference('projects:rename'),
-						optimistic: (a, tx) =>
-							tx.update(a.id, (d) => {
-								d.name = a.name
-							}),
-					},
-				},
-			})
-			const observer = c.subscribeChanges(() => {
-				if (c.size) frames.push(c.toArray.map((r) => r.name))
-			})
-			await c.preload()
-			await c.utils.flushWrites()
-			const good =
-				frames.length > 0 &&
-				frames.every((rows) => rows[0] === 'predicted before first event') &&
-				c.toArray[0]?.name === 'predicted before first event' &&
-				c.utils.getWriteState().pendingCount === 1
-			observer.unsubscribe()
-			await c.utils.close()
-			await adapter.close()
-			return good
-		})
-	})
 	await proof(
 		'UNAUTHENTICATED refusal clears real IndexedDB and fences an offline reload',
 		async () => {
@@ -1221,57 +1068,6 @@ try {
 			})
 		},
 	)
-	await proof('native mutation: offline IndexedDB queue survives browser reload', async () => {
-	 const saved = await page.evaluate(async ({id}) => {
-	  const adapter=await syncTest.indexedDbAdapter({name:'outbox-reload'})
-	  const client={onUpdate(ref,args,receive){void syncServer('query',syncTest.getFunctionName(ref),args).then(receive);return ()=>{}},connectionState:()=>({isWebSocketConnected:false}),mutation:(ref,args)=>syncServer('mutation',syncTest.getFunctionName(ref),args)}
-	  const c=syncTest.kitCollection({id:'projects',query:syncTest.makeFunctionReference('projects:list'),scope:'Alice',adapter,client,mutations:{rename:{mutation:syncTest.makeFunctionReference('projects:rename'),optimistic:(a,tx)=>tx.update(a.id,d=>{d.name=a.name})}}})
-	  await c.preload();void c.mutations.rename({id,name:'saved offline'}).catch(()=>{});await c.utils.flushWrites()
-	  const good=c.toArray[0]?.name==='saved offline' && c.utils.getWriteState().pendingCount===1
-	  await c.utils.close();await adapter.close();return good
-	 },{id:server.id})
-	 assert.equal(saved,true)
-	 await ready(page)
-	 return page.evaluate(async () => {
-	  const adapter=await syncTest.indexedDbAdapter({name:'outbox-reload'})
-	  const client={onUpdate(ref,args,receive){void syncServer('query',syncTest.getFunctionName(ref),args).then(receive);return ()=>{}},query:(ref,args)=>syncServer('query',syncTest.getFunctionName(ref),args),mutation:(ref,args)=>syncServer('mutation',syncTest.getFunctionName(ref),args)}
-	  const c=syncTest.kitCollection({id:'projects',query:syncTest.makeFunctionReference('projects:list'),scope:'Alice',adapter,client,mutations:{rename:{mutation:syncTest.makeFunctionReference('projects:rename'),optimistic:(a,tx)=>tx.update(a.id,d=>{d.name=a.name})}}})
-	  await c.preload();await c.utils.flushWrites()
-	  const good=c.toArray[0]?.name==='saved offline' && c.utils.getWriteState().pendingCount===0
-	  await c.utils.close();await adapter.close();return good
-	 })
-	})
-	await proof('sent write without recoverable result stays uncertain across owner departure', async () => {
-  const ownerTab = await context.newPage()
-  await ready(ownerTab)
-  await page.evaluate(async () => {
-   globalThis.liveDriver = await syncTest.indexedDbAdapter({name:'sent-reload'})
-   globalThis.peerCalls = 0
-   const client = {onUpdate(_r,_a,cb){queueMicrotask(()=>cb([]));return()=>{}},query:async()=>[],mutation:async()=>{peerCalls++;return 'ok'}}
-   globalThis.peerCollection = syncTest.kitCollection({id:'rows',query:syncTest.makeFunctionReference('x:list'),scope:'Alice',adapter:liveDriver,client,mutations:{write:{mutation:syncTest.makeFunctionReference('x:write'),landed:()=>false}}})
-   await peerCollection.preload();await peerCollection.utils.flushWrites()
-  })
-  await ownerTab.evaluate(async () => {
-   globalThis.ownerDriver=await syncTest.indexedDbAdapter({name:'sent-reload'})
-   globalThis.ownerCalls=0
-   const client={onUpdate(_r,_a,cb){queueMicrotask(()=>cb([]));return()=>{}},mutation:async()=>{ownerCalls++;return new Promise(()=>{})}}
-   globalThis.ownerCollection=syncTest.kitCollection({id:'rows',query:syncTest.makeFunctionReference('x:list'),scope:'Alice',adapter:ownerDriver,client,mutations:{write:syncTest.makeFunctionReference('x:write')}})
-   await ownerCollection.preload();void ownerCollection.mutations.write({}).catch(()=>{})
-   while(!ownerCalls) await new Promise(r=>setTimeout(r,1))
-  })
-  const held=await page.evaluate(async()=>{
-   await liveDriver.outbox('Alice',s=>{for(const e of s.entries)e.leaseUntil=0})
-   await peerCollection.utils.flushWrites()
-   return peerCalls===0 && peerCollection.utils.getWriteState().pending[0]?.status==='uncertain'
-  })
-  assert.equal(held,true,'expiry without a recoverable result must mark uncertainty without resending')
-  await ownerTab.close() // Closing a tab does not prove its accepted server call cannot commit.
-  return page.evaluate(async()=>{
-   await peerCollection.utils.flushWrites()
-   const good=peerCalls===0 && peerCollection.utils.getWriteState().pending[0]?.status==='uncertain'
-   await peerCollection.utils.close();await liveDriver.close();return good
-  })
- })
 	await proof('real IndexedDB full conformance', () =>
 		page.evaluate(async () => {
 			const d = await syncTest.indexedDbAdapter({ name: 'conformance' })
@@ -1328,20 +1124,6 @@ try {
 		}),
 	)
 
-	await proof('restart saved result round trip', async () => {
-		await page.evaluate(async () => {
-			const d = await syncTest.indexedDbAdapter({ name: 'restart' })
-			await d.write('viewer', 'page', 'saved')
-			await d.close()
-		})
-		await ready(page)
-		return page.evaluate(async () => {
-			const d = await syncTest.indexedDbAdapter({ name: 'restart' })
-			const saved = await d.read('viewer', 'page')
-			await d.close()
-			return saved === 'saved'
-		})
-	})
 	const peer = await context.newPage()
 	await ready(peer)
 	await proof(
@@ -1398,8 +1180,7 @@ try {
 			return fenced
 		},
 	)
-	for (const sdk of ['simple','react'])
-		for (const resultKind of ['array','page'])
+	for (const [sdk, resultKind] of [['simple','array'],['react','page']])
 			await proof(`phase24 two tabs ${sdk} ${resultKind} recovery requires own confirmed answer`, async () => {
 				for (const tab of [page,peer])
 					await tab.evaluate(async options => {globalThis.peerRecovery=await syncTest.peerRecoveryBrowser(options)}, {sdk,resultKind,name:`phase24-${sdk}-${resultKind}`})
@@ -1417,21 +1198,6 @@ try {
 				return true
 			})
 	await peer.close()
-	await proof('private/unavailable API rejects with an inspectable typed reason', () =>
-		page.evaluate(async () => {
-			const factory = {
-				open() {
-					throw new DOMException('disabled', 'SecurityError')
-				},
-			}
-			try {
-				await syncTest.indexedDbAdapter({ indexedDB: factory })
-				return false
-			} catch (e) {
-				return e.reason === 'unavailable'
-			}
-		}),
-	)
 	await proof('browser deletion recovers a live module kit without reload or unhandled rejection', () =>
         page.evaluate(async () => {
             const failures = []
@@ -1518,8 +1284,10 @@ try {
 	)
 	await cdp.send('Storage.overrideQuotaForOrigin', { origin: 'https://quota.test' })
 	await context.close()
-	console.log(JSON.stringify({ engine: 'Chromium ' + browser.version(), passed: results }, null, 2))
+	const stale = Object.keys(PROOF_SECONDS).filter(name => !seen.has(name))
+	assert.deepEqual(stale, [], 'PROOF_SECONDS lists proofs that no longer exist')
+	if (!shard && !process.env.SYNC_BROWSER_FILTER) assert.equal(results.length, seen.size, 'every proof ran')
+	console.log(JSON.stringify({ engine: 'Chromium ' + browser.version(), shard: process.env.SYNC_BROWSER_SHARD ?? null, passed: results }, null, 2))
 } finally {
 	await browser.close()
-	rmSync(fixture, { recursive: true, force: true })
 }

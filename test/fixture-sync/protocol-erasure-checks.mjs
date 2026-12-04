@@ -6,7 +6,9 @@ export async function protocolErasureChecks({context,ready,saveEvidence}) {
  const errors=[]
  peer.on('pageerror',e=>errors.push(e.message));eraser.on('pageerror',e=>errors.push(e.message))
  try {
- for(const protocol of [999,null,'future']) for(const method of ['purge','retire','otherScopes','freshPurge','freshOtherScopes']) {
+ // One cell per erasure entry point; each incompatible marker shape (newer, missing,
+ // non-numeric) is exercised at least once. Marker parsing itself is unit tested.
+ for(const [protocol,method] of [[999,'purge'],['future','retire'],[null,'otherScopes'],[null,'freshPurge'],['future','freshOtherScopes']]) {
   await ready(peer);await ready(eraser)
   const name='protocol-erasure-'+crypto.randomUUID()
   await peer.evaluate(async name=>{globalThis.erasurePeer=await syncTest.registryRecoveryBrowser({name});await erasurePeer.live();await erasurePeer.raw.write('B','private','previous-user');globalThis.erasureOld=erasurePeer.raw.withScopeEpoch('A',await erasurePeer.raw.scopeRegistry.epoch('A'))},name)
@@ -22,7 +24,7 @@ export async function protocolErasureChecks({context,ready,saveEvidence}) {
    }
    await a.outbox('B',s=>s.entries.push({id:'private-write',name:'x:write',args:'{"private":true}',fingerprint:'rows\nwrite',createdAt:Date.now()}))
    const r=indexedDB.open(name),raw=await new Promise((yes,no)=>{r.onsuccess=()=>yes(r.result);r.onerror=()=>no(r.error)})
-   await new Promise((yes,no)=>{const tx=raw.transaction('scopes','readwrite');const s=tx.objectStore('scopes');protocol===null?s.delete(['storage-protocol']):s.put(protocol,['storage-protocol']);tx.oncomplete=yes;tx.onabort=()=>no(tx.error)})
+   await new Promise((yes,no)=>{const tx=raw.transaction('scopes','readwrite');const s=tx.objectStore('scopes');if(protocol===null)s.delete(['storage-protocol']);else s.put(protocol,['storage-protocol']);tx.oncomplete=yes;tx.onabort=()=>no(tx.error)})
    raw.close()
    try {
     if(method.startsWith('fresh')) {

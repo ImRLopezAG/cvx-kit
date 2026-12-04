@@ -290,8 +290,11 @@ validators trigger initialization when constructed, or when Convex exports
 args/returns if those validators are getters. Per-table and edge checks remain
 lazy. A registry used only inside handler bodies can therefore fail on the first
 call instead of at push, and a test that does not use relations passes with a
-broken registry. Call `verifyRelations(relations)` in the schema module, as part
-of declaring every registry. See [Registry capture](querying.md#registry-capture-and-private-dtos).
+broken registry. Run `verifyRelations(relations)` in a test so CI fails on a
+broken registry. Do not call it in the schema module: it builds every table and
+edge of the registry, and Convex evaluates the schema module on every call of a
+function whose module imports it. See [Registry capture](querying.md#registry-capture-and-private-dtos)
+for the test and for what still fails only at first use.
 
 A table boundary's `table`, `schema`, `publicDto` and the other derived members are built on first read. An object spread copies them, so `{ ...table, table: other }` is a working boundary with one member replaced; it builds every boundary of that table at the spread. Before 2.0, the earliest prerelease dropped them in a spread, and the copy failed at first use in relations (`Expected matching discriminated union boundaries`). See [Replacing a member](table.md#replacing-a-member).
 
@@ -319,6 +322,14 @@ handler: async (ctx, { id }) => {
 },
 ```
 
+How to find them before deploy: run the codemod, whose informational `return-unprojected` check lists the return paths it can see (described under the codemod's checks below), and search the function modules for handlers that return a document, a spread of one, or a list of them:
+
+```sh
+rg -n -t ts -e '(return|=>)\s*(await\s+)?ctx\.db\.(get|query)\(' -e 'return \{\s*\.\.\.' -e '\(\{\s*\.\.\.\w+' convex
+```
+
+The first pattern finds a handler that returns `ctx.db.get(...)` or a query result directly; the second finds `return { ...row, extra }`; the third finds `rows.map((row) => ({ ...row, ... }))`. Then check each hit against its function's `returns`: a hit is a problem when the returned object has a key that `returns` does not declare. The patterns miss a row returned through a variable (`const row = await ctx.db.get(id); return row`), so also read the handlers whose `returns` is a public DTO or a `pick` of a table, and call each such function once in a convex-test test.
+
 What to do: return `toPublicDto(row)` for table rows, or build the object with the declared fields (`schema.pick(...)` gives the shape; pick the values yourself). A `returns` schema with a transform is rejected when the validators are exported. A `transform` or `pipe` schema reused as a contract `result` type-checks, so declare results with their output types (see [Transforms](k.md#transforms)). Refinements on a `returns` schema do not run. `returns` must be a schema (`k.object(...)`, `v.object(...)`, `documents.publicDto`), not a plain field object.
 
 With `skipConvexValidation: true` nothing checks a function's `returns`: Convex's own check is off and the kit does not parse return values. v1 parsed them in that mode. If a function relied on that, validate the value in the handler (`schema.parse(result)`) or leave Convex validation on.
@@ -336,6 +347,26 @@ kTable('items', { code: k.string().toUpperCase() })
 ```
 
 What to do: replace type-preserving transforms with `trim`/`toLowerCase`/`toUpperCase`/`overwrite`. Move type-changing transforms into function args (v1 stored a transformed field as its input type anyway).
+
+### Shapes whose native validator is wider
+
+Convex receives a native validator built from each `k` schema. For most shapes it describes exactly what the schema accepts. For the shapes below it accepts more, so Convex's own check and `npx convex function-spec` show a wider type than the schema. One app saw 9 of its 1,055 function validators change this way. Diff the function spec before and after the migration to find them (see the [verification checklist](#verification-checklist)).
+
+In `args`, the kit runs the schema's own checks after Convex's structural check, so the value is still checked at parse time. In `returns`, only Convex's native check runs (see [Return values](#return-values-are-not-parsed-or-stripped)), so a wider validator there means the extra precision is not checked at all.
+
+| `k` shape                                                                                                      | Native validator                                                               | Still checked at parse time (`args`, `parse`)                              | To keep precision                                                                                 |
+| -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `k.custom<T>(guard)`, including a guard that runs a Zod union (`(value) => zodUnion.safeParse(value).success`) | `v.any()`                                                                      | The guard only; with no guard, nothing                                     | Declare `T` in `k`: `k.union([...])` or `k.discriminatedUnion('kind', [...])`                     |
+| A `k.union` with a `k.custom()`, `k.any()` or `.catch(...)` member                                             | `v.union(...)` with a `v.any()` member, which accepts any value                | Each member's own checks; a member without checks accepts anything         | Replace that member with its `k` shape                                                            |
+| `k.json()`                                                                                                     | A union of the scalars, `v.array(v.any())` and `v.record(v.string(), v.any())` | JSON compatibility at every depth                                          | Declare the structure with `k.object`, `k.array` and `k.record`                                   |
+| `k.jsonObject()` (an open object with any keys)                                                                | `v.any()`                                                                      | A plain object of JSON values whose keys follow Convex's object rule       | Declare the fields with `k.object({...})`, or use `k.record(k.string(), value)` for open keys     |
+| `k.record(key, value)` where `key` is a string schema with checks (`.regex`, `.min`)                           | `v.record(v.string(), value)`                                                  | The key checks and the [record key rule](#record-keys-follow-convexs-rule) | For a known key set, use a `k.enum` key (an object with one field per value) or `k.partialRecord` |
+| `k.tuple([...])`                                                                                               | `v.array(v.union(...))`                                                        | Positions and length                                                       | See [Tuples](#tuples)                                                                             |
+| `.catch(value)` on an argument                                                                                 | `v.any()` on the input side                                                    | The wrapped schema in full; a failure gives the fallback                   | Remove `.catch` where Convex should reject the value                                              |
+
+Scalar checks (`.email()`, `.regex()`, `.min()`, `.refine()`) also stay out of the native validator: `k.string().email()` is `v.string()`. They run at parse time in `args` and never in `returns`.
+
+`k.bytes()` goes the other way. v1's `z.instanceof(ArrayBuffer)` exported `v.any()`; `k.bytes()` exports `v.bytes()`. A handler whose `returns` uses it and that returned anything other than an `ArrayBuffer` passed v1 and now fails Convex's return validation. Return an `ArrayBuffer`.
 
 ### Ids outside kit boundaries
 
@@ -380,6 +411,23 @@ documents.updateSchema.parse({}) // → {}
 ```
 
 What to do: nothing, unless code relied on a patch resetting fields to their defaults; set those fields explicitly.
+
+To find the call sites, list every partial schema built from a table or object (`updateSchema`, `update(...)`, `tools.update`, `.partial(...)`):
+
+```sh
+rg -n -t ts -e '\.updateSchema\b' -e '\.partial\(' -e '\.tools\.update\b' -e "\.update\((['\"]|\))" convex src
+```
+
+For each hit whose parsed value reaches `ctx.db.patch` or `ctx.db.replace`, check whether a field the caller can omit has a `.default(...)`. If the old code relied on that default being written, fill it in the patch:
+
+```ts
+await ctx.db.patch(id, {
+	...documents.insertSchema.pick('reviewState').parse({}),
+	...documents.updateSchema.parse(input),
+})
+```
+
+`insertSchema.pick(...)` keeps the fields' defaults, so parsing `{}` returns `{ reviewState: 'draft' }`; the caller's own values win because they are spread last.
 
 ### Tables take a plain field object
 
@@ -770,6 +818,7 @@ The report holds `packagesWithoutKit` (skipped package directories), `summary` (
 | `number-now-accepts-nan`     | informational, with `--native-number-bounds`: `k.number()` now accepts `NaN` and infinities                                                                                                                                                   | Add `.finite()` where the value must be finite.                                                                                                 |
 | `check-options-by-reference` | informational: a check's options object is passed by reference, so an `error` key inside it was not renamed                                                                                                                                   | Nothing for a string `error`; replace a function-valued `error` with `message`.                                                                 |
 | `table-spread`               | informational: a table boundary is spread (`{ ...table, table: other }`)                                                                                                                                                                      | Nothing; the spread builds every boundary of that table.                                                                                        |
+| `return-unprojected`         | informational: a handler of a function that declares `returns` returns a document read (`db.get`, `.first()`, `.collect()`, …), a spread or `Object.assign`                                                                                   | Return only the fields `returns` declares: build the object or project the row (`toPublicDto(row)`); 2.x rejects extra fields.                  |
 | `strict-on-reference`        | `--restore-strict`: the object was strict through a reference (`Base.strict()`)                                                                                                                                                               | Add `.strict()` to the `k` schema by hand.                                                                                                      |
 | `strict-unpaired`            | `--restore-strict`: no current object matches a strict object at the ref (its fields changed or it moved)                                                                                                                                     | Find the object and add `.strict()` by hand.                                                                                                    |
 | `strict-ambiguous`           | `--restore-strict`: several objects share the strict object's fields, so it cannot tell which was strict                                                                                                                                      | Decide by hand from the reported base line.                                                                                                     |
@@ -797,6 +846,10 @@ The deprecated `--no-strip-parsed` flag has no effect on output. Re-running the 
 
 The informational `check-options-by-reference` marks a check whose options object is passed by reference (`refine(fn, options)`): the codemod rewrites an inline `error: '…'` to `message: '…'` but cannot see inside a reference. `k` accepts `error` as a string alias of `message`, so such options keep working; a function-valued `error` throws at declaration.
 
+The informational `return-unprojected` marks each return path of a function that declares `returns` whose handler visibly returns a database document or a spread instead of an object of explicit fields, because 2.x rejects the extra fields that v1 stripped (see [Return values are not parsed or stripped](#return-values-are-not-parsed-or-stripped)). It rewrites nothing. A function is an object literal with `handler` and `returns` passed to a call, so plain, custom, kit and Effect builders are covered alike; a `returns` of `v.any()` or `k.any()` is skipped. The handler is a function or method there, a local function it names, or the function arguments of a wrapper call (`Effect.fn(function* …)`). A returned value is flagged, after `await`, `yield*` and type assertions, when it is `<…>db.get(…)`, `.first()`, `.unique()`, `.collect()`, `.take(…)` or `.paginate(…)` on a chain through `db` or a `.query(…)` call (followed through local constants), `Object.assign(…)`, an object literal with a spread, `.filter(…)` or `.slice(…)` of a flagged value, `.map(callback)` whose callback returns one, a local variable initialised to one, either branch of `?:`, `??`, `||` or `&&`, an array element, or what a function passed to `Effect.*(…)` returns. A spread is not flagged when its argument is an object literal of explicit fields, a projection call (`pick`, `project…`, `to…Dto`, `toPublic…`) or a local constant of one. Any other call counts as a projection, such as `toPublicDto(row)` or the kit's querying engine (`querying(ctx).tasks.paginate(args)`), which returns the declared groups.
+
+The check reads syntax only. False positives: `returns` declares the whole document (`table.schema`, or `v.union(v.null(), rowValidator)`), a spread whose fields all match `returns`, an object with `handler` and `returns` passed to a call that is not a function builder, and `.paginate(…)` results that `returns` describes with `paginationResultValidator`. False negatives: a document nested under an explicit property (`{ row }`), values built by a helper function that is not named in the handler (`return loadRow(ctx, id)`), `ctx.runQuery` results, `let` reassignments, destructured bindings, `Promise.all`, reads through other APIs (convex-helpers `getAll`, a wrapped reader held in a parameter), Effect `.pipe(…)` chains, contract handlers whose `result` is declared outside the definition object, and any document that reaches the return through a call the check treats as a projection. Run the app's tests against each reported function, or project it.
+
 The informational `table-spread` marks a spread of a table boundary (`{ ...table, table: other }`). It works in 2.0 (see [Replacing a member](table.md#replacing-a-member)) and builds every boundary of that table at the spread.
 
 Limits:
@@ -807,7 +860,7 @@ Limits:
 - Table callbacks are moved into field expressions only when every later argument is syntactically free of side effects. Otherwise `table-callback-complex` holds the declaration so callback evaluation order is preserved.
 - Across files the codemod knows only the files of the run. It resolves imports between them through relative paths, `tsconfig` path aliases and workspace packages (`workspaces` in `package.json` or `pnpm-workspace.yaml`) when it learns which imports are tables or `k` schemas. An imported schema outside the run is unproven: kit function `args` and `returns` are reported once per property as `zod-foreign-schema` without getters; kit contract entries are reported too. The surrounding object, statement and shared locals are rewritten, leaving only the foreign value for manual replacement. A builder that stays on Zod is left alone. A function with a proven `k` args or returns schema also reports its foreign sibling unless its builder stays on Zod. Foreign object fields are reported as `zod-foreign-schema` too. Replace each reported foreign value with a local `k` schema; no rerun is needed. Foreign fields alone do not count as declarations left or reduce the mechanical share; declarations held for other reasons still count. Type helpers are reported too.
 - `insert({ a: true })` and `update({ a: true })` call sites on table boundaries are not rewritten or reported; the typecheck finds them. Change them to `insert('a')`.
-- It does not change behaviour that the code depends on: return stripping, `ZodError` readers, async refinements and branded ids on input are yours to fix.
+- It does not change behaviour that the code depends on: return stripping, `ZodError` readers, async refinements and branded ids on input are yours to fix. `return-unprojected` lists the handlers whose return values likely relied on stripping.
 
 ## Migration order
 
@@ -880,11 +933,30 @@ The benchmark record is `docs/benchmarks/validators.md` in the repository. On on
 
 ## Cursor migration
 
-Set `CVX_QUERY_CURSOR_SECRET` to 64 hex characters from 32 random bytes for a
-single-key setup. The rotation pair `CVX_QUERY_CURSOR_KEYS_JSON` and
-`CVX_QUERY_CURSOR_CURRENT_KEY_ID` takes precedence and still accepts existing
-128-character hex keys, and 64-character ones. A partial rotation configuration fails closed.
-To rotate a single secret, list it under the key ID `default` in the rotation keys.
+Use the single secret. Set `CVX_QUERY_CURSOR_SECRET` to 64 hex characters
+from 32 random bytes. This is the recommended setup.
+
+The rotation pair is `CVX_QUERY_CURSOR_KEYS_JSON` and
+`CVX_QUERY_CURSOR_CURRENT_KEY_ID`. If either is set, the kit reads only the
+pair and ignores `CVX_QUERY_CURSOR_SECRET`. The kit logs a warning (once per loaded module instance; Convex may load modules again for later calls, so it can repeat) when
+both forms are set. A partial pair fails closed. The pair accepts 64- and
+128-character hex keys.
+
+To switch from the pair to the single secret, delete both pair variables. Do
+not keep them next to the secret. Each cursor records the key ID that sealed
+it, and the single secret has the key ID `default`. After the switch, a cursor
+opens only if it was sealed under the key ID `default` with the same key. All
+other outstanding cursors fail with `CursorError` (`invalid-cursor`), so clients restart
+pagination. To keep old cursors working, stay on the pair during a rotation:
+add the new key, point `CVX_QUERY_CURSOR_CURRENT_KEY_ID` at it, and keep the
+old key in `CVX_QUERY_CURSOR_KEYS_JSON` until its cursors are no longer needed.
+To rotate away from a single secret, list it under the key ID `default` in the
+pair.
+
+Check it on the deployment. After you change these variables, run one
+paginated query and request its second page with the returned cursor. A local
+seal and open round trip does not prove which keys the deployment loaded. If
+the deployment logs the warning above, the pair is still set.
 
 Await `querying.cursorCodec(ctx, options).seal(payload)` and `.open(token)`.
 They now return `Promise<string>` and `Promise<SchemaOutput>`. Schema callbacks
@@ -894,6 +966,35 @@ Finished child pages return `continueCursor: ""`; sending it back rejects before
 row reads. Root pages still return sealed cursors, including finished pages.
 
 A background job that stores a kit cursor in a table and resumes from it (an
-export, a backfill) holds a previous-format token after the upgrade. Its next
-run throws `CursorError`. Let such jobs finish before deploying, or catch
-`CursorError` in the job and restart it from the beginning.
+export, a backfill) holds a previous-format token after the upgrade. Let such
+jobs finish before deploying, or catch the failure in the job and restart it
+from the beginning.
+
+The engine runs only in query functions, so the job reads its pages through
+`ctx.runQuery`. Inside that query, a previous-format cursor makes `paginate`
+reject with `CursorError` (`code: 'invalid-cursor'`, message `Invalid cursor`)
+before any row is read. What reaches the job depends on the query:
+
+- If the query projects engine failures with `queryFailureContract` (see
+  [Transporting engine failures](client-failures.md#transporting-engine-failures)),
+  the job gets a `ConvexError` whose `data` is
+  `{ _tag: 'DeclaredFailure', version: 1, code: 'invalid-cursor', message: 'Invalid cursor', details: {} }`.
+- If it does not, `decodeFailure` returns `UnknownFailure`, and the job cannot
+  tell an old cursor from any other failure. Add the projection first.
+
+```ts
+import { decodeFailure, queryErrors } from 'cvx-kit/errors'
+
+let page
+try {
+	page = await ctx.runQuery(internal.exports.page, { cursor: job.cursor })
+} catch (error) {
+	const failure = decodeFailure(error, queryErrors)
+	if (failure._tag !== 'DeclaredFailure' || failure.code !== 'invalid-cursor') throw error
+	page = await ctx.runQuery(internal.exports.page, { cursor: null }) // start over
+}
+```
+
+`internal.exports.page` stands for the app's own page query. Restarting reads
+the earlier rows again, so the job must tolerate repeats or clear its partial
+output before it continues.

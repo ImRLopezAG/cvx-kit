@@ -10,6 +10,45 @@ minor release. Minor releases add compatible features; patches contain
 compatible fixes. Every release tag
 gets a GitHub Release whose notes are this file's matching section.
 
+## [2.0.2] - 2026-12-04
+
+Fixes and guide corrections from the first application moved onto 2.0.1.
+
+### Fixed
+
+- `usePaginatedList` returned a new `rows` array, `failure` object and
+  `fetchNextPage` function on every render, so grids that memoise on them
+  re-ran each time. They now keep their reference until the data or the
+  pagination state changes. Rows of pages that did not change keep their
+  identity.
+- When both the rotation pair (`CVX_QUERY_CURSOR_KEYS_JSON`,
+  `CVX_QUERY_CURSOR_CURRENT_KEY_ID`) and `CVX_QUERY_CURSOR_SECRET` are set, the
+  kit logs a warning, once per loaded module instance (Convex may load
+  modules again for later calls, so it can repeat). The pair is still the one used, as
+  before; the single secret was ignored silently.
+
+### Added
+
+- The `cvx-kit-codemod-v2` codemod reports `return-unprojected`: a handler
+  that declares `returns` and visibly returns a database document or a spread
+  of one. Extra fields fail native return validation in 2.x. The check reads
+  syntax only and rewrites nothing; the migration guide lists what it misses.
+
+### Guides
+
+- Run `verifyRelations(relations)` in a test, not in the schema module, where
+  it ran on every function load.
+- The single cursor secret is the recommended setup. To switch from the pair,
+  delete both pair variables; check the change on the deployment with a
+  second page of a paginated query.
+- New sync section for apps with record-level permissions: which data fits a
+  kit collection, which should stay on plain Convex hooks, and what to purge
+  on sign-out and organisation switch.
+- Migration guide: which schema shapes give Convex a wider validator than the
+  schema accepts, how to find `.partial()` call sites that relied on filled
+  defaults, how to find handlers returning whole documents, and how a
+  background job catches an old-format cursor and restarts.
+
 ## [2.0.1] - 2026-12-04
 
 This is the first stable 2.x release. **2.0.0 is skipped.**

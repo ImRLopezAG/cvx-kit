@@ -25,19 +25,34 @@ loaded when the schema is built, and only for tables read through the kit's own
 table objects. A registry that is used only inside handler bodies, in an app
 whose schema module does not import it, fails on the first call instead.
 
-Call `verifyRelations(relations)` in the schema module. Treat this as part of
-declaring a registry, not as an option: without it, whether a mistake fails the
-push depends on the order in which modules happen to load, and tests that do not
-use relations pass with a broken registry.
+Run `verifyRelations(relations)` in a test, once for each registry:
 
 ```ts
-// convex/schema.ts
+import { test } from 'vitest'
 import { verifyRelations } from 'cvx-kit/relations'
 import { relations } from './relations'
 
-verifyRelations(relations)
-export default defineSchema({ ... })
+test('the relation registry is valid', () => verifyRelations(relations))
 ```
+
+Do not call it in the schema module. `verifyRelations` runs the declaration
+callback, builds every table of the registry (native table, field validators,
+public DTO), checks every edge's field types and indexes, and serialises all of
+it into the registry identity. Convex evaluates a module's whole import graph on
+every function call, so in the schema module this work runs on every call of a
+function whose module imports the schema, directly or through a shared helper.
+Without the call, a function builds only the tables its own validators and
+queries reach.
+
+What the test does not replace: a mistake no longer fails the push unless the
+push reaches it some other way. Without the call, the push still runs the
+declaration callback and the table-name and relation structure checks when the
+schema reads a kit table's `.table` and the relations module is already loaded.
+Function validators built at push still build the tables they use. Everything
+else fails lazily, at first use: a table's own checks when a validator, helper
+or query first reaches it, and an edge's field types and indexes when a query
+first selects that relation. A registry used only inside handler bodies fails on
+the first call. The test catches all of these in CI.
 
 When a push fails on a registry mistake without that call, Convex names the
 first module it analysed and the stack ends at the table read that triggered
@@ -49,9 +64,8 @@ use: schema helpers, an engine read, or a selected relation that reaches it,
 including a through relation's junction. Each edge's field types and indexes
 are checked on its first read. Eager function validators initialize their
 registry when built; getter validators do so when Convex exports args or returns.
-`verifyRelations(relations)` forces initialization and every deferred check;
-call it immediately after `defineRelations` for declaration-time errors in a
-test or startup check. Registry identity and metadata remain unchanged.
+`verifyRelations(relations)` forces initialization and every deferred check.
+Registry identity and metadata remain unchanged.
 A table's private DTO
 schemas are built when projection first needs that table, then reused within
 the registry. Helper schemas (`paginationOpts`, `pageDto`, `filters`) are
@@ -326,21 +340,45 @@ Declare this engine once at module scope. It serves every registered table;
 Table fields, indexes, DTOs, and relationship metadata come from the schema and
 relation registry. No per-table engine declaration is needed.
 
-The engine loads cursor keys internally when pagination first runs. Set
-`CVX_QUERY_CURSOR_SECRET` to exactly 64 hexadecimal characters generated from
-32 random bytes. Short, non-hex or other lengths fail with `CursorConfigurationError`.
-Length checks cannot establish entropy, so use a cryptographic random generator.
-For rotation, set `CVX_QUERY_CURSOR_KEYS_JSON` to a JSON object mapping key IDs to 64 or 128
-hexadecimal characters (32 or 64 secret bytes), and `CVX_QUERY_CURSOR_CURRENT_KEY_ID` to the ID
-used for new tokens. If either rotation variable is present, both must be valid;
-they take precedence over the single secret. Existing 128-character keys remain valid.
-To rotate away from a single secret, list it under the key ID `default` next to the new key.
-Cursors sealed with the single secret then keep opening.
-These are server environment variables, shared by all
-tables. Generate real secrets outside query execution and configure them through
-Convex environment settings; never put them in client arguments, source, or logs.
-Keep prior keys during rotation to preserve existing cursors. Changing environment
-configuration requires the engine to reload with the new deployment configuration.
+The engine loads cursor keys internally when pagination first runs. The
+recommended setup is one secret: set `CVX_QUERY_CURSOR_SECRET` to exactly 64
+hexadecimal characters generated from 32 random bytes. Short, non-hex or other
+lengths fail with `CursorConfigurationError`. Length checks cannot establish
+entropy, so use a cryptographic random generator.
+
+For rotation, set the pair instead. `CVX_QUERY_CURSOR_KEYS_JSON` is a JSON
+object mapping key IDs to 64 or 128 hexadecimal characters (32 or 64 secret
+bytes). `CVX_QUERY_CURSOR_CURRENT_KEY_ID` is the ID used for new tokens. If
+either pair variable is set, both must be valid. The pair takes precedence: when
+it is set, `CVX_QUERY_CURSOR_SECRET` is ignored, and the kit logs a warning if both forms are set (once per loaded
+module instance; Convex may load modules again for later calls, so it can
+repeat). The warning names the variables, never their
+values.
+
+Each cursor records the key ID that sealed it. A cursor opens only while that
+key ID is still configured with the same key. The single secret always has the
+key ID `default`.
+
+- To rotate, stay on the pair. Add the new key, point
+  `CVX_QUERY_CURSOR_CURRENT_KEY_ID` at it, and keep the old key until its
+  cursors are no longer needed. Removing a key rejects its cursors.
+- To rotate away from a single secret, list it under the key ID `default` next
+  to the new key. Cursors sealed with the single secret then keep opening.
+- To switch from the pair to the single secret, delete both pair variables.
+  Leaving them set keeps the pair in use. After the switch, only cursors sealed
+  under the key ID `default` with the same key keep opening. Other outstanding
+  cursors fail with `CursorError` (`invalid-cursor`), so clients restart pagination.
+
+These are server environment variables, shared by all tables. Generate real
+secrets outside query execution and configure them through Convex environment
+settings; never put them in client arguments, source, or logs. Changing
+environment configuration requires the engine to reload with the new deployment
+configuration.
+
+Check it on the deployment after any change. Run one paginated query, then
+request its second page with the returned cursor. A local seal and open round
+trip does not show which keys the deployment loaded. If the deployment logs the
+warning above, the pair is still set.
 
 Engine declaration and auth registration do not read these variables. Missing or
 invalid configuration fails pagination before database reads. The codec's format

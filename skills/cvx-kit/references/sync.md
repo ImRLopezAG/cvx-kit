@@ -315,6 +315,29 @@ Saved data is historical, **not evidence of current authorisation**. Scope is a 
 
 `getState()` and `getWriteState()` return stable snapshots with matching subscriptions. The utils are function-valued properties: pass `utils.subscribeState` / `utils.getState` directly to `useSyncExternalStore` without binding. Read state changes alongside collection publication. `persistenceError` is separate from network/read errors.
 
+## Apps with record-level permissions
+
+A kit collection keeps a copy of a query's rows on the device. Four facts decide whether that fits data that is protected record by record:
+
+- **Saved rows show before the server answers.** On open, the collection shows the rows saved on this device with read status `historical`. A fresh server answer replaces them. Offline, they stay on screen until the device reconnects.
+- **The server's answer decides what stays.** A row the server no longer returns disappears when that answer arrives. When the server refuses the query (by default, any server query error), the kit hides the query's rows and erases its saved snapshot.
+- **Saved rows stay on the device** until a refusal, `kit.purge()` or scope retirement removes them, or retention drops them (by default 7 days after last use, or when the `retention` budget is full). `setScope(null)`, sign-out, `utils.release()` and `kit.close()` do not erase them.
+- **The scope is the only boundary between viewers.** Saved rows are stored per scope, and the kit cannot tell by itself that the viewer or organisation changed. The host must change the scope when either changes, and when the effective grants change if rows depend on them.
+
+Data that fits: lists the viewer keeps access to while the scope stays the same, such as the records every member of the organisation can read, or the viewer's own records. If one of them drops out of the list, it disappears at the next server answer.
+
+Data that does not fit: records whose access can be revoked one at a time (a shared document, a per-record access list), where even a brief stale view is unacceptable. After such a revocation, a fresh page load shows the saved copy until the server answers, and an offline device keeps showing it until it reconnects. Read these records with plain Convex hooks (`useQuery`, or `usePaginatedList` from `cvx-kit/react` for a kit-engine paginated query), which keep nothing on the device.
+
+Exits that must purge:
+
+- **Sign-out:** `await kit.purge()` while the departing viewer's scope is still current, then `await kit.setScope(null)`. See the sign-out recipe in [Confirm the viewer](#confirm-the-viewer-before-opening-a-scope); it also covers a page unload before the purge finishes (`adapter.purge(scope)` on the next start).
+- **Organisation switch:** the same order, `await kit.purge()` then `await kit.setScope(null)`, then confirm the new viewer and open the new scope. `setScope` alone leaves the old organisation's saved rows on the device. With `openedScopeRegistry`, `await device.purgeOtherScopes({ keep: confirmedScope })` in the confirmed `beforeScope` removes every other scope instead (see [ordered scope cleanup](#storage-readiness-and-ordered-scope-cleanup)).
+- With `lastKnownScope`, also call its `clear()` on both exits.
+
+`kit.purge()` deletes queued writes too, and their callers reject with `WRITES_PURGED`. Check `getWriteState().pendingCount` first and warn the user.
+
+The benefit is that first rows can arrive sooner, mainly on slow links. In the browser measurements above, saved rows appeared about 40 ms before plain hooks' rows at a 50 ms round trip and about 85 ms before at 80 ms, and not earlier at 20 ms. With a backend that answers at once, live rows arrived about 31 ms later than with plain hooks.
+
 ## Storage readiness and ordered scope cleanup
 
 `adapter` accepts a concrete adapter or a Promise. `openedScopeRegistry({ adapter, deployment })` accepts either too: its `adapter` stays concrete for concrete inputs and is Promise-compatible for promised inputs, so registry users need no top-level await. `indexedDbAdapter()` is lazy: calling it in a module or during server rendering does not access IndexedDB. Collection use (or explicit scope/storage lifecycle work) starts initialization. Declaring and closing an unused kit leaves its supplied storage and channel untouched. Saved rows can render as soon as the adapter resolves; they do not wait for Convex authentication on the fresh-load path above.

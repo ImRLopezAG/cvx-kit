@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import { useQueries } from 'convex/react'
 import {
 	getFunctionName,
@@ -109,9 +109,18 @@ export function usePaginatedList<
 	>
 	state = reconcilePagination(state, results)
 	const errors = options.errors ?? queryErrors
-	let failure = state.error ? decodeFailure(state.error, errors) : undefined
-	// Both the explicit decoder and the fixed query contract must validate the actual transported envelope.
-	const queryFailure = state.error ? decodeFailure(state.error, queryErrors) : undefined
+	const error = state.error
+	// Decoded once per error so consumers memoising on `failure` see a stable reference.
+	const decoded = useMemo(
+		() =>
+			error
+				? // Both the explicit decoder and the fixed query contract must validate the actual transported envelope.
+					{ failure: decodeFailure(error, errors), queryFailure: decodeFailure(error, queryErrors) }
+				: undefined,
+		[error, errors],
+	)
+	let failure = decoded?.failure
+	const queryFailure = decoded?.queryFailure
 	const invalid =
 		state.error &&
 		failure?._tag === 'DeclaredFailure' &&
@@ -123,6 +132,19 @@ export function usePaginatedList<
 		failure = undefined
 	}
 	if (state !== stored) setState(state)
+	// reconcilePagination returns the same state object while results are unchanged; any real change
+	// (page data, added interval, split, reset, restart, failure) is a new state and so a new view.
+	const view = useMemo(() => paginationView(state), [state])
+	const currentEpoch = state.epoch
+	const fetchNextPage = useCallback(
+		() =>
+			setState((previous) =>
+				previous.epoch === currentEpoch && previous.identity === identity
+					? nextPagination(previous)
+					: previous,
+			),
+		[currentEpoch, identity],
+	)
 	// Recovery runs first. A boundary unmount releases useQueries subscriptions even
 	// when the render-phase state update above cannot commit because this render throws.
 	if (
@@ -130,8 +152,6 @@ export function usePaginatedList<
 		(options.onFailure === 'throw' || (invalid && options.onInvalidCursor === 'throw'))
 	)
 		throw state.error
-	const view = paginationView(state)
-	const currentEpoch = state.epoch
 	return {
 		...view,
 		// SAFETY: the controller concatenates unmodified elements from this query's validated page DTOs.
@@ -141,11 +161,6 @@ export function usePaginatedList<
 		failure: failure as FailureOf<Contract> | undefined,
 		error: state.error,
 		resetKey: `${identity}:${state.restarted ? 1 : 0}`,
-		fetchNextPage: () =>
-			setState((previous) =>
-				previous.epoch === currentEpoch && previous.identity === identity
-					? nextPagination(previous)
-					: previous,
-			),
+		fetchNextPage,
 	}
 }

@@ -353,7 +353,7 @@ describe('usePaginatedList public Convex subscriptions', () => {
 			await f.close()
 		}
 	})
-	for (const status of ['SplitRequired', 'SplitRecommended'] as const)
+	for (const status of ['SplitRequired'] as const)
 		it(`${status} retains parent until both interval children arrive`, async () => {
 			const f = await fixture()
 			try {

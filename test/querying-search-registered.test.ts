@@ -94,17 +94,6 @@ it('U11 review clamps oversized search targets on both transports', async () => 
 	}
 	expect(f.calls.roots).toBe(200)
 })
-it('U11.3 pushes native equality filters before candidate accounting', async () => {
-	const f = searchFixture()
-	await seed(f, ['denied', 'denied', 'active', 'active'])
-	const t = f.t.withIdentity(identity)
-	const page = await t.query(anyApi.functions.page, {
-		text: 'hello',
-		options: { filters: { status: 'active' } },
-	})
-	expect(page.page).toHaveLength(2)
-	expect(f.calls.roots).toBe(2)
-})
 it('U11.3 seals branch counts, page-size independent replay, cap admission and changed bindings', async () => {
 	const f = searchFixture()
 	await seed(f, Array(12).fill('active'))

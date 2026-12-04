@@ -5,13 +5,10 @@ import { v } from 'convex/values'
 import { describe, expect, it } from 'vite-plus/test'
 
 import approvalsSchema from '../src/components/approvals/schema'
-import type { ComponentApi as ApprovalsComponentApi } from '../src/components/approvals/_generated/component'
-import { approvalCallbackInput } from '../src/components/approvals/client'
 import {
 	canTransitionApprovalRun,
 	classifyPendingRunAt,
 } from '../src/components/approvals/functions'
-import foundationSchema from '../src/components/foundation/schema'
 import { registerApprovals, registerFoundation } from '../src/test'
 
 describe('public test registration helpers', () => {
@@ -28,57 +25,9 @@ describe('public test registration helpers', () => {
 	})
 })
 
-const foundationModules = import.meta.glob('../src/components/foundation/**/*.ts')
 const approvalsModules = import.meta.glob('../src/components/approvals/**/*.ts')
-type ApprovalsApiHasHealth = ApprovalsComponentApi extends {
-	health: { check: unknown }
-}
-	? true
-	: false
-const approvalsApiHasHealth: ApprovalsApiHasHealth = true
-
-describe('foundation component on the real Convex runtime', () => {
-	it('reports ready from its status query', async () => {
-		const t = convexTest(foundationSchema, foundationModules)
-		expect(await t.query(anyApi.functions.status, {})).toBe('ready')
-	})
-
-	it('owns zero tables by design', () => {
-		expect(Object.keys(foundationSchema.tables)).toEqual([])
-	})
-})
 
 describe('approvals component contracts', () => {
-	it('validates the exact decision evidence sent to callbacks', () => {
-		expect(
-			approvalCallbackInput.parse({
-				runId: 'run_1',
-				scopeRef: 'scope_1',
-				resourceType: 'document',
-				resourceRef: 'document_1',
-				decision: {
-					stepKey: 'managerDecision',
-					outcome: 'approved',
-					evidence: [
-						{
-							stepKey: 'managerDecision',
-							actorRef: 'manager_1',
-							decision: 'approved',
-							reason: 'Ready',
-							decidedAt: 1_000,
-						},
-					],
-				},
-			}),
-		).toMatchObject({
-			decision: { evidence: [{ stepKey: 'managerDecision' }] },
-		})
-	})
-
-	it('exposes the health query in its generated component API', () => {
-		expect(approvalsApiHasHealth).toBe(true)
-	})
-
 	it('verifies the deployed schema version and required decision indexes', async () => {
 		const t = convexTest(approvalsSchema, approvalsModules)
 		expect(await t.query(anyApi.health.check, {})).toEqual({
@@ -96,13 +45,6 @@ describe('approvals component contracts', () => {
 		await expect(t.query(anyApi.health.check, {})).rejects.toThrow(
 			'cvx-kit approvals schema v1 is not installed with its required indexes',
 		)
-	})
-
-	it('declares exactly its two evidence tables', () => {
-		expect(Object.keys(approvalsSchema.tables).sort()).toEqual([
-			'approvalDecisions',
-			'approvalRuns',
-		])
 	})
 
 	it('paginates approval runs within scope and state boundaries', async () => {

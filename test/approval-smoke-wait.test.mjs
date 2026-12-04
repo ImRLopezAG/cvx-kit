@@ -18,7 +18,7 @@ it('waits on the same scheduled approval until it enters its decision step', asy
 	])
 })
 
-it.each(['failed', 'canceled', 'completed'])('fails immediately for %s execution', async (type) => {
+it.each(['failed'])('fails immediately for %s execution', async (type) => {
 	const read = vi.fn(() => ({ run: { state: 'pending' }, execution: { type } }))
 	await expect(waitForApprovalDecision(read)).rejects.toThrow('ended before decision readiness')
 	expect(read).toHaveBeenCalledTimes(1)

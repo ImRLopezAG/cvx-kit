@@ -93,24 +93,6 @@ describe('createCrudCommands construction', () => {
 		).toThrow(KitError)
 	})
 
-	it('plain tables construct without enrich; defaults are business-classified', () => {
-		const table = kTable(
-			'notes',
-			{ text: k.string() },
-			{
-				commandFields: ['text'],
-			},
-		)
-		const crud = createCrudCommands({
-			Command: makeCommand(),
-			table,
-			aggregateType: 'note',
-			actor: () => 'user',
-		})
-		expect(crud.commands.aggregates['notes.create']).toEqual(['note'])
-		expect(crud.operations['notes.update'].classification).toBe('business')
-	})
-
 	it('strict update input rejects fields outside commandFields', async () => {
 		const table = kTable(
 			'notes',

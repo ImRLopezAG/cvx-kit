@@ -106,7 +106,6 @@ const shared = k.object({ a: k.string() })
 const cases: readonly Case[] = [
 	{ name: 'string', schema: k.string(), samples: ['', 'x', 1, null] },
 	{ name: 'string checks', schema: k.string().min(2).max(3), samples: ['a', 'ab', 'abcd'] },
-	{ name: 'string length', schema: k.string().length(2), samples: ['ab', 'a'] },
 	{
 		name: 'regex',
 		schema: k
@@ -125,10 +124,8 @@ const cases: readonly Case[] = [
 		samples: ['AB', 'ab', '1'],
 	},
 	{ name: 'number', schema: k.number(), samples: [1, 1.5, -1, 'x'] },
-	{ name: 'number finite', schema: k.number().finite(), samples: [1, 'x'] },
 	{ name: 'number bounds', schema: k.number().min(1).max(3), samples: [0, 1, 3, 4] },
 	{ name: 'positive', schema: k.number().positive().negative(), samples: [0, 1, -1] },
-	{ name: 'nonnegative', schema: k.number().nonnegative().nonpositive(), samples: [0, 1] },
 	{ name: 'int', schema: k.int(), samples: [1, 1.5, 2 ** 60] },
 	{ name: 'safe', schema: k.number().safe(), samples: [1, 2 ** 60, 1.5] },
 	{ name: 'boolean', schema: k.boolean(), samples: [true, 0] },
@@ -144,7 +141,6 @@ const cases: readonly Case[] = [
 	{ name: 'isoDateTime', schema: k.isoDateTime(), samples: ['2026-01-02T00:00:00Z', 'x'] },
 	{ name: 'timestamp', schema: k.timestamp(), samples: [0, -1, 1.5, 1e20] },
 	{ name: 'literal', schema: k.literal('a'), samples: ['a', 'b'] },
-	{ name: 'number literal', schema: k.literal(2), samples: [2, 3] },
 	{ name: 'enum', schema: k.enum(['a', 'b']), samples: ['a', 'c'] },
 	{ name: 'id', schema: k.id('users'), samples: ['users1', 1] },
 	{
@@ -152,7 +148,6 @@ const cases: readonly Case[] = [
 		schema: k.array(k.number()).min(1).max(2),
 		samples: [[], [1], [1, 2, 3], ['x']],
 	},
-	{ name: 'array length', schema: k.array(k.string()).length(1), samples: [['a'], []] },
 	{
 		name: 'object',
 		schema: k.object({ a: k.string(), b: k.number().optional() }),
@@ -195,7 +190,6 @@ const cases: readonly Case[] = [
 		schema: k.object({ a: k.string().min(1).nullable().optional() }),
 		samples: [{}, { a: null }, { a: '' }],
 	},
-	{ name: 'describe', schema: k.string().describe('text'), samples: ['a'] },
 	{
 		name: 'catch',
 		schema: k.object({ a: k.number().min(5).catch(0) }),

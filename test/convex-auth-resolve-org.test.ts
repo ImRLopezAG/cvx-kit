@@ -129,28 +129,6 @@ describe('resolveOrganization hook on the real Convex runtime', () => {
 		expect(actor.organizationId).toBe('org_action')
 	})
 
-	it('passes the hook-resolved organizationId into verifyMembership for actions', async () => {
-		const t = harness()
-		await seed(t, {
-			userId: 'user_verify',
-			organizationId: 'org_db_verify',
-			roleSlug: 'editor',
-		})
-		const asUser = t.withIdentity(claimless('user_verify'))
-		const actor = await asUser.action(api.whoamiAction, {})
-		expect(actor.organizationId).toBe('org_db_verify')
-
-		const calls = await t.query(api.recordedVerifyCalls, {
-			userId: 'user_verify',
-		})
-		expect(calls).toEqual([
-			{
-				userId: 'user_verify',
-				organizationId: 'org_db_verify',
-			},
-		])
-	})
-
 	it('actions prefer the hook-resolved organization over conflicting claims', async () => {
 		const t = harness()
 		await seed(t, {

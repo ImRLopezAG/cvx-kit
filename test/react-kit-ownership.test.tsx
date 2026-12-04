@@ -85,7 +85,9 @@ function fixture(
 }
 const a = (key: string): Driver => ({ key, scope: 'A', identity: 'viewer-A' })
 
-for (const sdk of ['simple', 'react'] as const) {
+// KitScope ownership is SDK-independent; provider auth on both SDKs is covered in
+// react-kit-async-confirmation and react-kit-same-viewer-auth-return.
+for (const sdk of ['react'] as const) {
 	test(`${sdk} failed opening can reopen after the final owner unmounts`, async () => {
 		let fail = true
 		const f = fixture(sdk, false, async () => {

@@ -25,7 +25,8 @@ function completed<T>(request: IDBRequest<T>): Promise<T> {
 	})
 }
 
-for (const sdk of ['simple', 'react'] as const)
+// Storage replacement is detected by the adapter and engine; the provider SDK is incidental.
+for (const sdk of ['react'] as const)
 	for (const replacement of ['delete', 'upgrade'] as const)
 		test(`${sdk} mounted KitScope ${replacement}: retains stale source and dependent rows until explicit storage recovery`, async () => {
 			const indexedDB = new IDBFactory()
@@ -55,15 +56,8 @@ for (const sdk of ['simple', 'react'] as const)
 				rendered = result.data.map((row) => row._id)
 				return null
 			}
-			// SAFETY: nativeClient constructs the real React SDK in this branch; the
-			// simple SDK supplies the provider's public auth methods through a bridge.
-			const client =
-				sdk === 'simple'
-					? {
-							setAuth: net.client.setAuth.bind(net.client),
-							clearAuth: () => net.client.setAuth(async () => null),
-						}
-					: (net.client as ComponentProps<typeof ConvexProviderWithAuth>['client'])
+			// SAFETY: nativeClient('react') constructs the real React SDK.
+			const client = net.client as ComponentProps<typeof ConvexProviderWithAuth>['client']
 			const fetchAccessToken = async () => 'token-A'
 			const useAuth = () => ({ isLoading: false, isAuthenticated: true, fetchAccessToken })
 			const root = createRoot(document.createElement('div'))

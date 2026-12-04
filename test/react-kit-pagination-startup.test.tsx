@@ -27,7 +27,9 @@ const notes = makeFunctionReference<
 >('notes:list')
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
-for (const mode of ['hooks', 'kit'] as const)
+// The convex/react hook baseline these were measured against is third-party behaviour; only
+// the kit rows exercise this package.
+for (const mode of ['kit'] as const)
 	for (const deferredParent of [false, true])
 		test(`${mode}: render-created notes, parent args ${deferredParent ? 'after initial commit' : 'in initial commit'}`, async () => {
 			let socket!: Socket
@@ -91,7 +93,6 @@ for (const mode of ['hooks', 'kit'] as const)
 				const firstPaths = first.modifications
 					?.filter((mod) => mod.type === 'Add')
 					.map((mod) => mod.udfPath)
-				console.log(JSON.stringify({ mode, deferredParent, firstPaths }))
 				expect(firstPaths).toContain('startup:sentinel')
 				if (deferredParent) {
 					expect(firstPaths).not.toContain('notes:list')
@@ -122,7 +123,7 @@ for (const mode of ['hooks', 'kit'] as const)
 			}
 		})
 
-for (const mode of ['hooks', 'kit'] as const)
+for (const mode of ['kit'] as const)
 	for (const strict of [false, true])
 		for (const placement of ['child', 'panel'] as const)
 			test(`${mode} StrictMode=${strict} suspended ${placement} matches hook subscription placement around unrelated lazy chunk`, async () => {
@@ -151,14 +152,12 @@ for (const mode of ['hooks', 'kit'] as const)
 					unsavedChangesWarning: false,
 				})
 				const kit = createKit({ client, adapter: memoryAdapter(), auth: false, scope: null })
-				let release!: () => void,
-					renders = 0
+				let release!: () => void
 				const gate = new Promise<{ default: () => null }>((resolve) => {
 					release = () => resolve({ default: () => null })
 				})
 				const Editor = lazy(() => gate)
 				function Panel() {
-					renders++
 					const collection = useMemo(
 						() =>
 							mode === 'kit'
@@ -196,7 +195,6 @@ for (const mode of ['hooks', 'kit'] as const)
 					})
 					socket.onopen?.()
 					expect(paths()).toContain('startup:sentinel')
-					console.log(JSON.stringify({ mode, strict, placement, beforeEditor: paths(), renders }))
 					if (placement === 'child') expect(paths()).toContain('notes:list')
 					else expect(paths()).not.toContain('notes:list')
 					await act(async () => {
@@ -214,7 +212,7 @@ for (const mode of ['hooks', 'kit'] as const)
 
 // Accord's MarkdownEditor uses an effect-loaded module and local state, without
 // throwing a promise. Keep its pending editor separate from Suspense placement.
-for (const mode of ['hooks', 'kit'] as const)
+for (const mode of ['kit'] as const)
 	for (const strict of [false, true])
 		test(`${mode} StrictMode=${strict}: effect-loaded editor does not gate notes subscription`, async () => {
 			let socket!: Socket

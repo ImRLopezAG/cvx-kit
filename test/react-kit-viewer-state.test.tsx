@@ -10,7 +10,8 @@ import { indexedDbAdapter } from '../src/sync/browser'
 import { nativeClient } from './fixture-sync/native-client'
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('frames:rows')
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
-for (const sdk of ['simple', 'react'] as const)
+// Frame coherence is engine and React state; the SDK only supplies the query answer.
+for (const sdk of ['react'] as const)
 	for (const empty of [false, true])
 		test(`${sdk} cold ${empty ? 'empty' : 'nonempty'} result and deleted-database signout commit coherent viewer frames`, async () => {
 			const indexedDB = new IDBFactory(),

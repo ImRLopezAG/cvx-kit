@@ -4,7 +4,8 @@ import { expect, test } from 'vite-plus/test'
 import { createKit, memoryAdapter, openedScopeRegistry } from '../src/sync'
 import { nativeClient } from './fixture-sync/native-client'
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 20))
-for (const sdk of ['simple', 'react'] as const)
+// The storage failure is handled in the engine; the SDK only delivers answers.
+for (const sdk of ['react'] as const)
 	test(`${sdk}: post-open storage failure does not revalidate answers or become a server refusal`, async () => {
 		const net = nativeClient(sdk),
 			raw = memoryAdapter()

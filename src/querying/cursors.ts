@@ -83,34 +83,9 @@ export function prepareCursorBinding(
 
 /** Private lazy server configuration. Call only at the first pagination boundary. */
 export function createEnvironmentCursorCodec() {
-	try {
-		const encoded = process.env.CVX_QUERY_CURSOR_KEYS_JSON
-		const currentKeyId = process.env.CVX_QUERY_CURSOR_CURRENT_KEY_ID
-		if (encoded === undefined && currentKeyId === undefined) {
-			const secret = process.env.CVX_QUERY_CURSOR_SECRET
-			if (!secret || !/^[0-9a-fA-F]{64}$/.test(secret)) throw new CursorConfigurationError()
-			return createCursorCodec({
-				version: '1',
-				currentKeyId: 'default',
-				keys: { default: hexToBytes(secret) },
-			})
-		}
-		if (!encoded || !currentKeyId) throw new CursorConfigurationError()
-		const parsed: unknown = JSON.parse(encoded)
-		if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))
-			throw new CursorConfigurationError()
-		const keys = Object.fromEntries(
-			Object.entries(parsed).map(([id, key]) => {
-				if (typeof key !== 'string' || !/^(?:[0-9a-fA-F]{64}){1,2}$/.test(key))
-					throw new CursorConfigurationError()
-				return [id, hexToBytes(key)]
-			}),
-		)
-		return createCursorCodec({ version: '1', currentKeyId, keys })
-	} catch {
-		// Parsing/runtime failures must never expose key material or environment values.
-		throw new CursorConfigurationError()
-	}
+	const codec = environmentCursorCodec()
+	if (codec.source === 'pair') warnIgnoredSecret()
+	return codec.codec
 }
 
 /**
@@ -553,4 +528,56 @@ function bytesToHex(bytes: Uint8Array): string {
 }
 function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
 	return Uint8Array.from(hex.match(/../g) ?? [], (byte) => parseInt(byte, 16))
+}
+
+let ignoredSecretWarned = false
+/**
+ * Once per process: the rotation pair wins over a set single secret. The message names variables
+ * only, never values, and the secret is not read beyond its presence.
+ */
+function warnIgnoredSecret() {
+	if (ignoredSecretWarned || !process.env.CVX_QUERY_CURSOR_SECRET) return
+	ignoredSecretWarned = true
+	console.warn(
+		'cvx-kit: CVX_QUERY_CURSOR_KEYS_JSON and CVX_QUERY_CURSOR_CURRENT_KEY_ID are set, so cursors use that key pair and CVX_QUERY_CURSOR_SECRET is ignored. ' +
+			'To use the single secret, delete both pair variables. Outstanding cursors then open only if they were sealed under key ID default with the same key. ' +
+			'To keep the pair, delete CVX_QUERY_CURSOR_SECRET.',
+	)
+}
+
+function environmentCursorCodec() {
+	try {
+		const encoded = process.env.CVX_QUERY_CURSOR_KEYS_JSON
+		const currentKeyId = process.env.CVX_QUERY_CURSOR_CURRENT_KEY_ID
+		if (encoded === undefined && currentKeyId === undefined) {
+			const secret = process.env.CVX_QUERY_CURSOR_SECRET
+			if (!secret || !/^[0-9a-fA-F]{64}$/.test(secret)) throw new CursorConfigurationError()
+			return {
+				source: 'secret' as const,
+				codec: createCursorCodec({
+					version: '1',
+					currentKeyId: 'default',
+					keys: { default: hexToBytes(secret) },
+				}),
+			}
+		}
+		if (!encoded || !currentKeyId) throw new CursorConfigurationError()
+		const parsed: unknown = JSON.parse(encoded)
+		if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))
+			throw new CursorConfigurationError()
+		const keys = Object.fromEntries(
+			Object.entries(parsed).map(([id, key]) => {
+				if (typeof key !== 'string' || !/^(?:[0-9a-fA-F]{64}){1,2}$/.test(key))
+					throw new CursorConfigurationError()
+				return [id, hexToBytes(key)]
+			}),
+		)
+		return {
+			source: 'pair' as const,
+			codec: createCursorCodec({ version: '1', currentKeyId, keys }),
+		}
+	} catch {
+		// Parsing/runtime failures must never expose key material or environment values.
+		throw new CursorConfigurationError()
+	}
 }

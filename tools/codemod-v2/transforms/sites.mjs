@@ -23,3 +23,8 @@ function siteOf(ctx, range, code) {
 	const text = ctx.source.slice(range.start, range.end).replace(/\s+/g, ' ').slice(0, 80)
 	return { line, column, code, text }
 }
+
+/** An informational site reported whether or not its unit is rewritten. */
+export function addNote(ctx, unit, range, code) {
+	unit.notes.push(siteOf(ctx, range, code))
+}

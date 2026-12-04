@@ -37,6 +37,7 @@ import {
 	registrationKind,
 } from './transforms/consumer.mjs'
 import { getterEdits, isFunctionDefinition } from './transforms/getters.mjs'
+import { checkReturnWidth } from './transforms/returns.mjs'
 import { addEdit, addInfo, addManual, addSkip } from './transforms/sites.mjs'
 import { isCreateTable, processTableCall, tableKind } from './transforms/tables.mjs'
 import { prepareGenericHelpers, processZodType } from './transforms/types.mjs'
@@ -211,6 +212,7 @@ function createUnit(node, index) {
 		edits: [],
 		skips: [],
 		info: [],
+		notes: [],
 		contexts: [],
 		refs: [],
 		zidRefs: [],
@@ -249,6 +251,7 @@ function rewrite(path, source, program, options) {
 	classifyBindings(ctx, units)
 	prepareGenericHelpers(ctx, units)
 	for (const unit of units) scanUnit(ctx, unit)
+	for (const unit of units) checkReturnWidth(ctx, unit)
 	for (const unit of units)
 		walk(unit.node, (node) => {
 			if (node.type !== 'MemberExpression' || node.computed || node.property.name !== 'error')
@@ -493,6 +496,7 @@ function summarize(
 		skipped.push(...unit.manual)
 		if (isLeft(unit)) skipped.push(...unit.skips)
 		else info.push(...unit.info)
+		info.push(...unit.notes)
 		if (!counted(unit)) continue
 		if (isLeft(unit)) declarations.left++
 		else if (unit.edits.length > 0 || unit.kitEdits.length > 0 || unit.getterEdits.length > 0)
@@ -1055,8 +1059,9 @@ function keptByMarker(path, source, program, options) {
 	for (const unit of units) scanUnit(ctx, unit)
 	const held = units.filter((unit) => counted(unit) && unit.zodRefs > 0)
 	for (const unit of units) checkHeldPipes(ctx, unit)
+	for (const unit of units) checkReturnWidth(ctx, unit)
 	return result(path, source, held.length > 0 ? 'kept' : 'untouched', {
-		info: held.length > 0 ? keptZodHints(ctx) : [],
+		info: [...(held.length > 0 ? keptZodHints(ctx) : []), ...units.flatMap((unit) => unit.notes)],
 		declarations: { rewritten: 0, left: held.length },
 		skipped: [
 			...held.map((unit) => ({ ...siteAt(ctx, unit.node), code: 'keep-zod-marker' })),

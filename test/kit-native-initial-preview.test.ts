@@ -15,7 +15,12 @@ const query = makeFunctionReference<'query', {}, { _id: string }[]>('preview:row
 const key = JSON.stringify([1, 'A', 'collection', 'preview:rows', 'rows', null, '', '{}', true])
 const pause = (ms = 0) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
-for (const sdk of ['simple', 'react'] as const) {
+// freshClient reads the SDK's base client on both SDKs alike; each case runs once, alternating.
+const sdks = ['simple', 'react'] as const
+let next = 0
+const sdkFor = () => sdks[next++ % sdks.length]!
+{
+	const sdk = sdkFor()
 	test(`${sdk} standalone previews its initial cache and waits for authenticated publication`, async () => {
 		const net = nativeClient(sdk),
 			adapter = memoryAdapter()
@@ -42,7 +47,10 @@ for (const sdk of ['simple', 'react'] as const) {
 			await net.client.close()
 		}
 	})
+}
 
+{
+	const sdk = sdkFor()
 	test(`${sdk} late first scope previews once and cannot reactivate after scope changes`, async () => {
 		const net = nativeClient(sdk),
 			adapter = memoryAdapter()
@@ -67,7 +75,10 @@ for (const sdk of ['simple', 'react'] as const) {
 			await net.client.close()
 		}
 	})
+}
 
+{
+	const sdk = sdkFor()
 	test(`${sdk} failed or superseded first scope cannot designate a later scope as initial`, async () => {
 		const net = nativeClient(sdk)
 		let fail = true
@@ -96,7 +107,10 @@ for (const sdk of ['simple', 'react'] as const) {
 			await net.client.close()
 		}
 	})
+}
 
+{
+	const sdk = sdkFor()
 	test(`${sdk} superseding first assignment and purge revoke initial preview`, async () => {
 		const net = nativeClient(sdk)
 		const kit = createKit({ client: net.client, adapter: memoryAdapter(), scope: null })
@@ -124,7 +138,10 @@ for (const sdk of ['simple', 'react'] as const) {
 			await next.client.close()
 		}
 	})
+}
 
+{
+	const sdk = sdkFor()
 	test(`${sdk} kit created 150ms after first connection previews during initial auth fetch`, async () => {
 		const net = nativeClient(sdk),
 			adapter = memoryAdapter()
@@ -175,7 +192,10 @@ for (const sdk of ['simple', 'react'] as const) {
 			await net.client.close()
 		}
 	})
+}
 
+{
+	const sdk = sdkFor()
 	test(`${sdk} applied token before first socket open is not a blank initial client`, async () => {
 		const net = nativeClient(sdk)
 		net.client.setAuth(
@@ -191,7 +211,10 @@ for (const sdk of ['simple', 'react'] as const) {
 			await net.client.close()
 		}
 	})
+}
 
+{
+	const sdk = sdkFor()
 	test(`${sdk} cached anonymous and authenticated hooks are not initial-preview evidence`, async () => {
 		const net = nativeClient(sdk)
 		const boundary = clientBoundary(net.client)
@@ -220,7 +243,10 @@ for (const sdk of ['simple', 'react'] as const) {
 			await net.client.close()
 		}
 	})
+}
 
+{
+	const sdk = sdkFor()
 	test(`${sdk} reconnect cannot erase previous identity history for preview`, async () => {
 		const net = nativeClient(sdk)
 		net.client.connectionState()

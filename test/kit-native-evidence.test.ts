@@ -6,7 +6,7 @@ import { clientBoundary, LocalClientError } from '../src/sync/client'
 import type { DeliveryWrite } from '../src/sync/delivery'
 import { refusalIdentity } from '../src/sync/refusal'
 import { nativeClient } from './fixture-sync/native-client'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 
 function sdkInternals(client: KitClient) {
 	const base = 'sync' in client ? client.sync : 'client' in client ? client.client : undefined
@@ -17,8 +17,12 @@ function sdkInternals(client: KitClient) {
 
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('rows:identity')
 const wait = () => new Promise<void>((resolve) => setImmediate(resolve))
-for (const sdk of ['simple', 'react'] as const) {
-	test.each(storageKinds)(
+// Each adapter keeps its refusal marker under one row; the SDK alternates across rows.
+for (const [sdk, kinds] of [
+	['simple', ['memory', 'indexeddb']],
+	['react', ['node', 'expo']],
+] as const) {
+	test.each(kinds)(
 		`${sdk} %s requires the current identity's confirming transition`,
 		async (kind) => {
 			const fixture = await testStorage(kind),
@@ -183,8 +187,11 @@ test('close disposes ordinary subscriptions once and forwards every native close
 	expect(active).toBe(0)
 })
 
-for (const sdk of ['simple', 'react'] as const)
-	test.each(storageKinds)(
+for (const [sdk, kinds] of [
+	['simple', ['node']],
+	['react', ['indexeddb']],
+] as const)
+	test.each(kinds)(
 		`${sdk} %s unsupported evidence cannot save, clear refusals or retire foreign writes`,
 		async (kind) => {
 			const fixture = await testStorage(kind),

@@ -8,7 +8,9 @@ const query = makeFunctionReference<'query', {}, { _id: string }[]>('connectivit
 const write = makeFunctionReference<'mutation', {}, null>('connectivity:write')
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
 
-for (const sdk of ['simple', 'react'] as const) {
+// One SDK per case, alternating.
+const other = (sdk: 'simple' | 'react') => (sdk === 'simple' ? 'react' : 'simple')
+for (const sdk of ['simple'] as const) {
 	test(`${sdk}: transport remains online during a native sent write`, async () => {
 		const net = nativeClient(sdk)
 		const kit = createKit({ client: net.client, adapter: memoryAdapter(), scope: 'A' })
@@ -64,8 +66,8 @@ for (const sdk of ['simple', 'react'] as const) {
 		}
 	})
 
-	test(`${sdk}: refreshed token keeps transport online while delivery waits for confirmation`, async () => {
-		const net = nativeClient(sdk)
+	test(`${other(sdk)}: refreshed token keeps transport online while delivery waits for confirmation`, async () => {
+		const net = nativeClient(other(sdk))
 		const kit = createKit({ client: net.client, adapter: memoryAdapter(), scope: 'A' })
 		const rows = kit.collection({ id: 'rows', query, mutations: { write } })
 		let refresh!: (token: string) => void

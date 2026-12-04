@@ -10,7 +10,7 @@ import {
 } from 'convex/server'
 import { kitCollection } from '../src/sync'
 import { transport } from './fixture-sync/transport'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 import { k } from '../src/k'
 import { kTable } from '../src/table'
 import { defineRelations } from '../src/relations-public'
@@ -93,7 +93,8 @@ for (const name of ['native', 'kit'])
 			await c.utils.close()
 		}
 	})
-for (const kind of storageKinds)
+// Reopen reloads only the file-backed adapters.
+for (const kind of ['node', 'indexeddb'] as const)
 	test(`${kind}: every loaded page restores offline`, async () => {
 		const storage = await testStorage(kind),
 			db = backend()

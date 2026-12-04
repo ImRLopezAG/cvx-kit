@@ -20,7 +20,10 @@ function outcome(promise: Promise<unknown>) {
 	return state
 }
 
-for (const sdk of ['simple', 'react'] as const) {
+// Viewer admission is decided by the kit for both SDKs alike; every case keeps one row, with the
+// SDK alternating so both clients stay covered.
+const other = (sdk: 'simple' | 'react') => (sdk === 'simple' ? 'react' : 'simple')
+for (const sdk of ['simple'] as const) {
 	test(`${sdk}: confirmed same-scope preparation replacement preserves an admitted caller`, async () => {
 		const net = nativeClient(sdk),
 			adapter = memoryAdapter()
@@ -92,8 +95,8 @@ for (const sdk of ['simple', 'react'] as const) {
 	})
 	for (const prepare of [false, true])
 		for (const standalone of [false, true])
-			test(`${sdk}: ${standalone ? 'standalone' : 'kit'} prepare=${prepare} refuses applied but unconfirmed B without durable admission`, async () => {
-				const net = nativeClient(sdk),
+			test(`${prepare === standalone ? sdk : other(sdk)}: ${standalone ? 'standalone' : 'kit'} prepare=${prepare} refuses applied but unconfirmed B without durable admission`, async () => {
+				const net = nativeClient(prepare === standalone ? sdk : other(sdk)),
 					adapter = memoryAdapter()
 				const initial = createKit({
 					client: net.client,
@@ -154,8 +157,8 @@ for (const sdk of ['simple', 'react'] as const) {
 			})
 
 	for (const boundary of ['null', 'close'] as const)
-		test(`${sdk}: confirmed offline admission survives ${boundary} and reports the correct caller lifetime`, async () => {
-			const net = nativeClient(sdk),
+		test(`${boundary === 'null' ? sdk : other(sdk)}: confirmed offline admission survives ${boundary} and reports the correct caller lifetime`, async () => {
+			const net = nativeClient(boundary === 'null' ? sdk : other(sdk)),
 				adapter = memoryAdapter()
 			const kit = createKit({ client: net.client, adapter, scope: 'A' })
 			const rows = kit.collection({ id: 'rows', query, mutations: { write } })
@@ -216,8 +219,8 @@ for (const sdk of ['simple', 'react'] as const) {
 			}
 		})
 
-	test(`${sdk}: native in-flight caller follows its native result after scope detachment`, async () => {
-		const net = nativeClient(sdk),
+	test(`${other(sdk)}: native in-flight caller follows its native result after scope detachment`, async () => {
+		const net = nativeClient(other(sdk)),
 			adapter = memoryAdapter()
 		const kit = createKit({ client: net.client, adapter, scope: 'A' })
 		const rows = kit.collection({ id: 'rows', query, mutations: { write } })

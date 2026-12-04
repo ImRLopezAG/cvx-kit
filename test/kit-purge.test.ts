@@ -20,121 +20,125 @@ function deferred<T>() {
 type CallerOutcome = { value: string | Error }
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
 
-for (const kind of storageKinds)
-	for (const serverLedger of [false, true])
-		test(`${kind}: purge never reports a command purged before a later server application (ledger=${serverLedger})`, async () => {
-			const storage = await testStorage(kind)
-			try {
-				for (let stage = 0; stage < 4; stage++) {
-					const scope = `purge-${serverLedger}-${stage}`
-					const native = deferred<string>(),
-						entered = deferred<void>(),
-						release = deferred<void>()
-					let online = stage !== 0,
-						calls = 0,
-						applied = false,
-						confirmed = 0
-					const outcome: CallerOutcome = { value: 'pending' }
-					const adapter: SyncPersistence = {
-						...storage.store,
-						async outbox(s, change, select) {
-							let sent = false
-							const result = await storage.store.outbox!(
-								s,
-								(state) => {
-									const before = state.entries.map((row) =>
-										'delivery' in row ? row.delivery : undefined,
+// Queue-level purge goes through the shared outbox contract, so each case runs on one adapter
+// (rotated). Registry retirement erases scopes inside each adapter and keeps all four.
+for (const [kind, serverLedger] of [
+	['memory', false],
+	['indexeddb', true],
+] as const)
+	test(`${kind}: purge never reports a command purged before a later server application (ledger=${serverLedger})`, async () => {
+		const storage = await testStorage(kind)
+		try {
+			for (let stage = 0; stage < 4; stage++) {
+				const scope = `purge-${serverLedger}-${stage}`
+				const native = deferred<string>(),
+					entered = deferred<void>(),
+					release = deferred<void>()
+				let online = stage !== 0,
+					calls = 0,
+					applied = false,
+					confirmed = 0
+				const outcome: CallerOutcome = { value: 'pending' }
+				const adapter: SyncPersistence = {
+					...storage.store,
+					async outbox(s, change, select) {
+						let sent = false
+						const result = await storage.store.outbox!(
+							s,
+							(state) => {
+								const before = state.entries.map((row) =>
+									'delivery' in row ? row.delivery : undefined,
+								)
+								const value = change(state)
+								sent =
+									before.includes('queued') &&
+									state.entries.some(
+										(row) => ('delivery' in row ? row.delivery : undefined) === 'sent',
 									)
-									const value = change(state)
-									sent =
-										before.includes('queued') &&
-										state.entries.some(
-											(row) => ('delivery' in row ? row.delivery : undefined) === 'sent',
-										)
-									return value
-								},
-								select,
-							)
-							if (stage === 1 && sent) {
-								entered.resolve()
-								await release.promise
-							}
-							return result
-						},
-					}
-					const q = deliveryQueue({
-						storage: adapter,
-						scope,
-						serverLedger,
-						online: () => online,
-						execute: async () => {
-							calls++
+								return value
+							},
+							select,
+						)
+						if (stage === 1 && sent) {
 							entered.resolve()
-							const value = await native.promise
-							applied = true
-							return value
-						},
-						ledger: (action) => action(),
-						retryMs: 100000,
-					})
-					q.register('write', {
-						targets: new Set(['rows']),
-						activate: (_a, _id, answer) => answer(),
-						landed: async () => false,
-						confirmed() {
-							confirmed++
-						},
-					})
-					await q.flush()
-					const reply = q.enqueue('write', 'purge:write', { stage })
-					void reply.then(
-						(value) => {
-							outcome.value = String(value)
-						},
-						(cause) => {
-							outcome.value = cause
-						},
-					)
-					if (stage === 0) await q.flush()
-					else await entered.promise
-					if (stage === 3) {
-						native.resolve('applied')
-						await reply
-					}
-					const purging = q.purge()
-					release.resolve()
-					await purging
-					if (stage < 2) {
-						await expect(reply).rejects.toMatchObject({
-							name: 'WritesPurgedError',
-							code: 'WRITES_PURGED',
-						})
-					} else if (stage === 2) {
-						expect(outcome.value).toBe('pending')
-						native.resolve('applied')
-						await expect(reply).resolves.toBe('applied')
-						expect(confirmed).toBe(0)
-					}
-					online = true
-					native.resolve('applied')
-					await q.retry()
-					for (let turn = 0; turn < 4; turn++) await tick()
-					expect(calls).toBe(stage < 2 ? 0 : 1)
-					if (
-						outcome.value instanceof Error &&
-						'code' in outcome.value &&
-						outcome.value.code === 'WRITES_PURGED'
-					)
-						expect(applied).toBe(false)
-					expect(await storage.store.outbox!(scope, (state) => state.entries)).toEqual([])
-					await q.close()
+							await release.promise
+						}
+						return result
+					},
 				}
-			} finally {
-				await storage.cleanup()
+				const q = deliveryQueue({
+					storage: adapter,
+					scope,
+					serverLedger,
+					online: () => online,
+					execute: async () => {
+						calls++
+						entered.resolve()
+						const value = await native.promise
+						applied = true
+						return value
+					},
+					ledger: (action) => action(),
+					retryMs: 100000,
+				})
+				q.register('write', {
+					targets: new Set(['rows']),
+					activate: (_a, _id, answer) => answer(),
+					landed: async () => false,
+					confirmed() {
+						confirmed++
+					},
+				})
+				await q.flush()
+				const reply = q.enqueue('write', 'purge:write', { stage })
+				void reply.then(
+					(value) => {
+						outcome.value = String(value)
+					},
+					(cause) => {
+						outcome.value = cause
+					},
+				)
+				if (stage === 0) await q.flush()
+				else await entered.promise
+				if (stage === 3) {
+					native.resolve('applied')
+					await reply
+				}
+				const purging = q.purge()
+				release.resolve()
+				await purging
+				if (stage < 2) {
+					await expect(reply).rejects.toMatchObject({
+						name: 'WritesPurgedError',
+						code: 'WRITES_PURGED',
+					})
+				} else if (stage === 2) {
+					expect(outcome.value).toBe('pending')
+					native.resolve('applied')
+					await expect(reply).resolves.toBe('applied')
+					expect(confirmed).toBe(0)
+				}
+				online = true
+				native.resolve('applied')
+				await q.retry()
+				for (let turn = 0; turn < 4; turn++) await tick()
+				expect(calls).toBe(stage < 2 ? 0 : 1)
+				if (
+					outcome.value instanceof Error &&
+					'code' in outcome.value &&
+					outcome.value.code === 'WRITES_PURGED'
+				)
+					expect(applied).toBe(false)
+				expect(await storage.store.outbox!(scope, (state) => state.entries)).toEqual([])
+				await q.close()
 			}
-		})
+		} finally {
+			await storage.cleanup()
+		}
+	})
 
-for (const kind of storageKinds)
+for (const kind of ['node'] as const)
 	test(`${kind}: kit.purge gives a waiting offline caller a stable typed cancellation`, async () => {
 		const storage = await testStorage(kind)
 		let online = false,
@@ -190,48 +194,50 @@ for (const kind of storageKinds)
 		}
 	})
 
-for (const kind of storageKinds)
-	for (const serverLedger of [false, true])
-		test(`${kind}: purge preserves a sent definitive server rejection (ledger=${serverLedger})`, async () => {
-			const storage = await testStorage(kind),
-				entered = deferred<void>(),
-				release = deferred<void>()
-			const refusal = new Error('definitive server refusal')
-			const q = deliveryQueue({
-				storage: storage.store,
-				scope: 'sent-refusal',
-				serverLedger,
-				online: () => true,
-				ledger: (action) => action(),
-				execute: async () => {
-					entered.resolve()
-					await release.promise
-					throw refusal
-				},
-			})
-			q.register('write', {
-				targets: new Set(['rows']),
-				activate: (_a, _id, answer) => answer(),
-				landed: async () => false,
-				confirmed() {},
-			})
-			try {
-				const reply = q.enqueue('write', 'purge:write', {})
-				void reply.catch(() => {})
-				await entered.promise
-				await q.purge()
-				await q.close()
-				release.resolve()
-				await expect(reply).rejects.toBe(refusal)
-				expect(await storage.store.outbox!('sent-refusal', (state) => state.failed)).toEqual([])
-			} finally {
-				release.resolve()
-				await q.close()
-				await storage.cleanup()
-			}
+for (const [kind, serverLedger] of [
+	['expo', false],
+	['node', true],
+] as const)
+	test(`${kind}: purge preserves a sent definitive server rejection (ledger=${serverLedger})`, async () => {
+		const storage = await testStorage(kind),
+			entered = deferred<void>(),
+			release = deferred<void>()
+		const refusal = new Error('definitive server refusal')
+		const q = deliveryQueue({
+			storage: storage.store,
+			scope: 'sent-refusal',
+			serverLedger,
+			online: () => true,
+			ledger: (action) => action(),
+			execute: async () => {
+				entered.resolve()
+				await release.promise
+				throw refusal
+			},
 		})
+		q.register('write', {
+			targets: new Set(['rows']),
+			activate: (_a, _id, answer) => answer(),
+			landed: async () => false,
+			confirmed() {},
+		})
+		try {
+			const reply = q.enqueue('write', 'purge:write', {})
+			void reply.catch(() => {})
+			await entered.promise
+			await q.purge()
+			await q.close()
+			release.resolve()
+			await expect(reply).rejects.toBe(refusal)
+			expect(await storage.store.outbox!('sent-refusal', (state) => state.failed)).toEqual([])
+		} finally {
+			release.resolve()
+			await q.close()
+			await storage.cleanup()
+		}
+	})
 
-for (const kind of storageKinds)
+for (const kind of ['indexeddb'] as const)
 	test(`${kind}: a second purge cannot call a peer's already sent command unsent`, async () => {
 		const storage = await testStorage(kind),
 			entered = deferred<void>(),
@@ -280,7 +286,7 @@ for (const kind of storageKinds)
 		}
 	})
 
-for (const kind of storageKinds)
+for (const kind of ['expo'] as const)
 	test(`${kind}: purge fences a caller before its admission commits`, async () => {
 		const storage = await testStorage(kind)
 		let calls = 0

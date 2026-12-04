@@ -91,9 +91,10 @@ function leavingInvariant(
 	}
 }
 
-for (const sdk of ['simple', 'react'] as const)
-	for (const state of states)
-		for (const ending of endings)
+// Every state × ending cell runs once; clearing is kit-side, so the SDK alternates.
+for (const [s, state] of states.entries())
+	for (const [e, ending] of endings.entries())
+		for (const sdk of [(['simple', 'react'] as const)[(s + e) % 2]])
 			test(`${sdk} leaves ${state} through ${ending} without A in any existing projection`, async () => {
 				const net = nativeClient(sdk)
 				const idb = new IDBFactory(),

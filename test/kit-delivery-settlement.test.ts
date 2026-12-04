@@ -2,7 +2,7 @@
 import { expect, test } from 'vite-plus/test'
 import { deliveryQueue, type DeliveryDefinition } from '../src/sync/delivery'
 import type { SyncPersistence } from '../src/sync'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 function deferred<T>() {
 	let resolve!: (v: T) => void, reject!: (e: Error) => void
 	const promise = new Promise<T>((yes, no) => {
@@ -18,7 +18,9 @@ const definition = (landed: () => Promise<boolean>): DeliveryDefinition => ({
 	landed,
 	confirmed() {},
 })
-for (const kind of storageKinds) {
+// Settlement is shared delivery logic: one adapter per group, alternating memory and
+// IndexedDB (asynchronous transactions).
+for (const kind of ['indexeddb'] as const) {
 	for (const outcome of ['success', 'rejection'] as const)
 		for (const peer of [false, true])
 			test(`${kind}: ${peer ? 'landed-recovery' : outcome === 'success' ? 'ack' : 'reject'} commit then hold settles own ${outcome}`, async () => {
@@ -198,7 +200,7 @@ for (const kind of storageKinds) {
 			}
 		})
 }
-for (const kind of storageKinds)
+for (const kind of ['memory'] as const)
 	test(`${kind}: reclaimed ledger sender consumes its own known native outcome`, async () => {
 		const storage = await testStorage(kind),
 			native = deferred<string>()
@@ -248,7 +250,7 @@ for (const kind of storageKinds)
 		}
 	})
 
-for (const kind of storageKinds)
+for (const kind of ['indexeddb'] as const)
 	for (const outcome of ['ack', 'reject', 'discard'] as const)
 		test(`${kind}: ${outcome} during an earlier preparation cannot reactivate a terminal record`, async () => {
 			const storage = await testStorage(kind)
@@ -323,7 +325,7 @@ for (const kind of storageKinds)
 			}
 		})
 
-for (const kind of storageKinds)
+for (const kind of ['memory'] as const)
 	for (const outcome of ['ack', 'reject', 'discard'] as const)
 		test(`${kind}: ${outcome} invalidates an activation still waiting to predict`, async () => {
 			const storage = await testStorage(kind)

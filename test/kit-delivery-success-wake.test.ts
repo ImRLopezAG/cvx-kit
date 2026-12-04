@@ -2,7 +2,7 @@
 import { expect, test } from 'vite-plus/test'
 import type { Value } from 'convex/values'
 import { deliveryQueue, type DeliveryDefinition } from '../src/sync/delivery'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 function deferred<T>() {
 	let resolve!: (value: T) => void, reject!: (cause: Error) => void
 	const promise = new Promise<T>((yes, no) => {
@@ -13,7 +13,8 @@ function deferred<T>() {
 	return { promise, resolve, reject }
 }
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
-for (const kind of storageKinds)
+// Wake logic is shared by every adapter: memory and IndexedDB alternate per test.
+for (const kind of ['memory'] as const)
 	for (const mode of ['normal', 'held', 'purged', 'unrelated'] as const)
 		test(`${kind}: original fallback success wakes uncertainty without a retry (${mode})`, async () => {
 			const storage = await testStorage(kind),
@@ -136,7 +137,7 @@ for (const kind of storageKinds)
 				await storage.cleanup()
 			}
 		})
-for (const kind of storageKinds)
+for (const kind of ['indexeddb'] as const)
 	for (const gate of ['peer hold', 'fresh evidence', 'missing definition'] as const)
 		test(`${kind}: ${gate} gate observes changed durable/fresh facts without manual retry`, async () => {
 			const storage = await testStorage(kind)
@@ -202,7 +203,7 @@ for (const kind of storageKinds)
 				await storage.cleanup()
 			}
 		})
-for (const kind of storageKinds)
+for (const kind of ['memory'] as const)
 	test(`${kind}: an empty peer-held queue stops polling storage`, async () => {
 		const storage = await testStorage(kind)
 		await storage.store.outbox!('idle-held', (s) => {
@@ -229,9 +230,10 @@ for (const kind of storageKinds)
 		})
 		try {
 			await queue.flush()
-			await new Promise((resolve) => setTimeout(resolve, 150))
+			// retryMs is 1: an idle poll would add dozens of reads in the second window.
+			await new Promise((resolve) => setTimeout(resolve, 50))
 			const settled = reads
-			await new Promise((resolve) => setTimeout(resolve, 300))
+			await new Promise((resolve) => setTimeout(resolve, 100))
 			expect(queue.state().pendingCount).toBe(0)
 			expect(reads).toBe(settled)
 		} finally {

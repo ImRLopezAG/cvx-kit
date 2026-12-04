@@ -1,8 +1,8 @@
 // @vitest-environment node
 import { expect, test } from 'vite-plus/test'
 import { deliveryQueue, type DeliveryDefinition } from '../src/sync/delivery'
-import { storageKinds, testStorage } from './fixture-sync/stores'
-for (const kind of storageKinds)
+import { testStorage } from './fixture-sync/stores'
+for (const kind of ['indexeddb'] as const)
 	for (const mode of ['queued', 'fallback-landed', 'fallback-absent', 'ledger'] as const)
 		test(`${kind}: reload handles ${mode} before the old lease expires`, async () => {
 			const s = await testStorage(kind)

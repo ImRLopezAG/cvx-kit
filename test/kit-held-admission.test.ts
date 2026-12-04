@@ -88,8 +88,11 @@ async function fixture(sdk: 'simple' | 'react', retired = false) {
 	}
 }
 
+// SDK-independent cases alternate between SDKs; identity replacement runs on both.
 for (const sdk of ['simple', 'react'] as const) {
-	for (const operation of ['insert', 'update', 'delete'] as const)
+	for (const operation of sdk === 'simple'
+		? (['insert', 'delete'] as const)
+		: (['update'] as const))
 		test(`${sdk}: retired held ${operation} stays hidden until activated commit`, async () => {
 			const f = await fixture(sdk, true)
 			const derived = createLiveQueryCollection((q) => q.from({ row: f.rows }))
@@ -135,7 +138,9 @@ for (const sdk of ['simple', 'react'] as const) {
 				await f.cleanup()
 			}
 		})
-	for (const end of ['close', 'release', 'different-scope', 'null-roundtrip'] as const)
+	for (const end of sdk === 'simple'
+		? (['close', 'different-scope'] as const)
+		: (['release', 'null-roundtrip'] as const))
 		test(`${sdk}: held write cancels on ${end} without settling confirmed hook`, async () => {
 			const f = await fixture(sdk)
 			try {
@@ -195,7 +200,7 @@ for (const sdk of ['simple', 'react'] as const) {
 				await f.cleanup()
 			}
 		})
-	for (const replace of [false, true])
+	for (const replace of sdk === 'simple' ? [false, true] : [true])
 		test(`${sdk}: fresh no-token write ${replace ? 'rejects replacement B' : 'adopts first A'} before commit`, async () => {
 			const net = nativeClient(sdk),
 				raw = memoryAdapter()

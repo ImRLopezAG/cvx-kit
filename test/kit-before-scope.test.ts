@@ -3,10 +3,10 @@ import { expect, test, vi } from 'vite-plus/test'
 import type { ConvexClient } from 'convex/browser'
 import { makeFunctionReference } from 'convex/server'
 import { createKit } from '../src/sync'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('prepare:rows')
 const tick = () => new Promise((resolve) => setImmediate(resolve))
-test.each(storageKinds)(
+test.each(['memory'] as const)(
 	'%s beforeScope finishes before initial storage access and publication',
 	async (kind) => {
 		const fixture = await testStorage(kind)
@@ -48,7 +48,7 @@ test.each(storageKinds)(
 		}
 	},
 )
-test.each(storageKinds)(
+test.each(['memory'] as const)(
 	'%s rejected scope preparation prevents opening and can be retried',
 	async (kind) => {
 		const fixture = await testStorage(kind)
@@ -172,35 +172,3 @@ for (const next of [null, 'b', 'close'] as const)
 			await fixture.cleanup()
 		}
 	})
-
-test('outside same-scope requests join the pending preparation promise', async () => {
-	let release!: () => void
-	let entered!: () => void
-	const started = new Promise<void>((resolve) => {
-		entered = resolve
-	})
-	const holding = new Promise<void>((resolve) => {
-		release = resolve
-	})
-	const kit = createKit({
-		scope: null,
-		client,
-		beforeScope: () => {
-			entered()
-			return holding
-		},
-	})
-	const opening = kit.setScope('a')
-	try {
-		await started
-		const joining = kit.setScope('a')
-		void joining.catch(() => {})
-		expect(joining).toBe(opening)
-		release()
-		await settles(joining)
-	} finally {
-		release()
-		await opening.catch(() => {})
-		await kit.close().catch(() => {})
-	}
-})

@@ -2,9 +2,10 @@
 import {expect,test} from 'vite-plus/test'
 import type {SyncPersistence} from '../src/sync'
 import {deliveryQueue, type DeliveryDefinition} from '../src/sync/delivery'
-import {storageKinds,testStorage} from './fixture-sync/stores'
+import {testStorage} from './fixture-sync/stores'
 function deferred<T>(){let resolve!:(value:T)=>void,reject!:(error:Error)=>void;const promise=new Promise<T>((yes,no)=>{resolve=yes;reject=no});void promise.catch(()=>{});return {promise,resolve,reject}}
-for(const kind of storageKinds) {
+// Shared delivery logic: memory and IndexedDB alternate per test.
+for(const kind of ['indexeddb'] as const) {
  test(`${kind}: hold during admission settles the unadmitted caller`,async()=>{
   const storage=await testStorage(kind),entered=deferred<void>(),release=deferred<void>()
   let pause=false,calls=0
@@ -37,7 +38,7 @@ for(const kind of storageKinds) {
  })
 }
 
-for(const kind of storageKinds) for(const phase of ['pending','acknowledgement'] as const) test(`${kind}: retry preserves a ${phase} native call`,async()=>{
+for(const kind of ['memory'] as const) for(const phase of ['pending','acknowledgement'] as const) test(`${kind}: retry preserves a ${phase} native call`,async()=>{
  const storage=await testStorage(kind),call=deferred<null>()
  let calls=0,failAck=phase==='acknowledgement'
  const adapter:SyncPersistence={...storage.store,async outbox(scope,change,selection){return storage.store.outbox!(scope,state=>{const count=state.entries.length;const answer=change(state);if(failAck && count && !state.entries.length){failAck=false;throw new Error('ack unavailable')}return answer},selection)}}
@@ -54,7 +55,7 @@ for(const kind of storageKinds) for(const phase of ['pending','acknowledgement']
  await q.close();await storage.cleanup()
 })
 
-for(const kind of storageKinds) test(`${kind}: discard while refusal holds the queue permanently removes the write`,async()=>{
+for(const kind of ['indexeddb'] as const) test(`${kind}: discard while refusal holds the queue permanently removes the write`,async()=>{
  const storage=await testStorage(kind)
  let online=false,calls=0
  const q=deliveryQueue({storage:storage.store,scope:'held-discard',online:()=>online,execute:async()=>{calls++;return null},ledger:action=>action()})
@@ -68,7 +69,7 @@ for(const kind of storageKinds) test(`${kind}: discard while refusal holds the q
  await q.close();await storage.cleanup()
 })
 
-for(const kind of storageKinds) test(`${kind}: purge notifies subscribers after prediction diagnostics clear`,async()=>{
+for(const kind of ['memory'] as const) test(`${kind}: purge notifies subscribers after prediction diagnostics clear`,async()=>{
  const storage=await testStorage(kind)
  const q=deliveryQueue({storage:storage.store,scope:'diagnostics',online:()=>true,execute:async()=>null,ledger:action=>action()})
  q.register('write',{targets:new Set(['rows']),activate:(_a,_id,answer,_retry,report)=>{report(new Error('bad prediction'));return answer()},landed:async()=>false,confirmed(){}})
@@ -81,7 +82,7 @@ for(const kind of storageKinds) test(`${kind}: purge notifies subscribers after 
  unsubscribe();await q.close();await storage.cleanup()
 })
 
-for (const kind of storageKinds) for (const operation of ['purge', 'discard'] as const)
+for (const kind of ['indexeddb'] as const) for (const operation of ['purge', 'discard'] as const)
  test(`${kind}: failed ${operation} keeps the durable caller available to reopened delivery`, async () => {
   const storage = await testStorage(kind), callerOwner = {}
   let fail = false, calls = 0, outcome = 'pending'

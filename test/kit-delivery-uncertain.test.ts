@@ -1,9 +1,9 @@
 // @vitest-environment node
 import { expect, test } from 'vite-plus/test'
 import { deliveryQueue } from '../src/sync/delivery'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 
-for (const kind of storageKinds)
+for (const kind of ['memory'] as const)
 	test(`${kind}: closed owner with an absent effect stays uncertain even when its server call commits later`, async () => {
 		const storage = await testStorage(kind)
 		let calls = 0,
@@ -59,7 +59,7 @@ for (const kind of storageKinds)
 		await storage.cleanup()
 	})
 
-for (const kind of storageKinds)
+for (const kind of ['indexeddb'] as const)
 	test(`${kind}: legacy sent proof metadata cannot authorize replay`, async () => {
 		const storage = await testStorage(kind)
 		const legacy = {

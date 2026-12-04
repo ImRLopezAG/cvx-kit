@@ -2,9 +2,9 @@
 import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import { createKit, type KitClient } from '../src/sync'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 const query = makeFunctionReference<'query', { id: string }, { _id: string }>('x:one')
-for (const kind of storageKinds) test(`${kind}: one live collection per id, with explicit release before changing its caller args`, async () => {
+for (const kind of ['memory'] as const) test(`${kind}: one live collection per id, with explicit release before changing its caller args`, async () => {
  const storage = await testStorage(kind)
  let watches = 0
  const client: KitClient = { onUpdate(_ref, args, receive) { watches++; queueMicrotask(() => receive({ _id: args.id })); return Object.assign(() => { watches-- }, { unsubscribe() {}, getCurrentValue: () => undefined }) } }

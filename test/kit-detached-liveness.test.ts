@@ -9,7 +9,7 @@ import {
 	type SyncPersistence,
 } from '../src/sync'
 import { nativeClient } from './fixture-sync/native-client'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('liveness:rows')
 const write = makeFunctionReference<'mutation', {}, string>('liveness:write')
@@ -82,9 +82,12 @@ function observe<T>(reply: Promise<T>) {
 	)
 	return () => result
 }
+// Liveness is kit logic over shared outbox planning: one adapter per test
+// (IndexedDB for asynchronous transactions, memory otherwise). The SDK only
+// matters for the evidence plumbing, so each native test runs each SDK once.
 
 for (const serverLedger of [false, true])
-	for (const kind of storageKinds) {
+	for (const kind of ['indexeddb'] as const) {
 		test(`${kind} ledger=${serverLedger}: detached registry retirement settles only its old lifetime`, async () => {
 			const fixture = await testStorage(kind),
 				net = transport()
@@ -134,7 +137,7 @@ for (const serverLedger of [false, true])
 	}
 
 for (const serverLedger of [false, true])
-	for (const kind of storageKinds)
+	for (const kind of ['memory'] as const)
 		for (const outcome of ['success', 'rejection'] as const) {
 			test(`${kind} ledger=${serverLedger}: detached native ${outcome} survives one acknowledgement failure without reopen`, async () => {
 				const fixture = await testStorage(kind),
@@ -180,65 +183,67 @@ for (const serverLedger of [false, true])
 			})
 		}
 
-for (const serverLedger of [false, true])
-	for (const kind of storageKinds)
-		for (const detached of [false, true]) {
-			test(`${kind} ledger=${serverLedger}: terminal kit close rejects ${detached ? 'previously detached' : 'attached'} unsent caller but retains delivery`, async () => {
-				const fixture = await testStorage(kind),
-					net = transport()
-				const options = {
-					client: net.client,
-					adapter: fixture.store,
-					scope: 'A',
-					serverLedger,
-					writes: { retryMs: 10 },
+for (const [serverLedger, detached] of [
+	[false, true],
+	[true, false],
+] as const)
+	for (const kind of ['indexeddb'] as const) {
+		test(`${kind} ledger=${serverLedger}: terminal kit close rejects ${detached ? 'previously detached' : 'attached'} unsent caller but retains delivery`, async () => {
+			const fixture = await testStorage(kind),
+				net = transport()
+			const options = {
+				client: net.client,
+				adapter: fixture.store,
+				scope: 'A',
+				serverLedger,
+				writes: { retryMs: 10 },
+			}
+			const kit = createKit(options)
+			const rows = kit.collection({ id: 'rows', query, mutations: { write } })
+			let reopened: ReturnType<typeof createKit> | undefined
+			try {
+				await rows.preload()
+				const old = observe(rows.mutations.write({}))
+				await rows.utils.flushWrites()
+				if (detached) {
+					await kit.setScope(null)
+					expect(old().status).toBe('pending')
 				}
-				const kit = createKit(options)
-				const rows = kit.collection({ id: 'rows', query, mutations: { write } })
-				let reopened: ReturnType<typeof createKit> | undefined
-				try {
-					await rows.preload()
-					const old = observe(rows.mutations.write({}))
-					await rows.utils.flushWrites()
-					if (detached) {
-						await kit.setScope(null)
-						expect(old().status).toBe('pending')
-					}
-					await kit.close()
-					await expect.poll(() => old().status, { timeout: 300 }).toBe('error')
-					expect(old()).toMatchObject({
-						error: {
-							code: 'WRITE_STORED_ON_CLOSE',
-							message: expect.stringMatching(/still stored/i),
-						},
-					})
-					expect(await fixture.store.outbox!('A', (state) => state.entries.length)).toBe(1)
-					expect(net.calls()).toBe(0)
-					net.online()
-					reopened = createKit(options)
-					const next = reopened.collection({ id: 'rows', query, mutations: { write } })
-					await next.preload()
-					await expect.poll(net.calls).toBe(1)
-					net.resolve('later-native-result')
-					await next.utils.flushWrites()
-					const retained = await fixture.store.outbox!('A', (state) => state.entries)
-					expect(retained.filter((entry) => !entry.settled)).toEqual([])
-					expect(retained).toMatchObject([
-						{ settled: { at: expect.any(Number), result: JSON.stringify('later-native-result') } },
-					])
-					expect(next.utils.getWriteState().pendingCount).toBe(0)
-					await next.utils.flushWrites()
-					expect(net.calls()).toBe(1)
-					expect(old()).toMatchObject({ status: 'error', error: { code: 'WRITE_STORED_ON_CLOSE' } })
-				} finally {
-					await reopened?.close()
-					await kit.close()
-					await fixture.cleanup()
-				}
-			})
-		}
+				await kit.close()
+				await expect.poll(() => old().status, { timeout: 300 }).toBe('error')
+				expect(old()).toMatchObject({
+					error: {
+						code: 'WRITE_STORED_ON_CLOSE',
+						message: expect.stringMatching(/still stored/i),
+					},
+				})
+				expect(await fixture.store.outbox!('A', (state) => state.entries.length)).toBe(1)
+				expect(net.calls()).toBe(0)
+				net.online()
+				reopened = createKit(options)
+				const next = reopened.collection({ id: 'rows', query, mutations: { write } })
+				await next.preload()
+				await expect.poll(net.calls).toBe(1)
+				net.resolve('later-native-result')
+				await next.utils.flushWrites()
+				const retained = await fixture.store.outbox!('A', (state) => state.entries)
+				expect(retained.filter((entry) => !entry.settled)).toEqual([])
+				expect(retained).toMatchObject([
+					{ settled: { at: expect.any(Number), result: JSON.stringify('later-native-result') } },
+				])
+				expect(next.utils.getWriteState().pendingCount).toBe(0)
+				await next.utils.flushWrites()
+				expect(net.calls()).toBe(1)
+				expect(old()).toMatchObject({ status: 'error', error: { code: 'WRITE_STORED_ON_CLOSE' } })
+			} finally {
+				await reopened?.close()
+				await kit.close()
+				await fixture.cleanup()
+			}
+		})
+	}
 
-for (const kind of storageKinds)
+for (const kind of ['memory'] as const)
 	for (const serverLedger of [false, true])
 		test(`${kind} ledger=${serverLedger}: scope switch preserves caller and next open consumes own native result without uncertainty`, async () => {
 			const fixture = await testStorage(kind),
@@ -275,98 +280,102 @@ for (const kind of storageKinds)
 			}
 		})
 
-for (const sdk of ['simple', 'react'] as const)
-	for (const serverLedger of [false, true])
-		for (const kind of storageKinds) {
-			test(`${sdk} ${kind} ledger=${serverLedger}: native SDK detached retirement settles caller`, async () => {
-				const fixture = await testStorage(kind),
-					net = nativeClient(sdk)
-				const registry = openedScopeRegistry({
-					adapter: fixture.store,
-					deployment: 'native-liveness',
-				})
-				await registry.activate('A')
-				const kit = createKit({
-					auth: false,
-					client: net.client,
-					adapter: registry.adapter,
-					scope: 'A',
-					serverLedger,
-				})
-				const rows = kit.collection({ id: 'rows', query, mutations: { write } })
-				try {
-					const loading = rows.preload()
-					await new Promise<void>((resolve) => setImmediate(resolve))
-					net.open()
-					await expect.poll(() => net.adds().length).toBe(1)
-					net.transition(net.adds().at(-1)!.queryId, 'success', [])
-					await loading
-					net.disconnect()
-					const result = observe(rows.mutations.write({}))
-					await rows.utils.flushWrites()
-					await kit.setScope(null)
-					expect(result().status).toBe('pending')
-					await registry.purgeOtherScopes({ keep: 'B' })
-					await expect.poll(() => result().status, { timeout: 300 }).toBe('error')
-					expect(result()).toMatchObject({ error: { message: expect.stringMatching(/retir/i) } })
-					expect(await fixture.store.outbox!('A', (state) => state.entries.length)).toBe(0)
-					expect(net.mutations()).toHaveLength(0)
-				} finally {
-					await kit.close()
-					registry.close()
-					await net.client.close()
-					await fixture.cleanup()
-				}
+for (const [sdk, serverLedger] of [
+	['simple', false],
+	['react', true],
+] as const)
+	for (const kind of ['indexeddb'] as const) {
+		test(`${sdk} ${kind} ledger=${serverLedger}: native SDK detached retirement settles caller`, async () => {
+			const fixture = await testStorage(kind),
+				net = nativeClient(sdk)
+			const registry = openedScopeRegistry({
+				adapter: fixture.store,
+				deployment: 'native-liveness',
 			})
-		}
-
-for (const sdk of ['simple', 'react'] as const)
-	for (const serverLedger of [false, true])
-		for (const kind of storageKinds) {
-			test(`${sdk} ${kind} ledger=${serverLedger}: native definitive rejection after detachment repairs failed acknowledgement without reopen`, async () => {
-				const fixture = await testStorage(kind),
-					net = nativeClient(sdk)
-				const disk = oneShotFailure(fixture.store),
-					adapter = disk.adapter
-				const kit = createKit({
-					auth: false,
-					client: net.client,
-					adapter,
-					scope: 'A',
-					serverLedger,
-					writes: { retryMs: 10 },
-				})
-				const rows = kit.collection({ id: 'rows', query, mutations: { write } })
-				try {
-					const loading = rows.preload()
-					await new Promise<void>((resolve) => setImmediate(resolve))
-					net.open()
-					await expect.poll(() => net.adds().length).toBe(1)
-					net.transition(net.adds().at(-1)!.queryId, 'success', [])
-					await loading
-					const result = observe(rows.mutations.write({}))
-					await expect.poll(() => net.mutations().length).toBe(1)
-					await kit.setScope(null)
-					disk.arm()
-					net.rejectMutation()
-					await expect.poll(() => result().status, { timeout: 1000 }).toBe('error')
-					expect(result()).toMatchObject({ error: { message: expect.stringMatching(/rejected/) } })
-					await expect
-						.poll(async () => fixture.store.outbox!('A', (state) => state.entries.length), {
-							timeout: 1000,
-						})
-						.toBe(0)
-					expect(disk.failures()).toBe(1)
-					expect(net.mutations()).toHaveLength(1)
-				} finally {
-					await kit.close()
-					await net.client.close()
-					await fixture.cleanup()
-				}
+			await registry.activate('A')
+			const kit = createKit({
+				auth: false,
+				client: net.client,
+				adapter: registry.adapter,
+				scope: 'A',
+				serverLedger,
 			})
-		}
+			const rows = kit.collection({ id: 'rows', query, mutations: { write } })
+			try {
+				const loading = rows.preload()
+				await new Promise<void>((resolve) => setImmediate(resolve))
+				net.open()
+				await expect.poll(() => net.adds().length).toBe(1)
+				net.transition(net.adds().at(-1)!.queryId, 'success', [])
+				await loading
+				net.disconnect()
+				const result = observe(rows.mutations.write({}))
+				await rows.utils.flushWrites()
+				await kit.setScope(null)
+				expect(result().status).toBe('pending')
+				await registry.purgeOtherScopes({ keep: 'B' })
+				await expect.poll(() => result().status, { timeout: 300 }).toBe('error')
+				expect(result()).toMatchObject({ error: { message: expect.stringMatching(/retir/i) } })
+				expect(await fixture.store.outbox!('A', (state) => state.entries.length)).toBe(0)
+				expect(net.mutations()).toHaveLength(0)
+			} finally {
+				await kit.close()
+				registry.close()
+				await net.client.close()
+				await fixture.cleanup()
+			}
+		})
+	}
 
-for (const kind of storageKinds)
+for (const [sdk, serverLedger] of [
+	['simple', true],
+	['react', false],
+] as const)
+	for (const kind of ['memory'] as const) {
+		test(`${sdk} ${kind} ledger=${serverLedger}: native definitive rejection after detachment repairs failed acknowledgement without reopen`, async () => {
+			const fixture = await testStorage(kind),
+				net = nativeClient(sdk)
+			const disk = oneShotFailure(fixture.store),
+				adapter = disk.adapter
+			const kit = createKit({
+				auth: false,
+				client: net.client,
+				adapter,
+				scope: 'A',
+				serverLedger,
+				writes: { retryMs: 10 },
+			})
+			const rows = kit.collection({ id: 'rows', query, mutations: { write } })
+			try {
+				const loading = rows.preload()
+				await new Promise<void>((resolve) => setImmediate(resolve))
+				net.open()
+				await expect.poll(() => net.adds().length).toBe(1)
+				net.transition(net.adds().at(-1)!.queryId, 'success', [])
+				await loading
+				const result = observe(rows.mutations.write({}))
+				await expect.poll(() => net.mutations().length).toBe(1)
+				await kit.setScope(null)
+				disk.arm()
+				net.rejectMutation()
+				await expect.poll(() => result().status, { timeout: 1000 }).toBe('error')
+				expect(result()).toMatchObject({ error: { message: expect.stringMatching(/rejected/) } })
+				await expect
+					.poll(async () => fixture.store.outbox!('A', (state) => state.entries.length), {
+						timeout: 1000,
+					})
+					.toBe(0)
+				expect(disk.failures()).toBe(1)
+				expect(net.mutations()).toHaveLength(1)
+			} finally {
+				await kit.close()
+				await net.client.close()
+				await fixture.cleanup()
+			}
+		})
+	}
+
+for (const kind of ['indexeddb'] as const)
 	test(`${kind}: fallback next open repairs its own known native success without uncertainty or resend`, async () => {
 		const fixture = await testStorage(kind),
 			net = transport()
@@ -419,7 +428,7 @@ for (const kind of storageKinds)
 		}
 	})
 
-for (const kind of storageKinds)
+for (const kind of ['memory'] as const)
 	for (const serverLedger of [false, true])
 		test(`${kind} ledger=${serverLedger}: abandoned native result expires at five minutes without resend`, async () => {
 			const fixture = await testStorage(kind),

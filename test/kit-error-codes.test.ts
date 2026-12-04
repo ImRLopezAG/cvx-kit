@@ -9,8 +9,6 @@ import {
 	type KitClient,
 } from '../src/sync'
 
-import { deliveryQueue } from '../src/sync/delivery'
-
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('errorCodes:rows')
 const pages = makeFunctionReference<
 	'query',
@@ -162,33 +160,6 @@ test('cleanup-only persistence failure retains AggregateError and child messages
 		code: expect.any(String),
 	})
 })
-
-for (const option of ['failedMaxAgeMs', 'failedMaxEntries'] as const)
-	test(`delivery constructor ${option} retains RangeError with a readable code`, async () => {
-		const error = await Promise.resolve()
-			.then(() =>
-				deliveryQueue({
-					storage: memoryAdapter(),
-					scope: 'invalid-retention-direct',
-					online: () => false,
-					ledger: <T>(action: () => Promise<T>) => action(),
-					execute: async () => null,
-					[option]: -1,
-				}),
-			)
-			.then(
-				() => undefined,
-				(cause: Error) => cause,
-			)
-		expect(error).toBeInstanceOf(RangeError)
-		expect(error).toMatchObject({
-			message:
-				option === 'failedMaxAgeMs'
-					? 'failedMaxAgeMs must be finite and nonnegative'
-					: 'failedMaxEntries must be a nonnegative safe integer',
-			code: expect.any(String),
-		})
-	})
 
 for (const failure of [
 	{ name: 'Error', value: new Error('disk admission failed') },

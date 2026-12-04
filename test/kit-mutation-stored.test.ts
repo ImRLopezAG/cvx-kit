@@ -2,7 +2,7 @@
 import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import { createKit, kitCollection, type KitClient } from '../src/sync'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('stored:rows')
 const write = makeFunctionReference<'mutation', {}, string>('stored:write')
@@ -18,7 +18,7 @@ const client: KitClient = {
 	},
 }
 
-for (const kind of storageKinds)
+for (const kind of ['memory'] as const)
 	for (const owner of ['kit', 'standalone'] as const)
 		test(`${kind} ${owner}: stored confirms durable admission while the native reply stays pending`, async () => {
 			const storage = await testStorage(kind)

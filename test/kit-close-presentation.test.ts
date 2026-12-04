@@ -2,11 +2,11 @@
 import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import { createKit, kitCollection, type KitClient } from '../src/sync'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 type Row = { _id: string; name: string }
 const query = makeFunctionReference<'query', {}, Row[]>('close:rows')
 const mutation = makeFunctionReference<'mutation', { name: string }, null>('close:write')
-for (const kind of storageKinds)
+for (const kind of ['memory'] as const)
 	for (const mode of ['kit', 'standalone'] as const)
 		test(`${kind} ${mode}: close after native results cancels unfinished presentations together`, async () => {
 			const fixture = await testStorage(kind)

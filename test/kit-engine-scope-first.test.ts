@@ -195,7 +195,7 @@ test('a host tenantTable declaration can supply the same ledger schema contract'
 			.array(
 				k.object({
 					seq: k.number(),
-					result: k.any().optional(),
+					resultJson: k.string().optional(),
 					functionName: k.string().optional(),
 					argsHash: k.string().optional(),
 					appliedAt: k.number().optional(),
@@ -212,6 +212,7 @@ test('a host tenantTable declaration can supply the same ledger schema contract'
 		.index('by_updatedAt', ['tenant', 'organizationId', 'updatedAt'])
 	const hostSchema = defineSchema({ sync_engine: hostLedger.table })
 	const hostRelations = defineRelations({ sync_engine: hostLedger }, () => ({}))
+	expect(hostRelations.identity).toEqual(expect.any(String))
 	expect(() =>
 		createQueryEngine({
 			schema: hostSchema,

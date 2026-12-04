@@ -66,7 +66,7 @@ export function syncEngineTable<F extends PropertyValidators = {}>(
 				v.array(
 					v.object({
 						seq: v.number(),
-						result: v.optional(v.any()),
+						resultJson: v.optional(v.string()),
 						functionName: v.optional(v.string()),
 						argsHash: v.optional(v.string()),
 						appliedAt: v.optional(v.number()),
@@ -100,7 +100,7 @@ export function syncEngineKTable<F extends KFields = {}>(
 			.array(
 				k.object({
 					seq: k.number(),
-					result: k.any().optional(),
+					resultJson: k.string().optional(),
 					functionName: k.string().optional(),
 					argsHash: k.string().optional(),
 					appliedAt: k.number().optional(),

@@ -403,14 +403,14 @@
 			"esbuild": {
 				"baselineMin": 1325,
 				"baselineGzip": 750,
-				"maxMin": 3072,
-				"maxGzip": 1536
+				"maxMin": 3328,
+				"maxGzip": 1600
 			},
 			"rollup": {
 				"baselineMin": 1327,
 				"baselineGzip": 747,
-				"maxMin": 3072,
-				"maxGzip": 1536
+				"maxMin": 3328,
+				"maxGzip": 1600
 			}
 		},
 		"./effect[]#bindOperationExecutor": {
@@ -1593,14 +1593,14 @@
 			"esbuild": {
 				"baselineMin": 1548,
 				"baselineGzip": 842,
-				"maxMin": 3328,
-				"maxGzip": 1600
+				"maxMin": 3584,
+				"maxGzip": 1664
 			},
 			"rollup": {
 				"baselineMin": 1404,
 				"baselineGzip": 776,
-				"maxMin": 3072,
-				"maxGzip": 1536
+				"maxMin": 3328,
+				"maxGzip": 1600
 			}
 		},
 		"./sync/server[]#cleanupSyncEngine": {

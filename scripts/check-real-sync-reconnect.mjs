@@ -127,7 +127,7 @@ if (process.argv.includes('--security')) {
 			data.optoutCaller.snapshots[0].server.map((row) => row.index).sort((a, b) => a - b),
 			Array.from({ length: 13 }, (_, index) => index),
 		)
-		assert.ok(byName.optout.ledger.results.every((entry) => !Object.hasOwn(entry, 'result')))
+		assert.ok(byName.optout.ledger.results.every((entry) => !Object.hasOwn(entry, 'resultJson')))
 	}
 	if (byName['nested-customization']) {
 		assert.equal(byName['nested-customization'].original.result, 711)

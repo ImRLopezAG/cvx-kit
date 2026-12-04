@@ -364,8 +364,9 @@ export function createQueryEngine<
 	// scope of their query. They still open: the first one in an engine pays for
 	// the full digest once, and every continuation reseals under its scope.
 	let legacyDigest: string | undefined
-	// A registry that owns a table outside native validation (the sync ledger's
-	// retained results) has no full identity, so no legacy cursor can open in it.
+	// A registry that owns any table outside native validation (an app `v.any()`
+	// field, or a handwritten ledger copied from rc.23's `result: k.any()`) has no
+	// full identity, so no legacy cursor can open in it.
 	let legacyUnavailable = false
 	const security = createManagedSecurity<DataModelFromSchemaDefinition<Schema>>({
 		tables: Object.keys(relations.tables),

@@ -25,6 +25,7 @@ import { createQueryEngine, queryFailureContract } from '../src/querying'
 import { k } from '../src/k'
 import { defineRelations } from '../src/relations'
 import { syncEngineKTable } from '../src/sync/server'
+import { kTable } from '../src/table'
 import { groupDeclarations } from './fixture-querying/field-groups'
 import { cursor } from './fixture-querying/scalar'
 
@@ -50,20 +51,28 @@ const builders = {
 	internalAction: internalActionGeneric,
 }
 
-/** The query fixture, plus the sync engine ledger the registry must own like any schema table. */
-function declarations() {
+/**
+ * The query fixture, plus the sync engine ledger the registry must own like any schema table.
+ * `opaque` gives an app table a `k.any()` field: the registry then has no full identity.
+ */
+function declarations(opaque: boolean) {
 	const base = groupDeclarations()
 	const sync_engine = syncEngineKTable()
-	const relations = defineRelations({ ...base.definitions, sync_engine }, (r) => ({
+	const scratch = kTable('scratch', { payload: opaque ? k.any() : k.string() })
+	const relations = defineRelations({ ...base.definitions, sync_engine, scratch }, (r) => ({
 		clients: { accounts: r.many.accounts({ from: r.clients._id, to: r.accounts.client }) },
 		accounts: { owner: r.one.clients({ from: r.accounts.client, to: r.clients._id }) },
 	}))
-	const schema = defineSchema({ ...base.schema.tables, sync_engine: sync_engine.table })
+	const schema = defineSchema({
+		...base.schema.tables,
+		sync_engine: sync_engine.table,
+		scratch: scratch.table,
+	})
 	return { relations, schema }
 }
 
-function setup() {
-	const f = declarations()
+function setup(opaque = false) {
+	const f = declarations(opaque)
 	type DM = DataModelFromSchemaDefinition<typeof f.schema>
 	// One engine per verified department set, so the policy version binds cursors to the departments.
 	const makeEngine = (departments: string) =>
@@ -191,8 +200,11 @@ const identity = (departments: string) => ({
 })
 
 describe('Effect API failures without the sync envelope', () => {
-	it('rejects a registry cursor continued under a different binding as invalid-cursor', async () => {
-		const { t } = setup()
+	it.each([
+		['the sync ledger', false],
+		['a table without a full identity', true],
+	])('rejects a registry cursor continued under a different binding as invalid-cursor (%s)', async (_name, opaque) => {
+		const { t } = setup(opaque)
 		await t.run(async (ctx) => {
 			for (const name of ['a', 'b', 'c'])
 				await ctx.db.insert('clients', {

@@ -1,0 +1,72 @@
+name: Nightly full stress
+
+# Long-running checks that per-push CI runs at a reduced size. release.yml
+# requires the latest completed run of this workflow on main to be green; run
+# it by hand (workflow_dispatch on main) before tagging to cover a fresh commit.
+
+on:
+  schedule:
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  querying-stress:
+    # Every page size (1, 7, 25, 100) for the three relation-filter shapes too; per-push
+    # CI runs those at size 7 only. About 6 minutes on a runner.
+    name: Querying relations stress (full)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: latest
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 24
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Full-size querying relations stress
+        env:
+          CVX_QUERYING_STRESS: full
+        run: bunx vp test run test/querying-relations-stress.test.ts
+
+  packed-querying:
+    # The same full matrix from the installed tarball, on current and minimum peers.
+    # About 23 minutes on a runner; per-push CI runs a reduced set in about 3.
+    name: Packed consumers (querying, full)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: latest
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 24
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Build packed artifact
+        run: bun run build
+      - name: Full-size packed querying consumer
+        env:
+          CVX_QUERYING_STRESS: full
+        run: node scripts/test-packed-querying.mjs

@@ -64,6 +64,20 @@ jobs:
             exit 1
           fi
 
+      # Per-push CI runs the querying stress at a reduced size; nightly.yml runs
+      # the full size. Require its latest completed run on main to be green. It
+      # may test an earlier commit; dispatch it on main first for exact coverage.
+      - name: Require the latest nightly full stress on main to be green
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NIGHTLY="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow nightly.yml --branch main --status completed --limit 1 --json conclusion,headSha --jq '.[0] | "\(.conclusion) \(.headSha)"')"
+          echo "Latest completed nightly on main: $NIGHTLY"
+          case "$NIGHTLY" in
+            success\ *) ;;
+            *) echo "Release requires the latest completed nightly.yml run on main to have succeeded."; exit 1 ;;
+          esac
+
       - name: Install dependencies
         run: bun install --frozen-lockfile
 

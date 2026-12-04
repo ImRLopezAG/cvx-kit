@@ -322,6 +322,14 @@ handler: async (ctx, { id }) => {
 },
 ```
 
+How to find them before deploy: search the function modules for handlers that return a document, a spread of one, or a list of them:
+
+```sh
+rg -n -t ts -e '(return|=>)\s*(await\s+)?ctx\.db\.(get|query)\(' -e 'return \{\s*\.\.\.' -e '\(\{\s*\.\.\.\w+' convex
+```
+
+The first pattern finds a handler that returns `ctx.db.get(...)` or a query result directly; the second finds `return { ...row, extra }`; the third finds `rows.map((row) => ({ ...row, ... }))`. Then check each hit against its function's `returns`: a hit is a problem when the returned object has a key that `returns` does not declare. The patterns miss a row returned through a variable (`const row = await ctx.db.get(id); return row`), so also read the handlers whose `returns` is a public DTO or a `pick` of a table, and call each such function once in a convex-test test.
+
 What to do: return `toPublicDto(row)` for table rows, or build the object with the declared fields (`schema.pick(...)` gives the shape; pick the values yourself). A `returns` schema with a transform is rejected when the validators are exported. A `transform` or `pipe` schema reused as a contract `result` type-checks, so declare results with their output types (see [Transforms](k.md#transforms)). Refinements on a `returns` schema do not run. `returns` must be a schema (`k.object(...)`, `v.object(...)`, `documents.publicDto`), not a plain field object.
 
 With `skipConvexValidation: true` nothing checks a function's `returns`: Convex's own check is off and the kit does not parse return values. v1 parsed them in that mode. If a function relied on that, validate the value in the handler (`schema.parse(result)`) or leave Convex validation on.
@@ -339,6 +347,26 @@ kTable('items', { code: k.string().toUpperCase() })
 ```
 
 What to do: replace type-preserving transforms with `trim`/`toLowerCase`/`toUpperCase`/`overwrite`. Move type-changing transforms into function args (v1 stored a transformed field as its input type anyway).
+
+### Shapes whose native validator is wider
+
+Convex receives a native validator built from each `k` schema. For most shapes it describes exactly what the schema accepts. For the shapes below it accepts more, so Convex's own check and `npx convex function-spec` show a wider type than the schema. One app saw 9 of its 1,055 function validators change this way. Diff the function spec before and after the migration to find them (see the [verification checklist](#verification-checklist)).
+
+In `args`, the kit runs the schema's own checks after Convex's structural check, so the value is still checked at parse time. In `returns`, only Convex's native check runs (see [Return values](#return-values-are-not-parsed-or-stripped)), so a wider validator there means the extra precision is not checked at all.
+
+| `k` shape                                                                                                      | Native validator                                                               | Still checked at parse time (`args`, `parse`)                              | To keep precision                                                                                 |
+| -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `k.custom<T>(guard)`, including a guard that runs a Zod union (`(value) => zodUnion.safeParse(value).success`) | `v.any()`                                                                      | The guard only; with no guard, nothing                                     | Declare `T` in `k`: `k.union([...])` or `k.discriminatedUnion('kind', [...])`                     |
+| A `k.union` with a `k.custom()`, `k.any()` or `.catch(...)` member                                             | `v.union(...)` with a `v.any()` member, which accepts any value                | Each member's own checks; a member without checks accepts anything         | Replace that member with its `k` shape                                                            |
+| `k.json()`                                                                                                     | A union of the scalars, `v.array(v.any())` and `v.record(v.string(), v.any())` | JSON compatibility at every depth                                          | Declare the structure with `k.object`, `k.array` and `k.record`                                   |
+| `k.jsonObject()` (an open object with any keys)                                                                | `v.any()`                                                                      | A plain object of JSON values whose keys follow Convex's object rule       | Declare the fields with `k.object({...})`, or use `k.record(k.string(), value)` for open keys     |
+| `k.record(key, value)` where `key` is a string schema with checks (`.regex`, `.min`)                           | `v.record(v.string(), value)`                                                  | The key checks and the [record key rule](#record-keys-follow-convexs-rule) | For a known key set, use a `k.enum` key (an object with one field per value) or `k.partialRecord` |
+| `k.tuple([...])`                                                                                               | `v.array(v.union(...))`                                                        | Positions and length                                                       | See [Tuples](#tuples)                                                                             |
+| `.catch(value)` on an argument                                                                                 | `v.any()` on the input side                                                    | The wrapped schema in full; a failure gives the fallback                   | Remove `.catch` where Convex should reject the value                                              |
+
+Scalar checks (`.email()`, `.regex()`, `.min()`, `.refine()`) also stay out of the native validator: `k.string().email()` is `v.string()`. They run at parse time in `args` and never in `returns`.
+
+`k.bytes()` goes the other way. v1's `z.instanceof(ArrayBuffer)` exported `v.any()`; `k.bytes()` exports `v.bytes()`. A handler whose `returns` uses it and that returned anything other than an `ArrayBuffer` passed v1 and now fails Convex's return validation. Return an `ArrayBuffer`.
 
 ### Ids outside kit boundaries
 
@@ -383,6 +411,23 @@ documents.updateSchema.parse({}) // → {}
 ```
 
 What to do: nothing, unless code relied on a patch resetting fields to their defaults; set those fields explicitly.
+
+To find the call sites, list every partial schema built from a table or object (`updateSchema`, `update(...)`, `tools.update`, `.partial(...)`):
+
+```sh
+rg -n -t ts -e '\.updateSchema\b' -e '\.partial\(' -e '\.tools\.update\b' -e "\.update\((['\"]|\))" convex src
+```
+
+For each hit whose parsed value reaches `ctx.db.patch` or `ctx.db.replace`, check whether a field the caller can omit has a `.default(...)`. If the old code relied on that default being written, fill it in the patch:
+
+```ts
+await ctx.db.patch(id, {
+	...documents.insertSchema.pick('reviewState').parse({}),
+	...documents.updateSchema.parse(input),
+})
+```
+
+`insertSchema.pick(...)` keeps the fields' defaults, so parsing `{}` returns `{ reviewState: 'draft' }`; the caller's own values win because they are spread last.
 
 ### Tables take a plain field object
 
@@ -897,6 +942,35 @@ Finished child pages return `continueCursor: ""`; sending it back rejects before
 row reads. Root pages still return sealed cursors, including finished pages.
 
 A background job that stores a kit cursor in a table and resumes from it (an
-export, a backfill) holds a previous-format token after the upgrade. Its next
-run throws `CursorError`. Let such jobs finish before deploying, or catch
-`CursorError` in the job and restart it from the beginning.
+export, a backfill) holds a previous-format token after the upgrade. Let such
+jobs finish before deploying, or catch the failure in the job and restart it
+from the beginning.
+
+The engine runs only in query functions, so the job reads its pages through
+`ctx.runQuery`. Inside that query, a previous-format cursor makes `paginate`
+reject with `CursorError` (`code: 'invalid-cursor'`, message `Invalid cursor`)
+before any row is read. What reaches the job depends on the query:
+
+- If the query projects engine failures with `queryFailureContract` (see
+  [Transporting engine failures](client-failures.md#transporting-engine-failures)),
+  the job gets a `ConvexError` whose `data` is
+  `{ _tag: 'DeclaredFailure', version: 1, code: 'invalid-cursor', message: 'Invalid cursor', details: {} }`.
+- If it does not, `decodeFailure` returns `UnknownFailure`, and the job cannot
+  tell an old cursor from any other failure. Add the projection first.
+
+```ts
+import { decodeFailure, queryErrors } from 'cvx-kit/errors'
+
+let page
+try {
+	page = await ctx.runQuery(internal.exports.page, { cursor: job.cursor })
+} catch (error) {
+	const failure = decodeFailure(error, queryErrors)
+	if (failure._tag !== 'DeclaredFailure' || failure.code !== 'invalid-cursor') throw error
+	page = await ctx.runQuery(internal.exports.page, { cursor: null }) // start over
+}
+```
+
+`internal.exports.page` stands for the app's own page query. Restarting reads
+the earlier rows again, so the job must tolerate repeats or clear its partial
+output before it continues.

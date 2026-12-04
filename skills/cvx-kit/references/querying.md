@@ -25,19 +25,34 @@ loaded when the schema is built, and only for tables read through the kit's own
 table objects. A registry that is used only inside handler bodies, in an app
 whose schema module does not import it, fails on the first call instead.
 
-Call `verifyRelations(relations)` in the schema module. Treat this as part of
-declaring a registry, not as an option: without it, whether a mistake fails the
-push depends on the order in which modules happen to load, and tests that do not
-use relations pass with a broken registry.
+Run `verifyRelations(relations)` in a test, once for each registry:
 
 ```ts
-// convex/schema.ts
+import { test } from 'vitest'
 import { verifyRelations } from 'cvx-kit/relations'
 import { relations } from './relations'
 
-verifyRelations(relations)
-export default defineSchema({ ... })
+test('the relation registry is valid', () => verifyRelations(relations))
 ```
+
+Do not call it in the schema module. `verifyRelations` runs the declaration
+callback, builds every table of the registry (native table, field validators,
+public DTO), checks every edge's field types and indexes, and serialises all of
+it into the registry identity. Convex evaluates a module's whole import graph on
+every function call, so in the schema module this work runs on every call of a
+function whose module imports the schema, directly or through a shared helper.
+Without the call, a function builds only the tables its own validators and
+queries reach.
+
+What the test does not replace: a mistake no longer fails the push unless the
+push reaches it some other way. Without the call, the push still runs the
+declaration callback and the table-name and relation structure checks when the
+schema reads a kit table's `.table` and the relations module is already loaded.
+Function validators built at push still build the tables they use. Everything
+else fails lazily, at first use: a table's own checks when a validator, helper
+or query first reaches it, and an edge's field types and indexes when a query
+first selects that relation. A registry used only inside handler bodies fails on
+the first call. The test catches all of these in CI.
 
 When a push fails on a registry mistake without that call, Convex names the
 first module it analysed and the stack ends at the table read that triggered
@@ -49,9 +64,8 @@ use: schema helpers, an engine read, or a selected relation that reaches it,
 including a through relation's junction. Each edge's field types and indexes
 are checked on its first read. Eager function validators initialize their
 registry when built; getter validators do so when Convex exports args or returns.
-`verifyRelations(relations)` forces initialization and every deferred check;
-call it immediately after `defineRelations` for declaration-time errors in a
-test or startup check. Registry identity and metadata remain unchanged.
+`verifyRelations(relations)` forces initialization and every deferred check.
+Registry identity and metadata remain unchanged.
 A table's private DTO
 schemas are built when projection first needs that table, then reused within
 the registry. Helper schemas (`paginationOpts`, `pageDto`, `filters`) are

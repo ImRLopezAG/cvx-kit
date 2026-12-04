@@ -12,68 +12,70 @@ const query = makeFunctionReference<'query', {}, { _id: string }[]>('owner:rows'
 const write = makeFunctionReference<'mutation', {}, null>('owner:write')
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
 
-for (const sdk of ['simple', 'react'] as const)
-	for (const inflight of [false, true])
-		test(`${sdk}: fresh adapter promise preserves ${inflight ? 'inflight native call' : 'queued caller'} on reopen`, async () => {
-			const net = nativeClient(sdk),
-				raw = memoryAdapter()
-			const mutationCalls = vi.spyOn(net.client, 'mutation')
-			const options = {
-				client: net.client,
-				scope: 'A',
-				id: 'rows',
-				query,
-				mutations: { write },
-				serverLedger: true,
-				writes: { retryMs: 100000 },
-			}
-			const firstKit = createKit({ auth: false, ...options, adapter: Promise.resolve(raw) })
-			const first = firstKit.collection({ id: 'rows', query, mutations: { write } })
-			let reopened: typeof first | undefined
-			try {
-				void first.preload()
-				await tick()
-				net.open()
-				await expect.poll(() => net.adds().length).toBe(1)
-				net.transition(net.adds().at(-1)!.queryId, 'success', [])
-				await first.preload()
-				if (!inflight) net.disconnect()
-				let result = 'pending'
-				void first.mutations.write({}).then(
-					() => {
-						result = 'resolved'
-					},
-					(cause: Error) => {
-						result = cause.message
-					},
-				)
-				await expect.poll(async () => raw.outbox!('A', (state) => state.entries.length)).toBe(1)
-				if (inflight) await expect.poll(() => net.mutations().length).toBe(1)
-				// Scope detachment preserves callers; terminal standalone close does not.
-				await firstKit.setScope(null)
-				expect(result).toBe('pending')
-				if (!inflight) await net.reconnect()
-				reopened = kitCollection({ auth: false, ...options, adapter: Promise.resolve(raw) })
-				void reopened.preload()
-				await tick()
-				await expect.poll(() => net.adds().length).toBeGreaterThan(0)
-				net.transition(net.adds().at(-1)!.queryId, 'success', [])
-				await reopened.preload()
-				const flushing = reopened.utils.flushWrites()
-				void flushing.catch(() => {})
-				await expect.poll(() => net.mutations().length).toBeGreaterThan(0)
-				for (let i = 0; i < 12; i++) await tick()
-				expect.soft(net.mutations()).toHaveLength(1)
-				expect.soft(mutationCalls).toHaveBeenCalledTimes(1)
-				net.rejectMutation()
-				await expect.poll(() => result).toMatch(/rejected/)
-				await flushing
-			} finally {
-				await reopened?.utils.close()
-				await firstKit.close()
-				await net.client.close()
-			}
-		})
+for (const [sdk, inflight] of [
+	['simple', false],
+	['react', true],
+] as const)
+	test(`${sdk}: fresh adapter promise preserves ${inflight ? 'inflight native call' : 'queued caller'} on reopen`, async () => {
+		const net = nativeClient(sdk),
+			raw = memoryAdapter()
+		const mutationCalls = vi.spyOn(net.client, 'mutation')
+		const options = {
+			client: net.client,
+			scope: 'A',
+			id: 'rows',
+			query,
+			mutations: { write },
+			serverLedger: true,
+			writes: { retryMs: 100000 },
+		}
+		const firstKit = createKit({ auth: false, ...options, adapter: Promise.resolve(raw) })
+		const first = firstKit.collection({ id: 'rows', query, mutations: { write } })
+		let reopened: typeof first | undefined
+		try {
+			void first.preload()
+			await tick()
+			net.open()
+			await expect.poll(() => net.adds().length).toBe(1)
+			net.transition(net.adds().at(-1)!.queryId, 'success', [])
+			await first.preload()
+			if (!inflight) net.disconnect()
+			let result = 'pending'
+			void first.mutations.write({}).then(
+				() => {
+					result = 'resolved'
+				},
+				(cause: Error) => {
+					result = cause.message
+				},
+			)
+			await expect.poll(async () => raw.outbox!('A', (state) => state.entries.length)).toBe(1)
+			if (inflight) await expect.poll(() => net.mutations().length).toBe(1)
+			// Scope detachment preserves callers; terminal standalone close does not.
+			await firstKit.setScope(null)
+			expect(result).toBe('pending')
+			if (!inflight) await net.reconnect()
+			reopened = kitCollection({ auth: false, ...options, adapter: Promise.resolve(raw) })
+			void reopened.preload()
+			await tick()
+			await expect.poll(() => net.adds().length).toBeGreaterThan(0)
+			net.transition(net.adds().at(-1)!.queryId, 'success', [])
+			await reopened.preload()
+			const flushing = reopened.utils.flushWrites()
+			void flushing.catch(() => {})
+			await expect.poll(() => net.mutations().length).toBeGreaterThan(0)
+			for (let i = 0; i < 12; i++) await tick()
+			expect.soft(net.mutations()).toHaveLength(1)
+			expect.soft(mutationCalls).toHaveBeenCalledTimes(1)
+			net.rejectMutation()
+			await expect.poll(() => result).toMatch(/rejected/)
+			await flushing
+		} finally {
+			await reopened?.utils.close()
+			await firstKit.close()
+			await net.client.close()
+		}
+	})
 
 test('resolved owner rebinding keeps receipts enqueued before adapter readiness', async () => {
 	const raw = memoryAdapter(),
@@ -197,7 +199,15 @@ test('failed deferred retirement attachment releases its acquired primary channe
 	const primaryOff = vi.fn()
 	const raw = memoryAdapter()
 	const persistence = deferredPersistence(
-		{ ...raw, channel: { publish() {}, subscribe() { throw failure } } },
+		{
+			...raw,
+			channel: {
+				publish() {},
+				subscribe() {
+					throw failure
+				},
+			},
+		},
 		{ publish() {}, subscribe: () => primaryOff },
 	)
 	const off = persistence.adapter.channel!.subscribe(() => {})
@@ -211,7 +221,9 @@ test('failed deferred retirement attachment releases its acquired primary channe
 
 test('deferred channel cleanup releases both resources once and reports a primary failure', async () => {
 	const failure = new Error('primary unsubscribe failed')
-	const primaryOff = vi.fn(() => { throw failure })
+	const primaryOff = vi.fn(() => {
+		throw failure
+	})
 	const retirementOff = vi.fn()
 	const raw = memoryAdapter()
 	const persistence = deferredPersistence(

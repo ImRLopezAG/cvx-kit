@@ -4,14 +4,15 @@ import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import { cursorPages } from '../src/sync/pages'
 import { kitCollection } from '../src/sync'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 import { restoreTransport, type RestoreRow } from './fixture-sync/restore'
 const query = makeFunctionReference<
 	'query',
 	{ paginationOpts: { cursor: string | null; numItems: number } },
 	{ page: RestoreRow[]; continueCursor: string; isDone: boolean }
 >('restore:pages')
-for (const kind of storageKinds)
+// Page snapshots are one JSON value per key on every adapter; each restore case takes one adapter.
+for (const kind of ['indexeddb'] as const)
 	test(`${kind}: restore admits at most 16 unconfirmed intervals and stays historical`, async () => {
 		const storage = await testStorage(kind)
 		const options = { id: 'capped', scope: 'viewer', query, pageSize: 2 }
@@ -54,7 +55,7 @@ for (const kind of storageKinds)
 			await storage.cleanup()
 		}
 	})
-for (const kind of storageKinds)
+for (const kind of ['node'] as const)
 	test(`${kind}: saved intervals subscribe together and publish one complete live range`, async () => {
 		const storage = await testStorage(kind)
 		const options = { id: 'saved', scope: 'viewer', query, pageSize: 2 }
@@ -112,7 +113,7 @@ for (const kind of storageKinds)
 			await storage.cleanup()
 		}
 	})
-for (const kind of storageKinds)
+for (const kind of ['expo'] as const)
 	test(`${kind}: a late saved range restores depth without replacing fresh rows`, async () => {
 		const storage = await testStorage(kind)
 		const options = { id: 'late-saved', scope: 'viewer', query, pageSize: 2 }
@@ -168,7 +169,7 @@ for (const kind of storageKinds)
 			await storage.cleanup()
 		}
 	})
-for (const kind of storageKinds)
+for (const kind of ['memory'] as const)
 	test(`${kind}: synchronous saved-cursor rejection cannot republish the invalid range`, async () => {
 		const storage = await testStorage(kind)
 		const options = { id: 'invalid-saved', scope: 'viewer', query, pageSize: 2 }

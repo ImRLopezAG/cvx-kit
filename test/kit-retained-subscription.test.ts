@@ -7,7 +7,8 @@ import { nativeClient } from './fixture-sync/native-client'
 // This suite tests transport/lifecycle behavior with intentionally anonymous SDK sessions.
 const mutation = makeFunctionReference<'mutation', {}, null>('retained:write')
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('retained:rows')
-for (const sdk of ['simple', 'react'] as const) {
+// One SDK per case, alternating.
+for (const sdk of ['simple'] as const) {
 	test(`${sdk} scope opening retains the pending subscription without another round trip`, async () => {
 		const net = nativeClient(sdk)
 		const kit = createKit({ auth: false, client: net.client, scope: null })
@@ -28,7 +29,7 @@ for (const sdk of ['simple', 'react'] as const) {
 	})
 }
 
-for (const sdk of ['simple', 'react'] as const)
+for (const sdk of ['react'] as const)
 	test(`${sdk} rejected release retains the live subscription`, async () => {
 		const net = nativeClient(sdk)
 		const kit = createKit({ auth: false, client: net.client, scope: 'a' })

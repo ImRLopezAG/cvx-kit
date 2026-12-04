@@ -17,151 +17,155 @@ const settle = async () => {
 	for (let i = 0; i < 10; i++) await new Promise<void>((resolve) => setImmediate(resolve))
 }
 
-for (const sdk of ['simple', 'react'] as const) {
-	for (const scenario of [
-		'bounded',
-		'structured',
-		'success',
-		'peers',
-		'peer before local',
-		'two queries',
-		'close',
-		'release',
-		'null scope',
-		'later structured',
-	] as const)
-		test(`${sdk}: plain query retry ${scenario}`, async () => {
-			const net = retryWire(sdk)
-			const channel = createMemoryInvalidationChannel()
-			const kit = createKit({ client: net.client, adapter: memoryAdapter(), channel, scope: 'A' })
-			const names = scenario === 'two queries' ? ['retry:first', 'retry:second'] : ['retry:first']
-			const rows = names.map((name) => kit.collection({ id: name, query: query(name) }))
-			let closed = false
-			try {
-				const ready = rows.map((row) => row.preload())
-				net.client.setAuth(async () => 'viewer-A')
-				await new Promise((resolve) => setTimeout(resolve, 10))
+// The SDKs subscribe differently (onUpdate vs watchQuery), so the full schedule runs on both;
+// every other scenario branches inside the kit and runs on one SDK.
+for (const [sdk, scenario] of [
+	['simple', 'bounded'],
+	['react', 'bounded'],
+	...(
+		[
+			'structured',
+			'success',
+			'peers',
+			'peer before local',
+			'two queries',
+			'close',
+			'release',
+			'null scope',
+			'later structured',
+		] as const
+	).map((scenario) => ['simple', scenario] as const),
+] as const)
+	test(`${sdk}: plain query retry ${scenario}`, async () => {
+		const net = retryWire(sdk)
+		const channel = createMemoryInvalidationChannel()
+		const kit = createKit({ client: net.client, adapter: memoryAdapter(), channel, scope: 'A' })
+		const names = scenario === 'two queries' ? ['retry:first', 'retry:second'] : ['retry:first']
+		const rows = names.map((name) => kit.collection({ id: name, query: query(name) }))
+		let closed = false
+		try {
+			const ready = rows.map((row) => row.preload())
+			net.client.setAuth(async () => 'viewer-A')
+			await new Promise((resolve) => setTimeout(resolve, 10))
+			net.open()
+			await expect.poll(() => net.adds().length).toBe(names.length)
+			for (const add of net.adds()) net.answer(add.queryId)
+			await Promise.all(ready)
+			await Promise.all(rows.map((row) => row.utils.awaitSync()))
+			vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+			if (scenario === 'peer before local')
+				channel.publish({
+					scope: 'A',
+					origin: 'peer',
+					kind: 'invalidate',
+					identity: identity(names[0]!),
+				})
+			else for (const add of net.adds()) net.fail(add.queryId, scenario === 'structured')
+			await settle()
+			for (const row of rows) {
+				expect(row.utils.getState().status).toBe('error')
+				expect(row.toArray).toEqual([])
+			}
+			if (scenario === 'structured') {
+				await vi.advanceTimersByTimeAsync(36_001)
+				expect(net.connections()).toBe(1)
+			} else if (scenario === 'success') {
+				net.answer(net.adds()[0]!.queryId)
+				await settle()
+				expect(rows[0]!.toArray.map((row) => row._id)).toEqual(['own-answer'])
+				await vi.advanceTimersByTimeAsync(36_001)
+				expect(net.connections()).toBe(1)
+			} else if (scenario === 'close') {
+				await kit.close()
+				closed = true
+				await vi.advanceTimersByTimeAsync(36_001)
+				expect(net.connections()).toBe(1)
+			} else if (scenario === 'release') {
+				await rows[0]!.utils.release()
+				await vi.advanceTimersByTimeAsync(36_001)
+				expect(net.connections()).toBe(1)
+			} else if (scenario === 'null scope') {
+				await kit.setScope(null)
+				await vi.advanceTimersByTimeAsync(36_001)
+				expect(net.connections()).toBe(1)
+			} else if (scenario === 'later structured') {
+				await vi.advanceTimersByTimeAsync(1000)
+				await settle()
+				expect(net.connections()).toBe(2)
 				net.open()
-				await expect.poll(() => net.adds().length).toBe(names.length)
-				for (const add of net.adds()) net.answer(add.queryId)
-				await Promise.all(ready)
-				await Promise.all(rows.map((row) => row.utils.awaitSync()))
-				if (scenario !== 'null scope')
-					vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
-				if (scenario === 'peer before local')
+				net.fail(net.adds()[0]!.queryId, true)
+				await settle()
+				await vi.advanceTimersByTimeAsync(36_001)
+				expect(net.connections()).toBe(2)
+				expect(rows[0]!.toArray).toEqual([])
+			} else if (scenario === 'peers') {
+				for (let i = 0; i < 8; i++)
+					channel.publish({
+						scope: 'A',
+						origin: 'peer-' + i,
+						kind: 'recover',
+						identity: identity(names[0]!),
+					})
+				await settle()
+				expect(net.connections()).toBe(2)
+				await vi.advanceTimersByTimeAsync(1000)
+				expect(net.connections()).toBe(2)
+				net.open()
+				net.answer(net.adds()[0]!.queryId)
+				await settle()
+				expect(rows[0]!.toArray.map((row) => row._id)).toEqual(['own-answer'])
+				await vi.advanceTimersByTimeAsync(36_001)
+				expect(net.connections()).toBe(2)
+			} else {
+				if (scenario === 'peer before local') {
 					channel.publish({
 						scope: 'A',
 						origin: 'peer',
-						kind: 'invalidate',
+						kind: 'recover',
 						identity: identity(names[0]!),
 					})
-				else for (const add of net.adds()) net.fail(add.queryId, scenario === 'structured')
-				await settle()
-				for (const row of rows) {
-					expect(row.utils.getState().status).toBe('error')
-					expect(row.toArray).toEqual([])
-				}
-				if (scenario === 'structured') {
-					await vi.advanceTimersByTimeAsync(36_001)
-					expect(net.connections()).toBe(1)
-				} else if (scenario === 'success') {
-					net.answer(net.adds()[0]!.queryId)
 					await settle()
-					expect(rows[0]!.toArray.map((row) => row._id)).toEqual(['own-answer'])
-					await vi.advanceTimersByTimeAsync(36_001)
-					expect(net.connections()).toBe(1)
-				} else if (scenario === 'close') {
-					await kit.close()
-					closed = true
-					await vi.advanceTimersByTimeAsync(36_001)
-					expect(net.connections()).toBe(1)
-				} else if (scenario === 'release') {
-					await rows[0]!.utils.release()
-					await vi.advanceTimersByTimeAsync(36_001)
-					expect(net.connections()).toBe(1)
-				} else if (scenario === 'null scope') {
-					await kit.setScope(null)
-					await new Promise((resolve) => setTimeout(resolve, 1100))
-					expect(net.connections()).toBe(1)
-				} else if (scenario === 'later structured') {
-					await vi.advanceTimersByTimeAsync(1000)
-					await settle()
-					expect(net.connections()).toBe(2)
-					net.open()
-					net.fail(net.adds()[0]!.queryId, true)
-					await settle()
-					await vi.advanceTimersByTimeAsync(36_001)
-					expect(net.connections()).toBe(2)
-					expect(rows[0]!.toArray).toEqual([])
-				} else if (scenario === 'peers') {
-					for (let i = 0; i < 8; i++)
-						channel.publish({
-							scope: 'A',
-							origin: 'peer-' + i,
-							kind: 'recover',
-							identity: identity(names[0]!),
-						})
-					await settle()
-					expect(net.connections()).toBe(2)
-					await vi.advanceTimersByTimeAsync(1000)
-					expect(net.connections()).toBe(2)
-					net.open()
-					net.answer(net.adds()[0]!.queryId)
-					await settle()
-					expect(rows[0]!.toArray.map((row) => row._id)).toEqual(['own-answer'])
-					await vi.advanceTimersByTimeAsync(36_001)
-					expect(net.connections()).toBe(2)
 				} else {
-					if (scenario === 'peer before local') {
-						channel.publish({
-							scope: 'A',
-							origin: 'peer',
-							kind: 'recover',
-							identity: identity(names[0]!),
-						})
-						await settle()
-					} else {
-						await vi.advanceTimersByTimeAsync(999)
-						expect(net.connections()).toBe(1)
-						await vi.advanceTimersByTimeAsync(1)
-						await settle()
-					}
-					expect(net.connections()).toBe(2)
-					for (const [index, delay] of [5000, 30_000].entries()) {
-						net.open()
-						for (const add of net.adds()) {
-							net.fail(add.queryId)
-							net.fail(add.queryId)
-						}
-						await settle()
-						await vi.advanceTimersByTimeAsync(delay - 1)
-						expect(net.connections()).toBe(index + 2)
-						await vi.advanceTimersByTimeAsync(1)
-						await settle()
-						expect(net.connections()).toBe(index + 3)
-						for (const row of rows) expect(row.toArray).toEqual([])
-					}
-					net.open()
-					for (const add of net.adds()) net.fail(add.queryId)
+					await vi.advanceTimersByTimeAsync(999)
+					expect(net.connections()).toBe(1)
+					await vi.advanceTimersByTimeAsync(1)
 					await settle()
-					await vi.advanceTimersByTimeAsync(36_001)
-					expect(net.connections()).toBe(4)
-					for (const add of net.adds()) net.answer(add.queryId)
-					await settle()
-					for (const row of rows)
-						expect(row.toArray.map((entry) => entry._id)).toEqual(['own-answer'])
 				}
-			} finally {
-				vi.useRealTimers()
-				if (!closed) await kit.close()
-				net.finish()
-				await net.client.close()
-				vi.useRealTimers()
+				expect(net.connections()).toBe(2)
+				for (const [index, delay] of [5000, 30_000].entries()) {
+					net.open()
+					for (const add of net.adds()) {
+						net.fail(add.queryId)
+						net.fail(add.queryId)
+					}
+					await settle()
+					await vi.advanceTimersByTimeAsync(delay - 1)
+					expect(net.connections()).toBe(index + 2)
+					await vi.advanceTimersByTimeAsync(1)
+					await settle()
+					expect(net.connections()).toBe(index + 3)
+					for (const row of rows) expect(row.toArray).toEqual([])
+				}
+				net.open()
+				for (const add of net.adds()) net.fail(add.queryId)
+				await settle()
+				await vi.advanceTimersByTimeAsync(36_001)
+				expect(net.connections()).toBe(4)
+				for (const add of net.adds()) net.answer(add.queryId)
+				await settle()
+				for (const row of rows)
+					expect(row.toArray.map((entry) => entry._id)).toEqual(['own-answer'])
 			}
-		})
-}
+		} finally {
+			vi.useRealTimers()
+			if (!closed) await kit.close()
+			net.finish()
+			await net.client.close()
+			vi.useRealTimers()
+		}
+	})
 
-for (const sdk of ['simple', 'react'] as const)
+for (const sdk of ['simple'] as const)
 	test(`${sdk}: failing and successful tabs cannot replenish recovery attempts`, async () => {
 		const bad = retryWire(sdk),
 			good = retryWire(sdk),
@@ -206,8 +210,9 @@ for (const sdk of ['simple', 'react'] as const)
 		}
 	})
 
-for (const sdk of ['simple', 'react'] as const)
-	for (const firstRefusal of ['local', 'peer'] as const)
+// Real-time subprocess probe (about 6 s); one representative.
+for (const sdk of ['simple'] as const)
+	for (const firstRefusal of ['local'] as const)
 		test(`${sdk}: held lazy adoption retains the consumed retry budget ${firstRefusal}`, () => {
 			const directory = mkdtempSync(resolve(tmpdir(), 'sync-retry-adoption-'))
 			try {

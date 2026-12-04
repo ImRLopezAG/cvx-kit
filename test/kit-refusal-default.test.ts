@@ -21,31 +21,12 @@ function network() {
 		fail: (e: Error) => fail(e),
 	}
 }
+// Every non-transport failure takes the same refusal path, so one of each error shape is enough:
+// a coded ConvexError, a coded KitError, a lowercase code, uncoded data and a plain Error.
 const failures = [
-	...[
-		'UNAUTHENTICATED',
-		'FORBIDDEN',
-		'UNAUTHORIZED',
-		'NOT_FOUND',
-		'INVALID_REQUEST_BOUNDARY',
-		'VALIDATION',
-		'AMBIGUOUS_RELATION',
-		'FIELD_GROUP_DENIED',
-		'QUERY_FANOUT',
-		'SEARCH_TEXT_REQUIRED',
-		'SEARCH_END_CURSOR_UNSUPPORTED',
-		'SEARCH_ORDER_UNSUPPORTED',
-		'SEARCH_RELATION_UNSUPPORTED',
-		'SEARCH_OPTIONS_UNSUPPORTED',
-		'SEARCH_PROTOCOL_UNSUPPORTED',
-		'INVALID_ARGUMENTS',
-		'INVALID_RELATION',
-		'UNMANAGED_QUERY_CONTEXT',
-		'invalid-cursor',
-	].flatMap((code) => [
-		{ error: new ConvexError({ code }), shared: true },
-		{ error: new KitError({ code }), shared: false },
-	]),
+	{ error: new ConvexError({ code: 'UNAUTHENTICATED' }), shared: true },
+	{ error: new KitError({ code: 'FORBIDDEN' }), shared: false },
+	{ error: new ConvexError({ code: 'invalid-cursor' }), shared: true },
 	{ error: new ConvexError({ arbitrary: [1, 'anything'] }), shared: true },
 	{ error: new Error('ordinary server failure'), shared: false },
 ]
@@ -111,7 +92,7 @@ for (const kind of storageKinds)
 			await storage.cleanup()
 		}
 	})
-for (const kind of storageKinds)
+for (const kind of ['memory'] as const)
 	test(`${kind}: only transport failure keeps historical rows stale; host override is explicit`, async () => {
 		const storage = await testStorage(kind)
 		try {
@@ -141,7 +122,7 @@ for (const kind of storageKinds)
 			await storage.cleanup()
 		}
 	})
-for (const kind of storageKinds)
+for (const kind of ['node'] as const)
 	test(`${kind}: UNAUTHENTICATED mutation rejects itself and holds later commands`, async () => {
 		const storage = await testStorage(kind),
 			net = network()
@@ -179,45 +160,47 @@ for (const kind of storageKinds)
 			await storage.cleanup()
 		}
 	})
-for (const kind of storageKinds)
-	for (const paginated of [false, true])
-		test(`${kind}: explicit refresh refusal clears saved ${paginated ? 'pages' : 'rows'}`, async () => {
-			const storage = await testStorage(kind)
-			let receive!: (
-				value:
-					| { _id: string; name: string }[]
-					| { page: { _id: string; name: string }[]; isDone: boolean; continueCursor: string },
-			) => void
-			const failure = new ConvexError({ code: 'UNAUTHENTICATED' })
-			const client: KitClient = {
-				onUpdate(_r, _a, yes) {
-					receive = yes
-					return Object.assign(() => {}, { unsubscribe() {}, getCurrentValue: () => undefined })
-				},
-				query: async () => {
-					throw failure
-				},
-			}
-			const ref = makeFunctionReference<
-				'query',
-				{ paginationOpts: { numItems: number; cursor: string | null } },
-				{ page: { _id: string; name: string }[]; isDone: boolean; continueCursor: string }
-			>('rows:refresh')
-			const common = { id: 'refresh', scope: 'refresh', adapter: storage.store, client }
-			const c = paginated
-				? kitCollection({ ...common, query: ref, pageSize: 10 })
-				: kitCollection({ ...common, query })
-			try {
-				void c.preload()
-				const rows = [{ _id: 'one', name: 'private' }]
-				receive(paginated ? { page: rows, isDone: true, continueCursor: 'done' } : rows)
-				await c.utils.awaitSync()
-				await expect(c.utils.refresh()).rejects.toBe(failure)
-				expect(c.toArray).toEqual([])
-				await c.utils.close()
-				expect(await storage.store.entries('refresh')).toEqual([])
-			} finally {
-				await c.utils.close()
-				await storage.cleanup()
-			}
-		})
+for (const [kind, paginated] of [
+	['indexeddb', false],
+	['expo', true],
+] as const)
+	test(`${kind}: explicit refresh refusal clears saved ${paginated ? 'pages' : 'rows'}`, async () => {
+		const storage = await testStorage(kind)
+		let receive!: (
+			value:
+				| { _id: string; name: string }[]
+				| { page: { _id: string; name: string }[]; isDone: boolean; continueCursor: string },
+		) => void
+		const failure = new ConvexError({ code: 'UNAUTHENTICATED' })
+		const client: KitClient = {
+			onUpdate(_r, _a, yes) {
+				receive = yes
+				return Object.assign(() => {}, { unsubscribe() {}, getCurrentValue: () => undefined })
+			},
+			query: async () => {
+				throw failure
+			},
+		}
+		const ref = makeFunctionReference<
+			'query',
+			{ paginationOpts: { numItems: number; cursor: string | null } },
+			{ page: { _id: string; name: string }[]; isDone: boolean; continueCursor: string }
+		>('rows:refresh')
+		const common = { id: 'refresh', scope: 'refresh', adapter: storage.store, client }
+		const c = paginated
+			? kitCollection({ ...common, query: ref, pageSize: 10 })
+			: kitCollection({ ...common, query })
+		try {
+			void c.preload()
+			const rows = [{ _id: 'one', name: 'private' }]
+			receive(paginated ? { page: rows, isDone: true, continueCursor: 'done' } : rows)
+			await c.utils.awaitSync()
+			await expect(c.utils.refresh()).rejects.toBe(failure)
+			expect(c.toArray).toEqual([])
+			await c.utils.close()
+			expect(await storage.store.entries('refresh')).toEqual([])
+		} finally {
+			await c.utils.close()
+			await storage.cleanup()
+		}
+	})

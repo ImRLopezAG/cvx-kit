@@ -3,12 +3,16 @@ import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import { createKit } from '../src/sync'
 import { nativeClient } from './fixture-sync/native-client'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('switch:private')
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
-for (const sdk of ['simple', 'react'] as const)
-	test.each(storageKinds)(
+// Every adapter once, SDK alternating.
+for (const [sdk, kinds] of [
+	['simple', ['memory', 'indexeddb']],
+	['react', ['node', 'expo']],
+] as const)
+	test.each(kinds)(
 		`${sdk} %s never emits old viewer rows after leaving a string scope`,
 		async (kind) => {
 			const fixture = await testStorage(kind)

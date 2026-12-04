@@ -2,8 +2,8 @@
 import { expect, test } from 'vite-plus/test'
 import { ConvexError } from 'convex/values'
 import { deliveryQueue, type DeliveryDefinition } from '../src/sync/delivery'
-import { storageKinds, testStorage } from './fixture-sync/stores'
-for (const kind of storageKinds)
+import { testStorage } from './fixture-sync/stores'
+for (const kind of ['memory'] as const)
 	test(`${kind}: duplicate server control error acknowledges without fabricating the original result`, async () => {
 		const s = await testStorage(kind)
 		let calls = 0

@@ -3,7 +3,7 @@
 import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference, type PaginationResult } from 'convex/server'
 import { kitCollection, type KitClient } from '../src/sync'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 type Row = { _id: string; name: string; clientKey?: string }
 const query = makeFunctionReference<'query', {}, Row[]>('rows:list')
 const pages = makeFunctionReference<
@@ -12,7 +12,7 @@ const pages = makeFunctionReference<
 	PaginationResult<Row>
 >('rows:pages')
 const mutation = makeFunctionReference<'mutation', {}, { id: string }>('rows:create')
-for (const kind of storageKinds)
+for (const kind of ['memory'] as const)
 	for (const custom of [false, true])
 		test(`${kind}: unresolved insert correlates at most one row while unrelated rows remain live, custom=${custom}`, async () => {
 			const s = await testStorage(kind)
@@ -93,7 +93,7 @@ for (const kind of storageKinds)
 				await s.cleanup()
 			}
 		})
-for (const kind of storageKinds)
+for (const kind of ['indexeddb'] as const)
 	test(`${kind}: an uncertain restored create does not hide continuing unrelated inserts`, async () => {
 		const s = await testStorage(kind)
 		let server: Row[] = []

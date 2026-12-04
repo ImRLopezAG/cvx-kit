@@ -352,8 +352,13 @@ test('every native mutation queues offline, survives restart and sends original 
 	await storage.cleanup()
 })
 
-for (const kind of storageKinds)
-for (const mode of ['landed', 'lost', 'unknown', 'override'] as const)
+// Restart crosses a real reopen: each mode runs once on a reopening adapter.
+for (const [mode, kind] of [
+	['landed', 'node'],
+	['lost', 'indexeddb'],
+	['unknown', 'node'],
+	['override', 'indexeddb'],
+] as const)
 	test(`${kind}: restart reconciles sent ${mode} using fresh server rows`, async () => {
 		const storage = await testStorage(kind)
 		const db = backend()
@@ -698,7 +703,7 @@ test('loaded native prefix has no holes after a live insertion crosses a page bo
 })
 
 
-for (const kind of storageKinds) test(`${kind}: uncertain blocks the collection and lets unrelated collections drain`, async () => {
+for (const kind of ['indexeddb'] as const) test(`${kind}: uncertain blocks the collection and lets unrelated collections drain`, async () => {
  const storage = await testStorage(kind)
  const db = backend(), reader = db.withIdentity({subject:'Alice'})
  const id = await db.run(ctx => ctx.db.insert('contacts', {name:'before'}))

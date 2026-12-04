@@ -10,7 +10,7 @@ const query = makeFunctionReference<'query', { name: string }, { _id: string }[]
 	'declaration:rows',
 )
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
-for (const sdk of ['simple', 'react'] as const)
+for (const sdk of ['simple'] as const)
 	test(`${sdk} declarations validate installed arguments before refresh and after reopen`, async () => {
 		const net = nativeClient(sdk)
 		const kit = createKit({

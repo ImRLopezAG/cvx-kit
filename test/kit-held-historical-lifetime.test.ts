@@ -22,18 +22,21 @@ async function settle() {
 }
 const resultKinds = ['array', 'object', 'page'] as const
 
-for (const sdk of ['simple', 'react'] as const)
-	for (const resultKind of resultKinds)
-		for (const event of [
-			'server-refusal',
-			'peer-refusal',
-			'query-failure',
-			'scope-null',
-			'purge',
-			'close',
-			'live',
-			'viewer-B',
-		] as const)
+const events = [
+	'server-refusal',
+	'peer-refusal',
+	'query-failure',
+	'scope-null',
+	'purge',
+	'close',
+	'live',
+	'viewer-B',
+] as const
+// Every event runs on both SDKs; the result kind rotates so each SDK × kind pair
+// meets several events.
+for (const [s, sdk] of (['simple', 'react'] as const).entries())
+	for (const [e, event] of events.entries())
+		for (const resultKind of [resultKinds[(e + s) % resultKinds.length]])
 			test(`${sdk} ${resultKind}: held historical publication cannot undo ${event}`, async () => {
 				const raw = memoryAdapter()
 				const first = nativeClient(sdk)

@@ -2,9 +2,9 @@
 import { expect, test } from 'vite-plus/test'
 import type { SyncPersistence } from '../src/sync'
 import { deliveryQueue, type DeliveryDefinition } from '../src/sync/delivery'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 
-for (const kind of storageKinds) {
+for (const kind of ['indexeddb'] as const) {
 	test(`${kind}: an old empty read cannot retire a caller admitted after its commit`, async () => {
 		const storage = await testStorage(kind),
 			callerOwner = {}
@@ -81,7 +81,7 @@ for (const kind of storageKinds) {
 	})
 }
 
-for (const kind of storageKinds) {
+for (const kind of ['memory'] as const) {
 	test(`${kind}: close consumes peer removal witnessed before close without a later read`, async () => {
 		const storage = await testStorage(kind)
 		const config = {

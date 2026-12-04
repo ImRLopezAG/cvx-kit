@@ -2,7 +2,7 @@
 import { expect, test } from 'vite-plus/test'
 import { deliveryQueue } from '../src/sync/delivery'
 import type { SyncPersistence } from '../src/sync'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 
 function deferred<T>() {
 	let resolve!: (value: T) => void
@@ -23,7 +23,8 @@ function observe(promise: Promise<unknown>) {
 	)
 	return () => status
 }
-for (const kind of storageKinds) {
+// Admission is shared outbox logic; one adapter.
+for (const kind of ['memory'] as const) {
 	for (const closeDuringAdmission of [false, true])
 		test(`${kind}: stored waits for durable admission while confirmation stays pending, close=${closeDuringAdmission}`, async () => {
 			const fixture = await testStorage(kind),

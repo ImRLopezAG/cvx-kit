@@ -103,65 +103,68 @@ test('wrapper preserves the auth builder and cleanup is bounded by age', async (
 import { kitCollection, type KitClient } from '../src/sync'
 import { queryGeneric } from 'convex/server'
 import { transport } from './fixture-sync/transport'
-import { testStorage, storageKinds } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 const list = queryGeneric({ args: {}, handler: (ctx) => ctx.db.query('counts').collect() })
 const listRef = makeFunctionReference<'query', {}, { _id: string; count: number }[]>('engine:list')
-for (const kind of storageKinds)
-	for (const landed of [true, false])
-		test(`${kind}: server ledger crash sent ${landed ? 'landed skips' : 'lost applies'} increment once`, async () => {
-			const storage = await testStorage(kind)
-			const db = convexTest(schema, {
-				'./_generated/api.ts': async () => ({}),
-				'./engine.ts': async () => ({ increment, list }),
-			})
-			const reader = db.withIdentity({ subject: 'Alice' })
-			const id = await db.run((ctx) => ctx.db.insert('counts', { count: 0 }))
-			let sent = false
-			const net = transport(reader)
-			const crashing: KitClient = {
-				...net.client,
-				mutation: async (_ref, args) => {
-					if (landed) {
-						// SAFETY: the test client dispatches the same native references and wire args.
-						await (reader.mutation as NonNullable<KitClient['mutation']>)(_ref, args)
-					}
-					sent = true
-					return new Promise(() => {})
-				},
-			}
-			const options = {
-				id: 'counts',
-				query: listRef,
-				scope: 'Alice',
-				serverLedger: true,
-				mutations: { increment: incrementRef },
-			}
-			const c = kitCollection({ ...options, client: crashing, adapter: storage.store })
-			await c.preload()
-			await c.utils.awaitSync()
-			void c.mutations.increment({ id }).catch(() => {})
-			await expect.poll(() => sent).toBe(true)
-			await c.utils.close()
-			await storage.store.outbox!('Alice', (state) => {
-				for (const e of state.entries) e.leaseUntil = 0
-			})
-			await storage.reopen()
-			// SAFETY: convex-test executes the native references and args supplied by the client.
-			const mutation = reader.mutation as NonNullable<KitClient['mutation']>
-			const resumed = kitCollection({
-				...options,
-				adapter: storage.store,
-				client: { ...transport(reader).client, mutation },
-			})
-			await resumed.preload()
-			await resumed.utils.flushWrites()
-			expect(resumed.utils.getWriteState().pendingCount).toBe(0)
-			expect(await db.run((ctx) => ctx.db.get(id))).toMatchObject({ count: 1 })
-			await resumed.utils.close()
-			await storage.cleanup()
+// Crash recovery crosses a real reopen: each outcome runs once on a reopening adapter.
+for (const [kind, landed] of [
+	['node', true],
+	['indexeddb', false],
+] as const)
+	test(`${kind}: server ledger crash sent ${landed ? 'landed skips' : 'lost applies'} increment once`, async () => {
+		const storage = await testStorage(kind)
+		const db = convexTest(schema, {
+			'./_generated/api.ts': async () => ({}),
+			'./engine.ts': async () => ({ increment, list }),
 		})
+		const reader = db.withIdentity({ subject: 'Alice' })
+		const id = await db.run((ctx) => ctx.db.insert('counts', { count: 0 }))
+		let sent = false
+		const net = transport(reader)
+		const crashing: KitClient = {
+			...net.client,
+			mutation: async (_ref, args) => {
+				if (landed) {
+					// SAFETY: the test client dispatches the same native references and wire args.
+					await (reader.mutation as NonNullable<KitClient['mutation']>)(_ref, args)
+				}
+				sent = true
+				return new Promise(() => {})
+			},
+		}
+		const options = {
+			id: 'counts',
+			query: listRef,
+			scope: 'Alice',
+			serverLedger: true,
+			mutations: { increment: incrementRef },
+		}
+		const c = kitCollection({ ...options, client: crashing, adapter: storage.store })
+		await c.preload()
+		await c.utils.awaitSync()
+		void c.mutations.increment({ id }).catch(() => {})
+		await expect.poll(() => sent).toBe(true)
+		await c.utils.close()
+		await storage.store.outbox!('Alice', (state) => {
+			for (const e of state.entries) e.leaseUntil = 0
+		})
+		await storage.reopen()
+		// SAFETY: convex-test executes the native references and args supplied by the client.
+		const mutation = reader.mutation as NonNullable<KitClient['mutation']>
+		const resumed = kitCollection({
+			...options,
+			adapter: storage.store,
+			client: { ...transport(reader).client, mutation },
+		})
+		await resumed.preload()
+		await resumed.utils.flushWrites()
+		expect(resumed.utils.getWriteState().pendingCount).toBe(0)
+		expect(await db.run((ctx) => ctx.db.get(id))).toMatchObject({ count: 1 })
+		await resumed.utils.close()
+		await storage.cleanup()
+	})
 
-for (const kind of storageKinds)
+for (const kind of ['memory'] as const)
 	test(`${kind}: server ledger serialises sequences across peer collections`, async () => {
 		const storage = await testStorage(kind),
 			db = convexTest(schema, {

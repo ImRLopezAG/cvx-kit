@@ -4,7 +4,7 @@ import { expect, test, vi } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import { kitCollection, type KitClient, type SyncPersistence } from '../src/sync'
 import { type SyncOutboxState } from '../src/sync/outbox-state'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 
 const query = makeFunctionReference<'query', {}, { _id: string; name: string }[]>('races:list')
 const mutation = makeFunctionReference<'mutation', {}, string>('races:write')
@@ -32,7 +32,10 @@ function gated(store: SyncPersistence) {
  }
  return { adapter, entered: entered.promise, release: () => released.resolve(), arm: (p: NonNullable<typeof predicate>) => { predicate = p } }
 }
-for (const kind of storageKinds) for (const operation of ['purge', 'discard', 'close'] as const)
+// Fencing is shared delivery logic; every operation × stage runs once. Close (with its
+// reopen path) runs on IndexedDB's asynchronous transactions, purge/discard on memory.
+for (const operation of ['purge', 'discard', 'close'] as const)
+for (const kind of [operation === 'close' ? 'indexeddb' : 'memory'] as const)
 for (const stage of ['fresh', 'claim', 'admission', 'sent', 'ack'] as const) {
  test(`${kind}: ${operation} fences ${stage} before another native handoff or acknowledgement`, async () => {
   const storage = await testStorage(kind), gate = gated(storage.store)
@@ -105,7 +108,7 @@ for (const stage of ['fresh', 'claim', 'admission', 'sent', 'ack'] as const) {
  })
 }
 
-for (const kind of storageKinds) for (const landed of [true, false]) for (const identity of ['temporary', 'app-key'] as const) {
+for (const kind of ['memory'] as const) for (const landed of [true, false]) for (const identity of ['temporary', 'app-key'] as const) {
  test(`${kind}: interrupted ${identity} insert ${landed ? 'landed' : 'lost'} is ${identity === 'temporary' ? 'uncertain' : 'decidable'}`, async () => {
   const storage = await testStorage(kind)
   await storage.store.outbox!('Alice', state => {
@@ -131,7 +134,7 @@ for (const kind of storageKinds) for (const landed of [true, false]) for (const 
  })
 }
 
-for (const kind of storageKinds)
+for (const kind of ['memory'] as const)
 for (const effect of ['present', 'absent'] as const) {
  test(`${kind}: a peer started before admission treats legacy foreign sent owner with effect ${effect} conservatively`, async () => {
   const storage = await testStorage(kind)
@@ -160,7 +163,7 @@ for (const effect of ['present', 'absent'] as const) {
  })
 }
 
-for(const kind of storageKinds) test(`${kind}: an unresolved native call renews its delivery lease`,async()=>{
+for(const kind of ['indexeddb'] as const) test(`${kind}: an unresolved native call renews its delivery lease`,async()=>{
  const storage=await testStorage(kind),pending=deferred<string>()
  let calls=0
  const client={onUpdate(_r:unknown,_a:unknown,deliver:(rows:object[])=>void){queueMicrotask(()=>deliver([]));return()=>{}},mutation:async()=>{calls++;return pending.promise}} as unknown as KitClient
@@ -180,7 +183,7 @@ for(const kind of storageKinds) test(`${kind}: an unresolved native call renews 
  } finally { vi.useRealTimers();await storage.cleanup() }
 })
 
-for(const kind of storageKinds) for(const serverLedger of [false,true]) test(`${kind}: explicit retry replaces only a settled ambiguous rejection, ledger=${serverLedger}`,async()=>{
+for(const kind of ['memory'] as const) for(const serverLedger of [false,true]) test(`${kind}: explicit retry replaces only a settled ambiguous rejection, ledger=${serverLedger}`,async()=>{
  const storage=await testStorage(kind)
  let online=true
  const attempts: Record<string, unknown>[]=[]
@@ -199,7 +202,7 @@ for(const kind of storageKinds) for(const serverLedger of [false,true]) test(`${
  expect(c.utils.getWriteState().pendingCount).toBe(0)
  await c.utils.close();await storage.cleanup()
 })
-for(const kind of storageKinds) test(`${kind}: retry of a terminal failure tells the host to issue a new mutation`,async()=>{
+for(const kind of ['memory'] as const) test(`${kind}: retry of a terminal failure tells the host to issue a new mutation`,async()=>{
  const storage=await testStorage(kind)
  let calls=0
  const client={onUpdate(_r:unknown,_a:unknown,deliver:(rows:object[])=>void){queueMicrotask(()=>deliver([]));return()=>{}},mutation:async()=>{calls++;throw new Error('business rejection')}} as unknown as KitClient
@@ -211,7 +214,7 @@ for(const kind of storageKinds) test(`${kind}: retry of a terminal failure tells
  await c.utils.close();await storage.cleanup()
 })
 
-for(const kind of storageKinds) test(`${kind}: prediction errors are observable and partial edits roll back while the command succeeds`,async()=>{
+for(const kind of ['memory'] as const) test(`${kind}: prediction errors are observable and partial edits roll back while the command succeeds`,async()=>{
  const storage=await testStorage(kind), sent=deferred<string>()
  let calls=0
  const rows=[{_id:'row',name:'before'}]

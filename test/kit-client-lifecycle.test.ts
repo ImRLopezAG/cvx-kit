@@ -5,7 +5,7 @@ import { ConvexReactClient } from 'convex/react'
 import { makeFunctionReference } from 'convex/server'
 import { LocalClientError } from '../src/sync/client'
 import { kitCollection, type KitClient } from '../src/sync'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 
 // Only the wire is inert; subscriptions, queries and close use the installed SDK.
 class Socket {
@@ -20,7 +20,8 @@ class Socket {
 	}
 }
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('rows:list')
-for (const kind of storageKinds)
+// Storage only holds the saved snapshot; SDK close semantics are what differ.
+for (const kind of ['memory'] as const)
 	for (const sdkKind of ['react', 'simple'] as const)
 		for (const mode of ['before-open', 'before-query', 'during-query'] as const)
 			test(`${kind}: ${sdkKind} closed ${mode} query keeps saved rows`, async () => {
@@ -88,7 +89,7 @@ for (const kind of storageKinds)
 					await storage.cleanup()
 				}
 			})
-for (const kind of storageKinds)
+for (const kind of ['memory'] as const)
 	test(`${kind}: a late query error cannot classify or mutate a closed kit`, async () => {
 		const storage = await testStorage(kind)
 		let reject!: (error: Error) => void

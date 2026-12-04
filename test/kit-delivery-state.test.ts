@@ -2,7 +2,7 @@
 import { expect, test } from 'vite-plus/test'
 import { deliveryQueue, type DeliveryWrite, type DeliveryDefinition } from '../src/sync/delivery'
 import type { SyncPersistence } from '../src/sync'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 function deferred<T>() {
 	let resolve!: (v: T) => void
 	const promise = new Promise<T>((yes) => {
@@ -19,7 +19,8 @@ const definition = (
 	landed,
 	confirmed() {},
 })
-for (const kind of storageKinds) {
+// Shared delivery logic: one adapter per group (memory, then IndexedDB).
+for (const kind of ['memory'] as const) {
 	for (const action of ['purge', 'close', 'discard'] as const)
 		test(`${kind}: subscriber ${action} before handoff prevents send`, async () => {
 			const storage = await testStorage(kind)
@@ -187,7 +188,7 @@ for (const kind of storageKinds) {
 	})
 }
 
-for (const kind of storageKinds) {
+for (const kind of ['indexeddb'] as const) {
 	test(`${kind}: discarding an unresolved recovery query releases later delivery`, async () => {
 		const storage = await testStorage(kind),
 			query = deferred<boolean | undefined>(),

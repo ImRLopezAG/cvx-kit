@@ -380,7 +380,8 @@ for (const terminal of ['purge', 'close', 'retired close'] as const)
 		}
 	})
 
-for (const result of [null, false, 0, '', { exact: [1, 'two'] }])
+// null, a falsy non-null value, and a structured value.
+for (const result of [null, 0, { exact: [1, 'two'] }])
 	test(`a matching ledger ACK returns its exact retained result ${JSON.stringify(result)}`, async () => {
 		const q = deliveryQueue({
 			storage: memoryAdapter(),

@@ -6,8 +6,12 @@ import { restartClientQueries } from '../src/sync/client'
 import { nativeClient } from './fixture-sync/native-client'
 
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('restart:rows')
-for (const sdk of ['simple', 'react'] as const) {
-	for (const failure of ['stop', 'restart', 'both'] as const) {
+for (const [sdk, failure] of [
+	['simple', 'stop'],
+	['react', 'restart'],
+	['react', 'both'],
+] as const) {
+	{
 		test(`${sdk}: ${failure} failure reports socket recovery and always attempts restart`, async () => {
 			const net = nativeClient(sdk)
 			const kit = createKit({

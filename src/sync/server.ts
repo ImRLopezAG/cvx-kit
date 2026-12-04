@@ -16,7 +16,11 @@ import { NoOp } from 'convex-helpers/server/customFunctions'
 import { kCustomMutation, type KCustomBuilder } from '../registration'
 import type { EffectApiBuilder } from '../modules/effect/api'
 import { KObject } from '../k/object'
-import { canonicalBuilderArgs, completeBuilderResult, rawBuilderArgs } from '../registration-completion'
+import {
+	canonicalBuilderArgs,
+	completeBuilderResult,
+	rawBuilderArgs,
+} from '../registration-completion'
 import { k, type KFields } from '../k'
 import { kTable } from '../table'
 
@@ -44,7 +48,11 @@ type EngineOptions<Ctx> = {
 	/** Match the schema helper's scope-first index order. */
 	scopeFirst?: boolean
 }
-/** Extra ownership columns must also be supplied by the wrapper's trusted scope callback. */
+/**
+ * Extra ownership columns must also be supplied by the wrapper's trusted scope callback.
+ * Each entry still declares rc.23's `result: any`, so rows written by rc.23 pass the schema
+ * push; the runtime never reads it and drops it on the row's next write.
+ */
 export function syncEngineTable<F extends PropertyValidators = {}>(
 	options: { fields?: F; scopeFirst?: boolean } = {},
 ) {
@@ -66,6 +74,7 @@ export function syncEngineTable<F extends PropertyValidators = {}>(
 				v.array(
 					v.object({
 						seq: v.number(),
+						result: v.optional(v.any()),
 						resultJson: v.optional(v.string()),
 						functionName: v.optional(v.string()),
 						argsHash: v.optional(v.string()),
@@ -83,7 +92,16 @@ export function syncEngineTable<F extends PropertyValidators = {}>(
 
 /** Register this boundary in defineRelations, and use its .table in defineSchema. */
 export function syncEngineKTable<F extends KFields = {}>(
-	options: { fields?: F; scopeFirst?: boolean } = {},
+	options: {
+		fields?: F
+		scopeFirst?: boolean
+		/**
+		 * Upgrade from rc.23 only: also accept entries that still hold rc.23's `result: any`.
+		 * While it is set a relations registry cannot compute its identity, as on rc.23.
+		 * Remove it once no row holds `result` (see the sync guide).
+		 */
+		rc23Results?: boolean
+	} = {},
 ) {
 	// SAFETY: omitted extra fields are the empty declaration; supplied fields retain their F.
 	const fields = options.fields ?? ({} as F)
@@ -91,22 +109,23 @@ export function syncEngineKTable<F extends KFields = {}>(
 	const lookup = options.scopeFirst
 		? [...keys, 'subject', 'clientId']
 		: ['subject', 'clientId', ...keys]
+	const entry = {
+		seq: k.number(),
+		resultJson: k.string().optional(),
+		functionName: k.string().optional(),
+		argsHash: k.string().optional(),
+		appliedAt: k.number().optional(),
+	}
+	// SAFETY: the transitional rc.23 field is optional and never read by the runtime.
+	const declared = (
+		options.rc23Results ? { ...entry, result: k.any().optional() } : entry
+	) as typeof entry
 	const engineFields = {
 		...fields,
 		subject: k.string(),
 		clientId: k.string(),
 		lastSeq: k.number(),
-		results: k
-			.array(
-				k.object({
-					seq: k.number(),
-					resultJson: k.string().optional(),
-					functionName: k.string().optional(),
-					argsHash: k.string().optional(),
-					appliedAt: k.number().optional(),
-				}),
-			)
-			.optional(),
+		results: k.array(k.object(declared)).optional(),
 	}
 	// SAFETY: reserved host fields were rejected above, before declaring the boundary.
 	const table = kTable<typeof SYNC_ENGINE_TABLE, typeof engineFields>(

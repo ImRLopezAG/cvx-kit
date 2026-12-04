@@ -226,15 +226,12 @@ const modules = {
 		invalidResult,
 	}),
 }
-function backend(kit = false, schemaValidation = true) {
+function backend(kit = false) {
 	const db = convexTest(
-		defineSchema(
-			{
-				sync_engine: kit ? syncEngineKTable().table : syncEngineTable(),
-				writes: defineTable({ value: v.any() }),
-			},
-			{ schemaValidation },
-		),
+		defineSchema({
+			sync_engine: kit ? syncEngineKTable().table : syncEngineTable(),
+			writes: defineTable({ value: v.any() }),
+		}),
 		modules,
 	)
 	return { db, alice: db.withIdentity({ subject: 'alice' }) }
@@ -423,17 +420,18 @@ test('retained results expire at sixty seconds while deduplication survives', as
 	}
 })
 test('an rc.23 row with a bound result payload is never replayed and is rewritten on the next write', async () => {
-	// rc.23 stored `result` as a Convex value; the current declaration rejects that row, so this
-	// models a deployment running without schema validation (or a row read before migration).
-	const { db, alice } = backend(false, false)
+	// rc.23 stored `result` as a Convex value; syncEngineTable() still accepts that entry shape.
+	const { db, alice } = backend()
 	const input = { value: 'legacy private', _sync: envelope }
 	await alice.mutation(ref('native'), input)
 	await db.run(async (ctx) => {
 		const row = (await ctx.db.query('sync_engine').collect())[0]
 		const { resultJson: _json, ...binding } = row.results![0]
-		// SAFETY: this backend runs without schema validation to hold the rc.23 entry shape.
 		await ctx.db.patch(row._id, {
-			results: [{ ...binding, result: 'legacy private' } as never, { seq: 0, result: 3 } as never],
+			results: [
+				{ ...binding, result: 'legacy private' },
+				{ seq: 0, result: 3 },
+			],
 		})
 	})
 	expect(await acknowledgement(alice.mutation(ref('native'), input))).not.toHaveProperty('result')
@@ -443,56 +441,7 @@ test('an rc.23 row with a bound result payload is never replayed and is rewritte
 	expect(rows[0].results?.[2]).toMatchObject({ seq: 2, resultJson: '"new"' })
 	expect(rows[0].lastSeq).toBe(2)
 })
-for (const kit of [false, true])
-	test(`kit schema ${kit}: the declaration rejects an rc.23 result payload`, async () => {
-		const { db } = backend(kit)
-		await expect(
-			// SAFETY: the rc.23 entry shape is the invalid input this test submits.
-			db.run((ctx) =>
-				ctx.db.insert('sync_engine', {
-					subject: 'alice',
-					clientId: 'device',
-					lastSeq: 1,
-					updatedAt: 0,
-					results: [{ seq: 1, result: 'legacy private' } as never],
-				}),
-			),
-		).rejects.toThrow(/result/)
-	})
-test('the documented rc.23 upgrade step strips retained results and keeps the high-water mark', async () => {
-	const { db, alice } = backend(false, false)
-	for (const clientId of ['a', 'b', 'c'])
-		// SAFETY: this backend runs without schema validation to hold the rc.23 entry shape.
-		await db.run((ctx) =>
-			ctx.db.insert('sync_engine', {
-				subject: 'alice',
-				clientId,
-				lastSeq: 4,
-				updatedAt: 0,
-				results: [{ seq: 4, result: { private: true } } as never],
-			}),
-		)
-	const strip = () =>
-		db.run(async (ctx) => {
-			// The loop body from skills/cvx-kit/references/sync.md, "Upgrading from 2.0.0-rc.23".
-			const rows = await ctx.db
-				.query('sync_engine')
-				.filter((q) => q.neq(q.field('results'), undefined))
-				.take(2)
-			for (const row of rows) await ctx.db.patch(row._id, { results: undefined })
-			return rows.length
-		})
-	expect([await strip(), await strip(), await strip()]).toEqual([2, 1, 0])
-	const rows = await db.run((ctx) => ctx.db.query('sync_engine').collect())
-	expect(rows.map((row) => [row.lastSeq, Object.hasOwn(row, 'results')])).toEqual([
-		[4, false],
-		[4, false],
-		[4, false],
-	])
-	await acknowledgement(
-		alice.mutation(ref('native'), { value: 1, _sync: { clientId: 'a', seq: 4 } }),
-	)
-})
+// The rc.23 upgrade path and its declarations: test/sync-ledger-rc23-upgrade.test.ts.
 test('a corrupt stored result is treated as no result kept', async () => {
 	const { db, alice } = backend()
 	const input = { value: 'private', _sync: envelope }

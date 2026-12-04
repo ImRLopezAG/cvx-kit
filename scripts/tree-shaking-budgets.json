@@ -1600,7 +1600,7 @@
 				"baselineMin": 1404,
 				"baselineGzip": 776,
 				"maxMin": 3328,
-				"maxGzip": 1600
+				"maxGzip": 1664
 			}
 		},
 		"./sync/server[]#cleanupSyncEngine": {
@@ -1677,7 +1677,7 @@
 			"esbuild": {
 				"baselineMin": 956,
 				"baselineGzip": 514,
-				"maxMin": 1260,
+				"maxMin": 1536,
 				"maxGzip": 668
 			},
 			"rollup": {

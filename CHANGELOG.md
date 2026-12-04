@@ -52,9 +52,9 @@ migration when declarations preserve the same fields and indexes.
 - The storage adapter interface (for custom adapters) is outside the 2.x
   compatibility promise; the shipped adapters are covered.
 - Coming from a 2.0.0 release candidate: redeploy your Convex functions (the
-  ledger table changed; from rc.23, first clear the kept results as the sync
-  guide describes) and reload every open tab and restart workers, because
-  the stored format changed. A tab still on an older candidate reads storage
+  ledger table changed; from rc.23 with `syncEngineKTable` or a ledger you
+  declared yourself, follow the upgrade step in the sync guide) and reload
+  every open tab and restart workers, because the stored format changed. A tab still on an older candidate reads storage
   as unavailable until it is reloaded.
 
 ### Breaking changes and migration
@@ -114,8 +114,11 @@ Fixes what one application found on rc.23. **If you deployed rc.23 with the serv
 
 ### Changed
 
-- The ledger table's `results` entries hold `resultJson: string` in place of
-  `result`. Apps that declare the table themselves must make the same change.
+- Kept results are written to `resultJson: string` in each `results` entry.
+  `syncEngineTable()` still declares rc.23's `result`, so rc.23 rows are
+  accepted. `syncEngineKTable()` declares only `resultJson`; pass
+  `rc23Results: true` while rc.23 rows remain. Apps that declare the table
+  themselves add `resultJson` next to `result`.
 - `rawFunctionArgs(ctx)` returns the caller's raw arguments in handler
   contexts of custom and Effect builders too (rc.23 onwards; earlier it
   returned an empty object there). They are caller input and must not be
@@ -123,10 +126,18 @@ Fixes what one application found on rc.23. **If you deployed rc.23 with the serv
 
 ### Upgrading from rc.23 with the server ledger
 
-A deployment holding rc.23 ledger rows does not pass the new schema. With
-rc.23 still deployed, clear the kept results (keep the rows), then deploy; the
-exact mutation is in the [sync guide](skills/cvx-kit/references/sync.md). Do
-not delete the rows: that would let queued writes apply twice.
+One ordinary deploy is enough:
+
+- With `syncEngineTable()`, deploy as usual.
+- With `syncEngineKTable()`, deploy with `rc23Results: true`.
+- With a table you declared yourself, add `resultJson` next to `result` and
+  deploy.
+
+rc.23 results are never replayed. While `result` stays declared, a relations
+registry that owns the ledger still has no identity, as on rc.23. To fix that,
+run the cleanup mutation in the [sync guide](skills/cvx-kit/references/sync.md)
+until it finishes, then remove `rc23Results` or the `result` line and deploy
+again. Do not delete ledger rows: that would let queued writes apply twice.
 
 ## [2.0.0-rc.23]
 

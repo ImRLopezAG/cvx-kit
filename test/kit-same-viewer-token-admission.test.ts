@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
+import type { JSONValue } from 'convex/values'
 import { createKit, memoryAdapter } from '../src/sync'
 import { createMemoryInvalidationChannel } from '../src/sync/channel'
 import { nativeClient } from './fixture-sync/native-client'
@@ -11,11 +12,22 @@ const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
 async function settle() {
 	for (let i = 0; i < 10; i++) await tick()
 }
-const encode = (value: Record<string, string | number>) =>
-	Buffer.from(JSON.stringify(value)).toString('base64url')
+const encodeText = (text: string) => Buffer.from(text).toString('base64url')
+const encode = (value: JSONValue) => encodeText(JSON.stringify(value))
+const header = encode({ alg: 'RS256', typ: 'JWT' })
+const viewer = {
+	iss: 'https://issuer.test',
+	sub: 'user-A',
+	aud: ['convex', 'api'],
+	org_id: 'org_1',
+	org_role: 'admin',
+	sid: 'sess_1',
+	meta: { plan: { tier: 'pro', seats: 3 } },
+}
 /** Unsigned JWT shape; the server, not the kit, verifies signatures. */
-const jwt = (sub: string, iat: number) =>
-	`${encode({ alg: 'RS256', typ: 'JWT' })}.${encode({ iss: 'https://issuer.test', sub, aud: 'convex', iat, exp: iat + 3600 })}.sig${iat}`
+const jwt = (claims: { [K in keyof typeof viewer | 'fva']?: JSONValue }, iat: number) =>
+	`${header}.${encode({ ...viewer, ...claims, iat, exp: iat + 3600 })}.sig${iat}`
+const { sid: _sid, ...withoutSid } = viewer
 type Observed = { status: 'pending' | 'resolved' | 'rejected'; code?: string }
 function observe(promise: Promise<unknown>) {
 	const state: Observed = { status: 'pending' }
@@ -30,15 +42,33 @@ function observe(promise: Promise<unknown>) {
 	)
 	return state
 }
-const viewerA = jwt('user-A', 1000)
+const viewerA = jwt({}, 1000)
 // Same viewer, different string: an app's second setAuth or the SDK's forced refresh.
 const replacements = {
 	'same token string': viewerA,
-	'refreshed token for the same subject': jwt('user-A', 2000),
+	'refreshed token for the same subject': jwt({}, 2000),
+	// Only the refresh claims change; key order differs too.
+	'refresh that changes only iat, exp, nbf and jti': `${header}.${encode(
+		Object.fromEntries(
+			Object.entries({ ...viewer, iat: 3000, exp: 6600, nbf: 2990, jti: 'refresh-2' }).reverse(),
+		),
+	)}.sig3000`,
 } as const
+// Each differs from viewerA in something other than iat, exp, nbf or jti.
 const strangers = {
-	'different subject': jwt('user-B', 2000),
+	'different subject': jwt({ sub: 'user-B' }, 2000),
 	'opaque different token': 'opaque-token-B',
+	'different org_id (organisation switch)': jwt({ org_id: 'org_2' }, 2000),
+	'different org_role': jwt({ org_role: 'member' }, 2000),
+	'different sid (new session)': jwt({ sid: 'sess_2' }, 2000),
+	'claim added': jwt({ fva: [0, -1] }, 2000),
+	'claim removed': `${header}.${encode({ ...withoutSid, iat: 2000, exp: 5600 })}.sig2000`,
+	'nested claim changed': jwt({ meta: { plan: { tier: 'free', seats: 3 } } }, 2000),
+	'array aud in another order': jwt({ aud: ['api', 'convex'] }, 2000),
+	// JSON.parse keeps the last key, which names user-A; the payload is not compared at all.
+	'repeated sub key': `${header}.${encodeText(
+		`{"sub":"user-B",${JSON.stringify({ ...viewer, iat: 2000, exp: 5600 }).slice(1)}`,
+	)}.sig2000`,
 } as const
 
 function tab(

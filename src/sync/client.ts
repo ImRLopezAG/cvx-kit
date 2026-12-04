@@ -3,7 +3,7 @@ import { WriteOutcomeUnknownError } from './receipt'
 /* oxlint-disable anti-slop/no-unknown-parameters, anti-slop/no-runtime-typeof -- The client boundary preserves SDK lifecycle provenance independently of server error text. */
 import type { KitClient } from './collection'
 import { getFunctionName, type FunctionReference, type DefaultFunctionArgs } from 'convex/server'
-import { convexToJson, type Value } from 'convex/values'
+import { convexToJson, type JSONValue, type Value } from 'convex/values'
 
 /** Created only at the local SDK boundary, never inferred from a server's message. */
 export class LocalClientError extends Error {
@@ -773,8 +773,8 @@ export function clientBoundary(client: KitClient, auth = true): KitClient {
 						}
 						timer = setTimeout(inspect, 250)
 						timer.unref?.()
-					// A host override can return its own promise without allocating an SDK request.
-					// Only an actual allocation with an incompatible identity is a replay failure.
+						// A host override can return its own promise without allocating an SDK request.
+						// Only an actual allocation with an incompatible identity is a replay failure.
 					} else if (native && (base?.nextRequestId !== id || request))
 						report(new Error('The native mutation request identity is unsupported'))
 					pending.then(resolve, reject).finally(clear)
@@ -1035,24 +1035,69 @@ function receiptArgs(args: DefaultFunctionArgs) {
 	return JSON.stringify(convexToJson(args as Value))
 }
 
-/** Issuer, subject and audience of a JWT; undefined unless all are readable. */
+// A refresh changes only these claims; every other claim (org_id, org_role, sid...) is the viewer.
+const REFRESH_CLAIMS = new Set(['iat', 'exp', 'nbf', 'jti'])
+
+/**
+ * A JWT payload without its refresh claims, as canonical JSON. Undefined unless the token has
+ * three segments and its payload is a plain object with an issuer and subject and no repeated key.
+ */
 function viewerClaims(token: string): string | undefined {
 	try {
-		const payload = token.split('.')[1]!
-		const claims: { iss?: unknown; sub?: unknown; aud?: unknown } = JSON.parse(
-			atob(payload.replace(/-/g, '+').replace(/_/g, '/')),
-		)
+		const parts = token.split('.')
+		if (parts.length !== 3) return undefined
+		const text = atob(parts[1]!.replace(/-/g, '+').replace(/_/g, '/'))
+		const claims: JSONValue = JSON.parse(text)
+		if (!plainObject(claims) || repeatsKey(text)) return undefined
 		if (typeof claims.iss !== 'string' || typeof claims.sub !== 'string') return undefined
 		if (!claims.iss || !claims.sub) return undefined
-		return JSON.stringify([claims.iss, claims.sub, claims.aud ?? null])
+		return canonical(claims, REFRESH_CLAIMS)
 	} catch {
 		return undefined
 	}
 }
+function plainObject(value: JSONValue): value is { [key: string]: JSONValue } {
+	return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+/** JSON with object keys sorted at every depth; array order is kept. */
+function canonical(value: JSONValue, skip?: Set<string>): string {
+	if (Array.isArray(value)) return `[${value.map((item) => canonical(item)).join(',')}]`
+	if (!plainObject(value)) return JSON.stringify(value)
+	const keys = Object.keys(value).filter((key) => !skip?.has(key))
+	return `{${keys
+		.sort()
+		.map((key) => `${JSON.stringify(key)}:${canonical(value[key]!)}`)
+		.join(',')}}`
+}
+/** JSON.parse keeps the last of a repeated key, so a payload that repeats one is not compared. */
+function repeatsKey(json: string): boolean {
+	const open: (Set<string> | undefined)[] = []
+	const colon = /\s*:/y
+	for (let i = 0; i < json.length; i++) {
+		const char = json[i]
+		if (char === '{') open.push(new Set())
+		else if (char === '[') open.push(undefined)
+		else if (char === '}' || char === ']') open.pop()
+		else if (char === '"') {
+			let end = i + 1
+			while (json[end] !== '"') end += json[end] === '\\' ? 2 : 1
+			colon.lastIndex = end + 1
+			const keys = open.at(-1)
+			if (keys && colon.test(json)) {
+				const key: string = JSON.parse(json.slice(i, end + 1))
+				if (keys.has(key)) return true
+				keys.add(key)
+			}
+			i = end
+		}
+	}
+	return false
+}
 /**
- * The same token, or a JWT naming the same issuer, subject and audience, is the same viewer
- * to Convex (`tokenIdentifier` is issuer|subject). Anything unreadable counts as a new viewer.
- * The server still verifies the token before any write is sent under it.
+ * The same token, or a JWT whose payload is equal once `iat`, `exp`, `nbf` and `jti` are
+ * removed, is the same viewer. Any other claim change (organisation, role, session) or an
+ * unreadable token counts as a new viewer. The server still verifies the token before any
+ * write is sent under it.
  */
 function sameViewerToken(previous: unknown, next: unknown): boolean {
 	if (typeof previous !== 'string' || typeof next !== 'string' || !previous) return false

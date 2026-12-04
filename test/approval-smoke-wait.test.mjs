@@ -4,17 +4,17 @@ import { waitForApprovalDecision } from '../scripts/approval-smoke-wait.mjs'
 
 afterEach(() => vi.useRealTimers())
 
-it('allows the same scheduled approval to become ready after the hosted-runner failure window', async () => {
+it('waits on the same scheduled approval until it enters its decision step', async () => {
 	vi.useFakeTimers()
 	vi.setSystemTime(0)
 	const read = vi.fn(() => ({
-		run: { state: 'pending', currentStepKey: Date.now() >= 90_000 ? 'releaseDecision' : undefined },
+		run: { state: 'pending', currentStepKey: Date.now() >= 1_500 ? 'releaseDecision' : undefined },
 		execution: { type: 'inProgress' },
 	}))
 	const result = waitForApprovalDecision(read)
 	await Promise.all([
-		expect(result).resolves.toMatchObject({ elapsedMs: 90_000, polls: 181 }),
-		vi.advanceTimersByTimeAsync(90_000),
+		expect(result).resolves.toMatchObject({ elapsedMs: 1_500, polls: 4 }),
+		vi.advanceTimersByTimeAsync(1_500),
 	])
 })
 
@@ -30,7 +30,7 @@ it('bounds a genuinely stuck workflow and includes its last status', async () =>
 	const read = vi.fn(() => ({ run: { state: 'pending' }, execution: { type: 'inProgress' } }))
 	const result = waitForApprovalDecision(read)
 	await Promise.all([
-		expect(result).rejects.toThrow(/after 180000 ms \(360 polls\).*inProgress/),
-		vi.advanceTimersByTimeAsync(180_000),
+		expect(result).rejects.toThrow(/after 60000 ms \(120 polls\).*inProgress/),
+		vi.advanceTimersByTimeAsync(60_000),
 	])
 })

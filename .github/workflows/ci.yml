@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same pull request supersedes the running checks. Pushes to
+# main are never cancelled: release.yml requires CI success on the exact commit.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -76,8 +82,16 @@ jobs:
         run: bunx vp lint
 
   unit-tests:
+    # Vitest splits files evenly by count. On main (Dec 2026) the three shards sum
+    # about 220, 370 and 220 s of file time on a runner, including the reduced
+    # querying stress (~100 s); nightly.yml runs its full size.
+    name: unit-tests (${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -96,12 +110,19 @@ jobs:
       # The unexcluded suite includes tests of the built package contents.
       - name: Build test artifact
         run: bun run build
-      - name: Full unit and regression suite
-        run: bunx vp test run
+      - name: Unit and regression suite shard
+        run: bunx vp test run --shard=${{ matrix.shard }}/3
 
   sync-browser:
+    # scripts/test-sync-browser.mjs reads SYNC_BROWSER_SHARD=<index>/<count>. A
+    # version without that variable runs the whole suite in every shard.
+    name: sync-browser (${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -126,12 +147,14 @@ jobs:
         run: bunx playwright install --with-deps chromium
       - name: Build browser artifact
         run: bun run build
-      - name: Sync browser suite
+      - name: Sync browser suite shard
+        env:
+          SYNC_BROWSER_SHARD: ${{ matrix.shard }}/3
         run: node scripts/test-sync-browser.mjs
 
   packed-consumers:
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ matrix.group == 'querying' && 45 || 30 }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:

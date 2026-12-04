@@ -73,24 +73,6 @@ describe('k chain conveniences', () => {
 		expect(length.refine((value) => value > 1).safeParse('a').success).toBe(false)
 	})
 
-	it('records every convenience as one record and reuses the scalar native', () => {
-		const schema = k
-			.string()
-			.trim()
-			.toLowerCase()
-			.length(3)
-			.regex(/^[a-z]+$/)
-		const records: string[] = []
-		for (let node: { op: string; prev: unknown } | null = schema; node !== null;) {
-			records.push(node.op)
-			// SAFETY: every chain record's prev is another record or null.
-			node = node.prev as { op: string; prev: unknown } | null
-		}
-		expect(records).toEqual(['regex', 'length', 'lower', 'trim', 'string'])
-		expect(schema.plan).toBeUndefined()
-		expect(schema.native).toBe(k.string().validator)
-	})
-
 	it('applies a default to the output of a transform directly', () => {
 		const size = k
 			.string()

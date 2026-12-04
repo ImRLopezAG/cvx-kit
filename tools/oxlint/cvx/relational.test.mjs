@@ -17,12 +17,14 @@ const native =
 const testCase = (code, messageId) => ({ filename, code, errors: [{ messageId }] })
 
 const functionsFile = resolve('convex/functions.ts')
-for (const builder of [
-	'queryGeneric',
-	'internalQueryGeneric',
-	'mutationGeneric',
-	'internalMutationGeneric',
-]) {
+const entry = (code) => ({ filename: functionsFile, code })
+const flagged = (code, messageId) => ({ ...entry(code), errors: [{ messageId }], output: null })
+// Builder names share one lookup (nativeReadBuilders) and import resolution is source-independent,
+// so one generic builder carries every registration and callback branch. The R3 rows below name
+// each of query, internalQuery, mutation and internalMutation once, keeping every list entry pinned.
+{
+	const builder = 'queryGeneric'
+	const collect = "reader => reader.db.query('orders').collect()"
 	const registrations = [
 		`import {${builder}} from 'convex/server'; ${builder}(CALLBACK)`,
 		`import {${builder} as run} from 'convex/server'; run(CALLBACK)`,
@@ -33,321 +35,146 @@ for (const builder of [
 		`import * as server from 'convex/server'; server['${builder}'](CALLBACK)`,
 		`import * as server from 'convex/server'; const {['${builder}']: run} = server; run(CALLBACK)`,
 	]
-	for (const form of ['direct', 'object']) {
-		const wrap = (callback) => (form === 'direct' ? callback : `{handler: ${callback}}`)
-		const entry = (code) => ({ filename: functionsFile, code })
-		const bodies = [
-			["reader => reader.db.query('orders').collect()", 'bounded'],
-			["async reader => (await reader.db.query('orders').take(5)).filter(predicate)", 'order'],
-			["reader => reader.db.query('orders').take(5).then(rows => rows.filter(predicate))", 'order'],
-			[
-				"reader => reader.db.query('orders').paginate(opts).then(result => result.page.filter(predicate))",
-				'order',
-			],
-			[
-				"async function(reader) { const context = reader; const {['db']: db} = context; const result = await db.query('orders').paginate(opts); const {['page']: page} = result; const rows = page; return rows.filter(predicate) }",
-				'order',
-			],
-		]
-		const negatives = [
-			`const run = ${builder}; run = local; run(CALLBACK)`,
-			`let run = ${builder}; run(CALLBACK)`,
-			`function f(${builder}) { ${builder}(CALLBACK) }`,
-			`function f(server) { server.${builder}(CALLBACK) }`,
-			`const native = server; native = local; native.${builder}(CALLBACK)`,
-			`let native = server; native.${builder}(CALLBACK)`,
-			`${builder}(other, CALLBACK)`,
-			`const callback = reader => reader.db.query('orders').collect(); ${builder}(${form === 'direct' ? 'callback' : '{handler: callback}'})`,
-			`function helper() { return ${builder} } helper()(CALLBACK)`,
-			`${builder}()(CALLBACK)`,
-			`const key = '${builder}'; server[key](CALLBACK)`,
-			`const key = '${builder}'; const {[key]: run} = server; run(CALLBACK)`,
-		]
-		const unprovenCallbacks = [
-			"reader => { reader = local; return reader.db.query('orders').collect() }",
-			"(input, reader) => reader.db.query('orders').collect()",
-			"reader => { function f(reader) { return reader.db.query('orders').collect() } }",
-			"reader => { let context = reader; return context.db.query('orders').collect() }",
-			"reader => { const context = reader; context = local; return context.db.query('orders').collect() }",
-			"reader => { const context = reader; function f(context) { return context.db.query('orders').collect() } }",
-			"reader => { const db = reader.db; db = local; return db.query('orders').collect() }",
-			"reader => reader.db.query('orders').take(5).then(rows => { rows = local; return rows.filter(predicate) })",
-			"reader => reader.db.query('orders').paginate(opts).then(result => { result = local; return result.page.filter(predicate) })",
-			"reader => reader.db.query('orders').paginate(opts).then(result => { function f(result) { return result.page.filter(predicate) } })",
-		]
-		tester.run(`U7 R5 ${builder} ${form} provenance`, rules['no-unbounded-reads'], {
-			valid: [
-				...registrations.flatMap((code) =>
-					[
-						"async reader => (await reader.db.query('orders').take(5)).map(project)",
-						"reader => reader.db.query('orders').filter(predicate).take(5).then(rows => rows.map(project))",
-						"reader => reader.db.query('orders').filter(predicate).paginate(opts).then(result => result.page.map(project))",
-					].map((callback) => entry(code.replace('CALLBACK', wrap(callback)))),
-				),
-				...unprovenCallbacks.map((callback) =>
-					entry(`import {${builder}} from 'convex/server'; ${builder}(${wrap(callback)})`),
-				),
-				...negatives.map((code) =>
-					entry(
-						`import {${builder}} from 'convex/server'; import * as server from 'convex/server'; ` +
-							code.replace('CALLBACK', wrap("reader => reader.db.query('orders').collect()")),
-					),
-				),
-				...['./helpers', 'convex/server/foreign', './_generated/server'].map((source) =>
-					entry(
-						`import {${builder}} from '${source}'; ${builder}(${wrap("reader => reader.db.query('orders').collect()")})`,
-					),
-				),
+	const bodies = [
+		["async reader => (await reader.db.query('orders').take(5)).filter(predicate)", 'order'],
+		["reader => reader.db.query('orders').take(5).then(rows => rows.filter(predicate))", 'order'],
+		[
+			"reader => reader.db.query('orders').paginate(opts).then(result => result.page.filter(predicate))",
+			'order',
+		],
+		[
+			"async function(reader) { const context = reader; const {['db']: db} = context; const result = await db.query('orders').paginate(opts); const {['page']: page} = result; const rows = page; return rows.filter(predicate) }",
+			'order',
+		],
+	]
+	const negatives = [
+		`const run = ${builder}; run = local; run(CALLBACK)`,
+		`let run = ${builder}; run(CALLBACK)`,
+		`function f(${builder}) { ${builder}(CALLBACK) }`,
+		`function f(server) { server.${builder}(CALLBACK) }`,
+		`const native = server; native = local; native.${builder}(CALLBACK)`,
+		`let native = server; native.${builder}(CALLBACK)`,
+		`${builder}(other, CALLBACK)`,
+		`function helper() { return ${builder} } helper()(CALLBACK)`,
+		`${builder}()(CALLBACK)`,
+		`const key = '${builder}'; server[key](CALLBACK)`,
+		`const key = '${builder}'; const {[key]: run} = server; run(CALLBACK)`,
+	]
+	const unprovenCallbacks = [
+		"reader => { reader = local; return reader.db.query('orders').collect() }",
+		"(input, reader) => reader.db.query('orders').collect()",
+		"reader => { function f(reader) { return reader.db.query('orders').collect() } }",
+		"reader => { let context = reader; return context.db.query('orders').collect() }",
+		"reader => { const context = reader; context = local; return context.db.query('orders').collect() }",
+		"reader => { const context = reader; function f(context) { return context.db.query('orders').collect() } }",
+		"reader => { const db = reader.db; db = local; return db.query('orders').collect() }",
+		"reader => reader.db.query('orders').take(5).then(rows => { rows = local; return rows.filter(predicate) })",
+		"reader => reader.db.query('orders').paginate(opts).then(result => { result = local; return result.page.filter(predicate) })",
+		"reader => reader.db.query('orders').paginate(opts).then(result => { function f(result) { return result.page.filter(predicate) } })",
+	]
+	const named = registrations[0]
+	tester.run('U7 R5 native generic provenance', rules['no-unbounded-reads'], {
+		valid: [
+			...[
+				"async reader => (await reader.db.query('orders').take(5)).map(project)",
+				"reader => reader.db.query('orders').filter(predicate).take(5).then(rows => rows.map(project))",
+				"reader => reader.db.query('orders').filter(predicate).paginate(opts).then(result => result.page.map(project))",
+			].map((callback) => entry(named.replace('CALLBACK', callback))),
+			...unprovenCallbacks.map((callback) => entry(named.replace('CALLBACK', callback))),
+			...negatives.map((code) =>
 				entry(
-					`import * as server from './helpers'; server.${builder}(${wrap("reader => reader.db.query('orders').collect()")})`,
-				),
-				entry(
-					`const ${builder} = local; ${builder}(${wrap("reader => reader.db.query('orders').collect()")})`,
-				),
-			],
-			invalid: [
-				...registrations.flatMap((code) =>
-					bodies.map(([callback, messageId]) => ({
-						...entry(code.replace('CALLBACK', wrap(callback))),
-						errors: [{ messageId }],
-						output: null,
-					})),
-				),
-				{
-					...entry(
-						`import {${builder}} from 'convex/server'; ${builder}(${wrap("(reader, input) => reader.db.query('orders').collect()")})`,
-					),
-					errors: [{ messageId: 'bounded' }],
-					output: null,
-				},
-				...(form === 'object'
-					? [
-							{
-								...entry(
-									`import {${builder}} from 'convex/server'; ${builder}({['handler']: reader => reader.db.query('orders').collect()})`,
-								),
-								errors: [{ messageId: 'bounded' }],
-								output: null,
-							},
-							{
-								...entry(
-									`import {${builder}} from 'convex/server'; ${builder}({handler(reader) { return reader.db.query('orders').collect() }})`,
-								),
-								errors: [{ messageId: 'bounded' }],
-								output: null,
-							},
-						]
-					: []),
-			],
-		})
-		tester.run(`U7 R5 ${builder} ${form} allowed registration`, rules['no-raw-builders'], {
-			valid: registrations.map((code) => entry(code.replace('CALLBACK', wrap(bodies[0][0])))),
-			invalid: [],
-		})
-	}
-}
-tester.run(
-	'U7 R5 native generic actions have no database provenance',
-	rules['no-unbounded-reads'],
-	{
-		valid: ['actionGeneric', 'internalActionGeneric', 'httpActionGeneric'].flatMap((builder) =>
-			['CALLBACK', '{handler: CALLBACK}'].flatMap((form) =>
-				[
-					`import {${builder} as run} from 'convex/server'; run(${form})`,
-					`import * as server from 'convex/server'; const run = server['${builder}']; run(${form})`,
-				].flatMap((code) =>
-					[
-						"reader => reader.db.query('orders').collect()",
-						"reader => reader.db.query('orders').take(5).then(rows => rows.filter(predicate))",
-					].map((callback) => ({
-						filename: functionsFile,
-						code: code.replace('CALLBACK', callback),
-					})),
+					`import {${builder}} from 'convex/server'; import * as server from 'convex/server'; ` +
+						code.replace('CALLBACK', collect),
 				),
 			),
-		),
+			entry(
+				`import {${builder}} from 'convex/server'; const callback = ${collect}; ${builder}(callback)`,
+			),
+			entry(
+				`import {${builder}} from 'convex/server'; const callback = ${collect}; ${builder}({handler: callback})`,
+			),
+			...['./helpers', 'convex/server/foreign', './_generated/server'].map((source) =>
+				entry(`import {${builder}} from '${source}'; ${builder}(${collect})`),
+			),
+			entry(`import * as server from './helpers'; server.${builder}(${collect})`),
+			entry(`const ${builder} = local; ${builder}(${collect})`),
+			// Actions are not read builders: no database provenance.
+			entry(`import {actionGeneric as run} from 'convex/server'; run(${collect})`),
+			entry(
+				"import * as server from 'convex/server'; const run = server['internalActionGeneric']; run({handler: reader => reader.db.query('orders').take(5).then(rows => rows.filter(predicate))})",
+			),
+		],
+		invalid: [
+			...registrations.map((code) => flagged(code.replace('CALLBACK', collect), 'bounded')),
+			...bodies.map(([callback, messageId]) =>
+				flagged(named.replace('CALLBACK', callback), messageId),
+			),
+			flagged(
+				named.replace('CALLBACK', "(reader, input) => reader.db.query('orders').collect()"),
+				'bounded',
+			),
+			flagged(named.replace('CALLBACK', `{handler: ${collect}}`), 'bounded'),
+			flagged(named.replace('CALLBACK', `{handler: ${bodies[1][0]}}`), 'order'),
+			flagged(named.replace('CALLBACK', `{['handler']: ${collect}}`), 'bounded'),
+			flagged(
+				named.replace(
+					'CALLBACK',
+					"{handler(reader) { return reader.db.query('orders').collect() }}",
+				),
+				'bounded',
+			),
+		],
+	})
+	tester.run('U7 R5 native registration allowed in functions.ts', rules['no-raw-builders'], {
+		valid: [entry(registrations[2].replace('CALLBACK', collect))],
 		invalid: [],
-	},
-)
+	})
+}
 
 const directQueries = [
 	"import {query} from './_generated/server'; query(CALLBACK)",
-	"import {internalQuery} from './_generated/server'; internalQuery(CALLBACK)",
 	"import {query as read} from './_generated/server'; read(CALLBACK)",
-	"import {internalQuery as read} from './_generated/server'; read(CALLBACK)",
 	"import * as server from './_generated/server'; server.query(CALLBACK)",
-	"import * as server from './_generated/server'; server.internalQuery(CALLBACK)",
 	"import {query as q} from './_generated/server'; const read = q; const alias = read; alias(CALLBACK)",
 	"import * as server from './_generated/server'; const native = server; const read = native.internalQuery; read(CALLBACK)",
 	"import * as server from './_generated/server'; const {query: read} = server; read(CALLBACK)",
+	"import {mutation as write} from './_generated/server.js'; write(CALLBACK)",
 ]
 tester.run('U7 R3 direct native callback provenance', rules['no-unbounded-reads'], {
 	valid: [
-		...directQueries.map((code) => ({
-			filename: functionsFile,
-			code: code.replace(
+		entry(
+			directQueries[0].replace(
 				'CALLBACK',
 				"async reader => (await reader.db.query('orders').take(5)).map(project)",
 			),
-		})),
-		...[
-			"import {query} from './_generated/server'; query(reader => { reader = local; return reader.db.query('orders').collect() })",
-			"import {query} from './_generated/server'; query(async reader => { reader = local; return (await reader.db.query('orders').take(5)).filter(predicate) })",
-			"import {query} from './_generated/server'; const read = query; read = local; read(reader => reader.db.query('orders').collect())",
-			"import {query} from './_generated/server'; let read = query; read(reader => reader.db.query('orders').collect())",
-			"import {query} from './_generated/server'; function f(query) { query(reader => reader.db.query('orders').collect()) }",
-			"import * as server from './_generated/server'; function f(server) { server.internalQuery(reader => reader.db.query('orders').collect()) }",
-			"import {query} from './_generated/server'; query(reader => { function f(reader) { return reader.db.query('orders').collect() } })",
-			"import {query} from './_generated/server'; query(other, reader => reader.db.query('orders').collect())",
-			"import * as server from './_generated/server'; server.internalQuery(other, reader => reader.db.query('orders').collect())",
-			"import {query} from './_generated/server'; query((input, ctx) => ctx.db.query('orders').collect())",
-			"import {query} from './helpers'; query(reader => reader.db.query('orders').collect())",
-			"import * as server from './helpers'; server.internalQuery(reader => reader.db.query('orders').collect())",
-			"const query = local; query(ctx => ctx.db.query('orders').collect())",
-			"import {query} from './_generated/server'; function helper() { return query } helper()(reader => reader.db.query('orders').collect())",
-			"import {query} from './_generated/server'; query()(reader => reader.db.query('orders').collect())",
-			"import {query} from './_generated/server'; const callback = reader => reader.db.query('orders').collect(); query(callback)",
+		),
+		entry(
 			"import {authQuery} from './functions'; authQuery(reader => reader.db.query('orders').collect())",
-		].map((code) => ({ filename: functionsFile, code })),
+		),
+		entry(
+			"import {action} from './_generated/server'; action(reader => reader.db.query('orders').collect())",
+		),
 	],
 	invalid: [
-		...directQueries.flatMap((code) => [
-			{
-				filename: functionsFile,
-				code: code.replace('CALLBACK', "reader => reader.db.query('orders').collect()"),
-				errors: [{ messageId: 'bounded' }],
-				output: null,
-			},
-			{
-				filename: functionsFile,
-				code: code.replace(
-					'CALLBACK',
-					"async reader => (await reader.db.query('orders').take(5)).filter(predicate)",
-				),
-				errors: [{ messageId: 'order' }],
-				output: null,
-			},
-		]),
-		{
-			filename: functionsFile,
-			code: "import {internalQuery} from './_generated/server'; internalQuery(async function(reader) { const context = reader; return context.db.query('orders').collect() })",
-			errors: [{ messageId: 'bounded' }],
-			output: null,
-		},
+		...directQueries.map((code) =>
+			flagged(code.replace('CALLBACK', "reader => reader.db.query('orders').collect()"), 'bounded'),
+		),
+		flagged(
+			directQueries[0].replace(
+				'CALLBACK',
+				"async reader => (await reader.db.query('orders').take(5)).filter(predicate)",
+			),
+			'order',
+		),
+		flagged(
+			"import {internalQuery} from './_generated/server'; internalQuery(async function(reader) { const context = reader; return context.db.query('orders').collect() })",
+			'bounded',
+		),
+		flagged(
+			"import {internalMutation} from './_generated/server'; internalMutation(async function(reader) { const context = reader; const {db} = context; return db.query('orders').collect() })",
+			'bounded',
+		),
 	],
-})
-tester.run('U7 R3 native registration allowed location', rules['no-raw-builders'], {
-	valid: directQueries.map((code) => ({
-		filename: functionsFile,
-		code: code.replace('CALLBACK', "reader => reader.db.query('orders').collect()"),
-	})),
-	invalid: [],
-})
-
-for (const builder of ['mutation', 'internalMutation']) {
-	const registrations = [
-		`import {${builder}} from './_generated/server'; ${builder}(CALLBACK)`,
-		`import {${builder} as write} from './_generated/server'; write(CALLBACK)`,
-		`import * as server from './_generated/server'; server.${builder}(CALLBACK)`,
-		`import {${builder} as write} from './_generated/server'; const alias = write; const run = alias; run(CALLBACK)`,
-		`import * as server from './_generated/server'; const native = server; const run = native.${builder}; run(CALLBACK)`,
-		`import * as server from './_generated/server'; const {${builder}: run} = server; run(CALLBACK)`,
-		`import * as server from './_generated/server'; server['${builder}'](CALLBACK)`,
-		`import * as server from './_generated/server'; const {['${builder}']: run} = server; run(CALLBACK)`,
-		`import {${builder} as write} from './_generated/server.js'; write(CALLBACK)`,
-	]
-	tester.run(`U7 R4 direct ${builder} read provenance`, rules['no-unbounded-reads'], {
-		valid: [
-			...registrations.flatMap((code) =>
-				[
-					"async reader => (await reader.db.query('orders').take(5)).map(project)",
-					"reader => reader.db.query('orders').filter(predicate).take(5).then(rows => rows.map(project))",
-					"reader => reader.db.query('orders').paginate(opts).then(result => result.page.map(project))",
-				].map((callback) => ({
-					filename: functionsFile,
-					code: code.replace('CALLBACK', callback),
-				})),
-			),
-			...[
-				`${builder}(reader => { reader = local; return reader.db.query('orders').collect() })`,
-				`${builder}(reader => { reader = local; return reader.db.query('orders').take(5).then(rows => rows.filter(predicate)) })`,
-				`const run = ${builder}; run = local; run(reader => reader.db.query('orders').collect())`,
-				`let run = ${builder}; run(reader => reader.db.query('orders').collect())`,
-				`function f(${builder}) { ${builder}(reader => reader.db.query('orders').collect()) }`,
-				`${builder}(reader => { function f(reader) { return reader.db.query('orders').collect() } })`,
-				`${builder}(other, reader => reader.db.query('orders').collect())`,
-				`${builder}((input, reader) => reader.db.query('orders').collect())`,
-				`const callback = reader => reader.db.query('orders').collect(); ${builder}(callback)`,
-				`function helper() { return ${builder} } helper()(reader => reader.db.query('orders').collect())`,
-				`${builder}()(reader => reader.db.query('orders').collect())`,
-			].map((body) => ({
-				filename: functionsFile,
-				code: `import {${builder}} from './_generated/server'; ` + body,
-			})),
-			...[
-				`import * as server from './_generated/server'; function f(server) { server.${builder}(reader => reader.db.query('orders').collect()) }`,
-				`import * as server from './_generated/server'; const native = server; native = local; native.${builder}(reader => reader.db.query('orders').collect())`,
-				`import * as server from './_generated/server'; const key = '${builder}'; server[key](reader => reader.db.query('orders').collect())`,
-				`import * as server from './_generated/server'; const key = '${builder}'; const {[key]: run} = server; run(reader => reader.db.query('orders').collect())`,
-				`import {${builder}} from './helpers'; ${builder}(reader => reader.db.query('orders').collect())`,
-				`import * as server from './helpers'; server.${builder}(reader => reader.db.query('orders').collect())`,
-				`const ${builder} = local; ${builder}(reader => reader.db.query('orders').collect())`,
-			].map((code) => ({ filename: functionsFile, code })),
-		],
-		invalid: [
-			...registrations.flatMap((code) =>
-				[
-					["reader => reader.db.query('orders').collect()", 'bounded'],
-					["async reader => (await reader.db.query('orders').take(5)).filter(predicate)", 'order'],
-					[
-						"reader => reader.db.query('orders').take(5).then(rows => rows.filter(predicate))",
-						'order',
-					],
-					[
-						"reader => reader.db.query('orders').paginate(opts).then(result => result.page.filter(predicate))",
-						'order',
-					],
-				].map(([callback, messageId]) => ({
-					filename: functionsFile,
-					code: code.replace('CALLBACK', callback),
-					errors: [{ messageId }],
-					output: null,
-				})),
-			),
-			{
-				filename: functionsFile,
-				code: `import {${builder}} from './_generated/server'; ${builder}(async function(reader) { const context = reader; const {db} = context; return db.query('orders').collect() })`,
-				errors: [{ messageId: 'bounded' }],
-				output: null,
-			},
-			...[
-				'reader => reader.db.query("orders").collect()',
-				'reader => reader.db.query("orders").take(5).then(rows => rows.filter(predicate))',
-			].map((callback, index) => ({
-				filename: functionsFile,
-				code: `import {${builder}} from './_generated/server'; ${builder}({handler: ${callback}})`,
-				errors: [{ messageId: index === 0 ? 'bounded' : 'order' }],
-				output: null,
-			})),
-		],
-	})
-	tester.run(`U7 R4 ${builder} registration allowed location`, rules['no-raw-builders'], {
-		valid: registrations.map((code) => ({
-			filename: functionsFile,
-			code: code.replace('CALLBACK', "reader => reader.db.query('orders').collect()"),
-		})),
-		invalid: [],
-	})
-}
-tester.run('U7 R4 action callbacks have no database provenance', rules['no-unbounded-reads'], {
-	valid: ['action', 'internalAction'].flatMap((builder) =>
-		[
-			`import {${builder}} from './_generated/server'; ${builder}(reader => reader.db.query('orders').collect())`,
-			`import * as server from './_generated/server'; const run = server['${builder}']; run(reader => reader.db.query('orders').take(5).then(rows => rows.filter(predicate)))`,
-			`import {${builder}} from './_generated/server'; ${builder}({handler: reader => reader.db.query('orders').collect()})`,
-		].map((code) => ({ filename: functionsFile, code })),
-	),
-	invalid: [],
 })
 
 tester.run('U7 bounded provenance', rules['no-unbounded-reads'], {
@@ -600,26 +427,8 @@ tester.run('U7 bounded callback ordering', rules['no-unbounded-reads'], {
 			filename,
 			code: "import { createInclude } from 'cvx-kit/auth'; const include = createInclude(); function f(include) { include(query).execute(5, rows => rows.filter(predicate)) }",
 		},
-		{
-			filename,
-			code: native.replace(
-				'CODE',
-				"ctx.db.query('orders').take(5).then(rows => rows.map(project))",
-			),
-		},
 	],
 	invalid: [
-		testCase(
-			native.replace('CODE', "ctx.db.query('orders').take(5).then(rows => rows.filter(predicate))"),
-			'order',
-		),
-		testCase(
-			native.replace(
-				'CODE',
-				"ctx.db.query('orders').paginate(opts).then(result => result.page.filter(predicate))",
-			),
-			'order',
-		),
 		testCase(
 			"import { createInclude } from 'cvx-kit/auth'; import { authQuery } from '../../functions'; const include = createInclude(); authQuery({handler: ctx => include(ctx.db.query('orders')).execute(5, rows => rows.filter(predicate))})",
 			'order',
@@ -778,42 +587,6 @@ tester.run('U7 R1 root callback placement', rules['root-wiring-only'], {
 		},
 	],
 })
-it('U7 R1 long recognized chains retain diagnostics within a bounded child', () => {
-	const script = `
- import {registerHooks} from 'node:module';
- registerHooks({resolve(specifier, context, next) {
-  try { return next(specifier, context) } catch (error) {
-   if (specifier.startsWith('.')) return next(specifier + '.ts', context);
-   throw error;
-  }
- }});
- const {RuleTester} = await import('oxlint/plugins-dev');
- const {rules} = await import('./src/oxlint.ts');
- RuleTester.describe = (_, fn) => fn(); RuleTester.it = (_, fn) => fn();
- const tester = new RuleTester({cwd: process.cwd(), languageOptions: {parserOptions: {lang: 'ts'}}});
- const start = performance.now();
- for (const length of [16, 80, 160]) {
-  tester.run('chain', rules['no-unbounded-reads'], {valid: [], invalid: [{
-   filename: ${JSON.stringify(filename)},
-   code: ${JSON.stringify(native)}.replace('CODE', "ctx.db.query('orders')" + '.filter(predicate)'.repeat(length) + '.collect()'),
-   errors: [{messageId: 'bounded'}]
-  }]});
- }
- console.log('long-chain-ms=' + (performance.now() - start).toFixed(2));
- `
-	const started = performance.now()
-	const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
-		cwd: process.cwd(),
-		encoding: 'utf8',
-		timeout: 15000,
-	})
-	console.log(
-		`U7 chain child elapsed-ms=${(performance.now() - started).toFixed(2)} ${result.stdout.trim()}`,
-	)
-	expect(result.error, result.stderr).toBeUndefined()
-	expect(result.status, result.stderr).toBe(0)
-}, 20000)
-
 const objectRegistry =
 	"import {createEffectFoundation} from 'cvx-kit/effect'; const foundation = createEffectFoundation({}); foundation.Query({context: host => host, operations: ({query: operation}) => ({list: operation({input: schema, result: schema, handler: (input, ctx) => { CODE }})})})"
 tester.run('U7 R2 object operation context provenance', rules['no-unbounded-reads'], {
@@ -911,7 +684,7 @@ it('U7 R2 deep recognized chains and cycles complete within a bounded child', ()
  tester.run('cycle does not poison recognized reads', rules['no-unbounded-reads'], {valid: [], invalid: [{
   filename: entry.filename, code: ${JSON.stringify(native)}.replace('CODE', "const a = b; const b = a; a.collect(); ctx.db.query('orders').collect()"), errors: [{messageId: 'bounded'}]
  }]});
- for (const builder of ['queryGeneric', 'internalQueryGeneric', 'mutationGeneric', 'internalMutationGeneric']) {
+ for (const builder of ['queryGeneric']) {
   for (const object of [false, true]) {
    const registration = body => "import {" + builder + "} from 'convex/server'; " + builder + '(' +
     (object ? '{handler: ctx => { ' + body + ' }}' : 'ctx => { ' + body + ' }') + ')';

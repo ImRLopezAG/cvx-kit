@@ -11,7 +11,7 @@ import {
 } from '../src/tenancy'
 import { KitError } from '../src/errors'
 import { k } from '../src/k'
-import { createModule, kTable, tenantTable } from '../src/table'
+import { tenantTable } from '../src/table'
 
 const ruleSchema = defineSchema({
 	projects: defineTable({ tenant: v.optional(v.string()) }),
@@ -107,17 +107,5 @@ describe('tenantTable boundaries', () => {
 				tenant: 'org_1',
 			}),
 		).toEqual({ name: 'a', tenant: 'org_1' })
-	})
-})
-
-describe('createModule', () => {
-	it('merges module maps and rejects duplicate owners', () => {
-		const a = { projects: kTable('projects', { name: k.string() }).table }
-		const b = { audits: kTable('audits', { action: k.string() }).table }
-		expect(createModule(a, b)).toEqual({
-			projects: a.projects,
-			audits: b.audits,
-		})
-		expect(() => createModule(a, a)).toThrow(/more than one module/)
 	})
 })

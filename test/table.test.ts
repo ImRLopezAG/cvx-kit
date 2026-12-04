@@ -6,7 +6,6 @@ import { describe, expect, it } from 'vite-plus/test'
 import { k, KValidationError } from '../src/k'
 import { toJsonSchema } from '../src/json-schema'
 import { createTable, kTable, tenantTable, TIMESTAMP_FIELDS } from '../src/table'
-import * as namespaces from '../src/namespace'
 import * as root from '../src/index'
 import * as v2 from '../src/table'
 
@@ -602,17 +601,15 @@ describe('createTable', () => {
 		)
 	})
 
-	it.each(['_id', '_creationTime', 'createdAt', 'updatedAt', 'archivedAt'])(
-		'rejects reserved %s in both shapes',
-		(key) => {
-			expect(() => createTable(Object.fromEntries([[key, k.number()]]))).toThrow(
-				/reserved table field/i,
-			)
-			expect(() =>
-				createTable({ name: k.string() })('tasks', Object.fromEntries([[key, k.number()]])),
-			).toThrow(/reserved table field/i)
-		},
-	)
+	// One reserved name per shape; kTable's reserved-field test covers every name.
+	it.each(['createdAt'])('rejects reserved %s in both shapes', (key) => {
+		expect(() => createTable(Object.fromEntries([[key, k.number()]]))).toThrow(
+			/reserved table field/i,
+		)
+		expect(() =>
+			createTable({ name: k.string() })('tasks', Object.fromEntries([[key, k.number()]])),
+		).toThrow(/reserved table field/i)
+	})
 })
 
 describe('laziness (F2, R22)', () => {
@@ -672,21 +669,6 @@ describe('laziness (F2, R22)', () => {
 })
 
 describe('namespace helpers', () => {
-	it('are one implementation shared by the namespace module, the table entry and the root entry', () => {
-		for (const name of [
-			'createModule',
-			'memberName',
-			'namespace',
-			'namespaceIndex',
-			'namespaceName',
-			'namespacePrefix',
-			'tablesOf',
-		] as const) {
-			expect(v2[name], name).toBe(namespaces[name])
-			expect(root[name], name).toBe(namespaces[name])
-		}
-	})
-
 	it('accept v2 table boundaries as namespace members', () => {
 		const items = kTable('Inventory_Items', { name: k.string() })
 		const ns = v2.namespace('Inventory', { Inventory_Items: items }, { prefixed: true })

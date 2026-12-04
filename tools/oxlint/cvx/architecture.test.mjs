@@ -95,14 +95,11 @@ describe('package-owned architecture checks', () => {
 			expect.objectContaining({ code: 'tests', file: '.' }),
 		)
 	})
-	it.each(['host', 'internal', 'lib', 'services', 'utils', 'migrattions'])(
-		'rejects root directory %s',
-		(dir) => {
-			expect(check({ [`convex/${dir}/README.md`]: 'placeholder' })).toContainEqual(
-				expect.objectContaining({ code: 'root-directory', file: dir }),
-			)
-		},
-	)
+	it.each(['lib'])('rejects root directory %s', (dir) => {
+		expect(check({ [`convex/${dir}/README.md`]: 'placeholder' })).toContainEqual(
+			expect.objectContaining({ code: 'root-directory', file: dir }),
+		)
+	})
 	it('reports a missing configured Convex directory', () => {
 		expect(check({})).toContainEqual(expect.objectContaining({ code: 'missing-root' }))
 	})

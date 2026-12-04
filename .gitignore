@@ -4,3 +4,4 @@ dist/
 .DS_Store
 docs/*.md
 .vitest/
+/tree-shaking-results.json

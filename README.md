@@ -3,18 +3,26 @@
 [![CI](https://github.com/ImRLopezAG/cvx-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/ImRLopezAG/cvx-kit/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/cvx-kit)](https://www.npmjs.com/package/cvx-kit)
 
-Reusable Convex application kit: foundation kernels, a generic approvals
-component, zod table boundaries, auth-aware function constructors with
-per-app role vocabularies, an application trigger registry, and an audited
-command protocol.
+Reusable Convex application kit: `k` validators built on native Convex
+validators, table boundaries, foundation kernels, a generic approvals
+component, auth-aware function constructors with per-app role vocabularies, an
+application trigger registry, and an audited command protocol.
 
 ```sh
-bun add cvx-kit
-# or: npm install cvx-kit
+bun add cvx-kit@^2
+# or: npm install cvx-kit@^2
 ```
 
-Supported versions: Convex `^1.46.0`, Zod `^4.5.4`, Bun `1.3+`, and Node.js
-`24+` with npm `11+`. The library runtime is ESM-only.
+The stable 2.x release line starts at 2.0.1; 2.0.0 is skipped. These commands select the latest compatible stable 2.x release.
+
+Supported versions: Convex `^1.46.0`, convex-helpers `>=0.1.130 <0.2.0`, Bun
+`1.3+`, and Node.js `>=24.0.0` with npm `11+`. The library runtime is ESM-only.
+Zod is not required. Install `zod` (`^4.6.7`) only to use the optional
+`cvx-kit/zod` interop entry; install `effect` (`>=4.0.1 <5`) for
+`cvx-kit/effect`.
+
+To upgrade from cvx-kit 0.1.x (Zod), follow the
+[2.0 migration guide](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/migration-v2.md).
 
 ## Toolchain
 
@@ -30,7 +38,8 @@ Supported versions: Convex `^1.46.0`, Zod `^4.5.4`, Bun `1.3+`, and Node.js
 
 Full docs live on [GitHub](https://github.com/ImRLopezAG/cvx-kit/tree/main/skills/cvx-kit/references)
 and are bundled with the repository's [agent skill](https://github.com/ImRLopezAG/cvx-kit/tree/main/skills/cvx-kit).
-The npm package includes this README; full docs and skills are installed separately.
+The npm package includes this README and the Markdown references. Install the
+full agent skill separately.
 
 If you use a coding agent, install the cvx-kit skill from your application directory:
 
@@ -56,7 +65,9 @@ Guides:
 
 - [`architecture.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/architecture.md) — the layered application shape the kit encodes
 - [`conventions.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/conventions.md) — the doctrine: folder structure, file anatomy, naming grammar, import rules
-- [`zod-table.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/zod-table.md) — one zod shape per entity, masked into every boundary
+- [`k.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/k.md) — the `k` validators: factories, chains, parse and issues, dates, JSON Schema, Zod interop
+- [`table.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/table.md) — one field object per entity, masked into every boundary
+- [`migration-v2.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/migration-v2.md) — moving an app from cvx-kit 0.1.x (Zod) to 2.0
 - [`auth.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/auth.md) — auth-aware function constructors from injected policy
 - [`commands.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/commands.md) — Effect command declarations, lifecycle, and migration
 - [`effect.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/effect.md) — opt-in Effect v4 registries, injected services, and shared API builders
@@ -67,10 +78,31 @@ Guides:
 - [`crud.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/crud.md) — the CRUD command factory
 - [`webhooks.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/webhooks.md) — the sanctioned webhook boundary
 - [`agent-tools.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/agent-tools.md) — agent tools that are audited commands
-- [`upgrading.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/upgrading.md) — 0.0.x → 0.1.0, old way → new way
+- [`upgrading.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/upgrading.md) — upgrades within 0.1.x, old way → new way
 - [`maintainability.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/maintainability.md) — keeping a Convex app maintainable long-term
 - [`migration.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/migration.md) — restructuring an existing raw Convex project into this architecture
 - [`llms.md`](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/llms.md) — optional condensed reference for coding agents
+
+## Local collections and queued writes
+
+`cvx-kit/sync` is a supported module for local collections, saved rows and
+durable queued writes with Convex. Use `KitScope` from `cvx-kit/react` to bind
+collections to the authenticated viewer. Chrome is the priority browser.
+Sync uses the optional `@tanstack/db ^1.0.0-rc.1.5` peer; upstream has not
+published a stable 1.x release.
+Read the [sync guide](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/sync.md)
+for scope isolation, refusal recovery, storage adapters and write guarantees.
+See [Sync stability](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/sync.md#stability) for the 2.x promise and tested compatibility limits.
+
+## Tree-shaking
+
+Production ESM bundlers can discard unused named exports. Server entries such as `cvx-kit`, `cvx-kit/auth`, `cvx-kit/table`, `cvx-kit/triggers`, and `cvx-kit/sync/server` do not import the React or sync client. Use `cvx-kit/react` and `cvx-kit/sync` in clients; the sync engine loads dynamically when needed. Platform adapters belong to their named runtime (`sync/node`, `sync/browser`, or `sync/expo`).
+
+The `k` namespace keeps its validator factories together. Importing `cvx-kit/zod` (also reached through `cvx-kit/zod/classic`) installs schema prototype methods, and importing `cvx-kit/json-schema` registers JSON Schema conversion; these imports intentionally have side effects. Tree-shaking removes unused code from a bundle; it does not defer native ESM module evaluation.
+
+Use `cvx-kit/zod/core` for conversion functions or `kZodIds` without installing `.toZod()`, or `cvx-kit/zod/classic/core` for pure classic conversion. Registry-only imports discard the converter. To install the Mini method explicitly, call `installZod()` from `cvx-kit/zod/install`; importing that function alone does not install it. All paths share the same registry. Existing `cvx-kit/zod` and `cvx-kit/zod/classic` imports keep their install-on-import behavior.
+
+Release checks run `bun run check:tree-shaking` against built entries and `bun run test:package:tree-shaking` against the packed artifact, using both esbuild and Rollup. Per-export byte budgets and module exclusions live in `scripts/tree-shaking-budgets.json` and `scripts/check-tree-shaking.mjs`; budget changes require measured evidence.
 
 ## Per-request import cost
 
@@ -88,48 +120,80 @@ export const listPayments = authQuery({
 })
 ```
 
-With `args: contract.queries.x.input`, the property read builds the schema at import. A getter defers it. Declare contract operations as getters too (see the [domain contracts guide](./skills/cvx-kit/references/domain-contracts.md)), so that reading or executing one operation builds and binds only that operation. Keep the trigger registry out of query modules with `createAuthReaders` (see `cvx-kit/auth` below). Validation is identical in every form.
+With `args: contract.queries.x.input`, the property read builds the schema at import. A getter defers it, which makes the getter form the recommended one: on the benchmark app (about 30 tables, 14 functions) module load drops from 8.43 ms to 6.30 ms. The property form stays supported, and the v2 codemod writes getters unless given `--no-getters`. Declare contract operations as getters too (see the [domain contracts guide](./skills/cvx-kit/references/domain-contracts.md)), so that reading or executing one operation builds and binds only that operation. Keep the trigger registry out of query modules with `createAuthReaders` (see `cvx-kit/auth` below). Validation is identical in every form.
 
 Two more things keep the deferral intact. First, a `paginationOpts(...)` or `pageDto(...)` call at module scope outside a contract still builds at import, so put it behind a getter or inside the operation that uses it. Second, pass Convex's generated builders (`query`, `mutation`, ...) to the kit constructors. A wrapper that spreads or copies the definition reads its getters at registration.
 
 ## Modules
 
-### `cvx-kit/zod-table`
+### `cvx-kit/k`
 
-One zod shape per entity, masked into every boundary it crosses:
+Schemas are written with `k`. Each `k` schema carries a plain native Convex
+validator, which is what Convex receives for args, returns and tables. The kit
+runs checks, defaults, normalisers, refinements and transforms only where a
+schema declares them; a function with none does no validation work of its own.
 
 ```ts
-import { zodTable } from 'cvx-kit/zod-table'
+import { k } from 'cvx-kit/k'
 
-export const documents = zodTable(
+const renameArgs = k.object({
+	id: k.id('documents'),
+	title: k.string().trim().min(1).max(200),
+})
+type RenameArgs = k.input<typeof renameArgs>
+```
+
+Application `parse`/`safeParse` strips unknown object keys by default. Add
+`.strict()` or use `k.strictObject` to reject them; `.loose()` keeps them.
+Function args and returns, table writes and other kit boundaries stay strict.
+`k.int()` and `.int()` accept only safe integers; `.safe()` is redundant on an
+integer. `k.number()` accepts NaN and infinities unless `.finite()` is added.
+
+Failed declared checks throw a `ConvexError` with data
+`{ code: 'VALIDATION', issues: [{ path, code, message }] }`. `k` schemas
+implement Standard Schema v1; `toJsonSchema` (`cvx-kit/json-schema`) and
+`toZod` (`cvx-kit/zod`) convert them for agent tools and Zod-only libraries.
+`toZod` carries refinements, checks and transforms, and `toZod(schema, { zod: z })`
+returns classic Zod built with the app's `import * as z from 'zod'`.
+See the [`k` guide](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/k.md).
+
+### `cvx-kit/table`
+
+One field object per entity, masked into every boundary it crosses:
+
+```ts
+import { k } from 'cvx-kit/k'
+import { kTable } from 'cvx-kit/table'
+
+export const documents = kTable(
 	'documents',
-	(id) => ({
-		title: z.string(),
-		ownerId: id('users'),
-		secretNote: z.string(),
-	}),
+	{
+		title: k.string(),
+		ownerId: k.id('users'),
+		secretNote: k.string(),
+	},
 	{
 		commandFields: ['title'], // what a command may say
 		publicFields: ['title', 'ownerId'], // the DTO allowlist
 	},
 )
 // documents.table → defineTable(...) for schema.ts
-// documents.toPublicDto(row) → projects AND re-parses (runtime redaction)
+// documents.toPublicDto(row) → projects AND re-checks (runtime redaction)
 ```
 
 For fields shared across tables, create a reusable declaration function:
 
 ```ts
-import { createTable } from 'cvx-kit/zod-table'
+import { createTable } from 'cvx-kit/table'
 
-const customTable = createTable({ ref: z.string(), nextActivity: z.string() })
-const tasks = customTable('tasks', () => ({ title: z.string() }))
-const projects = customTable('projects', () => ({ name: z.string() }))
+const customTable = createTable({ ref: k.string(), nextActivity: k.string() })
+const tasks = customTable('tasks', { title: k.string() })
+const projects = customTable('projects', { name: k.string() })
 ```
 
-It accepts the same arguments and returns the same boundary as `zodTable`.
+It accepts the same arguments and returns the same boundary as `kTable`.
 Table-specific fields cannot repeat shared field names. See the
-[`zod-table` guide](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/zod-table.md)
+[`table` guide](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/table.md)
 for field masks and examples.
 
 Every table gets `createdAt`, `updatedAt`, and `archivedAt` baked in —
@@ -138,13 +202,13 @@ opinionated, server-owned, always excluded from inserts and commands
 `timestamps` trigger once and they maintain themselves; `archivedAt` stays
 under application control.
 
-`zodVariantTable` covers discriminated-union tables; `jsonSafeZid` keeps
-LLM-tool JSON schemas primitive while preserving the `Id<...>` type.
+`kVariantTable` covers discriminated-union tables. Tool masks keep `k.id(...)`;
+`toJsonSchema` renders ids as strings while the `Id<...>` type is preserved.
 
 ### `cvx-kit/relations` and `cvx-kit/querying`
 
 See the [querying guide](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/querying.md),
-[DTO parameters](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/zod-table.md#public-dto-parameters), and
+[DTO parameters](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/table.md#public-dto-parameters), and
 [consumer rule reference](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/oxlint.md#dto-and-pagination-diagnostics).
 
 Declare relationships once in `convex/relations.ts`, then configure the engine
@@ -169,7 +233,7 @@ export const relations = defineRelations({ tasks, labels, edges }, (r) => ({
 }))
 ```
 
-The tables can be `zodTable`, `tenantTable`, or three-argument `zodVariantTable` boundaries, with
+The tables can be `kTable`, `createTable`, `tenantTable`, or three-argument `kVariantTable` boundaries, with
 indexes supporting each declared lookup. Names can distinguish multiple edges
 to the same table; references can point to the same table. A one edge returns a
 public DTO or `null`. A many edge returns a bounded native page. Junction output
@@ -187,19 +251,20 @@ and index configuration before calling `defineRelations`. Later changes to
 source declarations do not affect a table after its first use. Create a new
 registry to adopt changes. Caller-owned declarations remain mutable.
 
-Call `verifyRelations(relations)` from a test to run every deferred check, so CI
-fails on an invalid registry:
+`defineRelations` itself runs nothing: its callback and checks run on the
+registry's first use. Call `verifyRelations(relations)` in the schema module so
+a push fails on an invalid registry whatever the module load order:
 
 ```ts
+// convex/schema.ts
 import { verifyRelations } from 'cvx-kit/relations'
-import { relations } from '../convex/relations'
+import { relations } from './relations'
 
-test('relation registry is valid', () => verifyRelations(relations))
+verifyRelations(relations)
 ```
 
-Relation DTOs support `.refine()`. They reject opaque `.superRefine()` and
-`.check()` callbacks; express those validations with `.refine()` instead.
-Captured callbacks still observe application state through their closures.
+Relation DTOs only validate; they never transform stored values. Refinement
+closures still observe application state.
 
 Variant tables keep their discriminated public unions. Use the relation callback's
 second argument, `branch('payments', 'creditor_payment').creditorId`, for a
@@ -217,20 +282,22 @@ export const querying = createQueryEngine({ schema, relations })
 ```
 
 One engine serves every registered table. Cursor keys load internally on first
-pagination from server environment variables `CVX_QUERY_CURSOR_KEYS_JSON`
-(key IDs mapped to 128-character hex secrets) and `CVX_QUERY_CURSOR_CURRENT_KEY_ID`.
+pagination from `CVX_QUERY_CURSOR_SECRET`, a random 64-character hexadecimal secret
+(32 bytes). For rotation, set `CVX_QUERY_CURSOR_KEYS_JSON` (key IDs mapped to
+64- or 128-character hex secrets; a former single secret goes under `default`) and `CVX_QUERY_CURSOR_CURRENT_KEY_ID`; this pair takes precedence.
 Keep key material out of arguments, client code, and logs. Optional overrides
 belong in a separate second argument; see [querying](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/querying.md). The default codec
-uses authenticated AES-SIV encryption without a plaintext fallback; identical
+uses native Web Crypto HMAC-SHA-256 and AES-256-CTR with a synthetic IV,
+without a plaintext fallback; identical
 payloads under the same binding reveal equality. Tokens bind filters, selected
 output, index, order, relation ancestry, principal/tenant/security scope, and
 registry/policy/engine versions. Page-size changes alone remain valid. Retain
 old keys during rotation when existing cursors should continue working.
+The current token format rejects older tokens. Finished child pages return an empty
+`continueCursor`; sending it back fails before row reads. Root cursors stay sealed.
 
-Relation registration captures and validates schemas eagerly; eligible private
-DTO schemas reconstruct on first projection. Public helper schemas stay fresh.
-See [registry capture and compatibility](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/querying.md#registry-capture-and-private-dtos)
-for eager fallback and the unsupported side-effecting internal Proxy boundary.
+Private DTO schemas are built on a table's first projection, and helper schemas
+are memoised. See [registry capture](https://github.com/ImRLopezAG/cvx-kit/blob/main/skills/cvx-kit/references/querying.md#registry-capture-and-private-dtos).
 
 Use the registry's validators in domain contracts and an authenticated Query
 registry handler:
@@ -298,12 +365,12 @@ and custom sorts are outside this API.
 Root full-text search uses a declared native search index and keeps native relevance order:
 
 ```ts
-const page = await querying(ctx).tasks
- .search('search_text', input.text)
- .where({ status: 'open' })
- .include({ finance: 'if-permitted' })
- .with({ labels: true })
- .paginate({ numItems: 25, cursor: input.cursor, scanLimit: 250 })
+const page = await querying(ctx)
+	.tasks.search('search_text', input.text)
+	.where({ status: 'open' })
+	.include({ finance: 'if-permitted' })
+	.with({ labels: true })
+	.paginate({ numItems: 25, cursor: input.cursor, scanLimit: 250 })
 ```
 
 Declare `search_text` on the exact native table registered in `relations`.
@@ -333,12 +400,26 @@ The declared contract sanitizes unknown failures; do not transport raw exception
 See the [search contract](skills/cvx-kit/references/querying.md#root-full-text-search)
 and [React list protocol](skills/cvx-kit/references/client-list.md).
 
+Argument and compact-filter validation failures throw `KValidationError`
+(`ConvexError({ code: 'VALIDATION', issues })`) by default. Pass `argumentFailure: 'declared'`
+to `createAuthFunctions` / `createAuthReaders` to throw the built-in
+`argumentErrors` `INVALID_ARGUMENTS` envelope instead (bounded `{ path, code, message }`
+issues, never the input), or a function returning the value to throw. Decode it
+with `combineErrorContracts(appErrors, argumentErrors)` from `cvx-kit/errors`; see
+[client failures](skills/cvx-kit/references/client-failures.md#argument-validation-failures).
+
+Set `argumentFailure` on `createEffectFoundation` for Effect command and query
+`input` validation, including direct `exec` calls. The default preserves the
+decoder failure (`UnknownFailure` at endpoints with declared error projection).
+Opt in to `'declared'` or supply a hook that receives
+`{ source: 'arguments', issues }` and returns the value to throw.
+
 For manual projection, `tasks.toPublicDto(row)` still omits IDs and unselected
 storage fields. `tasks.toPublicDto(row, true)` or `{ _id: true }` adds the branded
 ID only. Computed extensions use matching schemas:
 
 ```ts
-const extend = { url: z.url() }
+const extend = { url: k.string() }
 const dto = tasks.toPublicDto(row, {
 	_id: true,
 	extend,
@@ -455,7 +536,7 @@ policies once with `createEffectFoundation`, and declare each handler inside
 ```ts
 import { createEffectFoundation } from 'cvx-kit/effect'
 import type { AuditEntryInput } from 'cvx-kit/components/foundation'
-import { z } from 'zod'
+import { k } from 'cvx-kit/k'
 
 type Host = {
 	actorId: string
@@ -469,13 +550,13 @@ const { Command } = createEffectFoundation({
 	},
 	writeAudit: (host: Host, entry) => host.appendAudit(entry),
 })
-const renameInput = z.object({ id: z.string(), title: z.string() }).strict()
+const renameInput = k.object({ id: k.string(), title: k.string() })
 export const commands = Command({
 	context: (host: Host) => host,
 	operations: ({ command }) => ({
 		'documents.rename': command({
 			input: renameInput,
-			result: z.object({ ok: z.literal(true) }).strict(),
+			result: k.object({ ok: k.literal(true) }),
 			classification: 'business',
 			handler: async (input, context) => {
 				await context.rename(input.id, input.title)
@@ -489,12 +570,12 @@ export const commands = Command({
 		}),
 	}),
 })
-export const executeRename = (input: z.input<typeof renameInput>, host: Host) =>
+export const executeRename = (input: k.input<typeof renameInput>, host: Host) =>
 	commands.exec('documents.rename', input, host)
 ```
 
 `exec` returns a lazy Effect even for ordinary async handlers. Shared
-`effectApiBuilder` / `effectZodApiBuilder` constructors provide invocation-local
+`effectApiBuilder` constructors provide invocation-local
 services and execute it; domain code can compose `Effect.gen` and `Effect.fn`
 without starting another runner. Commands validate inputs and results, enforce
 permissions and guards, and write audit entries in the mutation transaction.
@@ -608,6 +689,21 @@ Every release also creates a GitHub Release whose notes are the matching
 [CHANGELOG](https://github.com/ImRLopezAG/cvx-kit/blob/main/CHANGELOG.md) section (extracted by
 `scripts/extract-changelog.mjs` in the release workflow).
 
+### Before a release: push to a local backend
+
+convex-test does not validate exported validators the way the Convex backend
+does: it accepts shapes the backend refuses at push (a record with literal keys,
+for example), and it always loads the schema, so an index declared in a module a
+function does not import goes unnoticed. The test suite cannot catch these, so
+before a release run the packed scripts that push to a local deployment with
+`npx convex dev --once`: `bun run test:package:variants`
+(`scripts/test-packed-variants.mjs`), `node scripts/test-packed-compact-pagination.mjs`,
+`bun run test:package:variant-querying` (`scripts/test-packed-variant-querying.mjs`)
+and the `smoke-packed-*` scripts (`bun run test:package:smoke:effect`,
+`test:package:smoke:bun`, `test:package:smoke:npm`,
+`node scripts/smoke-packed-querying.mjs <dir>`). They start an anonymous local
+backend; none of them needs a cloud deployment or a login.
+
 ### OIDC setup
 
 Publishing uses [npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers/)
@@ -629,7 +725,7 @@ One-time setup (already-published package required first):
 
 ## Roadmap
 
-See [ROADMAP.md](https://github.com/ImRLopezAG/cvx-kit/blob/main/ROADMAP.md) — milestones from 0.1.0 through 1.0.0.
+See [ROADMAP.md](https://github.com/ImRLopezAG/cvx-kit/blob/main/ROADMAP.md) for milestones.
 
 Optional request context can be added through the existing Effect API adapter's
 `context` callback. Bind selected registries with `commands.withContext(value)`

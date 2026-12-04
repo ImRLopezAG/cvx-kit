@@ -13,15 +13,15 @@ import {
 } from 'convex/server'
 import { anyApi } from 'convex/server'
 import { v } from 'convex/values'
-import { z } from 'zod'
+import { k } from '../src/k'
 import { describe, expect, it } from 'vite-plus/test'
 import { createAuthFunctions } from '../src/auth'
 import { createQueryEngine, CursorError } from '../src/querying'
+import type { KCursorSchema } from '../src/querying/cursors'
 import { groupDeclarations } from './fixture-querying/field-groups'
 import { cursor as codecKeys } from './fixture-querying/scalar'
 import { createManagedSecurity } from '../src/querying/security'
 import { fieldGroupFixture, seedFieldGroups } from './fixture-querying/field-groups'
-
 it('projects a requested stored group through a registered auth endpoint', async () => {
 	const f = fieldGroupFixture()
 	await seedFieldGroups(f)
@@ -33,10 +33,8 @@ it('projects a requested stored group through a registered auth endpoint', async
 	expect(page.page[0].profile).toEqual({ cents: 42, date: null })
 	expect(f.calls.clients).toBe(1)
 })
-
 const groupIdentity = { subject: 'user', org_id: 'one', role: 'reader' }
 const groupArgs = { cursor: null, numItems: 1 }
-
 it('omits denied optional own keys and exposes only a fixed required-denial error', async () => {
 	const f = fieldGroupFixture()
 	await seedFieldGroups(f, false)
@@ -53,7 +51,6 @@ it('omits denied optional own keys and exposes only a fixed required-denial erro
 	}
 	expect(f.calls.clients).toBe(2)
 })
-
 it('checks every client predicate recursively before candidate reads, including contradictions and variants', async () => {
 	const f = fieldGroupFixture()
 	await seedFieldGroups(f, false)
@@ -82,7 +79,6 @@ it('checks every client predicate recursively before candidate reads, including 
 	)
 	expect(f.calls.candidates).toBe(0)
 })
-
 it('requires opt-in even for allowed readers and keeps server constraints trusted', async () => {
 	const f = fieldGroupFixture()
 	await seedFieldGroups(f)
@@ -99,7 +95,6 @@ it('requires opt-in even for allowed readers and keeps server constraints truste
 		asUser.query(anyApi.functions.trusted, { ...groupArgs, filters: { balance: 42n } }),
 	).rejects.toThrow('FIELD_GROUP_DENIED')
 })
-
 it('binds modes and current decisions in both root cursor slots before traversal', async () => {
 	const f = fieldGroupFixture()
 	const { permission } = await seedFieldGroups(f)
@@ -124,7 +119,6 @@ it('binds modes and current decisions in both root cursor slots before traversal
 	}
 	expect(f.calls.clients).toBe(5)
 })
-
 it('uses the managed dependency budget for group policies and redacts policy failures', async () => {
 	const f = fieldGroupFixture({ readOperations: 1 })
 	await seedFieldGroups(f)
@@ -134,7 +128,6 @@ it('uses the managed dependency budget for group policies and redacts policy fai
 	expect(f.calls.clients).toBe(1)
 	expect(f.calls.candidates).toBe(0)
 })
-
 const schema = defineSchema({
 	tasks: defineTable({ tenant: v.string(), name: v.string(), permission: v.id('permissions') }),
 	permissions: defineTable({ tenant: v.string(), allowed: v.boolean() }),
@@ -151,7 +144,13 @@ const builders = {
 }
 const config = {
 	...builders,
-	getAuthUser: async (ctx: GenericQueryCtx<DM> | { auth: GenericQueryCtx<DM>['auth'] }) => {
+	getAuthUser: async (
+		ctx:
+			| GenericQueryCtx<DM>
+			| {
+					auth: GenericQueryCtx<DM>['auth']
+			  },
+	) => {
 		const identity = await ctx.auth.getUserIdentity()
 		return identity ? { id: identity.subject } : null
 	},
@@ -177,7 +176,6 @@ const managed = createManagedSecurity<DM>({
 	tables: ['tasks', 'permissions', 'globals'],
 	policyVersion: 'v1',
 })
-
 const read = auth.authQuery({
 	args: {},
 	handler: async (ctx) => {
@@ -239,14 +237,14 @@ const openRead = unrestricted.authQuery({
 	}),
 })
 const create = auth.authMutation({
-	args: { name: z.string(), permission: z.string() },
+	args: { name: k.string(), permission: k.string() },
 	handler: async (ctx, args) => {
 		const permission = ctx.db.normalizeId('permissions', args.permission)!
 		return ctx.db.insert('tasks', { name: args.name, tenant: ctx.tenant, permission })
 	},
 })
 const modify = auth.authMutation({
-	args: { id: z.string() },
+	args: { id: k.string() },
 	handler: async (ctx, args) => {
 		const id = ctx.db.normalizeId('tasks', args.id)!
 		await ctx.db.patch('tasks', id, { name: 'modified' })
@@ -259,7 +257,7 @@ const modify = auth.authMutation({
 	},
 })
 const changedDependency = auth.authMutation({
-	args: { permission: z.string() },
+	args: { permission: k.string() },
 	handler: async (ctx, args) => {
 		const permission = ctx.db.normalizeId('permissions', args.permission)!
 		await ctx.db.insert('tasks', { name: 'before', tenant: ctx.tenant, permission })
@@ -301,7 +299,6 @@ const systemActionCapability = auth.systemAction({
 		return managedActionRejection(ctx)
 	},
 })
-
 function harness() {
 	return convexTest(schema, {
 		'./_generated/server.ts': async () => builders,
@@ -323,7 +320,6 @@ function harness() {
 }
 const api = anyApi.functions
 const identity = { subject: 'one-user', org_id: 'one', role: 'owner' }
-
 describe('managed security through actual Convex auth constructors (in memory)', () => {
 	it('hides raw helper fields on ordinary queries, fluent results and iterators', async () => {
 		const t = harness()
@@ -420,7 +416,6 @@ describe('managed security through actual Convex auth constructors (in memory)',
 		expect((await asOne.query(api.read, {})).names).toEqual([])
 	})
 })
-
 // U6: use the actual auth constructors, not private reader registration.
 it('seals and opens a bigint payload through a registered authenticated query', async () => {
 	const f = groupDeclarations()
@@ -435,14 +430,16 @@ it('seals and opens a bigint payload through a registered authenticated query', 
 		adminRoles: [],
 	})
 	const endpoint = codecAuth.authQuery({
-		args: { token: z.string().optional() },
-		handler: (ctx, args) => {
+		args: { token: k.string().optional() },
+		handler: async (ctx, args) => {
 			const codec = engine.cursorCodec(ctx, {
 				domain: 'native-clients-v1',
 				bind: { sort: 'asc' },
-				schema: z.strictObject({ native: z.string().nullable(), seen: z.bigint() }),
+				schema: k.object({ native: k.string().nullable(), seen: k.int64() }),
 			})
-			return args.token ? codec.open(args.token) : codec.seal({ native: null, seen: 42n })
+			return args.token
+				? await codec.open(args.token)
+				: await codec.seal({ native: null, seen: 42n })
 		},
 	})
 	const t = convexTest(f.schema, {
@@ -457,7 +454,6 @@ it('seals and opens a bigint payload through a registered authenticated query', 
 	).rejects.toThrow('Invalid cursor')
 	expect(new CursorError()).toMatchObject({ code: 'invalid-cursor', message: 'Invalid cursor' })
 })
-
 it('rejects native, mutation and action contexts before adapters, keys or schemas can be used', async () => {
 	const f = groupDeclarations()
 	let adapterCalls = 0
@@ -480,13 +476,18 @@ it('rejects native, mutation and action contexts before adapters, keys or schema
 		mapRole: () => 'owner',
 		adminRoles: [],
 	})
-	function reject(ctx: { auth: GenericQueryCtx<DM>['auth'] }, adapter = false) {
+	async function reject(
+		ctx: {
+			auth: GenericQueryCtx<DM>['auth']
+		},
+		adapter = false,
+	) {
 		// SAFETY: intentionally supply invalid JS contexts to the public boundary.
-		return (adapter ? adapting : engine)
+		return await (adapter ? adapting : engine)
 			.cursorCodec(ctx as never, {
 				domain: 'native',
 				bind: null,
-				schema: z.string().transform((value) => {
+				schema: k.string().transform((value) => {
 					schemaCalls++
 					return value
 				}),
@@ -511,7 +512,6 @@ it('rejects native, mutation and action contexts before adapters, keys or schema
 	expect(adapterCalls).toBe(0)
 	expect(schemaCalls).toBe(0)
 })
-
 it('keeps public cursor integrity separate from current native consumer authorization', async () => {
 	const f = groupDeclarations()
 	const engine = createQueryEngine(f, { cursor: codecKeys })
@@ -524,15 +524,15 @@ it('keeps public cursor integrity separate from current native consumer authoriz
 		mapRole: () => 'owner',
 		adminRoles: [],
 	})
-	const options = { domain: 'native', bind: null, schema: z.strictObject({ seen: z.bigint() }) }
+	const options = { domain: 'native', bind: null, schema: k.object({ seen: k.int64() }) }
 	const issue = codecAuth.authQuery({
 		args: {},
-		handler: (ctx) => engine.cursorCodec(ctx, options).seal({ seen: 1n }),
+		handler: async (ctx) => await engine.cursorCodec(ctx, options).seal({ seen: 1n }),
 	})
 	const resume = codecAuth.authQuery({
-		args: { cursor: z.string() },
+		args: { cursor: k.string() },
 		handler: async (ctx, args) => {
-			const value = engine.cursorCodec(ctx, options).open(args.cursor)
+			const value = await engine.cursorCodec(ctx, options).open(args.cursor)
 			if (!(await ctx.db.query('permissions').first())?.clients) throw new Error('DENIED')
 			return value
 		},
@@ -550,8 +550,7 @@ it('keeps public cursor integrity separate from current native consumer authoriz
 	await t.run(({ db }) => db.patch('permissions', permission, { clients: false }))
 	await expect(user.query(anyApi.codec.resume, { cursor: token })).rejects.toThrow('DENIED')
 })
-
-it('contains rejecting async schema transforms and refinements on both synchronous codec operations', async () => {
+it('contains rejecting async schema transforms and refinements on both async codec operations', async () => {
 	const f = groupDeclarations()
 	const engine = createQueryEngine(f, { cursor: codecKeys })
 	const codecAuth = createAuthFunctions<DataModelFromSchemaDefinition<typeof f.schema>, 'owner'>({
@@ -565,76 +564,54 @@ it('contains rejecting async schema transforms and refinements on both synchrono
 	})
 	const endpoint = codecAuth.authQuery({
 		args: {},
-		handler: (ctx) => {
-			type Tree = { native: string; children: Tree[] }
-			const tree: Tree = { native: 'root', children: [{ native: 'leaf', children: [] }] }
-			const invalidTree = { native: 'root', children: [{ native: 42, children: [] }] }
-			for (const warmed of [false, true]) {
-				const schema: z.ZodType<Tree> = z.lazy(() =>
-					z.object({ native: z.string(), children: z.array(schema) }),
-				)
-				if (warmed) expect(schema.parse(tree)).toEqual(tree)
-				const binding = { domain: 'recursive-schema', bind: warmed }
-				const codec = engine.cursorCodec(ctx, { ...binding, schema })
-				expect(codec.open(codec.seal(tree))).toEqual(tree)
-				expect(() => codec.seal(invalidTree)).toThrow('Invalid cursor')
-				const invalidToken = engine
-					.cursorCodec(ctx, { ...binding, schema: z.any() })
-					.seal(invalidTree)
-				expect(() => codec.open(invalidToken)).toThrow('Invalid cursor')
-			}
+		handler: async (ctx) => {
+			// v1 also round-tripped a recursive z.lazy tree; k has no recursive (lazy) kind.
 			const options = { domain: 'reject-async', bind: null }
 			const payload = { native: 'position' }
-			const token = engine.cursorCodec(ctx, { ...options, schema: z.any() }).seal(payload)
+			const token = await engine.cursorCodec(ctx, { ...options, schema: k.any() }).seal(payload)
+			// k forms of v1's cases; preprocess, promise, lazy, catch, prefault and callback defaults
+			// have no k counterpart.
 			for (const schema of [
-				z.any().transform(async () => {
+				k.any().transform(async () => {
 					throw new Error('private-async-transform')
 				}),
-				z.any().refine(async () => {
+				// SAFETY: untyped JS callers can return promises from checks; the codec must contain them.
+				k.any().refine((async () => {
 					throw new Error('private-async-refinement')
+				}) as never),
+				k.any().transform(() => Promise.reject(new Error('private-promise-transform'))),
+				// SAFETY: as above.
+				k.any().refine((() => Promise.reject(new Error('private-promise-refinement'))) as never),
+				k.object({
+					native: k.string().transform(() => Promise.reject(new Error('private-nested-promise'))),
 				}),
-				z.any().transform(() => Promise.reject(new Error('private-promise-transform'))),
-				z.any().refine(() => Promise.reject(new Error('private-promise-refinement'))),
-				z.object({
-					native: z.string().transform(() => Promise.reject(new Error('private-nested-promise'))),
+				// SAFETY: as above.
+				k.any().check((() => Promise.reject(new Error('private-check'))) as never),
+				k.object({
+					// SAFETY: as above.
+					native: k
+						.string()
+						.refine((() => Promise.reject(new Error('private-nested-refinement'))) as never),
 				}),
-				z.any().superRefine(() => Promise.reject(new Error('private-super-refinement'))),
-				z.any().check(() => Promise.reject(new Error('private-check'))),
-				z
-					.any()
-					.transform(() => Promise.reject<string>(new Error('private-caught-transform')))
-					.catch('fallback'),
-				z
-					.any()
-					.refine(() => Promise.reject(new Error('private-caught-refinement')))
-					.catch('fallback'),
-				z.object({
-					native: z.string().refine(() => Promise.reject(new Error('private-nested-refinement'))),
-				}),
-				z.preprocess(() => Promise.reject(new Error('private-preprocess')), z.any()),
-				z.object({ missing: z.any().default(() => Promise.reject(new Error('private-default'))) }),
-				z.object({
-					missing: z.any().prefault(() => Promise.reject(new Error('private-prefault'))),
-				}),
-				z
-					.promise(z.any().transform(() => Promise.reject(new Error('private-promise-schema'))))
-					.transform(() => 'unused'),
-				z.lazy(() => z.any().transform(() => Promise.reject(new Error('private-lazy-transform')))),
-				z.any().transform(() =>
+				k.any().transform(() =>
 					Promise.resolve().then(() => {
 						throw new Error('private-deferred-transform')
 					}),
 				),
-				z.object({
-					native: z.string().transform(async () => {
+				k.object({
+					native: k.string().transform(async () => {
 						throw new Error('private-nested-transform')
 					}),
 				}),
 			]) {
-				const codec = engine.cursorCodec(ctx, { ...options, schema })
-				for (const run of [() => codec.seal(payload), () => codec.open(token)]) {
-					expect(run).toThrow(CursorError)
-					expect(run).toThrow('Invalid cursor')
+				// SAFETY: these outputs are deliberately not Convex values; the runtime must reject them.
+				const codec = engine.cursorCodec(ctx, { ...options, schema: schema as KCursorSchema })
+				for (const run of [
+					async () => await codec.seal(payload),
+					async () => await codec.open(token),
+				]) {
+					await expect(run).rejects.toThrow(CursorError)
+					await expect(run).rejects.toThrow('Invalid cursor')
 				}
 			}
 			return null

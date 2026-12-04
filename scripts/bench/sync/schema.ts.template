@@ -1,0 +1,4 @@
+import { defineSchema, defineTable } from 'convex/server'
+import { v } from 'convex/values'
+import { syncEngineTable } from '../lib/sync/server'
+export default defineSchema({items:defineTable({value:v.number()}),sync_engine:syncEngineTable()})

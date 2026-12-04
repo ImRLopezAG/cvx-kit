@@ -1,40 +1,53 @@
 {
 	"name": "cvx-kit",
-	"version": "0.1.35",
-	"description": "Reusable Convex application kit: foundation kernels, approvals component, zod table boundaries, WorkOS-backed auth function constructors, and audited command protocol.",
+	"version": "2.0.1",
+	"description": "Reusable Convex application kit: foundation kernels, approvals component, table boundaries on native Convex validators, WorkOS-backed auth function constructors, and audited command protocol.",
 	"keywords": [
 		"component",
 		"convex",
-		"workos",
-		"zod"
+		"validators",
+		"workos"
 	],
 	"homepage": "https://github.com/ImRLopezAG/cvx-kit#readme",
 	"bugs": {
 		"url": "https://github.com/ImRLopezAG/cvx-kit/issues"
 	},
 	"license": "MIT",
+	"engines": {
+		"node": ">=24.0.0"
+	},
 	"author": "Angel Lopez",
 	"repository": {
 		"type": "git",
 		"url": "git+https://github.com/ImRLopezAG/cvx-kit.git"
 	},
+	"bin": {
+		"cvx-kit-codemod-v2": "./tools/codemod-v2/index.mjs"
+	},
 	"files": [
 		"dist",
 		"src/test.ts",
 		"README.md",
-		"LICENSE"
+		"CHANGELOG.md",
+		"LICENSE",
+		"skills/cvx-kit/references/*.md",
+		"tools/codemod-v2/*.mjs",
+		"tools/codemod-v2/transforms/*.mjs"
 	],
 	"type": "module",
-	"sideEffects": false,
+	"sideEffects": [
+		"./dist/zod.mjs",
+		"./src/zod.ts",
+		"./dist/json-schema.mjs",
+		"./src/json-schema.ts",
+		"./dist/zod-classic.mjs",
+		"./src/zod-classic.ts"
+	],
 	"exports": {
 		"./package.json": "./package.json",
 		".": {
 			"types": "./dist/index.d.mts",
 			"import": "./dist/index.mjs"
-		},
-		"./zod-table": {
-			"types": "./dist/zod-table.d.mts",
-			"import": "./dist/zod-table.mjs"
 		},
 		"./relations": {
 			"types": "./dist/relations-public.d.mts",
@@ -96,6 +109,42 @@
 			"types": "./dist/errors.d.mts",
 			"import": "./dist/errors.mjs"
 		},
+		"./k": {
+			"types": "./dist/k.d.mts",
+			"import": "./dist/k.mjs"
+		},
+		"./table": {
+			"types": "./dist/table.d.mts",
+			"import": "./dist/table.mjs"
+		},
+		"./registration": {
+			"types": "./dist/registration.d.mts",
+			"import": "./dist/registration.mjs"
+		},
+		"./json-schema": {
+			"types": "./dist/json-schema.d.mts",
+			"import": "./dist/json-schema.mjs"
+		},
+		"./zod/classic": {
+			"types": "./dist/zod-classic.d.mts",
+			"import": "./dist/zod-classic.mjs"
+		},
+		"./zod": {
+			"types": "./dist/zod.d.mts",
+			"import": "./dist/zod.mjs"
+		},
+		"./zod/core": {
+			"types": "./dist/zod-core.d.mts",
+			"import": "./dist/zod-core.mjs"
+		},
+		"./zod/classic/core": {
+			"types": "./dist/zod-classic-core.d.mts",
+			"import": "./dist/zod-classic-core.mjs"
+		},
+		"./zod/install": {
+			"types": "./dist/zod-install.d.mts",
+			"import": "./dist/zod-install.mjs"
+		},
 		"./test": "./src/test.ts",
 		"./components/foundation": {
 			"types": "./dist/components/foundation/client.d.mts",
@@ -142,6 +191,52 @@
 		"./react": {
 			"types": "./dist/react.d.mts",
 			"import": "./dist/react.mjs"
+		},
+		"./sync": {
+			"types": "./dist/sync.d.mts",
+			"import": "./dist/sync.mjs"
+		},
+		"./sync/testing": {
+			"types": "./dist/sync/testing.d.mts",
+			"import": "./dist/sync/testing.mjs"
+		},
+		"./sync/node": {
+			"types": "./dist/sync/node.d.mts",
+			"import": "./dist/sync/node.mjs"
+		},
+		"./sync/browser": {
+			"types": "./dist/sync/browser.d.mts",
+			"import": "./dist/sync/browser.mjs"
+		},
+		"./sync/sqlite": {
+			"types": "./dist/sync/sqlite.d.mts",
+			"import": "./dist/sync/sqlite.mjs"
+		},
+		"./sync/expo": {
+			"types": "./dist/sync/expo.d.mts",
+			"import": "./dist/sync/expo.mjs"
+		},
+		"./sync/auto": {
+			"react-native": {
+				"types": "./dist/sync/auto-native.d.mts",
+				"default": "./dist/sync/auto-native.mjs"
+			},
+			"browser": {
+				"types": "./dist/sync/auto-browser.d.mts",
+				"default": "./dist/sync/auto-browser.mjs"
+			},
+			"node": {
+				"types": "./dist/sync/auto-node.d.mts",
+				"default": "./dist/sync/auto-node.mjs"
+			},
+			"default": {
+				"types": "./dist/sync/auto-default.d.mts",
+				"default": "./dist/sync/auto-default.mjs"
+			}
+		},
+		"./sync/server": {
+			"types": "./dist/sync/server.d.mts",
+			"import": "./dist/sync/server.mjs"
 		}
 	},
 	"scripts": {
@@ -165,56 +260,76 @@
 		"test:package:smoke:npm": "node scripts/smoke-packed-components.mjs npm",
 		"skills:check": "node scripts/check-skills.mjs",
 		"bench:app-load": "node scripts/bench-app-load.mjs --check scripts/bench/app-load-budget.json",
-		"prepublishOnly": "bun run build && bun run typecheck && bun run test && bun run skills:check",
+		"prepublishOnly": "bun run build && bun run typecheck && bun run test && bun run skills:check && bun run check:tree-shaking && bun run test:package:tree-shaking",
 		"build:codegen": "convex codegen --component-dir ./src/components/foundation && convex codegen --component-dir ./src/components/approvals && vp pack",
 		"release": "npm version patch && git push --follow-tags",
-		"release:minor": "npm version minor && git push --follow-tags"
+		"release:minor": "npm version minor && git push --follow-tags",
+		"check:tree-shaking": "node scripts/check-tree-shaking.mjs",
+		"test:package:tree-shaking": "node scripts/test-packed-tree-shaking.mjs"
 	},
 	"dependencies": {
-		"@convex-dev/workflow": "0.4.10",
-		"@noble/ciphers": "2.4.0",
-		"@oxlint/plugins": "1.87.0",
+		"@convex-dev/workflow": "0.5.0",
+		"@oxlint/plugins": "1.95.0",
 		"@standard-schema/spec": "^1.1.0",
 		"convex-audit-log": "^0.2.0",
-		"oxc-parser": "0.153.0",
+		"oxc-parser": "0.160.0",
 		"oxc-resolver": "11.24.2"
 	},
 	"devDependencies": {
 		"@edge-runtime/vm": "^5.0.0",
-		"@types/node": "^26.6.5",
-		"@types/react": "19.2.2",
-		"@types/react-dom": "19.2.2",
-		"convex": "1.48.0",
-		"convex-helpers": "0.1.129",
-		"convex-test": "^0.0.65",
-		"effect": "4.0.2",
-		"jsdom": "26.1.0",
-		"oxlint": "1.87.0",
+		"@playwright/test": "^1.65.1",
+		"@rollup/plugin-node-resolve": "16.0.3",
+		"@tanstack/db": "1.0.0-rc.1.5",
+		"@tanstack/react-db": "1.0.0-rc.1.5",
+		"@types/node": "^26.6.11",
+		"@types/react": "19.3.3",
+		"@types/react-dom": "19.3.0",
+		"convex": "1.51.0",
+		"convex-helpers": "0.1.137",
+		"convex-test": "^0.0.75",
+		"effect": "4.1.6",
+		"esbuild": "0.28.2",
+		"expo-sqlite": "^58.0.18",
+		"fake-indexeddb": "^6.2.8",
+		"jsdom": "31.0.1",
+		"oxlint": "1.95.0",
 		"publint": "^0.3.25",
-		"react": "19.2.8",
-		"react-dom": "19.2.8",
+		"react": "19.3.1",
+		"react-dom": "19.3.1",
+		"rollup": "4.69.3",
 		"typescript": "7.0.2",
-		"vite": "npm:@voidzero-dev/vite-plus-core@1.1.0",
-		"vite-plus": "1.1.0",
-		"zod": "4.6.5"
+		"vite": "npm:@voidzero-dev/vite-plus-core@8.3.8001",
+		"vite-plus": "1.8.0",
+		"zod": "4.6.7"
 	},
 	"peerDependencies": {
+		"@tanstack/db": "^1.0.0-rc.1.5",
 		"convex": "^1.46.0",
-		"convex-helpers": ">=0.1.127 <0.2.0",
+		"convex-helpers": ">=0.1.130 <0.2.0",
 		"effect": ">=4.0.1 <5",
+		"expo-sqlite": ">=15 <59",
 		"react": "^18.0.0 || ^19.0.0",
-		"zod": "^4.5.4"
+		"zod": "^4.6.7"
 	},
 	"peerDependenciesMeta": {
+		"zod": {
+			"optional": true
+		},
 		"effect": {
 			"optional": true
 		},
 		"react": {
 			"optional": true
+		},
+		"@tanstack/db": {
+			"optional": true
+		},
+		"expo-sqlite": {
+			"optional": true
 		}
 	},
 	"overrides": {
-		"vite": "npm:@voidzero-dev/vite-plus-core@1.1.0"
+		"vite": "npm:@voidzero-dev/vite-plus-core@8.3.8001"
 	},
 	"devEngines": {
 		"packageManager": {

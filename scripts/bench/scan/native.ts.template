@@ -1,0 +1,41 @@
+import { v } from 'convex/values'
+import { query } from './_generated/server'
+import { observed } from './observed'
+
+// Native-only module: no kit schema/engine imports, no application observer unless requested.
+export const run = query({
+ args: { mode: v.string(), proxy: v.boolean(), table: v.string(), nonce: v.optional(v.number()) },
+ returns: v.any(),
+ handler: async (ctx, { mode, proxy, table }) => {
+  if (!['parents', 'untouched'].includes(table)) throw new Error('Invalid table')
+  const o = proxy ? observed(ctx.db) : null
+  const db = o?.db ?? ctx.db
+  try {
+  let source = db.query(table)
+  if (mode.startsWith('index')) source = source.withIndex('by_creation_time')
+  if (mode === 'bucket') source = source.withIndex('by_bucket', q => q.eq('bucket', 0))
+  if (mode === 'asc') source = source.order('asc')
+  if (mode === 'desc') source = source.order('desc')
+  let docs
+  if (mode.startsWith('take-')) docs = await source.take(Number(mode.slice(5)))
+  else if (mode.startsWith('iterate-')) {
+   docs = []
+   for await (const doc of source) { docs.push(doc); if (docs.length === Number(mode.slice(8))) break }
+  }
+  else if (mode === 'first') docs = [await source.first()]
+  else if (mode === 'take' || mode === 'index-take') docs = await source.take(25)
+  else if (mode === 'construct') docs = []
+  else if (mode === 'iterator') {
+   docs = []
+   for await (const doc of source) { docs.push(doc); if (docs.length === 25) break }
+  } else if (mode === 'three') {
+   docs = (await source.paginate({ numItems: 256, cursor: null, maximumRowsRead: 256 })).page
+   for (let i = 0; i < 2; i++) {
+    const extra = db.query(table).withIndex('by_creation_time')[Symbol.asyncIterator]()
+    await extra.return()
+   }
+  } else docs = (await source.paginate({ numItems: 25, cursor: null, maximumRowsRead: 256 })).page
+  return { ids: docs.map(doc => doc?._id), counts: o?.counts ?? null }
+  } finally { o?.finish() }
+ },
+})

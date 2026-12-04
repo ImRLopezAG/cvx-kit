@@ -1,0 +1,21 @@
+import { defineTestApp } from 'convex-test'
+import { defineSchema } from 'convex/server'
+import { k } from '__SOURCE__/k'
+import { kTable } from '__SOURCE__/table'
+import { defineRelations } from '__SOURCE__/relations'
+import { createQueryEngine } from '__SOURCE__/querying'
+import { Session } from 'node:inspector/promises'
+import { writeFileSync } from 'node:fs'
+const parents = kTable('parents', { bucket:k.number(), ownerId:k.id('owners'), title:k.string() })
+const owners = kTable('owners',{name:k.string()})
+const children=kTable('children',{parentId:k.id('parents'),text:k.string()})
+parents.table.index('by_bucket',['bucket']); children.table.index('by_parent',['parentId'])
+const schema=defineSchema({parents:parents.table,owners:owners.table,children:children.table})
+const relations=defineRelations({parents,owners,children},r=>({parents:{owner:r.one.owners({from:r.parents.ownerId,to:r.owners._id}),children:r.many.children({from:r.parents._id,to:r.children.parentId})}}))
+const engine=createQueryEngine({schema,relations,cursor:{version:'bench',currentKeyId:'fixture',keys:{fixture:new Uint8Array(64).fill(7)}},trustedAdapter:ctx=>({reader:ctx.db,scope:{mode:'trusted',principal:null,organization:null,tenant:null,role:null},rules:{},defaultPolicy:'allow'})})
+const {createTest}=defineTestApp({schema}).defineModules({}); const t=createTest()
+await t.run(async ctx=>{const ownerId=await ctx.db.insert('owners',{name:'owner'});for(let i=0;i<100;i++){const parentId=await ctx.db.insert('parents',{bucket:0,ownerId,title:`parent ${i}`});for(let j=0;j<3;j++)await ctx.db.insert('children',{parentId,text:`child ${j}`})}})
+await t.run(async ctx=>{for(let i=0;i<10;i++)await engine(ctx).parents.with({owner:true,children:true}).paginate({numItems:25,cursor:null,filters:{bucket:0}})})
+const session=new Session();session.connect();await session.post('Profiler.enable');await session.post('Profiler.setSamplingInterval',{interval:100});await session.post('Profiler.start')
+await t.run(async ctx=>{for(let i=0;i<500;i++)await engine(ctx).parents.with({owner:true,children:true}).paginate({numItems:25,cursor:null,filters:{bucket:0}})})
+const {profile}=await session.post('Profiler.stop');writeFileSync(process.argv[2],JSON.stringify(profile));session.disconnect()

@@ -1,0 +1,23 @@
+{
+  "status": "mixed",
+  "skipped": [
+    {
+      "line": 3,
+      "code": "custom"
+    },
+    {
+      "line": 5,
+      "code": "void-position"
+    }
+  ],
+  "info": [
+    {
+      "line": 1,
+      "code": "kept-zod-import"
+    },
+    {
+      "line": 2,
+      "code": "bytes-validator-narrowed"
+    }
+  ]
+}

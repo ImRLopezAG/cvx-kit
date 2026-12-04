@@ -50,7 +50,7 @@ describe('query engine configuration', () => {
 					}
 				})
 				ids.push(...page.ids)
-				expect(page.continueCursor).toMatch(/^pc\.1\.current\.[0-9a-f]+$/)
+				expect(page.continueCursor).toMatch(/^pc\.2\.current\.[0-9a-f]+$/)
 				if (page.isDone) break
 				token = page.continueCursor
 			}
@@ -97,7 +97,7 @@ describe('query engine configuration', () => {
 			rotated(managed(ctx.db)).tasks.paginate({ numItems: 1, cursor: first.continueCursor }),
 		)
 		expect(next.page).toHaveLength(1)
-		expect(next.continueCursor).toMatch(/^pc\.1\.next\./)
+		expect(next.continueCursor).toMatch(/^pc\.2\.next\./)
 		await f.t.run(async (ctx) => {
 			const o = observed(ctx.db)
 			await expect(

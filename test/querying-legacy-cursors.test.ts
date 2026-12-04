@@ -10,7 +10,6 @@ import { createCursorCodec, type CursorBinding } from '../src/querying/cursors'
 import { getRelationExecutor } from '../src/relations'
 import { cursor, scope } from './fixture-querying/scalar'
 import { relationshipFixture, seedRelationships } from './fixture-querying/relationships'
-
 for (const name of ['direct', 'labels'] as const)
 	for (const order of ['asc', 'desc'] as const)
 		test(`0.1.17 ${name} child cursor resumes in the current engine (${order}) and reauthorizes`, async () => {
@@ -82,11 +81,15 @@ for (const name of ['direct', 'labels'] as const)
 					tasks: typeof f.tasks.table
 					labels: TableDefinition<
 						typeof f.labels.table.validator,
-						{ by_task: ['task', '_creationTime'] }
+						{
+							by_task: ['task', '_creationTime']
+						}
 					>
 					edges: TableDefinition<
 						typeof f.edges.table.validator,
-						{ by_task: ['task', '_creationTime'] }
+						{
+							by_task: ['task', '_creationTime']
+						}
 					>
 				},
 				true
@@ -117,7 +120,7 @@ for (const name of ['direct', 'labels'] as const)
 				expect(page.isDone).toBe(false)
 				return {
 					ids: page.page.map((row) => ('label' in row ? row.label : row._id)),
-					token: codec.seal(
+					token: await codec.seal(
 						JSON.stringify({ cursor: page.continueCursor, ancestors: [] }),
 						binding,
 					),
@@ -151,8 +154,15 @@ for (const name of ['direct', 'labels'] as const)
 				actual.push(...next.page.map((row) => row._id))
 				// Subsequent current-engine tokens also retain the legacy authenticated binding.
 				// Continuations reseal under the 0.1.25 digest of the child path's scope.
-				expect(JSON.parse(codec.open(next.continueCursor, scoped))).toHaveProperty('ancestors', [])
-				expect(() => codec.open(next.continueCursor, binding)).toThrow('Invalid cursor')
+				if (!next.isDone)
+					expect(JSON.parse(await codec.open(next.continueCursor, scoped))).toHaveProperty(
+						'ancestors',
+						[],
+					)
+				else expect(next.continueCursor).toBe('')
+				await expect(async () => await codec.open(next.continueCursor, binding)).rejects.toThrow(
+					'Invalid cursor',
+				)
 				if (!next.isDone) expect(next.continueCursor).not.toBe(token)
 				token = next.continueCursor
 				done = next.isDone

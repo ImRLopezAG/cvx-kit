@@ -1,12 +1,11 @@
 import { describe, it, expect } from 'vite-plus/test'
-import { z } from 'zod'
+import { k, KValidationError } from '../src/k'
 import { getRelationMetadata, defineRelations } from '../src/relations'
-import { paginated } from '../src/zod-table'
+import { paginated } from '../src/table'
 import { queryFailureContract } from '../src/querying'
 import { SearchError, planSearch } from '../src/querying/search'
 import { createPlanner } from '../src/querying/planner'
 import { searchDeclarations } from './fixture-querying/search'
-
 describe('U11.2 search contract', () => {
 	it('captures active and staged native search metadata immutably', () => {
 		const f = searchDeclarations()
@@ -72,6 +71,27 @@ describe('U11.2 search contract', () => {
 			).plan.unsatisfiable,
 		).toBe(true)
 	})
+	it('reports an out-of-range search limit with code VALIDATION and its path', () => {
+		const f = searchDeclarations(),
+			planner = createPlanner(f.schema, f.relations)
+		for (const [options, path] of [
+			[{ numItems: 0, cursor: null }, ['numItems']],
+			[{ numItems: 1.5, cursor: null }, ['numItems']],
+			[{ numItems: 1, cursor: null, scanLimit: 0 }, ['scanLimit']],
+			[{ numItems: Number.MAX_SAFE_INTEGER + 1, cursor: null }, ['numItems']],
+			[{ numItems: 1, cursor: null, scanLimit: Number.MAX_SAFE_INTEGER + 1 }, ['scanLimit']],
+		] as const) {
+			try {
+				planSearch(planner, 'docs', 'search_text', 'x', options, [])
+				throw new Error('accepted')
+			} catch (error) {
+				expect(error).toBeInstanceOf(KValidationError)
+				expect(error).toMatchObject({
+					data: { code: 'VALIDATION', issues: [expect.objectContaining({ path })] },
+				})
+			}
+		}
+	})
 	it('rejects invalid text/options/staged index and transports only owned errors', () => {
 		const f = searchDeclarations(),
 			planner = createPlanner(f.schema, f.relations)
@@ -105,7 +125,7 @@ describe('U11.2 search contract', () => {
 	})
 	it('retains the search page marker through generic return validation', () => {
 		expect(
-			paginated(z.object({ id: z.string() })).result.parse({
+			paginated(k.object({ id: k.string() })).result.parse({
 				page: [],
 				isDone: false,
 				continueCursor: 'x',
@@ -114,7 +134,6 @@ describe('U11.2 search contract', () => {
 		).toBe('native-search')
 	})
 })
-
 import { executeSearch } from '../src/querying/search'
 import { createCursorCodec, type CursorBinding } from '../src/querying/cursors'
 import { cursor } from './fixture-querying/scalar'
@@ -160,8 +179,8 @@ it('U11.3 full-window overshoot preserves every row and immutable branch seen on
 	const f = searchDeclarations(),
 		planner = createPlanner(f.schema, f.relations),
 		codec = createCursorCodec(cursor)
-	const token = (seen: number, nativeCursor = 'before') =>
-		codec.seal(JSON.stringify({ v: 1, mode: 'search', seen, nativeCursor }), binding)
+	const token = async (seen: number, nativeCursor = 'before') =>
+		await codec.seal(JSON.stringify({ v: 1, mode: 'search', seen, nativeCursor }), binding)
 	const run = async (seen: number, rows: number) => {
 		const r = arithmeticRequest(rows)
 		const p = planSearch(
@@ -169,7 +188,7 @@ it('U11.3 full-window overshoot preserves every row and immutable branch seen on
 			'docs',
 			'search_text',
 			'hello',
-			{ numItems: 3, cursor: token(seen), scanLimit: 9 },
+			{ numItems: 3, cursor: await token(seen), scanLimit: 9 },
 			[],
 		)
 		const page = await executeSearch(
@@ -183,7 +202,7 @@ it('U11.3 full-window overshoot preserves every row and immutable branch seen on
 		)
 		return {
 			...page,
-			seen: JSON.parse(codec.open(page.continueCursor, binding)).seen,
+			seen: JSON.parse(await codec.open(page.continueCursor, binding)).seen,
 			calls: r.calls,
 		}
 	}
@@ -203,8 +222,11 @@ it('U11.3 rejects malformed/overflow seen, unchanged native boundaries, splits a
 	const f = searchDeclarations(),
 		planner = createPlanner(f.schema, f.relations),
 		codec = createCursorCodec(cursor)
-	const token = (data: { seen: number }) =>
-		codec.seal(JSON.stringify({ v: 1, mode: 'search', nativeCursor: 'before', ...data }), binding)
+	const token = async (data: { seen: number }) =>
+		await codec.seal(
+			JSON.stringify({ v: 1, mode: 'search', nativeCursor: 'before', ...data }),
+			binding,
+		)
 	for (const seen of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
 		const r = arithmeticRequest(1),
 			p = planSearch(
@@ -212,7 +234,7 @@ it('U11.3 rejects malformed/overflow seen, unchanged native boundaries, splits a
 				'docs',
 				'search_text',
 				'hello',
-				{ numItems: 3, cursor: token({ seen }) },
+				{ numItems: 3, cursor: await token({ seen }) },
 				[],
 			)
 		await expect(
@@ -232,7 +254,7 @@ it('U11.3 rejects malformed/overflow seen, unchanged native boundaries, splits a
 				'docs',
 				'search_text',
 				'hello',
-				{ numItems: 3, cursor: token({ seen }) },
+				{ numItems: 3, cursor: await token({ seen }) },
 				[],
 			)
 		await expect(

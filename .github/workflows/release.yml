@@ -25,13 +25,13 @@ jobs:
       id-token: write # required for OIDC trusted publishing
       actions: read # verify CI succeeded for the exact release commit
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: latest
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 24
           registry-url: 'https://registry.npmjs.org'
@@ -39,6 +39,20 @@ jobs:
       # Trusted publishing requires npm >= 11.5.1
       - name: Update npm
         run: npm install -g npm@latest
+
+      # Dispatches must select a tag too; branch dispatches cannot publish latest.
+      - name: Validate stable tag and changelog before publishing
+        run: |
+          VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json', 'utf8')).version")"
+          if [ "$GITHUB_REF_TYPE" != "tag" ] || [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "Release requires a tag equal to v$VERSION (including workflow_dispatch)."
+            exit 1
+          fi
+          case "$VERSION" in
+            *-*) echo "Prerelease versions cannot be published to latest by this workflow."; exit 1 ;;
+          esac
+          node scripts/extract-changelog.mjs "$VERSION" "$RUNNER_TEMP/release-notes.md"
+          test -s "$RUNNER_TEMP/release-notes.md"
 
       - name: Require successful CI for the release commit
         env:
@@ -58,6 +72,11 @@ jobs:
           bun run build
           bun run skills:check
 
+      - name: Check built and packed tree-shaking
+        run: |
+          bun run check:tree-shaking
+          bun run test:package:tree-shaking
+
       - name: Publish to npm
         # --tag latest is explicit so a corrective release lower than a
         # mistakenly published higher version can still become latest
@@ -75,6 +94,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          VERSION="${TAG#v}"
-          node scripts/extract-changelog.mjs "$VERSION" release-notes.md
-          gh release create "$TAG" --title "$TAG" --notes-file release-notes.md
+          gh release create "$TAG" --title "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md"

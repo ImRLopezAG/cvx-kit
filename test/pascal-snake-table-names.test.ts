@@ -1,29 +1,28 @@
 import { defineTestApp } from 'convex-test'
 import { defineSchema, type DataModelFromSchemaDefinition } from 'convex/server'
 import { expect, test } from 'vite-plus/test'
-import { z } from 'zod'
-import { createModule, tenantTable, zid, zodTable, zodToConvex } from '../src/zod-table'
+import { k } from '../src/k'
+import { createModule, tenantTable, kTable } from '../src/table'
 import { defineRelations } from '../src/relations-public'
 import { createQueryEngine } from '../src/querying'
 import { createCursorCodec } from '../src/querying/cursors'
 import { createTenantRules, wrapDatabaseReader, wrapDatabaseWriter } from '../src/tenancy'
 import { createTriggers, tenantOwnership, timestamps } from '../src/triggers'
 import { cursor, managed } from './fixture-querying/scalar'
-
 function fixture() {
 	const Inventory_Items = tenantTable(
 		'Inventory_Items',
-		() => ({
-			name: z.string(),
-			status: z.string(),
-		}),
+		{
+			name: k.string(),
+			status: k.string(),
+		},
 		{ publicFields: ['name', 'status'] },
 	)
 	Inventory_Items.table.index('by_status', ['status'])
-	const Sales_PaymentJournals = zodTable('Sales_PaymentJournals', () => ({
-		item: zid('Inventory_Items'),
-		amount: z.number(),
-	}))
+	const Sales_PaymentJournals = kTable('Sales_PaymentJournals', {
+		item: k.id('Inventory_Items'),
+		amount: k.number(),
+	})
 	const schema = defineSchema(
 		createModule(
 			{ Inventory_Items: Inventory_Items.table },
@@ -49,13 +48,12 @@ function fixture() {
 	}
 }
 type DM = DataModelFromSchemaDefinition<ReturnType<typeof fixture>['schema']>
-
 test('schema composition and zid retain uppercase and underscore table names', async () => {
 	const f = fixture()
 	expect(Object.keys(f.schema.tables)).toEqual(['Inventory_Items', 'Sales_PaymentJournals'])
 	expect(f.Inventory_Items.tableName).toBe('Inventory_Items')
 	expect(f.Sales_PaymentJournals.tableName).toBe('Sales_PaymentJournals')
-	expect(zodToConvex(zid('Inventory_Items')).tableName).toBe('Inventory_Items')
+	expect(k.id('Inventory_Items').validator.tableName).toBe('Inventory_Items')
 	expect(f.Inventory_Items.insertSchema.shape).not.toHaveProperty('tenant')
 	await f.t.run(async ({ db }) => {
 		const item = await db.insert('Inventory_Items', { name: 'A', status: 'open', tenant: 'one' })
@@ -67,7 +65,6 @@ test('schema composition and zid retain uppercase and underscore table names', a
 		expect((await db.get(payment))?.item).toBe(item)
 	})
 })
-
 test('filtered indexed pages and materialized relations preserve table names', async () => {
 	const f = fixture()
 	await f.t.run(async ({ db }) => {
@@ -105,8 +102,7 @@ test('filtered indexed pages and materialized relations preserve table names', a
 		).toEqual(payments)
 	})
 })
-
-test('cursor codec binds the exact case-sensitive table name', () => {
+test('cursor codec binds the exact case-sensitive table name', async () => {
 	const codec = createCursorCodec(cursor)
 	const binding = {
 		table: 'Inventory_Items',
@@ -120,18 +116,19 @@ test('cursor codec binds the exact case-sensitive table name', () => {
 		engineVersion: '1',
 		registryVersion: '1',
 	}
-	const token = codec.seal('native continuation', binding)
-	expect(codec.open(token, binding)).toBe('native continuation')
+	const token = await codec.seal('native continuation', binding)
+	expect(await codec.open(token, binding)).toBe('native continuation')
 	for (const table of [
 		'inventory_Items',
 		'Inventory_items',
 		'InventoryItems',
 		'Sales_PaymentJournals',
 	]) {
-		expect(() => codec.open(token, { ...binding, table })).toThrow('Invalid cursor')
+		await expect(async () => await codec.open(token, { ...binding, table })).rejects.toThrow(
+			'Invalid cursor',
+		)
 	}
 })
-
 test('tenant rules scope native and managed readers and reject foreign writes', async () => {
 	const f = fixture()
 	await f.t.run(async ({ db }) => {
@@ -157,7 +154,6 @@ test('tenant rules scope native and managed readers and reject foreign writes', 
 		await expect(writer.patch(foreign, { name: 'bad' })).rejects.toThrow()
 	})
 })
-
 test('timestamp and tenant ownership triggers dispatch by the exact table name', async () => {
 	const f = fixture()
 	const triggers = createTriggers<DM>()

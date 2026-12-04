@@ -1,0 +1,33 @@
+import { v } from 'convex/values'
+import { query } from './_generated/server'
+import { observed, project } from './observed'
+export const run = query({
+ args: { scenario: v.number(), cursor: v.union(v.string(), v.null()), nonce: v.number() },
+ returns: v.any(),
+ handler: async (ctx, { scenario, cursor }) => {
+  const o = observed(ctx.db)
+  let result
+   let source = o.db.query('parents')
+   if (scenario === 4) source = source.withIndex('by_bucket', q => q.eq('bucket', 0))
+   result = await source.paginate({ numItems: scenario === 5 ? 256 : 25, cursor, maximumRowsRead: 256 })
+   if (scenario === 5) result.page = result.page.filter(doc => doc.marker === -1)
+   result.page = await Promise.all(result.page.map(async doc => {
+    const row = project(doc, ['ordinal', 'title'])
+    if (scenario !== 1) {
+     row.owner = project(await o.db.get(doc.ownerId), ['name'])
+     row.children = { page: (await o.db.query('children').withIndex('by_parent', q => q.eq('parentId', doc._id)).take(100)).map(child => project(child, ['ordinal', 'text'])) }
+     if (scenario === 3) {
+      const edges = await o.db.query('edges').withIndex('by_parent', q => q.eq('parentId', doc._id)).take(100)
+      row.tags = { page: await Promise.all(edges.map(async edge => project(await o.db.get(edge.tagId), ['name']))) }
+     }
+    }
+    return row
+   }))
+  const page = result.page.map(row => {
+   const doc = { ...row }
+   for (const key of ['children', 'tags']) if (doc[key]) doc[key] = doc[key].page
+   return doc
+  })
+  return { page, cursor: result.continueCursor, isDone: result.isDone, completeness: result.completeness ?? null, counts: o.counts }
+ },
+})

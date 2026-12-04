@@ -1,7 +1,6 @@
 import type { GenericSchema, SchemaDefinition, DataModelFromSchemaDefinition } from 'convex/server'
 import type { GenericId } from 'convex/values'
-import type { EnginePaginationResult } from './zod-table'
-import { z } from 'zod'
+import type { EnginePaginationResult } from './table'
 import type {
 	RelationTables,
 	RelationDeclarations,
@@ -15,12 +14,7 @@ import type {
 	GroupSelection,
 	ExactGroupSelection,
 } from './relations'
-import {
-	createPlanner,
-	digest,
-	type QueryInput,
-	type StoredConstraint,
-} from './querying/planner'
+import { createPlanner, digest, type QueryInput, type StoredConstraint } from './querying/planner'
 import { executeQuery, type ExecutionRequest } from './querying/execution'
 import {
 	relationshipExecutor,
@@ -32,12 +26,13 @@ import {
 } from './querying/relationships'
 import {
 	createCursorCodec,
-	createScopedCursorCodec,
-	type ScopedCursorOptions,
-	type ScopedCursorCodec,
 	createEnvironmentCursorCodec,
+	createScopedCursorCodec,
 	type CursorCodecConfig,
 	type CursorBinding,
+	type ScopedCursorOptions,
+	type ScopedCursorCodec,
+	type KCursorSchema,
 } from './querying/cursors'
 import {
 	createManagedSecurity,
@@ -53,10 +48,12 @@ import type { Value } from 'convex/values'
 
 import { planSearch, executeSearch, SearchError } from './querying/search'
 export { SearchError } from './querying/search'
+export { registerQueryReader } from './querying/security'
+export type { ManagedQueryContext, ManagedScope } from './querying/security'
 export type { SearchPaginationResult } from './querying/search'
 export { queryFailureContract } from './querying/failures'
 export { CursorError } from './querying/cursors'
-export type { ScopedCursorOptions, ScopedCursorCodec } from './querying/cursors'
+export type { KCursorSchema, ScopedCursorOptions, ScopedCursorCodec } from './querying/cursors'
 
 const emptyGroups: ResolvedGroups = { fieldGroups: {}, relations: {} }
 
@@ -296,7 +293,7 @@ type QueryEngine<
 		[T in keyof Tables]: TableQuery<Tables, D, T, {}, [1, 1, 1, 1], never, Schema>
 	}
 	/** Opens prove integrity only; native consumers must enforce current row authorization. */
-	cursorCodec<S extends z.ZodType<Value>>(
+	cursorCodec<S extends KCursorSchema>(
 		ctx: ManagedQueryContext<DataModelFromSchemaDefinition<Schema>>,
 		options: ScopedCursorOptions<S>,
 	): ScopedCursorCodec<S>
@@ -332,7 +329,12 @@ export function createQueryEngine<
 	const { relations } = config
 	// Retain released one-argument calls; a second argument overrides legacy fields.
 	const settings = { ...config, ...options }
-	const planner = createPlanner(config.schema, relations)
+	const maxPageSize = settings.maxPageSize ?? 100
+	if (!Number.isSafeInteger(maxPageSize) || maxPageSize <= 0 || maxPageSize > 1000)
+		throw new Error('Invalid central page size: maxPageSize must be an integer from 1 to 1000')
+	// Preserve the default grammar boundary; smaller configured ceilings retain the central error contract.
+	const plannerBoundary = Math.max(100, maxPageSize)
+	const planner = createPlanner(config.schema, relations, plannerBoundary)
 	const schema = planner.streamSchema
 	// Copy callback references once: later option mutation cannot replace engine authority.
 	const policies = new Map<
@@ -356,15 +358,16 @@ export function createQueryEngine<
 		}
 	}
 	let cursorCodec = settings.cursor === undefined ? undefined : createCursorCodec(settings.cursor)
-	const maxPageSize = settings.maxPageSize ?? 100
-	if (!Number.isSafeInteger(maxPageSize) || maxPageSize <= 0 || maxPageSize > 100)
-		throw new Error('Invalid central page size')
 	const engineVersion = settings.engineVersion ?? 'scalar-1'
 	const policyVersion = settings.policyVersion ?? '1'
 	// Cursors from 0.1.24 and earlier bound the full registry identity, not the
 	// scope of their query. They still open: the first one in an engine pays for
 	// the full digest once, and every continuation reseals under its scope.
 	let legacyDigest: string | undefined
+	// A registry that owns any table outside native validation (an app `v.any()`
+	// field, or a handwritten ledger copied from rc.23's `result: k.any()`) has no
+	// full identity, so no legacy cursor can open in it.
+	let legacyUnavailable = false
 	const security = createManagedSecurity<DataModelFromSchemaDefinition<Schema>>({
 		tables: Object.keys(relations.tables),
 		policyVersion,
@@ -429,7 +432,8 @@ export function createQueryEngine<
 					),
 				orderBy: (index: string) => {
 					if (search) throw new SearchError('SEARCH_ORDER_UNSUPPORTED')
-					if (!z.string().safeParse(index).success) throw new Error('Unknown ordering index')
+					// oxlint-disable-next-line anti-slop/no-runtime-typeof -- Index names arrive from untyped callers.
+					if (typeof index !== 'string') throw new Error('Unknown ordering index')
 					return tableQuery(table, conditions, constraints, selection, route, index, groups, search)
 				},
 				when: (value: IndexCondition['value'], index: string) => {
@@ -495,14 +499,7 @@ export function createQueryEngine<
 					planner.select(table, selection)
 					assertRelationshipDepth(selection, route?.path.length ?? 0)
 					const searchPlan = search
-						? planSearch(
-								planner,
-								table,
-								search.index,
-								search.text,
-								input,
-								constraints,
-							)
+						? planSearch(planner, table, search.index, search.text, input, constraints)
 						: undefined
 					const plan =
 						searchPlan?.plan ??
@@ -595,11 +592,17 @@ export function createQueryEngine<
 						...groupBinding,
 						scope: { ...request.scope },
 					}
-					if (searchPlan) serverFilters.search = {
-						mode: 'search', text: searchPlan.text,
-						index: {...searchPlan.metadata, filterFields: [...searchPlan.metadata.filterFields]},
-						equalities: searchPlan.equalities, scanLimit: searchPlan.scanLimit ?? null,
-					}
+					if (searchPlan)
+						serverFilters.search = {
+							mode: 'search',
+							text: searchPlan.text,
+							index: {
+								...searchPlan.metadata,
+								filterFields: [...searchPlan.metadata.filterFields],
+							},
+							equalities: searchPlan.equalities,
+							scanLimit: searchPlan.scanLimit ?? null,
+						}
 					const binding: CursorBinding = {
 						table: route?.table ?? table,
 						index: searchPlan?.metadata.name ?? plan.index?.name ?? 'by_creation_time',
@@ -621,15 +624,15 @@ export function createQueryEngine<
 					let legacy = false
 					const opener: typeof codec = Object.freeze({
 						...codec,
-						open(token: string, cursorBinding: CursorBinding) {
+						async open(token: string, cursorBinding: CursorBinding) {
 							try {
-								return codec.open(token, cursorBinding)
+								return await codec.open(token, cursorBinding)
 							} catch (error) {
 								if (legacyDigest === undefined) {
 									legacy = true
 									throw error
 								}
-								return codec.open(token, { ...cursorBinding, registryVersion: legacyDigest })
+								return await codec.open(token, { ...cursorBinding, registryVersion: legacyDigest })
 							}
 						},
 					})
@@ -697,9 +700,15 @@ export function createQueryEngine<
 					try {
 						result = await execute()
 					} catch (error) {
-						if (!legacy) throw error
+						if (!legacy || legacyUnavailable) throw error
 						// Every cursor opens before the first read, so the retry repeats no reads.
-						legacyDigest ??= await digest(relations.identity)
+						try {
+							legacyDigest ??= await digest(relations.identity)
+						} catch {
+							// The cursor's own failure stands, typed, instead of the registry's.
+							legacyUnavailable = true
+							throw error
+						}
 						result = await execute()
 					}
 					// SAFETY: the private executor validated and projected every row against
@@ -712,13 +721,19 @@ export function createQueryEngine<
 		}
 		// SAFETY: each key comes from the exact validated registry; the planner
 		// validates all input and projection while mapped types retain table brands.
-		return Object.freeze(
-			Object.fromEntries(Object.keys(relations.tables).map((table) => [table, tableQuery(table)])),
-		) as { [T in keyof Tables]: TableQuery<Tables, D, T, {}, [1, 1, 1, 1], never, Schema> }
+		return typedTables<{
+			[T in keyof Tables]: TableQuery<Tables, D, T, {}, [1, 1, 1, 1], never, Schema>
+		}>(
+			Object.freeze(
+				Object.fromEntries(
+					Object.keys(relations.tables).map((table) => [table, tableQuery(table)]),
+				),
+			),
+		)
 	}
 	return Object.assign(querying, {
 		tables: relations.tables,
-		cursorCodec<S extends z.ZodType<Value>>(
+		cursorCodec<S extends KCursorSchema>(
 			ctx: ManagedQueryContext<DataModelFromSchemaDefinition<Schema>>,
 			options: ScopedCursorOptions<S>,
 		): ScopedCursorCodec<S> {
@@ -734,4 +749,11 @@ function hasGroups(groups: ResolvedGroups): boolean {
 	return (
 		Object.keys(groups.fieldGroups).length > 0 || Object.values(groups.relations).some(hasGroups)
 	)
+}
+
+/** The per-table query map under its mapped type; checking the two structurally is too deep. */
+// oxlint-disable-next-line anti-slop/no-unsafe-dictionary-type -- The runtime map's values are typed by T, which the caller states.
+function typedTables<T>(tables: Readonly<Record<string, object>>): T {
+	// SAFETY: the caller builds one table query for every key of the validated registry.
+	return tables as T
 }

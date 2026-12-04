@@ -1,0 +1,47 @@
+import { getDocumentSize } from 'convex/values'
+
+// Observe native API deliveries, not storage/index/prefetch I/O. Count repeated gets.
+export function observed(reader) {
+ const counts = { documents: 0, bytes: 0, gets: 0, next: 0, paginate: 0, query: 0, iterators: 0, take: 0, first: 0, withIndex: 0, order: 0, events: [], syscalls: {}, byTable: {} }
+ // Test-only runtime instrumentation also sees the iterators inside native take().
+ const backend = globalThis.Convex
+ const original = {}
+ if (backend) for (const method of ['syscall', 'asyncSyscall', 'jsSyscall']) {
+  original[method] = backend[method]
+  backend[method] = (...args) => {
+   counts.syscalls[args[0]] = (counts.syscalls[args[0]] ?? 0) + 1
+   return original[method].apply(backend, args)
+  }
+ }
+ function finish() { if (backend) for (const method of Object.keys(original)) backend[method] = original[method] }
+ function record(doc, table) {
+  if (doc) {
+   counts.documents++
+   counts.bytes += getDocumentSize(doc)
+   counts.byTable[table] = (counts.byTable[table] ?? 0) + 1
+  }
+  return doc
+ }
+ function wrap(source, table) {
+  return new Proxy(source, { get(target, key) {
+   if (key === Symbol.asyncIterator) return () => {
+    counts.iterators++; counts.events.push({ op: 'iterator', table }); const inner = target[Symbol.asyncIterator]()
+    return { next: async () => { counts.next++; const item = await inner.next(); if (!item.done) record(item.value, table); return item }, return: () => inner.return() }
+   }
+   if (key === 'paginate') return async (...args) => {
+    counts.paginate++; counts.events.push({ op: 'paginate', table }); const result = await target.paginate(...args)
+    result.page.forEach(doc => record(doc, table)); return result
+   }
+   if (key === 'take' || key === 'collect') return async (...args) => {
+    counts.take++; counts.events.push({ op: String(key), table }); const rows = await target[key](...args); rows.forEach(doc => record(doc, table)); return rows
+   }
+   if (key === 'first') return async () => { counts.first++; counts.events.push({ op: 'first', table }); return record(await target.first(), table) }
+   if (['withIndex', 'order', 'fullTableScan', 'filter'].includes(String(key))) return (...args) => { if (key === 'withIndex') counts.withIndex++; if (key === 'order') counts.order++; counts.events.push({ op: String(key), table, arg: typeof args[0] === 'string' ? args[0] : null }); return wrap(target[key](...args), table) }
+   const value = target[key]; return typeof value === 'function' ? value.bind(target) : value
+  } })
+ }
+ return { counts, finish, db: { ...reader, query: table => { counts.query++; counts.events.push({ op: 'query', table }); return wrap(reader.query(table), table) }, get: async (...args) => {
+  counts.gets++; const doc = await reader.get(...args); return record(doc, 'get')
+ }, normalizeId: reader.normalizeId.bind(reader), system: reader.system } }
+}
+export function project(doc, fields) { return Object.fromEntries(['_id', ...fields].filter(key => doc[key] !== undefined).map(key => [key, doc[key]])) }

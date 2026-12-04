@@ -290,8 +290,11 @@ validators trigger initialization when constructed, or when Convex exports
 args/returns if those validators are getters. Per-table and edge checks remain
 lazy. A registry used only inside handler bodies can therefore fail on the first
 call instead of at push, and a test that does not use relations passes with a
-broken registry. Call `verifyRelations(relations)` in the schema module, as part
-of declaring every registry. See [Registry capture](querying.md#registry-capture-and-private-dtos).
+broken registry. Run `verifyRelations(relations)` in a test so CI fails on a
+broken registry. Do not call it in the schema module: it builds every table and
+edge of the registry, and Convex evaluates the schema module on every call of a
+function whose module imports it. See [Registry capture](querying.md#registry-capture-and-private-dtos)
+for the test and for what still fails only at first use.
 
 A table boundary's `table`, `schema`, `publicDto` and the other derived members are built on first read. An object spread copies them, so `{ ...table, table: other }` is a working boundary with one member replaced; it builds every boundary of that table at the spread. Before 2.0, the earliest prerelease dropped them in a spread, and the copy failed at first use in relations (`Expected matching discriminated union boundaries`). See [Replacing a member](table.md#replacing-a-member).
 

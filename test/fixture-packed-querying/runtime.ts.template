@@ -75,6 +75,17 @@ const cases = {
  none_visible_label: { labels: { none: { ordinal: 17 } } },
  no_authorized_related_target: { labels: { none: {} } },
 } satisfies Record<string, k.input<typeof contract.queries.list.input>['filters']>
+// A relation-filter sequence costs the same at any page size (about 28 s on a GitHub runner here).
+// full (nightly): every shape, order and size. reduced (current peers): every non-relation shape
+// in both orders and one order per relation shape. minimal (minimum peers): one relation sequence.
+const stress = process.env.CVX_QUERYING_STRESS ?? 'full'
+assert.ok(['full', 'reduced', 'minimal'].includes(stress), `CVX_QUERYING_STRESS=${stress}`)
+const relationOrders: Record<string, readonly ('asc' | 'desc')[]> = stress === 'reduced'
+ ? { some_shared_label: ['asc'], none_visible_label: ['desc'], no_authorized_related_target: ['asc'] }
+ : { some_shared_label: ['asc'], none_visible_label: [], no_authorized_related_target: [] }
+const sequences = Object.entries(cases).flatMap(([name, filters]) =>
+ (stress === 'full' || !('labels' in filters) ? (['asc', 'desc'] as const) : relationOrders[name]).flatMap((order) =>
+  (stress === 'full' ? [1, 7, 25, 100] : [25]).map((size) => ({ name, filters, order, size }))))
 const hash = (values: readonly string[]) => createHash('sha256').update(JSON.stringify(values)).digest('hex')
 const records: object[] = []
 function record(value: object) {
@@ -101,7 +112,7 @@ for (const filters of [{ active: false }, { priority: 0 }, { code: '' }, { tenan
 }
 await assert.rejects(client.query(anyApi.api.tasks.conditional, { numItems: 1, cursor: null, filters: { department: 'support' } }))
 record({ name: 'conditional-present-and-incompatible', passed: true })
-for (const [name, filters] of Object.entries(cases)) for (const order of ['asc', 'desc'] as const) for (const size of [1, 7, 25, 100]) {
+for (const { name, filters, order, size } of sequences) {
  const started = performance.now(), actual: string[] = []
  Object.assign(policies, { tasks: 0, labels: 0, edges: 0 })
  let cursor: string | null = null, pages = 0, payloadBytes = 0
@@ -183,4 +194,4 @@ for (const [label, caller, args] of [
 await assert.rejects(t.query(anyApi.api.tasks.list, { numItems: 1, cursor: null }))
 await assert.rejects(t.withIdentity({ subject: 'other', org_id: 'a', role: 'unsupported' }).query(anyApi.api.tasks.list, { numItems: 1, cursor: null }))
 assert.ok(contract.queries.list.result.parse(await client.query(anyApi.api.tasks.list, { numItems: 7, cursor: token })).page.length > 0)
-writeFileSync('SUCCESS', '56 full root sequences and 98 duplicate continuations, public boundary, auth, DTO and cursor checks passed.\n')
+writeFileSync('SUCCESS', `${sequences.length} ${stress} root sequences and 98 duplicate continuations, public boundary, auth, DTO and cursor checks passed.\n`)

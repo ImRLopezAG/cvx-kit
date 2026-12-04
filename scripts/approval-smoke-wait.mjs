@@ -1,9 +1,10 @@
 /** Observe the same scheduled workflow; never restart it or resubmit a decision. */
 export async function waitForApprovalDecision(readStatus) {
 	const started = Date.now()
-	// Hosted CI exhausted 60 s (about 70 s including the last CLI read) while
-	// still inProgress. Allow three minutes; terminal failures still fail at once.
-	const deadline = started + 180_000
+	// Against a running backend the workflow reaches its decision in about a
+	// second. A run still inProgress after a minute is stuck, not slow: the
+	// callback wait uses the same bound, and the caller dumps workflow state.
+	const deadline = started + 60_000
 	let status,
 		polls = 0
 	while (Date.now() < deadline) {

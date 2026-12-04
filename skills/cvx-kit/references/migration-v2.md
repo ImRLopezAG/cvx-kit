@@ -322,7 +322,7 @@ handler: async (ctx, { id }) => {
 },
 ```
 
-How to find them before deploy: search the function modules for handlers that return a document, a spread of one, or a list of them:
+How to find them before deploy: run the codemod, whose informational `return-unprojected` check lists the return paths it can see (described under the codemod's checks below), and search the function modules for handlers that return a document, a spread of one, or a list of them:
 
 ```sh
 rg -n -t ts -e '(return|=>)\s*(await\s+)?ctx\.db\.(get|query)\(' -e 'return \{\s*\.\.\.' -e '\(\{\s*\.\.\.\w+' convex

@@ -326,21 +326,44 @@ Declare this engine once at module scope. It serves every registered table;
 Table fields, indexes, DTOs, and relationship metadata come from the schema and
 relation registry. No per-table engine declaration is needed.
 
-The engine loads cursor keys internally when pagination first runs. Set
-`CVX_QUERY_CURSOR_SECRET` to exactly 64 hexadecimal characters generated from
-32 random bytes. Short, non-hex or other lengths fail with `CursorConfigurationError`.
-Length checks cannot establish entropy, so use a cryptographic random generator.
-For rotation, set `CVX_QUERY_CURSOR_KEYS_JSON` to a JSON object mapping key IDs to 64 or 128
-hexadecimal characters (32 or 64 secret bytes), and `CVX_QUERY_CURSOR_CURRENT_KEY_ID` to the ID
-used for new tokens. If either rotation variable is present, both must be valid;
-they take precedence over the single secret. Existing 128-character keys remain valid.
-To rotate away from a single secret, list it under the key ID `default` next to the new key.
-Cursors sealed with the single secret then keep opening.
-These are server environment variables, shared by all
-tables. Generate real secrets outside query execution and configure them through
-Convex environment settings; never put them in client arguments, source, or logs.
-Keep prior keys during rotation to preserve existing cursors. Changing environment
-configuration requires the engine to reload with the new deployment configuration.
+The engine loads cursor keys internally when pagination first runs. The
+recommended setup is one secret: set `CVX_QUERY_CURSOR_SECRET` to exactly 64
+hexadecimal characters generated from 32 random bytes. Short, non-hex or other
+lengths fail with `CursorConfigurationError`. Length checks cannot establish
+entropy, so use a cryptographic random generator.
+
+For rotation, set the pair instead. `CVX_QUERY_CURSOR_KEYS_JSON` is a JSON
+object mapping key IDs to 64 or 128 hexadecimal characters (32 or 64 secret
+bytes). `CVX_QUERY_CURSOR_CURRENT_KEY_ID` is the ID used for new tokens. If
+either pair variable is set, both must be valid. The pair takes precedence: when
+it is set, `CVX_QUERY_CURSOR_SECRET` is ignored, and the kit logs one warning per
+process if both forms are set. The warning names the variables, never their
+values.
+
+Each cursor records the key ID that sealed it. A cursor opens only while that
+key ID is still configured with the same key. The single secret always has the
+key ID `default`.
+
+- To rotate, stay on the pair. Add the new key, point
+  `CVX_QUERY_CURSOR_CURRENT_KEY_ID` at it, and keep the old key until its
+  cursors are no longer needed. Removing a key rejects its cursors.
+- To rotate away from a single secret, list it under the key ID `default` next
+  to the new key. Cursors sealed with the single secret then keep opening.
+- To switch from the pair to the single secret, delete both pair variables.
+  Leaving them set keeps the pair in use. After the switch, only cursors sealed
+  under the key ID `default` with the same key keep opening. Other outstanding
+  cursors fail with `CursorError` (`invalid-cursor`), so clients restart pagination.
+
+These are server environment variables, shared by all tables. Generate real
+secrets outside query execution and configure them through Convex environment
+settings; never put them in client arguments, source, or logs. Changing
+environment configuration requires the engine to reload with the new deployment
+configuration.
+
+Check it on the deployment after any change. Run one paginated query, then
+request its second page with the returned cursor. A local seal and open round
+trip does not show which keys the deployment loaded. If the deployment logs the
+warning above, the pair is still set.
 
 Engine declaration and auth registration do not read these variables. Missing or
 invalid configuration fails pagination before database reads. The codec's format

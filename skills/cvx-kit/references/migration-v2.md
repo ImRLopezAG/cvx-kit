@@ -880,11 +880,30 @@ The benchmark record is `docs/benchmarks/validators.md` in the repository. On on
 
 ## Cursor migration
 
-Set `CVX_QUERY_CURSOR_SECRET` to 64 hex characters from 32 random bytes for a
-single-key setup. The rotation pair `CVX_QUERY_CURSOR_KEYS_JSON` and
-`CVX_QUERY_CURSOR_CURRENT_KEY_ID` takes precedence and still accepts existing
-128-character hex keys, and 64-character ones. A partial rotation configuration fails closed.
-To rotate a single secret, list it under the key ID `default` in the rotation keys.
+Use the single secret. Set `CVX_QUERY_CURSOR_SECRET` to 64 hex characters
+from 32 random bytes. This is the recommended setup.
+
+The rotation pair is `CVX_QUERY_CURSOR_KEYS_JSON` and
+`CVX_QUERY_CURSOR_CURRENT_KEY_ID`. If either is set, the kit reads only the
+pair and ignores `CVX_QUERY_CURSOR_SECRET`. The kit logs one warning per process when
+both forms are set. A partial pair fails closed. The pair accepts 64- and
+128-character hex keys.
+
+To switch from the pair to the single secret, delete both pair variables. Do
+not keep them next to the secret. Each cursor records the key ID that sealed
+it, and the single secret has the key ID `default`. After the switch, a cursor
+opens only if it was sealed under the key ID `default` with the same key. All
+other outstanding cursors fail with `CursorError` (`invalid-cursor`), so clients restart
+pagination. To keep old cursors working, stay on the pair during a rotation:
+add the new key, point `CVX_QUERY_CURSOR_CURRENT_KEY_ID` at it, and keep the
+old key in `CVX_QUERY_CURSOR_KEYS_JSON` until its cursors are no longer needed.
+To rotate away from a single secret, list it under the key ID `default` in the
+pair.
+
+Check it on the deployment. After you change these variables, run one
+paginated query and request its second page with the returned cursor. A local
+seal and open round trip does not prove which keys the deployment loaded. If
+the deployment logs the warning above, the pair is still set.
 
 Await `querying.cursorCodec(ctx, options).seal(payload)` and `.open(token)`.
 They now return `Promise<string>` and `Promise<SchemaOutput>`. Schema callbacks

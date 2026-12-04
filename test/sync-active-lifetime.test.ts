@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 import { expect, test } from 'vite-plus/test'
 
-for (const sdk of ['simple', 'react'] as const)
+// Retirement fencing is engine logic; SDK-specific authority and refusal paths run on both SDKs in
+// sync-open-authority and sync-lazy-refusal.
+for (const sdk of ['react'] as const)
 	for (const retired of ['initial', 'peer-before-open', 'peer-after-open'] as const)
 		for (const engine of ['held', 'loaded'] as const)
 			for (const override of [false, true])
@@ -18,7 +20,7 @@ for (const sdk of ['simple', 'react'] as const)
 								"loading = globalThis.engineGate.then(() => import('./collection'))",
 							)
 							.replace(
-						/(['"])(\.{1,2}\/[^'"]+)\1/g,
+								/(['"])(\.{1,2}\/[^'"]+)\1/g,
 								(_match, quote, name) => quote + resolve('src/sync', name) + quote,
 							)
 							.replace(

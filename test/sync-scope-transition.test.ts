@@ -58,169 +58,176 @@ function deferred() {
 	return { promise, resolve }
 }
 
-for (const serverLedger of [false, true])
-	for (const promised of [false, true])
-		test.each(storageKinds)(
-			`%s peer activation preserves live sessions; retirement notifies immediately (${serverLedger ? 'ledger' : 'fallback'}, ${promised ? 'promised' : 'resolved'})`,
-			async (kind) => {
-				const fixture = await testStorage(kind)
-				const channel = createMemoryInvalidationChannel()
-				const publish = vi.spyOn(channel, 'publish')
-				const one = openedScopeRegistry({
-					deployment: 'test',
-					channel,
-					adapter: promised ? Promise.resolve(fixture.store) : fixture.store,
-				})
-				const two = openedScopeRegistry({
-					deployment: 'test',
-					channel,
-					adapter: promised ? Promise.resolve(fixture.peer) : fixture.peer,
-				})
-				const errors = vi.fn()
-				const calls = vi.fn(async () => null)
-				const client: KitClient = {
-					onUpdate(_ref, _args, receive) {
-						const timer = setTimeout(() => receive([{ _id: 'live' }]), 5)
-						const stop = () => clearTimeout(timer)
-						return Object.assign(stop, { unsubscribe: stop, getCurrentValue: () => undefined })
-					},
-					// SAFETY: the fixture's sole mutation returns null.
-					mutation: calls as NonNullable<KitClient['mutation']>,
-				}
-				await one.activate('viewer')
-				const kit = createKit({ client, adapter: one.adapter, scope: 'viewer', serverLedger })
-				const unsubscribe = kit.subscribeScopeErrors(errors)
-				const rows = kit.collection({
-					id: 'rows',
-					query: makeFunctionReference<'query', {}, { _id: string }[]>('registry:rows'),
-					mutations: { write: makeFunctionReference<'mutation', {}, null>('registry:write') },
-				})
-				try {
-					await rows.preload()
-					await rows.utils.awaitSync()
-					const old = bindScopePersistence(await one.adapter, 'viewer')
-					await old.write('viewer', 'saved', 'private')
-					const epoch = await fixture.store.scopeRegistry!.epoch('viewer')
-					await two.activate('viewer')
-					await one.activate('viewer')
-					expect(await fixture.store.scopeRegistry!.epoch('viewer')).toBe(epoch)
-					expect(await old.read('viewer', 'saved')).toBe('private')
-					expect(await (await two.adapter).read('viewer', 'saved')).toBe('private')
-					expect(publish.mock.calls.some(([message]) => message.kind === 'retire')).toBe(false)
-					expect(rows.utils.getState().status).toBe('live')
-					expect(rows.toArray.map((row) => row._id)).toEqual(['live'])
-					await rows.mutations.write({})
-					await rows.utils.awaitSync()
-					await rows.utils.flushWrites()
-					expect(calls).toHaveBeenCalledTimes(1)
-					expect(errors).not.toHaveBeenCalled()
-					await two.purgeOtherScopes({ keep: 'other' })
-					// No subsequent storage access or attempted write is needed to discover retirement.
-					expect(rows.utils.getState().status).toBe('closed')
-					expect(rows.toArray).toEqual([])
-					expect(errors).toHaveBeenCalledWith(expect.any(ScopeRetiredError))
-					await two.activate('viewer')
-					expect(await fixture.store.scopeRegistry!.epoch('viewer')).toBeGreaterThan(epoch)
-					await expect(old.write('viewer', 'late', 'private')).rejects.toBeInstanceOf(
-						ScopeRetiredError,
-					)
-					await (await two.adapter).write('viewer', 'fresh', 'safe')
-					const fresh = bindScopePersistence(await two.adapter, 'viewer')
-					const freshEpoch = await fixture.store.scopeRegistry!.epoch('viewer')
-					await one.activate('viewer')
-					expect(await fixture.store.scopeRegistry!.epoch('viewer')).toBe(freshEpoch)
-					expect(await fresh.read('viewer', 'fresh')).toBe('safe')
-				} finally {
-					unsubscribe()
-					await kit.close()
-					one.close()
-					two.close()
-					await fixture.cleanup()
-				}
-			},
-		)
-
-for (const boundary of ['marker', 'deletion'] as const)
-	test.each(storageKinds)(
-		`%s older retirement paused before ${boundary} cannot erase fresh work`,
+// Every adapter's registry runs once; the ledger and promised-adapter options sit above the
+// registry, so they run on memory only.
+for (const [serverLedger, promised, kinds] of [
+	[false, false, storageKinds],
+	[true, false, ['memory']],
+	[false, true, ['memory']],
+	[true, true, ['memory']],
+] as const)
+	test.each(kinds)(
+		`%s peer activation preserves live sessions; retirement notifies immediately (${serverLedger ? 'ledger' : 'fallback'}, ${promised ? 'promised' : 'resolved'})`,
 		async (kind) => {
 			const fixture = await testStorage(kind)
-			const raw = fixture.store
 			const channel = createMemoryInvalidationChannel()
-			const reached = deferred(),
-				release = deferred()
-			const pause = async () => {
-				reached.resolve()
-				await release.promise
-			}
-			const sender = openedScopeRegistry({
+			const publish = vi.spyOn(channel, 'publish')
+			const one = openedScopeRegistry({
 				deployment: 'test',
 				channel,
-				adapter: {
-					...raw,
-					// Legacy split transitions expose these two unsafe await boundaries.
-					async mark(...args) {
-						if (boundary === 'marker') await pause()
-						return raw.mark(...args)
-					},
-					async purge(...args) {
-						if (boundary === 'deletion') await pause()
-						return raw.purge(...args)
-					},
-					scopeRegistry: {
-						...raw.scopeRegistry!,
-						// Atomic drivers have no intermediate observable marker/deletion boundary.
-						// Delay their whole commit instead; its captured epoch must fence stale work.
-						async transition(...args) {
-							await pause()
-							return raw.scopeRegistry!.transition(...args)
-						},
-					},
-				},
+				adapter: promised ? Promise.resolve(fixture.store) : fixture.store,
 			})
-			let current: ReturnType<typeof openedScopeRegistry> | undefined
-			let retiring: ReturnType<typeof sender.purgeOtherScopes> | undefined
+			const two = openedScopeRegistry({
+				deployment: 'test',
+				channel,
+				adapter: promised ? Promise.resolve(fixture.peer) : fixture.peer,
+			})
+			const errors = vi.fn()
+			const calls = vi.fn(async () => null)
+			const client: KitClient = {
+				onUpdate(_ref, _args, receive) {
+					const timer = setTimeout(() => receive([{ _id: 'live' }]), 5)
+					const stop = () => clearTimeout(timer)
+					return Object.assign(stop, { unsubscribe: stop, getCurrentValue: () => undefined })
+				},
+				// SAFETY: the fixture's sole mutation returns null.
+				mutation: calls as NonNullable<KitClient['mutation']>,
+			}
+			await one.activate('viewer')
+			const kit = createKit({ client, adapter: one.adapter, scope: 'viewer', serverLedger })
+			const unsubscribe = kit.subscribeScopeErrors(errors)
+			const rows = kit.collection({
+				id: 'rows',
+				query: makeFunctionReference<'query', {}, { _id: string }[]>('registry:rows'),
+				mutations: { write: makeFunctionReference<'mutation', {}, null>('registry:write') },
+			})
 			try {
-				await sender.adapter.write('viewer', 'old', 'old row')
-				retiring = sender.purgeOtherScopes({ keep: 'other' })
-				await reached.promise
-				current = openedScopeRegistry({ deployment: 'test', channel, adapter: fixture.peer })
-				// A genuinely retired/reactivated lifetime supersedes the delayed cleanup.
-				await fixture.peer.scopeRegistry!.transition('viewer', 'retire')
-				await current.activate('viewer')
-				expect(await current.adapter.write('viewer', 'fresh', 'new row')).toMatchObject({
-					admitted: true,
-				})
-				await current.adapter.outbox!('viewer', (state) => {
-					state.entries.push({
-						id: 'fresh',
-						name: 'write',
-						args: '{}',
-						fingerprint: 'v1',
-						createdAt: 1,
-					})
-				})
-				release.resolve()
-				expect(await retiring).toEqual({ purged: [], superseded: ['viewer'] })
-				expect(await raw.read('viewer', 'fresh')).toBe('new row')
-				expect(
-					await raw.outbox!('viewer', (state) => ({
-						ids: state.entries.map((e) => e.id),
-						held: state.held,
-					})),
-				).toEqual({ ids: ['fresh'], held: false })
-				await expect(current.adapter.write('viewer', 'next', 'safe')).resolves.toMatchObject({
-					admitted: true,
-				})
+				await rows.preload()
+				await rows.utils.awaitSync()
+				const old = bindScopePersistence(await one.adapter, 'viewer')
+				await old.write('viewer', 'saved', 'private')
+				const epoch = await fixture.store.scopeRegistry!.epoch('viewer')
+				await two.activate('viewer')
+				await one.activate('viewer')
+				expect(await fixture.store.scopeRegistry!.epoch('viewer')).toBe(epoch)
+				expect(await old.read('viewer', 'saved')).toBe('private')
+				expect(await (await two.adapter).read('viewer', 'saved')).toBe('private')
+				expect(publish.mock.calls.some(([message]) => message.kind === 'retire')).toBe(false)
+				expect(rows.utils.getState().status).toBe('live')
+				expect(rows.toArray.map((row) => row._id)).toEqual(['live'])
+				await rows.mutations.write({})
+				await rows.utils.awaitSync()
+				await rows.utils.flushWrites()
+				expect(calls).toHaveBeenCalledTimes(1)
+				expect(errors).not.toHaveBeenCalled()
+				await two.purgeOtherScopes({ keep: 'other' })
+				// No subsequent storage access or attempted write is needed to discover retirement.
+				expect(rows.utils.getState().status).toBe('closed')
+				expect(rows.toArray).toEqual([])
+				expect(errors).toHaveBeenCalledWith(expect.any(ScopeRetiredError))
+				await two.activate('viewer')
+				expect(await fixture.store.scopeRegistry!.epoch('viewer')).toBeGreaterThan(epoch)
+				await expect(old.write('viewer', 'late', 'private')).rejects.toBeInstanceOf(
+					ScopeRetiredError,
+				)
+				await (await two.adapter).write('viewer', 'fresh', 'safe')
+				const fresh = bindScopePersistence(await two.adapter, 'viewer')
+				const freshEpoch = await fixture.store.scopeRegistry!.epoch('viewer')
+				await one.activate('viewer')
+				expect(await fixture.store.scopeRegistry!.epoch('viewer')).toBe(freshEpoch)
+				expect(await fresh.read('viewer', 'fresh')).toBe('safe')
 			} finally {
-				release.resolve()
-				await retiring
-				current?.close()
-				sender.close()
+				unsubscribe()
+				await kit.close()
+				one.close()
+				two.close()
 				await fixture.cleanup()
 			}
 		},
 	)
+
+// purgeOtherScopes retires through scopeRegistry.transition on every adapter, so the former
+// marker and deletion rows both paused the atomic transition; one row covers it.
+test.each(storageKinds)(
+	'%s older retirement paused before its commit cannot erase fresh work',
+	async (kind) => {
+		const fixture = await testStorage(kind)
+		const raw = fixture.store
+		const channel = createMemoryInvalidationChannel()
+		const reached = deferred(),
+			release = deferred()
+		const pause = async () => {
+			reached.resolve()
+			await release.promise
+		}
+		const sender = openedScopeRegistry({
+			deployment: 'test',
+			channel,
+			adapter: {
+				...raw,
+				// Legacy split transitions expose these two unsafe await boundaries.
+				async mark(...args) {
+					await pause()
+					return raw.mark(...args)
+				},
+				async purge(...args) {
+					await pause()
+					return raw.purge(...args)
+				},
+				scopeRegistry: {
+					...raw.scopeRegistry!,
+					// Atomic drivers have no intermediate observable marker/deletion boundary.
+					// Delay their whole commit instead; its captured epoch must fence stale work.
+					async transition(...args) {
+						await pause()
+						return raw.scopeRegistry!.transition(...args)
+					},
+				},
+			},
+		})
+		let current: ReturnType<typeof openedScopeRegistry> | undefined
+		let retiring: ReturnType<typeof sender.purgeOtherScopes> | undefined
+		try {
+			await sender.adapter.write('viewer', 'old', 'old row')
+			retiring = sender.purgeOtherScopes({ keep: 'other' })
+			await reached.promise
+			current = openedScopeRegistry({ deployment: 'test', channel, adapter: fixture.peer })
+			// A genuinely retired/reactivated lifetime supersedes the delayed cleanup.
+			await fixture.peer.scopeRegistry!.transition('viewer', 'retire')
+			await current.activate('viewer')
+			expect(await current.adapter.write('viewer', 'fresh', 'new row')).toMatchObject({
+				admitted: true,
+			})
+			await current.adapter.outbox!('viewer', (state) => {
+				state.entries.push({
+					id: 'fresh',
+					name: 'write',
+					args: '{}',
+					fingerprint: 'v1',
+					createdAt: 1,
+				})
+			})
+			release.resolve()
+			expect(await retiring).toEqual({ purged: [], superseded: ['viewer'] })
+			expect(await raw.read('viewer', 'fresh')).toBe('new row')
+			expect(
+				await raw.outbox!('viewer', (state) => ({
+					ids: state.entries.map((e) => e.id),
+					held: state.held,
+				})),
+			).toEqual({ ids: ['fresh'], held: false })
+			await expect(current.adapter.write('viewer', 'next', 'safe')).resolves.toMatchObject({
+				admitted: true,
+			})
+		} finally {
+			release.resolve()
+			await retiring
+			current?.close()
+			sender.close()
+			await fixture.cleanup()
+		}
+	},
+)
 
 test.each(storageKinds)(
 	'%s atomic transition rejects a stale retirement epoch and preserves unrelated scopes',

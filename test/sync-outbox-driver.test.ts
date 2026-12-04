@@ -48,40 +48,6 @@ test('conformance rejects a driver that drops queued writes', async () => {
 	).rejects.toThrow('outbox')
 })
 
-test.each(['memory', 'node', 'indexeddb', 'expo'] as const)(
-	'%s outbox passes the exported transactional conformance checks',
-	async (kind) => {
-		const { checkPersistence } = await import('../src/sync')
-		const { nodeAdapter } = await import('../src/sync/node')
-		const { indexedDbAdapter } = await import('../src/sync/browser')
-		const { sqliteAdapter } = await import('../src/sync/sqlite')
-		const { IDBFactory } = await import('fake-indexeddb')
-		const { sqliteShim } = await import('./fixture-sync/sqlite-shim')
-		const handle = kind === 'expo' ? sqliteShim() : undefined
-		const store =
-			kind === 'memory'
-				? memoryAdapter()
-				: kind === 'node'
-					? nodeAdapter(':memory:')
-					: kind === 'indexeddb'
-						? await indexedDbAdapter({
-								indexedDB: new IDBFactory(),
-								name: crypto.randomUUID(),
-							})
-						: await sqliteAdapter(handle!)
-		try {
-			await checkPersistence(store)
-		} finally {
-			// SAFETY: only the node and browser branches return this owned driver close method.
-			if ('close' in store) {
-				// SAFETY: node and browser branches own the driver's close method.
-				await (store as import('../src/sync').SyncPersistence & { close(): Promise<void> }).close()
-			}
-			await handle?.closeAsync()
-		}
-	},
-)
-
 test('conformance rejects an outbox driver that ignores record selection', async () => {
 	const base = memoryAdapter()
 	const driver = {

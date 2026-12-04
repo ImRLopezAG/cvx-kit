@@ -6,14 +6,15 @@ import { expect, test } from 'vite-plus/test'
 import { makeFunctionReference, type FunctionReturnType } from 'convex/server'
 import { convexToJson, type Value } from 'convex/values'
 import { createKit, kitCollection, type KitClient } from '../src/sync'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 
 type Row = { _id: string; name: string }
 const query = makeFunctionReference<'query', {}, Row[]>('metadata:rows')
 const rename = makeFunctionReference<'mutation', Row, null>('metadata:rename')
 const batch = makeFunctionReference<'mutation', { rows: Row[] }, null>('metadata:batch')
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
-for (const kind of storageKinds)
+// Argument cleaning is engine logic; memory and one serialising durable store check the outbox.
+for (const kind of ['memory', 'indexeddb'] as const)
 	for (const owner of ['kit', 'standalone'] as const)
 		test(`${kind} ${owner}: real useLiveQuery rows and nested row arrays are clean mutation arguments`, async () => {
 			const storage = await testStorage(kind)

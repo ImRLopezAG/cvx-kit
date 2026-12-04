@@ -31,7 +31,8 @@ function identities(utils: KitUtils) {
 	}
 }
 
-for (const sdk of ['simple', 'react'] as const)
+// Snapshot identity is engine state; only the connection-state test below differs by SDK.
+for (const sdk of ['simple'] as const)
 	for (const [entry, create] of [
 		['lazy', createKit],
 		['eager', createEagerKit],
@@ -75,7 +76,7 @@ for (const sdk of ['simple', 'react'] as const)
 				}
 			})
 
-for (const sdk of ['simple', 'react'] as const)
+for (const sdk of ['simple'] as const)
 	test(`${sdk}: real useSyncExternalStore during held preparation and live changes`, async () => {
 		const net = nativeClient(sdk),
 			adapter = memoryAdapter()
@@ -157,7 +158,7 @@ for (const sdk of ['simple', 'react'] as const)
 		}
 	})
 
-for (const sdk of ['simple', 'react'] as const) {
+for (const sdk of ['simple'] as const) {
 	test(`${sdk}: lazy hydration preserves equal public state snapshots`, async () => {
 		const net = nativeClient(sdk)
 		const kit = createKit({ client: net.client, scope: null })

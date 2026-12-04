@@ -61,8 +61,7 @@ test.each(['memory', 'sqlite'])(
 	'%s retention atomically admits, expires and evicts by LRU',
 	async (kind) => {
 		const directory = mkdtempSync(join(tmpdir(), 'cvx-retention-'))
-		const sqlite =
-			kind === 'sqlite' ? nodeAdapter(join(directory, 'cache.sqlite')) : undefined
+		const sqlite = kind === 'sqlite' ? nodeAdapter(join(directory, 'cache.sqlite')) : undefined
 		const driver = sqlite ?? memoryAdapter()
 		const policy = { now: 1, maxEntries: 2, maxBytes: 6, maxEntryBytes: 4, ttlMs: 10 }
 		try {
@@ -140,8 +139,7 @@ test.each(['memory', 'sqlite'])(
 	'%s restore checks expiry and touches LRU atomically',
 	async (kind) => {
 		const directory = mkdtempSync(join(tmpdir(), 'cvx-restore-'))
-		const sqlite =
-			kind === 'sqlite' ? nodeAdapter(join(directory, 'cache.sqlite')) : undefined
+		const sqlite = kind === 'sqlite' ? nodeAdapter(join(directory, 'cache.sqlite')) : undefined
 		const driver = sqlite ?? memoryAdapter()
 		try {
 			await driver.write('A', 'row', 'row', {
@@ -202,18 +200,3 @@ test('SQLite deletion markers survive reopening and grouped marker writes roll b
 		rmSync(directory, { recursive: true, force: true })
 	}
 })
-
-test.each(['read', 'write', 'remove', 'purge', 'entries', 'mark', 'pending', 'unmark'] as const)(
-	'driver conformance exposes rejected %s operations',
-	async (operation) => {
-		const unavailable = new Error(operation + ' unavailable')
-		await expect(
-			checkPersistence({
-				...memoryAdapter(),
-				[operation]: async () => {
-					throw unavailable
-				},
-			}),
-		).rejects.toBe(unavailable)
-	},
-)

@@ -350,8 +350,9 @@ For rotation, set the pair instead. `CVX_QUERY_CURSOR_KEYS_JSON` is a JSON
 object mapping key IDs to 64 or 128 hexadecimal characters (32 or 64 secret
 bytes). `CVX_QUERY_CURSOR_CURRENT_KEY_ID` is the ID used for new tokens. If
 either pair variable is set, both must be valid. The pair takes precedence: when
-it is set, `CVX_QUERY_CURSOR_SECRET` is ignored, and the kit logs one warning per
-process if both forms are set. The warning names the variables, never their
+it is set, `CVX_QUERY_CURSOR_SECRET` is ignored, and the kit logs a warning if both forms are set (once per loaded
+module instance; Convex may load modules again for later calls, so it can
+repeat). The warning names the variables, never their
 values.
 
 Each cursor records the key ID that sealed it. A cursor opens only while that

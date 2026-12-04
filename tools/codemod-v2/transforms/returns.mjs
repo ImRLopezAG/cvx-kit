@@ -35,7 +35,16 @@ function keyName(property) {
 	return property.key.type === 'Identifier' ? property.key.name : String(property.key.value)
 }
 
+/** Informational only: a failure here must never fail the file or the run. */
 export function checkReturnWidth(ctx, unit) {
+	try {
+		reportReturnWidth(ctx, unit)
+	} catch {
+		// Leave the file as the other transforms report it.
+	}
+}
+
+function reportReturnWidth(ctx, unit) {
 	walk(unit.node, (node, parent) => {
 		if (!isFunctionDefinition(node, parent)) return
 		const returns = node.properties.find((property) => keyName(property) === 'returns')
@@ -60,9 +69,11 @@ function declaresAny(ctx, property) {
 	)
 }
 
-function handlerFunctions(ctx, expression) {
+function handlerFunctions(ctx, expression, seen = new Set()) {
 	const node = unwrap(expression)
-	if (!node) return []
+	// A self-referential alias (`const a = b; const b = a`) must not recurse forever.
+	if (!node || seen.has(node)) return []
+	seen.add(node)
 	if (FUNCTIONS.has(node.type)) return [node]
 	if (node.type === 'CallExpression')
 		return node.arguments.filter((argument) => FUNCTIONS.has(unwrap(argument)?.type)).map(unwrap)
@@ -70,7 +81,7 @@ function handlerFunctions(ctx, expression) {
 	const binding = resolveBinding(node, ctx.parents)
 	if (binding?.kind === 'function') return [binding.node]
 	if (binding?.init && binding.path?.length === 0 && binding.kind === 'const')
-		return handlerFunctions(ctx, binding.init)
+		return handlerFunctions(ctx, binding.init, seen)
 	return []
 }
 

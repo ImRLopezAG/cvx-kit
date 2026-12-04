@@ -938,7 +938,7 @@ from 32 random bytes. This is the recommended setup.
 
 The rotation pair is `CVX_QUERY_CURSOR_KEYS_JSON` and
 `CVX_QUERY_CURSOR_CURRENT_KEY_ID`. If either is set, the kit reads only the
-pair and ignores `CVX_QUERY_CURSOR_SECRET`. The kit logs one warning per process when
+pair and ignores `CVX_QUERY_CURSOR_SECRET`. The kit logs a warning (once per loaded module instance; Convex may load modules again for later calls, so it can repeat) when
 both forms are set. A partial pair fails closed. The pair accepts 64- and
 128-character hex keys.
 

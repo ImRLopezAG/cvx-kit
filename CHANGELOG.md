@@ -23,7 +23,8 @@ Fixes and guide corrections from the first application moved onto 2.0.1.
   identity.
 - When both the rotation pair (`CVX_QUERY_CURSOR_KEYS_JSON`,
   `CVX_QUERY_CURSOR_CURRENT_KEY_ID`) and `CVX_QUERY_CURSOR_SECRET` are set, the
-  kit logs one warning per process. The pair is still the one used, as
+  kit logs a warning, once per loaded module instance (Convex may load
+  modules again for later calls, so it can repeat). The pair is still the one used, as
   before; the single secret was ignored silently.
 
 ### Added

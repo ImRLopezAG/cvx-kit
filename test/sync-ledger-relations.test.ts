@@ -58,8 +58,8 @@ test('neither ledger declaration declares any unless rc23Results is set', () => 
 	expect(JSON.stringify(native)).not.toContain('"any"')
 	expect(JSON.stringify(kit.fields.results)).toContain('"resultJson"')
 	expect(kit.fields.results.element.fields).toEqual(native.fields.results.element.fields)
-	const { result, ...entry } = syncEngineTable({ rc23Results: true }).validator.fields.results
-		.element.fields
-	expect(result).toMatchObject({ kind: 'any', isOptional: 'optional' })
-	expect(entry).toEqual(native.fields.results.element.fields)
+	expect(syncEngineTable({ rc23Results: true }).validator.fields.results.element.fields).toEqual({
+		...native.fields.results.element.fields,
+		result: expect.objectContaining({ kind: 'any', isOptional: 'optional' }),
+	})
 })

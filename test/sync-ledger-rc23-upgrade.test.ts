@@ -60,8 +60,7 @@ const clearRc23Results = internalMutationGeneric({
 				cleaned++
 			}
 		if (page.isDone) console.log(`clearRc23Results done: ${cleaned} rows cleaned`)
-		else
-			await ctx.scheduler.runAfter(0, clearRef, { cursor: page.continueCursor, cleaned })
+		else await ctx.scheduler.runAfter(0, clearRef, { cursor: page.continueCursor, cleaned })
 		return { done: page.isDone, cleaned }
 	},
 })

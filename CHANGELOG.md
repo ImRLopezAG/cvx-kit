@@ -134,9 +134,8 @@ One ordinary deploy is enough:
 - With a table you declared yourself, add `resultJson` next to `result` and
   deploy.
 
-rc.23 results are never replayed. While `result` stays declared it is typed
-`any`, and a relations registry that owns the ledger still has no identity, as
-on rc.23. Run the cleanup mutation in the
+rc.23 results are never replayed. While `result` stays declared, a relations
+registry that owns the ledger still has no identity, as on rc.23. Run the cleanup mutation in the
 [sync guide](skills/cvx-kit/references/sync.md) until it logs `done`, then
 remove `rc23Results` or the `result` line and deploy again; that push reports
 any row the cleanup missed. Do not delete ledger rows: that would let queued

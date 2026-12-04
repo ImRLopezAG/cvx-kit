@@ -286,7 +286,10 @@ export function kCustomFunctions(options?: KCustomFunctionOptions): KCustomFunct
 
 /**
  * The raw arguments of the invocation that produced `ctx`, before the kit applied declared behaviour.
- * Available inside a customization `input` callback; empty for unknown contexts.
+ * Available inside a customization `input` callback, and (since 2.0.0-rc.23) in the handler context
+ * and Effect `context` hook derived from it; each layer sees the arguments it received, so an outer
+ * customization's consumed fields are absent one layer in. Empty for unknown contexts. These are the
+ * caller's arguments: never derive trust from them.
  */
 export function rawFunctionArgs<DataModel extends GenericDataModel>(
 	ctx: GenericQueryCtx<DataModel> | GenericMutationCtx<DataModel> | GenericActionCtx<DataModel>,

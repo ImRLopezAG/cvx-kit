@@ -21,9 +21,10 @@ export const SYNC_ENGINE_TABLE = 'sync_engine'
 const RESULT_HISTORY_LENGTH = 8
 const RESULT_MAX_BYTES = 8 * 1024
 const RESULT_TTL_MS = 60_000
+// The retained result is its Convex JSON encoding as a string, so the table declares no `any`.
 type ResultEntry = {
 	seq: number
-	result?: Value
+	resultJson?: string
 	functionName?: string
 	argsHash?: string
 	appliedAt?: number
@@ -113,10 +114,11 @@ export async function prepare(
 			binding &&
 			fresh(entry, Date.now()) &&
 			entry.functionName === binding.functionName &&
-			entry.argsHash === binding.argsHash &&
-			Object.hasOwn(entry, 'result')
-		)
-			data.result = entry.result
+			entry.argsHash === binding.argsHash
+		) {
+			const retained = decodeResult(entry)
+			if (retained) data.result = retained.value
+		}
 		throw new ConvexError(data)
 	}
 	// oxlint-disable-next-line anti-slop/no-unknown-parameters -- Builder output is heterogeneous; convexToJson validates the Convex value at this boundary.
@@ -125,15 +127,15 @@ export async function prepare(
 		// the wire value (including int64, bytes and special floats), never an Effect.
 		// SAFETY: convexToJson checks supported runtime values and throws for invalid handler outputs.
 		const encoded = convexToJson((result === undefined ? null : result) as Value)
-		const retained =
-			new TextEncoder().encode(JSON.stringify(encoded)).byteLength <= RESULT_MAX_BYTES
+		const resultJson = JSON.stringify(encoded)
+		const retained = new TextEncoder().encode(resultJson).byteLength <= RESULT_MAX_BYTES
 		const entry: ResultEntry = { seq: envelope.seq }
 		const now = Date.now()
-		if (retained && binding)
-			Object.assign(entry, binding, { appliedAt: now, result: jsonToConvex(encoded) })
+		if (retained && binding) Object.assign(entry, binding, { appliedAt: now, resultJson })
 		// Oversized results consume a slot too, keeping retention tied to applied writes.
+		// Kept entries are rebuilt field by field, which drops an rc.23 `result` payload.
 		const results = [
-			...(row?.results ?? []).map((old: ResultEntry) => (fresh(old, now) ? old : { seq: old.seq })),
+			...(row?.results ?? []).map((old: ResultEntry) => kept(old, now)),
 			entry,
 		].slice(-RESULT_HISTORY_LENGTH)
 		const fields = { lastSeq: envelope.seq, updatedAt: Date.now(), results }
@@ -178,6 +180,22 @@ async function fingerprint(ctx: SyncEngineContext, options: RetentionOptions) {
 		argsHash: Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join(
 			'',
 		),
+	}
+}
+
+function kept(entry: ResultEntry, now: number): ResultEntry {
+	if (!fresh(entry, now) || entry.resultJson === undefined) return { seq: entry.seq }
+	const { seq, resultJson, functionName, argsHash, appliedAt } = entry
+	return { seq, resultJson, functionName, argsHash, appliedAt }
+}
+
+function decodeResult(entry: ResultEntry): { value: Value } | undefined {
+	// rc.23 rows stored `result` instead; they carry no resultJson and replay no result.
+	if (entry.resultJson === undefined) return
+	try {
+		return { value: jsonToConvex(JSON.parse(entry.resultJson)) }
+	} catch {
+		return
 	}
 }
 

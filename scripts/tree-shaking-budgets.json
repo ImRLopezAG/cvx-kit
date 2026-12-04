@@ -403,14 +403,14 @@
 			"esbuild": {
 				"baselineMin": 1325,
 				"baselineGzip": 750,
-				"maxMin": 3072,
-				"maxGzip": 1536
+				"maxMin": 3328,
+				"maxGzip": 1600
 			},
 			"rollup": {
 				"baselineMin": 1327,
 				"baselineGzip": 747,
-				"maxMin": 3072,
-				"maxGzip": 1536
+				"maxMin": 3328,
+				"maxGzip": 1600
 			}
 		},
 		"./effect[]#bindOperationExecutor": {
@@ -1593,14 +1593,14 @@
 			"esbuild": {
 				"baselineMin": 1548,
 				"baselineGzip": 842,
-				"maxMin": 3328,
-				"maxGzip": 1600
+				"maxMin": 3584,
+				"maxGzip": 1664
 			},
 			"rollup": {
 				"baselineMin": 1404,
 				"baselineGzip": 776,
-				"maxMin": 3072,
-				"maxGzip": 1536
+				"maxMin": 3328,
+				"maxGzip": 1664
 			}
 		},
 		"./sync/server[]#cleanupSyncEngine": {
@@ -1677,14 +1677,14 @@
 			"esbuild": {
 				"baselineMin": 956,
 				"baselineGzip": 514,
-				"maxMin": 1260,
-				"maxGzip": 668
+				"maxMin": 1792,
+				"maxGzip": 768
 			},
 			"rollup": {
 				"baselineMin": 817,
 				"baselineGzip": 454,
-				"maxMin": 1114,
-				"maxGzip": 605
+				"maxMin": 1536,
+				"maxGzip": 704
 			}
 		},
 		"./sync/sqlite[]#sqliteAdapter": {
@@ -1705,14 +1705,14 @@
 			"esbuild": {
 				"baselineMin": 88550,
 				"baselineGzip": 30957,
-				"maxMin": 112384,
-				"maxGzip": 38976
+				"maxMin": 113920,
+				"maxGzip": 39680
 			},
 			"rollup": {
 				"baselineMin": 87868,
 				"baselineGzip": 30759,
-				"maxMin": 111360,
-				"maxGzip": 38592
+				"maxMin": 112896,
+				"maxGzip": 39296
 			}
 		},
 		"./sync[]#ScopeRetiredError": {
@@ -1789,14 +1789,14 @@
 			"esbuild": {
 				"baselineMin": 99928,
 				"baselineGzip": 34385,
-				"maxMin": 126976,
-				"maxGzip": 43584
+				"maxMin": 128512,
+				"maxGzip": 44288
 			},
 			"rollup": {
 				"baselineMin": 97956,
 				"baselineGzip": 34347,
-				"maxMin": 124672,
-				"maxGzip": 43264
+				"maxMin": 126464,
+				"maxGzip": 43968
 			}
 		},
 		"./sync[]#createMemoryInvalidationChannel": {
@@ -1817,14 +1817,14 @@
 			"esbuild": {
 				"baselineMin": 99942,
 				"baselineGzip": 34389,
-				"maxMin": 126976,
-				"maxGzip": 43584
+				"maxMin": 128512,
+				"maxGzip": 44288
 			},
 			"rollup": {
 				"baselineMin": 98288,
 				"baselineGzip": 34457,
-				"maxMin": 124928,
-				"maxGzip": 43328
+				"maxMin": 126720,
+				"maxGzip": 44032
 			}
 		},
 		"./sync[]#lastKnownScope": {

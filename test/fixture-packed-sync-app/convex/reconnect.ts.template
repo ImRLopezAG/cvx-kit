@@ -65,7 +65,7 @@ export const maintain = internalMutation({
 				clientId: input.clientId,
 				lastSeq: 1,
 				updatedAt: Date.now(),
-				results: [{ seq: 1, result: 903 }],
+				results: [{ seq: 1, resultJson: '903' }],
 			})
 		} else await ctx.db.insert('permissions', { run: input.run, revoked: true })
 		return null

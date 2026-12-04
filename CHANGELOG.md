@@ -52,9 +52,11 @@ migration when declarations preserve the same fields and indexes.
 - The storage adapter interface (for custom adapters) is outside the 2.x
   compatibility promise; the shipped adapters are covered.
 - Coming from a 2.0.0 release candidate: redeploy your Convex functions (the
-  ledger table changed) and reload every open tab and restart workers, because
-  the stored format changed. A tab still on an older candidate reads storage
-  as unavailable until it is reloaded.
+  ledger table changed; from rc.23 with the server ledger, pass
+  `rc23Results: true` or follow the hand-declared step in the sync guide)
+  and reload every open tab and restart workers, because the stored format
+  changed. A tab still on an older candidate reads storage as unavailable
+  until it is reloaded.
 
 ### Breaking changes and migration
 
@@ -89,6 +91,58 @@ migration when declarations preserve the same fields and indexes.
   `cvx-kit/zod/classic` still install methods on import. The explicit Mini
   installer is available at `cvx-kit/zod/install`. The `k` namespace retains its
   validator factories together.
+
+## [2.0.0-rc.24]
+
+Fixes what one application found on rc.23. **If you deployed rc.23 with the server ledger, read the upgrade step below before deploying.**
+
+### Fixed
+
+- A relations registry that owns the sync ledger table could not compute its
+  identity on rc.23, because the ledger kept results in a field of any type.
+  The visible effect was a rejected cursor reporting an unknown failure
+  instead of `invalid-cursor`. Kept results are now stored as a JSON string,
+  and a rejected cursor keeps its own error even when a registry has no full
+  identity for another reason.
+- A write made while the same viewer's token was being confirmed again was
+  rejected `VIEWER_UNCONFIRMED` and not stored. This happened when an app
+  applied its token twice, and on the Convex client's own token refresh. The
+  same token, or a JWT whose claims differ only in `iat`, `exp`, `nbf`, `jti`
+  and the OIDC bindings `at_hash`, `c_hash` and `nonce`, no longer counts as a
+  new viewer. The write is stored and sent under the next viewer the server
+  confirms in that scope. Any other claim change (an organisation switch
+  changes `org_id`, `org_role` or `sid`), a different subject, an unreadable
+  token and sign-out still count as a new viewer. So does a payload that is
+  not strict UTF-8 or holds a number literal that does not round-trip through
+  a double, such as an integer above 2^53.
+
+### Changed
+
+- Kept results are written to `resultJson: string` in each `results` entry.
+  `syncEngineTable()` and `syncEngineKTable()` declare only `resultJson`, so
+  neither declares `any`. Both take `rc23Results: true`, which also accepts
+  rc.23's `result` while rc.23 rows remain. Apps that declare the table
+  themselves add `resultJson` next to `result`.
+- `rawFunctionArgs(ctx)` returns the caller's raw arguments in handler
+  contexts of custom and Effect builders too (rc.23 onwards; earlier it
+  returned an empty object there). They are caller input and must not be
+  trusted. What an auth principal resolver receives is unchanged.
+
+### Upgrading from rc.23 with the server ledger
+
+One ordinary deploy is enough:
+
+- With `syncEngineTable()` or `syncEngineKTable()`, deploy with
+  `rc23Results: true`.
+- With a table you declared yourself, add `resultJson` next to `result` and
+  deploy.
+
+rc.23 results are never replayed. While `result` stays declared, a relations
+registry that owns the ledger still has no identity, as on rc.23. Run the cleanup mutation in the
+[sync guide](skills/cvx-kit/references/sync.md) until it logs `done`, then
+remove `rc23Results` or the `result` line and deploy again; that push reports
+any row the cleanup missed. Do not delete ledger rows: that would let queued
+writes apply twice.
 
 ## [2.0.0-rc.23]
 

@@ -226,10 +226,10 @@ const modules = {
 		invalidResult,
 	}),
 }
-function backend(kit = false) {
+function backend(kit = false, rc23Results = false) {
 	const db = convexTest(
 		defineSchema({
-			sync_engine: kit ? syncEngineKTable().table : syncEngineTable(),
+			sync_engine: kit ? syncEngineKTable().table : syncEngineTable({ rc23Results }),
 			writes: defineTable({ value: v.any() }),
 		}),
 		modules,
@@ -419,26 +419,76 @@ test('retained results expire at sixty seconds while deduplication survives', as
 		clock.mockRestore()
 	}
 })
-test('legacy sequence-only payload is never replayed and is pruned on a successful write', async () => {
-	const { db, alice } = backend()
-	await db.run((ctx) =>
-		ctx.db.insert('sync_engine', {
-			subject: 'alice',
-			clientId: 'device',
-			lastSeq: 1,
-			updatedAt: 0,
-			results: [{ seq: 1, result: 'legacy private' }],
-		}),
-	)
-	expect(
-		await acknowledgement(
-			alice.mutation(ref('native'), { value: 'legacy private', _sync: envelope }),
-		),
-	).not.toHaveProperty('result')
+test('an rc.23 row with a bound result payload is never replayed and is rewritten on the next write', async () => {
+	// rc.23 stored `result` as a Convex value; syncEngineTable({ rc23Results: true }) accepts it.
+	const { db, alice } = backend(false, true)
+	const input = { value: 'legacy private', _sync: envelope }
+	await alice.mutation(ref('native'), input)
+	await db.run(async (ctx) => {
+		const row = (await ctx.db.query('sync_engine').collect())[0]
+		const { resultJson: _json, ...binding } = row.results![0]
+		await ctx.db.patch(row._id, {
+			results: [
+				{ ...binding, result: 'legacy private' },
+				{ seq: 0, result: 3 },
+			],
+		})
+	})
+	expect(await acknowledgement(alice.mutation(ref('native'), input))).not.toHaveProperty('result')
 	await alice.mutation(ref('native'), { value: 'new', _sync: { ...envelope, seq: 2 } })
 	const rows = await db.run((ctx) => ctx.db.query('sync_engine').collect())
-	expect(rows[0].results?.[0]).toEqual({ seq: 1 })
+	expect(rows[0].results?.slice(0, 2)).toEqual([{ seq: 1 }, { seq: 0 }])
+	expect(rows[0].results?.[2]).toMatchObject({ seq: 2, resultJson: '"new"' })
 	expect(rows[0].lastSeq).toBe(2)
+})
+// The rc.23 upgrade path and its declarations: test/sync-ledger-rc23-upgrade.test.ts.
+test('a corrupt stored result is treated as no result kept', async () => {
+	const { db, alice } = backend()
+	const input = { value: 'private', _sync: envelope }
+	await alice.mutation(ref('native'), input)
+	await db.run(async (ctx) => {
+		const row = (await ctx.db.query('sync_engine').collect())[0]
+		await ctx.db.patch(row._id, { results: [{ ...row.results![0], resultJson: '{' }] })
+	})
+	expect(await acknowledgement(alice.mutation(ref('native'), input))).not.toHaveProperty('result')
+})
+test('every value kind a mutation can return replays exactly', async () => {
+	const { db, alice } = backend()
+	const id = await db.run((ctx) => ctx.db.insert('writes', { value: 'target' }))
+	const values: Value[] = [
+		null,
+		0,
+		-0,
+		1.5,
+		NaN,
+		Infinity,
+		-Infinity,
+		Number.MAX_SAFE_INTEGER,
+		0n,
+		-(2n ** 63n),
+		2n ** 63n - 1n,
+		true,
+		'',
+		'text with "quotes" and \u2028 😀',
+		id,
+		new Uint8Array([]).buffer,
+		new Uint8Array([0, 1, 254, 255]).buffer,
+		[],
+		{},
+		{ nested: { list: [1n, null, [false, { id }]], bytes: new Uint8Array([9]).buffer } },
+		[{ _private: 'underscore key', 'spaced key': 1 }, -0, 3n],
+	]
+	let seq = 0
+	for (const value of values) {
+		seq++
+		const input = { value, _sync: { ...envelope, seq } }
+		await alice.mutation(ref('native'), input)
+		const ack = await acknowledgement(alice.mutation(ref('native'), input))
+		expect(Object.hasOwn(ack, 'result')).toBe(true)
+		expect(ack.result).toEqual(value)
+		expect(Object.is(ack.result, -0)).toBe(Object.is(value, -0))
+		if (value instanceof ArrayBuffer) expect(ack.result).toBeInstanceOf(ArrayBuffer)
+	}
 })
 
 test('canonical arguments ignore key order and preserve Convex int64 and bytes', async () => {
@@ -525,11 +575,11 @@ test('expired payloads are pruned only on the next successful write', async () =
 		await acknowledgement(alice.mutation(ref('native'), { value: 'private', _sync: envelope }))
 		expect(
 			(await db.run((ctx) => ctx.db.query('sync_engine').collect()))[0].results?.[0],
-		).toHaveProperty('result', 'private')
+		).toHaveProperty('resultJson', '"private"')
 		await alice.mutation(ref('native'), { value: 'fresh', _sync: { ...envelope, seq: 2 } })
 		const row = (await db.run((ctx) => ctx.db.query('sync_engine').collect()))[0]
 		expect(row.results?.[0]).toEqual({ seq: 1 })
-		expect(row.results?.[1]).toHaveProperty('result', 'fresh')
+		expect(row.results?.[1]).toHaveProperty('resultJson', '"fresh"')
 		expect(row.lastSeq).toBe(2)
 	} finally {
 		clock.mockRestore()

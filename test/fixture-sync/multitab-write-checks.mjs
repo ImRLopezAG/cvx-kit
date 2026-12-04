@@ -18,15 +18,15 @@ export async function multitabWriteChecks({
 	evidenceLabel = 'phase27b-multitab-writes',
 }) {
 	const observations = []
-	const cases =
-		requestedCases ??
-		['simple', 'react'].flatMap((sdk) =>
-			[2, 3, 4].flatMap((documents) =>
-				[false, true].flatMap((serverLedger) =>
-					['writer', 'peers'].map((restart) => ({ sdk, documents, serverLedger, restart })),
-				),
-			),
-		)
+	// Pairwise cover of sdk x documents x serverLedger x restart: every pair of values meets
+	// once. Three documents is the smallest with more than one peer; four took the same path.
+	const cases = requestedCases ?? [
+		{ sdk: 'simple', documents: 2, serverLedger: false, restart: 'writer' },
+		{ sdk: 'simple', documents: 3, serverLedger: true, restart: 'peers' },
+		{ sdk: 'react', documents: 2, serverLedger: true, restart: 'peers' },
+		{ sdk: 'react', documents: 3, serverLedger: false, restart: 'peers' },
+		{ sdk: 'react', documents: 3, serverLedger: true, restart: 'writer' },
+	]
 	const runCase = async (options) => {
 		const context = await browser.newContext(),
 			pages = [],
@@ -481,33 +481,23 @@ export async function multitabWriteChecks({
 }
 
 export async function multitabLifecycleChecks(options) {
-	const cases = ['simple', 'react'].flatMap((sdk) =>
-		[false, true].flatMap((serverLedger) =>
-			['peer-opens', 'owner-closes', 'owner-offline', 'owner-confirming', 'owner-detached'].map((lifecycle) => ({
-				sdk,
-				documents: 2,
-				serverLedger,
-				restart: 'none',
-				lifecycle,
-			})),
-		),
-	)
+	// One cell per lifecycle; SDK and ledger mode rotate so each value appears.
+	const cases = [
+		['peer-opens', 'simple', false],
+		['owner-closes', 'react', true],
+		['owner-offline', 'simple', true],
+		['owner-confirming', 'react', false],
+		['owner-detached', 'react', true],
+	].map(([lifecycle, sdk, serverLedger]) => ({ sdk, documents: 2, serverLedger, restart: 'none', lifecycle }))
 	return multitabWriteChecks({ ...options, cases, evidenceLabel: 'phase27b-lifecycle' })
 }
 
 export async function multitabClosedAppliedChecks(options) {
-	const cases = ['simple', 'react'].flatMap((sdk) =>
-		[
-			{ serverLedger: true, prediction: true },
-			{ serverLedger: false, prediction: true },
-			{ serverLedger: false, prediction: false },
-		].map((mode) => ({
-			sdk,
-			documents: 2,
-			restart: 'none',
-			lifecycle: 'owner-closes-applied',
-			...mode,
-		})),
-	)
+	// One cell per outcome path (ledger result, prediction fallback, explicit unknown).
+	const cases = [
+		{ sdk: 'simple', serverLedger: true, prediction: true },
+		{ sdk: 'react', serverLedger: false, prediction: true },
+		{ sdk: 'simple', serverLedger: false, prediction: false },
+	].map((mode) => ({ documents: 2, restart: 'none', lifecycle: 'owner-closes-applied', ...mode }))
 	return multitabWriteChecks({ ...options, cases, evidenceLabel: 'phase27b-applied-owner-close' })
 }

@@ -1035,20 +1035,26 @@ function receiptArgs(args: DefaultFunctionArgs) {
 	return JSON.stringify(convexToJson(args as Value))
 }
 
-// A refresh changes only these claims; every other claim (org_id, org_role, sid...) is the viewer.
-const REFRESH_CLAIMS = new Set(['iat', 'exp', 'nbf', 'jti'])
+// A refresh changes only these claims: the token's times and id, and OIDC's per-token bindings
+// to the access token, code and request. Every other claim (org_id, org_role, sid, auth_time...)
+// is the viewer.
+const REFRESH_CLAIMS = new Set(['iat', 'exp', 'nbf', 'jti', 'at_hash', 'c_hash', 'nonce'])
 
 /**
  * A JWT payload without its refresh claims, as canonical JSON. Undefined unless the token has
- * three segments and its payload is a plain object with an issuer and subject and no repeated key.
+ * three segments and its payload is strict UTF-8 JSON: a plain object with an issuer and subject,
+ * no repeated key, and only numbers whose literal round-trips through a double.
  */
 function viewerClaims(token: string): string | undefined {
 	try {
 		const parts = token.split('.')
 		if (parts.length !== 3) return undefined
-		const text = atob(parts[1]!.replace(/-/g, '+').replace(/_/g, '/'))
+		const binary = atob(parts[1]!.replace(/-/g, '+').replace(/_/g, '/'))
+		const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
+			Uint8Array.from(binary, (char) => char.charCodeAt(0)),
+		)
 		const claims: JSONValue = JSON.parse(text)
-		if (!plainObject(claims) || repeatsKey(text)) return undefined
+		if (!plainObject(claims) || ambiguous(text)) return undefined
 		if (typeof claims.iss !== 'string' || typeof claims.sub !== 'string') return undefined
 		if (!claims.iss || !claims.sub) return undefined
 		return canonical(claims, REFRESH_CLAIMS)
@@ -1069,13 +1075,23 @@ function canonical(value: JSONValue, skip?: Set<string>): string {
 		.map((key) => `${JSON.stringify(key)}:${canonical(value[key]!)}`)
 		.join(',')}}`
 }
-/** JSON.parse keeps the last of a repeated key, so a payload that repeats one is not compared. */
-function repeatsKey(json: string): boolean {
+/**
+ * Parsed JSON loses what the server can still see: JSON.parse keeps the last of a repeated key,
+ * and a number literal that does not round-trip (2^53 + 1, 1e400, 0.30000000000000001, -0, 1e0)
+ * names another literal's double. A payload with either is not compared.
+ */
+function ambiguous(json: string): boolean {
 	const open: (Set<string> | undefined)[] = []
 	const colon = /\s*:/y
+	const number = /-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y
 	for (let i = 0; i < json.length; i++) {
-		const char = json[i]
-		if (char === '{') open.push(new Set())
+		const char = json[i]!
+		if (char === '-' || (char >= '0' && char <= '9')) {
+			number.lastIndex = i
+			const literal = number.exec(json)![0]
+			if (String(Number(literal)) !== literal) return true
+			i += literal.length - 1
+		} else if (char === '{') open.push(new Set())
 		else if (char === '[') open.push(undefined)
 		else if (char === '}' || char === ']') open.pop()
 		else if (char === '"') {
@@ -1094,8 +1110,8 @@ function repeatsKey(json: string): boolean {
 	return false
 }
 /**
- * The same token, or a JWT whose payload is equal once `iat`, `exp`, `nbf` and `jti` are
- * removed, is the same viewer. Any other claim change (organisation, role, session) or an
+ * The same token, or a JWT whose payload is equal once `iat`, `exp`, `nbf`, `jti`, `at_hash`,
+ * `c_hash` and `nonce` are removed, is the same viewer. Any other claim change (organisation, role, session) or an
  * unreadable token counts as a new viewer. The server still verifies the token before any
  * write is sent under it.
  */

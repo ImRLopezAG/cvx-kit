@@ -1677,14 +1677,14 @@
 			"esbuild": {
 				"baselineMin": 956,
 				"baselineGzip": 514,
-				"maxMin": 1536,
-				"maxGzip": 668
+				"maxMin": 1792,
+				"maxGzip": 768
 			},
 			"rollup": {
 				"baselineMin": 817,
 				"baselineGzip": 454,
-				"maxMin": 1114,
-				"maxGzip": 605
+				"maxMin": 1536,
+				"maxGzip": 704
 			}
 		},
 		"./sync/sqlite[]#sqliteAdapter": {
@@ -1705,14 +1705,14 @@
 			"esbuild": {
 				"baselineMin": 88550,
 				"baselineGzip": 30957,
-				"maxMin": 113664,
-				"maxGzip": 39552
+				"maxMin": 113920,
+				"maxGzip": 39680
 			},
 			"rollup": {
 				"baselineMin": 87868,
 				"baselineGzip": 30759,
-				"maxMin": 112640,
-				"maxGzip": 39104
+				"maxMin": 112896,
+				"maxGzip": 39296
 			}
 		},
 		"./sync[]#ScopeRetiredError": {
@@ -1789,14 +1789,14 @@
 			"esbuild": {
 				"baselineMin": 99928,
 				"baselineGzip": 34385,
-				"maxMin": 128256,
-				"maxGzip": 44160
+				"maxMin": 128512,
+				"maxGzip": 44288
 			},
 			"rollup": {
 				"baselineMin": 97956,
 				"baselineGzip": 34347,
-				"maxMin": 126208,
-				"maxGzip": 43840
+				"maxMin": 126464,
+				"maxGzip": 43968
 			}
 		},
 		"./sync[]#createMemoryInvalidationChannel": {
@@ -1817,14 +1817,14 @@
 			"esbuild": {
 				"baselineMin": 99942,
 				"baselineGzip": 34389,
-				"maxMin": 128256,
-				"maxGzip": 44160
+				"maxMin": 128512,
+				"maxGzip": 44288
 			},
 			"rollup": {
 				"baselineMin": 98288,
 				"baselineGzip": 34457,
-				"maxMin": 126464,
-				"maxGzip": 43904
+				"maxMin": 126720,
+				"maxGzip": 44032
 			}
 		},
 		"./sync[]#lastKnownScope": {

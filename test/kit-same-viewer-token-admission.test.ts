@@ -25,9 +25,16 @@ const viewer = {
 	meta: { plan: { tier: 'pro', seats: 3 } },
 }
 /** Unsigned JWT shape; the server, not the kit, verifies signatures. */
-const jwt = (claims: { [K in keyof typeof viewer | 'fva']?: JSONValue }, iat: number) =>
-	`${header}.${encode({ ...viewer, ...claims, iat, exp: iat + 3600 })}.sig${iat}`
+const jwt = (
+	claims: { [K in keyof typeof viewer | 'fva' | 'auth_time' | OidcBinding]?: JSONValue },
+	iat: number,
+) => `${header}.${encode({ ...viewer, ...claims, iat, exp: iat + 3600 })}.sig${iat}`
+type OidcBinding = 'at_hash' | 'c_hash' | 'nonce'
 const { sid: _sid, ...withoutSid } = viewer
+/** A token whose payload is this exact text, so its literals reach the kit as written. */
+const raw = (payload: string) => `${header}.${encodeText(payload)}.sig`
+const rawViewer = (claims: string) =>
+	raw(`{"iss":"https://issuer.test","sub":"user-A",${claims},"iat":1000,"exp":4600}`)
 type Observed = { status: 'pending' | 'resolved' | 'rejected'; code?: string }
 function observe(promise: Promise<unknown>) {
 	const state: Observed = { status: 'pending' }
@@ -53,8 +60,13 @@ const replacements = {
 			Object.entries({ ...viewer, iat: 3000, exp: 6600, nbf: 2990, jti: 'refresh-2' }).reverse(),
 		),
 	)}.sig3000`,
+	// An OIDC ID token refresh also changes its bindings to the new access token, code and request.
+	'refresh that also changes at_hash, c_hash and nonce': jwt(
+		{ at_hash: 'access-2', c_hash: 'code-2', nonce: 'request-2' },
+		4000,
+	),
 } as const
-// Each differs from viewerA in something other than iat, exp, nbf or jti.
+// Each differs from viewerA in something other than iat, exp, nbf, jti, at_hash, c_hash or nonce.
 const strangers = {
 	'different subject': jwt({ sub: 'user-B' }, 2000),
 	'opaque different token': 'opaque-token-B',
@@ -62,6 +74,7 @@ const strangers = {
 	'different org_role': jwt({ org_role: 'member' }, 2000),
 	'different sid (new session)': jwt({ sid: 'sess_2' }, 2000),
 	'claim added': jwt({ fva: [0, -1] }, 2000),
+	'auth_time added (a new sign-in)': jwt({ auth_time: 1990 }, 2000),
 	'claim removed': `${header}.${encode({ ...withoutSid, iat: 2000, exp: 5600 })}.sig2000`,
 	'nested claim changed': jwt({ meta: { plan: { tier: 'free', seats: 3 } } }, 2000),
 	'array aud in another order': jwt({ aud: ['api', 'convex'] }, 2000),
@@ -70,6 +83,22 @@ const strangers = {
 		`{"sub":"user-B",${JSON.stringify({ ...viewer, iat: 2000, exp: 5600 }).slice(1)}`,
 	)}.sig2000`,
 } as const
+// The server sees literals that parsed JSON would merge, so each pair is a new viewer too.
+const ambiguousPairs = {
+	'org_id above 2^53 that rounds to the same double': [
+		rawViewer('"org_id":9007199254740993'),
+		rawViewer('"org_id":9007199254740992'),
+	],
+	'org_id 1e400 (Infinity) and null': [rawViewer('"org_id":1e400'), rawViewer('"org_id":null')],
+	'sub as raw UTF-8 and as the escaped Latin-1 spelling of its bytes': [
+		raw('{"iss":"https://issuer.test","sub":"é","iat":1000,"exp":4600}'),
+		raw('{"iss":"https://issuer.test","sub":"\\u00c3\\u00a9","iat":2000,"exp":5600}'),
+	],
+} as const
+const strangerPairs = {
+	...Object.fromEntries(Object.entries(strangers).map(([name, other]) => [name, [viewerA, other]])),
+	...ambiguousPairs,
+} satisfies Record<string, readonly [string, string]>
 
 function tab(
 	sdk: 'simple' | 'react',
@@ -267,13 +296,13 @@ for (const sdk of ['simple', 'react'] as const) {
 		})
 	}
 
-	for (const [name, other] of Object.entries(strangers)) {
+	for (const [name, [first, other]] of Object.entries(strangerPairs)) {
 		test(`${sdk}: held beforeScope write after a setAuth with a ${name} is rejected and never stored or sent`, async () => {
 			const adapter = memoryAdapter(),
 				hold = holder()
 			const t = tab(sdk, { adapter }, hold)
 			try {
-				await confirm(t, viewerA)
+				await confirm(t, first)
 				await expect.poll(() => hold.isHolding).toBe(true)
 				t.net.client.setAuth(
 					async () => other,
@@ -298,7 +327,8 @@ for (const sdk of ['simple', 'react'] as const) {
 				await t.net.client.close()
 			}
 		})
-
+	}
+	for (const [name, other] of Object.entries(strangers)) {
 		test(`${sdk}: a same-viewer write held before a later ${name} is rejected before storing`, async () => {
 			const adapter = memoryAdapter(),
 				hold = holder()

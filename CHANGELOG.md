@@ -107,11 +107,14 @@ Fixes what one application found on rc.23. **If you deployed rc.23 with the serv
 - A write made while the same viewer's token was being confirmed again was
   rejected `VIEWER_UNCONFIRMED` and not stored. This happened when an app
   applied its token twice, and on the Convex client's own token refresh. The
-  same token, or a JWT whose claims differ only in `iat`, `exp`, `nbf` and
-  `jti`, no longer counts as a new viewer. The write is stored and sent under
-  the next viewer the server confirms in that scope. Any other claim change
-  (an organisation switch changes `org_id`, `org_role` or `sid`), a different
-  subject, an unreadable token and sign-out still count as a new viewer.
+  same token, or a JWT whose claims differ only in `iat`, `exp`, `nbf`, `jti`
+  and the OIDC bindings `at_hash`, `c_hash` and `nonce`, no longer counts as a
+  new viewer. The write is stored and sent under the next viewer the server
+  confirms in that scope. Any other claim change (an organisation switch
+  changes `org_id`, `org_role` or `sid`), a different subject, an unreadable
+  token and sign-out still count as a new viewer. So does a payload that is
+  not strict UTF-8 or holds a number literal that does not round-trip through
+  a double, such as an integer above 2^53.
 
 ### Changed
 

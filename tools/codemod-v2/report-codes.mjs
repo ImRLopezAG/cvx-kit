@@ -74,6 +74,8 @@ export const REPORT_FIXES = {
 	'check-options-by-reference':
 		'Nothing for a string `error`; replace a function-valued `error` with `message`.',
 	'table-spread': 'Nothing; the spread builds every boundary of that table.',
+	'return-unprojected':
+		'Return only the fields `returns` declares: build the object or project the row (`toPublicDto(row)`); 2.x rejects extra fields.',
 	'strict-on-reference': 'Add `.strict()` to the `k` schema by hand.',
 	'strict-unpaired': 'Find the object and add `.strict()` by hand.',
 	'strict-ambiguous': 'Decide by hand from the reported base line.',

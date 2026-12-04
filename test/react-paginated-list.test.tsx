@@ -205,6 +205,8 @@ async function fixture(
 		container,
 		observedErrors,
 		caught: () => caught,
+		/** Re-renders with unchanged args, reference, identity and subscription results. */
+		rerender: render,
 		async retry() {
 			boundaryKey++
 			caught = undefined
@@ -760,6 +762,94 @@ describe('original list failures and boundary recovery', () => {
 			expect(f.observedErrors).toContain(f.caught())
 			expect(f.adds()).toHaveLength(1)
 			expect(f.active()).toHaveLength(0)
+		} finally {
+			await f.close()
+		}
+	})
+})
+describe('usePaginatedList referential stability', () => {
+	it('keeps rows, failure and fetchNextPage stable across unchanged re-renders and replaces them on real changes', async () => {
+		const f = await fixture()
+		try {
+			await f.rerender()
+			const empty = f.list()
+			await f.rerender()
+			expect(f.list().rows).toBe(empty.rows)
+			await f.deliver(f.adds()[0].queryId, page(['A', 'B'], 'B'))
+			const one = f.list()
+			expect(one.rows).not.toBe(empty.rows)
+			await f.rerender()
+			await f.rerender()
+			expect(f.list().rows).toBe(one.rows)
+			expect(f.list().fetchNextPage).toBe(one.fetchNextPage)
+			expect(f.list().failure).toBe(one.failure)
+			expect(f.list().error).toBe(one.error)
+			// A page is added: new array while loading, again when its data arrives.
+			await f.fetch()
+			const fetching = f.list()
+			expect(fetching.isFetchingNextPage).toBe(true)
+			expect(fetching.rows).toEqual(one.rows)
+			await f.rerender()
+			expect(f.list().rows).toBe(fetching.rows)
+			await f.deliver(f.adds().at(-1)!.queryId, page(['C', 'D'], 'D'))
+			const two = f.list()
+			expect(two.rows.map((row) => row.id)).toEqual(['A', 'B', 'C', 'D'])
+			expect(two.rows).not.toBe(fetching.rows)
+			await f.rerender()
+			expect(f.list().rows).toBe(two.rows)
+			// A loaded page's data changes: new array; rows of untouched pages keep element identity,
+			// rows of the changed page are fresh decoded objects even when structurally equal.
+			const first = f.active().find((entry) => entry.args[0].paginationOpts.cursor === null)!
+			await f.deliver(first.queryId, page(['A', 'B2'], 'B'))
+			const updated = f.list()
+			expect(updated.rows).not.toBe(two.rows)
+			expect(updated.rows.map((row) => row.id)).toEqual(['A', 'B2', 'C', 'D'])
+			expect(updated.rows[0]).not.toBe(two.rows[0])
+			expect(updated.rows[0]).toEqual(two.rows[0])
+			expect(updated.rows[2]).toBe(two.rows[2])
+			expect(updated.rows[3]).toBe(two.rows[3])
+			await f.rerender()
+			expect(f.list().rows).toBe(updated.rows)
+			// A reset produces a new (empty) array and a new fetch callback.
+			await f.change({ order: 'desc' })
+			const reset = f.list()
+			expect(reset.rows).toEqual([])
+			expect(reset.rows).not.toBe(updated.rows)
+			expect(reset.fetchNextPage).not.toBe(updated.fetchNextPage)
+			await f.rerender()
+			expect(f.list().rows).toBe(reset.rows)
+		} finally {
+			await f.close()
+		}
+	})
+	it('invalid-cursor restart and a terminal failure produce new rows, then hold them and the failure stable', async () => {
+		const f = await fixture()
+		try {
+			await f.deliver(f.adds()[0].queryId, page(['private'], 'next'))
+			const loaded = f.list()
+			await f.fetch()
+			await f.deliver(f.adds().at(-1)!.queryId, invalid(), true)
+			const restarted = f.list()
+			expect(restarted.rows).toEqual([])
+			expect(restarted.rows).not.toBe(loaded.rows)
+			expect(restarted.fetchNextPage).not.toBe(loaded.fetchNextPage)
+			await f.rerender()
+			expect(f.list().rows).toBe(restarted.rows)
+			expect(f.list().fetchNextPage).toBe(restarted.fetchNextPage)
+			await f.deliver(f.adds().at(-1)!.queryId, page(['fresh'], 'next'))
+			const fresh = f.list()
+			expect(fresh.rows).toEqual([{ id: 'fresh' }])
+			await f.rerender()
+			expect(f.list().rows).toBe(fresh.rows)
+			await f.deliver(f.adds().at(-1)!.queryId, invalid(), true)
+			const failed = f.list()
+			expect(failed.failure).toEqual(invalid())
+			expect(failed.rows).not.toBe(fresh.rows)
+			await f.rerender()
+			await f.rerender()
+			expect(f.list().failure).toBe(failed.failure)
+			expect(f.list().error).toBe(failed.error)
+			expect(f.list().rows).toBe(failed.rows)
 		} finally {
 			await f.close()
 		}

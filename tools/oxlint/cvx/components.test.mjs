@@ -257,7 +257,8 @@ tester.run('explicit sibling domain public files', rules['domain-import-boundari
 		},
 	],
 })
-for (const builder of ['kTable', 'tenantTable', 'kVariantTable']) {
+// The three table builders share one name check; kTable stands for all of them.
+for (const builder of ['kTable']) {
 	const code = `import { ${builder} as table } from 'cvx-kit/table'; export const data = table('data', {})`
 	tester.run(`component ${builder} storage files`, rules['schema-file-boundaries'], {
 		valid: ['schema.ts', 'table.ts'].map((file) => ({

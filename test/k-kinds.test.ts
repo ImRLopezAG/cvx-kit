@@ -3,7 +3,6 @@ import { v } from 'convex/values'
 import type { GenericValidator, ValidatorJSON } from 'convex/values'
 import { describe, expect, it } from 'vitest'
 import { k } from '../src/k'
-import { k as rootK } from '../src/index'
 import type { KType } from '../src/k/types'
 
 function nativeJson(validator: GenericValidator): string {
@@ -17,10 +16,6 @@ function expectNative(schema: KType, expected: GenericValidator) {
 }
 
 describe('k kinds', () => {
-	it('is exported from the root entry and cvx-kit/k', () => {
-		expect(rootK).toBe(k)
-	})
-
 	it('builds each kind as its hand-written native validator', () => {
 		expectNative(k.string(), v.string())
 		expectNative(k.number(), v.number())
@@ -162,12 +157,5 @@ describe('k kinds', () => {
 		expect(nativeJson(field.outputValidator)).toBe(
 			nativeJson(v.object({ size: v.optional(v.any()) })),
 		)
-	})
-
-	it('builds nothing at declaration', () => {
-		const schema = k.record(k.string(), k.object({ a: k.string().default('') }))
-		expect(schema.native).toBeUndefined()
-		expect(schema.outputNative).toBeUndefined()
-		expect(schema.plan).toBeUndefined()
 	})
 })

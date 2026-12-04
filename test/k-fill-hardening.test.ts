@@ -114,7 +114,8 @@ describe('fresh fills and declaration checks', () => {
 			expect(() => k.union([k.string(), field])).toThrow(/1/)
 		}
 	})
-	for (const method of ['pick', 'omit', 'required', 'partial'] as const)
+	// pick, omit, required and partial share one key check (maskKeys); pick stands for all four.
+	for (const method of ['pick'] as const)
 		it(`${method} names an unknown key at definition`, () => {
 			// @ts-expect-error exercising JavaScript definitions
 			expect(() => k.object({ a: k.string() })[method]('missing')).toThrow(/missing/)

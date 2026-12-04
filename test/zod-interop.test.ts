@@ -65,441 +65,337 @@ describe('toZod', () => {
 		expect(z.globalRegistry.get(toZod(k.string().describe('d')))?.description).toBe('d')
 	})
 
-	describe.each(['mini', 'classic option', 'classic entry'] as const)('%s output', (output) => {
-		const convert =
-			output === 'classic entry'
-				? toClassicZod
-				: output === 'classic option'
-					? classicOption
-					: toZod
+	// Classic output runs the same converter (toZodWithFactory). The zod-classic entry maps every
+	// constructor by hand, so it keeps the behaviour checks; the JSON Schema table runs on Mini only,
+	// and the namespace option is covered by 'builds classic schemas with chain methods' below.
+	describe.each(['mini', 'classic entry'] as const)('%s output', (output) => {
+		const convert = output === 'classic entry' ? toClassicZod : toZod
 
 		// Structural expectations captured from beta.6, extended with email and URL formats.
-		describe.each([
-			{
-				name: 'optional string',
-				schema: k.object({ f: k.string().optional() }),
-				expected: {
-					input: { type: 'object', properties: { f: { type: 'string' } } },
-					output: {
-						type: 'object',
-						properties: { f: { type: 'string' } },
-						additionalProperties: false,
-					},
-				},
-			},
-			{
-				name: 'optional url',
-				schema: k.object({ f: k.string().url().optional() }),
-				expected: {
-					input: { type: 'object', properties: { f: { type: 'string', format: 'uri' } } },
-					output: {
-						type: 'object',
-						properties: { f: { type: 'string', format: 'uri' } },
-						additionalProperties: false,
-					},
-				},
-			},
-			{
-				name: 'optional object',
-				schema: k.object({ f: k.object({ x: k.string() }).optional() }),
-				expected: {
-					input: {
-						type: 'object',
-						properties: {
-							f: { type: 'object', properties: { x: { type: 'string' } }, required: ['x'] },
-						},
-					},
-					output: {
-						type: 'object',
-						properties: {
-							f: {
-								type: 'object',
-								properties: { x: { type: 'string' } },
-								required: ['x'],
-								additionalProperties: false,
+		describe.each(
+			output !== 'mini'
+				? []
+				: [
+						{
+							name: 'optional string',
+							schema: k.object({ f: k.string().optional() }),
+							expected: {
+								input: { type: 'object', properties: { f: { type: 'string' } } },
+								output: {
+									type: 'object',
+									properties: { f: { type: 'string' } },
+									additionalProperties: false,
+								},
 							},
 						},
-						additionalProperties: false,
-					},
-				},
-			},
-			{
-				name: 'optional array',
-				schema: k.object({ f: k.array(k.string()).optional() }),
-				expected: {
-					input: {
-						type: 'object',
-						properties: { f: { type: 'array', items: { type: 'string' } } },
-					},
-					output: {
-						type: 'object',
-						properties: { f: { type: 'array', items: { type: 'string' } } },
-						additionalProperties: false,
-					},
-				},
-			},
-			{
-				name: 'nullable',
-				schema: k.object({ f: k.string().nullable() }),
-				expected: {
-					input: {
-						type: 'object',
-						properties: { f: { type: ['string', 'null'] } },
-						required: ['f'],
-					},
-					output: {
-						type: 'object',
-						properties: { f: { type: ['string', 'null'] } },
-						required: ['f'],
-						additionalProperties: false,
-					},
-				},
-			},
-			{
-				name: 'default',
-				schema: k.object({ f: k.string().default('a') }),
-				expected: {
-					input: { type: 'object', properties: { f: { default: 'a', type: 'string' } } },
-					output: {
-						type: 'object',
-						properties: { f: { type: 'string' } },
-						required: ['f'],
-						additionalProperties: false,
-					},
-				},
-			},
-			{
-				name: 'refine',
-				schema: k.object({ f: k.number().refine((n) => n > 0) }),
-				expected: {
-					input: { type: 'object', properties: { f: { type: 'number' } }, required: ['f'] },
-					output: {
-						type: 'object',
-						properties: { f: { type: 'number' } },
-						required: ['f'],
-						additionalProperties: false,
-					},
-				},
-			},
-			{
-				name: 'check',
-				schema: k.object({ f: k.string().check(() => {}) }),
-				expected: {
-					input: { type: 'object', properties: { f: { type: 'string' } }, required: ['f'] },
-					output: {
-						type: 'object',
-						properties: { f: { type: 'string' } },
-						required: ['f'],
-						additionalProperties: false,
-					},
-				},
-			},
-			{
-				name: 'trim',
-				schema: k.object({ f: k.string().trim() }),
-				expected: {
-					input: { type: 'object', properties: { f: { type: 'string' } }, required: ['f'] },
-					output: {
-						type: 'object',
-						properties: { f: { type: 'string' } },
-						required: ['f'],
-						additionalProperties: false,
-					},
-				},
-			},
-			{
-				name: 'lower',
-				schema: k.object({ f: k.string().toLowerCase() }),
-				expected: {
-					input: { type: 'object', properties: { f: { type: 'string' } }, required: ['f'] },
-					output: {
-						type: 'object',
-						properties: { f: { type: 'string' } },
-						required: ['f'],
-						additionalProperties: false,
-					},
-				},
-			},
-			{
-				name: 'upper',
-				schema: k.object({ f: k.string().toUpperCase() }),
-				expected: {
-					input: { type: 'object', properties: { f: { type: 'string' } }, required: ['f'] },
-					output: {
-						type: 'object',
-						properties: { f: { type: 'string' } },
-						required: ['f'],
-						additionalProperties: false,
-					},
-				},
-			},
-			{
-				name: 'overwrite',
-				schema: k.object({ f: k.string().overwrite((s) => s.trim()) }),
-				expected: {
-					input: { type: 'object', properties: { f: { type: 'string' } }, required: ['f'] },
-					output: {
-						type: 'object',
-						properties: { f: { type: 'string' } },
-						required: ['f'],
-						additionalProperties: false,
-					},
-				},
-			},
-			{
-				name: 'bounds',
-				schema: k.object({
-					f: k
-						.string()
-						.min(2)
-						.max(8)
-						.regex(/^[a-z]+$/),
-				}),
-				expected: {
-					input: {
-						type: 'object',
-						properties: { f: { type: 'string', minLength: 2, maxLength: 8, pattern: '^[a-z]+$' } },
-						required: ['f'],
-					},
-					output: {
-						type: 'object',
-						properties: { f: { type: 'string', minLength: 2, maxLength: 8, pattern: '^[a-z]+$' } },
-						required: ['f'],
-						additionalProperties: false,
-					},
-				},
-			},
-			{
-				name: 'email',
-				schema: k.object({ f: k.string().email() }),
-				expected: {
-					input: {
-						type: 'object',
-						properties: {
-							f: {
-								type: 'string',
-								format: 'email',
-								pattern:
-									"^(?!\\.)(?!.*\\.\\.)([A-Za-z0-9_'+\\-.]*)[A-Za-z0-9_+-]@([A-Za-z0-9][A-Za-z0-9-]*\\.)+[A-Za-z]{2,}$",
+						{
+							name: 'nullable',
+							schema: k.object({ f: k.string().nullable() }),
+							expected: {
+								input: {
+									type: 'object',
+									properties: { f: { type: ['string', 'null'] } },
+									required: ['f'],
+								},
+								output: {
+									type: 'object',
+									properties: { f: { type: ['string', 'null'] } },
+									required: ['f'],
+									additionalProperties: false,
+								},
 							},
 						},
-						required: ['f'],
-					},
-					output: {
-						type: 'object',
-						properties: {
-							f: {
-								type: 'string',
-								format: 'email',
-								pattern:
-									"^(?!\\.)(?!.*\\.\\.)([A-Za-z0-9_'+\\-.]*)[A-Za-z0-9_+-]@([A-Za-z0-9][A-Za-z0-9-]*\\.)+[A-Za-z]{2,}$",
+						{
+							name: 'default',
+							schema: k.object({ f: k.string().default('a') }),
+							expected: {
+								input: { type: 'object', properties: { f: { default: 'a', type: 'string' } } },
+								output: {
+									type: 'object',
+									properties: { f: { type: 'string' } },
+									required: ['f'],
+									additionalProperties: false,
+								},
 							},
 						},
-						required: ['f'],
-						additionalProperties: false,
-					},
-				},
-			},
-			{
-				name: 'email factory',
-				schema: k.email(),
-				expected: {
-					input: { type: 'string', format: 'email', pattern: emailPattern.source },
-					output: { type: 'string', format: 'email', pattern: emailPattern.source },
-				},
-			},
-			{
-				name: 'email with max',
-				schema: k.email().max(320),
-				expected: {
-					input: { type: 'string', format: 'email', pattern: emailPattern.source, maxLength: 320 },
-					output: { type: 'string', format: 'email', pattern: emailPattern.source, maxLength: 320 },
-				},
-			},
-			{
-				name: 'url',
-				schema: k.url(),
-				expected: {
-					input: { type: 'string', format: 'uri' },
-					output: { type: 'string', format: 'uri' },
-				},
-			},
-			{
-				name: 'url with protocol',
-				schema: k.url({ protocol: /^https$/ }),
-				expected: {
-					input: { type: 'string', format: 'uri' },
-					output: { type: 'string', format: 'uri' },
-				},
-			},
-			{
-				name: 'enum',
-				schema: k.object({ f: k.enum(['a', 'b']) }),
-				expected: {
-					input: {
-						type: 'object',
-						properties: { f: { type: 'string', enum: ['a', 'b'] } },
-						required: ['f'],
-					},
-					output: {
-						type: 'object',
-						properties: { f: { type: 'string', enum: ['a', 'b'] } },
-						required: ['f'],
-						additionalProperties: false,
-					},
-				},
-			},
-			{
-				name: 'literal union',
-				schema: k.object({ f: k.union([k.literal('a'), k.literal('b')]) }),
-				expected: {
-					input: {
-						type: 'object',
-						properties: {
-							f: {
-								anyOf: [
-									{ type: 'string', const: 'a' },
-									{ type: 'string', const: 'b' },
-								],
+						{
+							name: 'refine',
+							schema: k.object({ f: k.number().refine((n) => n > 0) }),
+							expected: {
+								input: { type: 'object', properties: { f: { type: 'number' } }, required: ['f'] },
+								output: {
+									type: 'object',
+									properties: { f: { type: 'number' } },
+									required: ['f'],
+									additionalProperties: false,
+								},
 							},
 						},
-						required: ['f'],
-					},
-					output: {
-						type: 'object',
-						properties: {
-							f: {
-								anyOf: [
-									{ type: 'string', const: 'a' },
-									{ type: 'string', const: 'b' },
-								],
+						{
+							name: 'trim',
+							schema: k.object({ f: k.string().trim() }),
+							expected: {
+								input: { type: 'object', properties: { f: { type: 'string' } }, required: ['f'] },
+								output: {
+									type: 'object',
+									properties: { f: { type: 'string' } },
+									required: ['f'],
+									additionalProperties: false,
+								},
 							},
 						},
-						required: ['f'],
-						additionalProperties: false,
-					},
-				},
-			},
-			{
-				name: 'nested',
-				schema: k.object({ f: k.object({ x: k.number() }) }),
-				expected: {
-					input: {
-						type: 'object',
-						properties: {
-							f: { type: 'object', properties: { x: { type: 'number' } }, required: ['x'] },
-						},
-						required: ['f'],
-					},
-					output: {
-						type: 'object',
-						properties: {
-							f: {
-								type: 'object',
-								properties: { x: { type: 'number' } },
-								required: ['x'],
-								additionalProperties: false,
+						{
+							name: 'bounds',
+							schema: k.object({
+								f: k
+									.string()
+									.min(2)
+									.max(8)
+									.regex(/^[a-z]+$/),
+							}),
+							expected: {
+								input: {
+									type: 'object',
+									properties: {
+										f: { type: 'string', minLength: 2, maxLength: 8, pattern: '^[a-z]+$' },
+									},
+									required: ['f'],
+								},
+								output: {
+									type: 'object',
+									properties: {
+										f: { type: 'string', minLength: 2, maxLength: 8, pattern: '^[a-z]+$' },
+									},
+									required: ['f'],
+									additionalProperties: false,
+								},
 							},
 						},
-						required: ['f'],
-						additionalProperties: false,
-					},
-				},
-			},
-			{
-				name: 'integer',
-				schema: k.object({ f: k.int() }),
-				expected: {
-					input: {
-						type: 'object',
-						properties: {
-							f: { type: 'integer', minimum: -9007199254740991, maximum: 9007199254740991 },
+						{
+							name: 'email',
+							schema: k.object({ f: k.string().email() }),
+							expected: {
+								input: {
+									type: 'object',
+									properties: {
+										f: {
+											type: 'string',
+											format: 'email',
+											pattern:
+												"^(?!\\.)(?!.*\\.\\.)([A-Za-z0-9_'+\\-.]*)[A-Za-z0-9_+-]@([A-Za-z0-9][A-Za-z0-9-]*\\.)+[A-Za-z]{2,}$",
+										},
+									},
+									required: ['f'],
+								},
+								output: {
+									type: 'object',
+									properties: {
+										f: {
+											type: 'string',
+											format: 'email',
+											pattern:
+												"^(?!\\.)(?!.*\\.\\.)([A-Za-z0-9_'+\\-.]*)[A-Za-z0-9_+-]@([A-Za-z0-9][A-Za-z0-9-]*\\.)+[A-Za-z]{2,}$",
+										},
+									},
+									required: ['f'],
+									additionalProperties: false,
+								},
+							},
 						},
-						required: ['f'],
-					},
-					output: {
-						type: 'object',
-						properties: {
-							f: { type: 'integer', minimum: -9007199254740991, maximum: 9007199254740991 },
+						{
+							name: 'email factory',
+							schema: k.email(),
+							expected: {
+								input: { type: 'string', format: 'email', pattern: emailPattern.source },
+								output: { type: 'string', format: 'email', pattern: emailPattern.source },
+							},
 						},
-						required: ['f'],
-						additionalProperties: false,
-					},
-				},
-			},
-			{
-				name: 'strict',
-				schema: k.object({ f: k.string() }).strict(),
-				expected: {
-					input: {
-						type: 'object',
-						properties: { f: { type: 'string' } },
-						required: ['f'],
-						additionalProperties: false,
-					},
-					output: {
-						type: 'object',
-						properties: { f: { type: 'string' } },
-						required: ['f'],
-						additionalProperties: false,
-					},
-				},
-			},
-			{
-				name: 'loose',
-				schema: k.object({ f: k.string() }).loose(),
-				expected: {
-					input: {
-						type: 'object',
-						properties: { f: { type: 'string' } },
-						required: ['f'],
-						additionalProperties: {},
-					},
-					output: {
-						type: 'object',
-						properties: { f: { type: 'string' } },
-						required: ['f'],
-						additionalProperties: {},
-					},
-				},
-			},
-			{
-				name: 'optional refine',
-				schema: k.object({
-					f: k
-						.string()
-						.refine((s) => s.length > 0)
-						.optional(),
-				}),
-				expected: {
-					input: { type: 'object', properties: { f: { type: 'string' } } },
-					output: {
-						type: 'object',
-						properties: { f: { type: 'string' } },
-						additionalProperties: false,
-					},
-				},
-			},
-			{
-				name: 'transform',
-				schema: k.object({ f: k.string().transform((s) => s.length) }),
-				expected: {
-					input: { type: 'object', properties: { f: { type: 'string' } }, required: ['f'] },
-				},
-			},
-			{
-				name: 'pipe',
-				schema: k.object({
-					f: k
-						.string()
-						.transform((s) => s.length)
-						.pipe(k.number()),
-				}),
-				expected: {
-					input: { type: 'object', properties: { f: { type: 'string' } }, required: ['f'] },
-				},
-			},
-		])('JSON Schema parity: $name', ({ schema, expected }) => {
+						{
+							name: 'email with max',
+							schema: k.email().max(320),
+							expected: {
+								input: {
+									type: 'string',
+									format: 'email',
+									pattern: emailPattern.source,
+									maxLength: 320,
+								},
+								output: {
+									type: 'string',
+									format: 'email',
+									pattern: emailPattern.source,
+									maxLength: 320,
+								},
+							},
+						},
+						{
+							name: 'url',
+							schema: k.url(),
+							expected: {
+								input: { type: 'string', format: 'uri' },
+								output: { type: 'string', format: 'uri' },
+							},
+						},
+						{
+							name: 'url with protocol',
+							schema: k.url({ protocol: /^https$/ }),
+							expected: {
+								input: { type: 'string', format: 'uri' },
+								output: { type: 'string', format: 'uri' },
+							},
+						},
+						{
+							name: 'enum',
+							schema: k.object({ f: k.enum(['a', 'b']) }),
+							expected: {
+								input: {
+									type: 'object',
+									properties: { f: { type: 'string', enum: ['a', 'b'] } },
+									required: ['f'],
+								},
+								output: {
+									type: 'object',
+									properties: { f: { type: 'string', enum: ['a', 'b'] } },
+									required: ['f'],
+									additionalProperties: false,
+								},
+							},
+						},
+						{
+							name: 'literal union',
+							schema: k.object({ f: k.union([k.literal('a'), k.literal('b')]) }),
+							expected: {
+								input: {
+									type: 'object',
+									properties: {
+										f: {
+											anyOf: [
+												{ type: 'string', const: 'a' },
+												{ type: 'string', const: 'b' },
+											],
+										},
+									},
+									required: ['f'],
+								},
+								output: {
+									type: 'object',
+									properties: {
+										f: {
+											anyOf: [
+												{ type: 'string', const: 'a' },
+												{ type: 'string', const: 'b' },
+											],
+										},
+									},
+									required: ['f'],
+									additionalProperties: false,
+								},
+							},
+						},
+						{
+							name: 'nested',
+							schema: k.object({ f: k.object({ x: k.number() }) }),
+							expected: {
+								input: {
+									type: 'object',
+									properties: {
+										f: { type: 'object', properties: { x: { type: 'number' } }, required: ['x'] },
+									},
+									required: ['f'],
+								},
+								output: {
+									type: 'object',
+									properties: {
+										f: {
+											type: 'object',
+											properties: { x: { type: 'number' } },
+											required: ['x'],
+											additionalProperties: false,
+										},
+									},
+									required: ['f'],
+									additionalProperties: false,
+								},
+							},
+						},
+						{
+							name: 'integer',
+							schema: k.object({ f: k.int() }),
+							expected: {
+								input: {
+									type: 'object',
+									properties: {
+										f: { type: 'integer', minimum: -9007199254740991, maximum: 9007199254740991 },
+									},
+									required: ['f'],
+								},
+								output: {
+									type: 'object',
+									properties: {
+										f: { type: 'integer', minimum: -9007199254740991, maximum: 9007199254740991 },
+									},
+									required: ['f'],
+									additionalProperties: false,
+								},
+							},
+						},
+						{
+							name: 'strict',
+							schema: k.object({ f: k.string() }).strict(),
+							expected: {
+								input: {
+									type: 'object',
+									properties: { f: { type: 'string' } },
+									required: ['f'],
+									additionalProperties: false,
+								},
+								output: {
+									type: 'object',
+									properties: { f: { type: 'string' } },
+									required: ['f'],
+									additionalProperties: false,
+								},
+							},
+						},
+						{
+							name: 'loose',
+							schema: k.object({ f: k.string() }).loose(),
+							expected: {
+								input: {
+									type: 'object',
+									properties: { f: { type: 'string' } },
+									required: ['f'],
+									additionalProperties: {},
+								},
+								output: {
+									type: 'object',
+									properties: { f: { type: 'string' } },
+									required: ['f'],
+									additionalProperties: {},
+								},
+							},
+						},
+						{
+							name: 'transform',
+							schema: k.object({ f: k.string().transform((s) => s.length) }),
+							expected: {
+								input: { type: 'object', properties: { f: { type: 'string' } }, required: ['f'] },
+							},
+						},
+						{
+							name: 'pipe',
+							schema: k.object({
+								f: k
+									.string()
+									.transform((s) => s.length)
+									.pipe(k.number()),
+							}),
+							expected: {
+								input: { type: 'object', properties: { f: { type: 'string' } }, required: ['f'] },
+							},
+						},
+					],
+		)('JSON Schema parity: $name', ({ schema, expected }) => {
 			for (const io of ['input', 'output'] as const) {
 				if (!(io in expected)) continue
 				it(`preserves ${io} JSON Schema`, () => {

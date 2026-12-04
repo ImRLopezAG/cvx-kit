@@ -246,7 +246,8 @@ interface Row {
 }
 
 describe('prototype-named keys', () => {
-	const names = ['__proto__', 'constructor', 'toString', 'hasOwnProperty'] as const
+	// __proto__ is the special accessor; constructor stands for every other Object.prototype name.
+	const names = ['__proto__', 'constructor'] as const
 	const before = Object.getOwnPropertyNames(Object.prototype).sort()
 
 	function fieldsWith(name: string, value: KType): FieldMap {

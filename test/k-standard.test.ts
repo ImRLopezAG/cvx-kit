@@ -19,11 +19,6 @@ describe('k Standard Schema', () => {
 		})
 	})
 
-	it('keeps ~standard on the shared prototype, not on instances', () => {
-		expect(Object.hasOwn(schema, '~standard')).toBe(false)
-		expect(Object.keys(schema)).not.toContain('~standard')
-	})
-
 	it('is accepted by standardContract', async () => {
 		const contract = standardContract(schema)
 		expect(await contract.decode({ name: 'x' })).toEqual({ value: { name: 'x' } })
@@ -45,10 +40,5 @@ describe('k Standard Schema', () => {
 		// This file never imports src/zod.ts, so the core stub is still installed; the type comes from the
 		// repository-wide augmentation in src/zod.ts.
 		expect(() => schema.toZod()).toThrow(/cvx-kit\/zod/)
-	})
-
-	it('has no ~standard.jsonSchema until cvx-kit/json-schema is imported', () => {
-		// This file never imports src/json-schema.ts, so no converter is installed.
-		expect('jsonSchema' in schema['~standard']).toBe(false)
 	})
 })

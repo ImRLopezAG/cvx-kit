@@ -15,6 +15,9 @@ import { nativeClient } from './fixture-sync/native-client'
 import { createMemoryInvalidationChannel } from '../src/sync/channel'
 import { recheckClient } from '../src/sync/client'
 import { refusalIdentity } from '../src/sync/refusal'
+// createKit loads this engine with a dynamic import. Load it up front: the module runner fetches
+// it in wall-clock time, which the turn-counted polls below must not have to cover.
+import '../src/sync/collection'
 function deferred<T>() {
 	let resolve!: (v: T) => void, reject!: (e: Error) => void
 	const promise = new Promise<T>((yes, no) => {

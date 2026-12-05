@@ -8,6 +8,9 @@ import { restartClientQueries } from '../src/sync/client'
 import { ConvexClient } from 'convex/browser'
 import { ConvexReactClient } from 'convex/react'
 import { convexToJson, type Value } from 'convex/values'
+// createKit loads this engine with a dynamic import. Load it up front: the module runner fetches
+// it in wall-clock time, which the turn-counted polls below must not have to cover.
+import '../src/sync/collection'
 
 const query = makeFunctionReference<'query', {}, { _id: string; n: number }[]>('replay-model:rows')
 const mutation = makeFunctionReference<'mutation', { n: number }, string>('replay-model:write')

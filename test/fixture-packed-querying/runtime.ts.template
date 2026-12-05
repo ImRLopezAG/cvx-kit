@@ -76,7 +76,7 @@ const cases = {
  no_authorized_related_target: { labels: { none: {} } },
 } satisfies Record<string, k.input<typeof contract.queries.list.input>['filters']>
 // A relation-filter sequence costs the same at any page size (about 28 s on a GitHub runner here).
-// full (nightly): every shape, order and size. reduced (current peers): every non-relation shape
+// full (by hand): every shape, order and size. reduced (current peers): every non-relation shape
 // in both orders and one order per relation shape. minimal (minimum peers): one relation sequence.
 const stress = process.env.CVX_QUERYING_STRESS ?? 'full'
 assert.ok(['full', 'reduced', 'minimal'].includes(stress), `CVX_QUERYING_STRESS=${stress}`)

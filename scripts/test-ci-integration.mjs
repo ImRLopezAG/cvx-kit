@@ -47,7 +47,9 @@ const required = [
 	'test/querying-security.test.ts',
 	'test/querying-security-auth.test.ts',
 ]
-const stress = 'test/querying-relations-stress.test.ts'
+// The oracle stress run is split over several files, one worker each.
+const stress = 'test/querying-relations-stress*.test.ts'
+const isStress = (file) => /^test\/querying-relations-stress(?:-.+)?\.test\.ts$/.test(file)
 
 for (const file of required) {
 	if (!existsSync(join(root, file))) throw new Error(`Missing CI integration fixture: ${file}`)
@@ -58,7 +60,7 @@ for (const file of required) {
 const querying = readdirSync(join(root, 'test'))
 	.filter((file) => /^querying(?:-.+)?\.test\.ts$/.test(file))
 	.map((file) => `test/${file}`)
-const tests = [...new Set([...required, ...querying])].filter((file) => file !== stress).sort()
+const tests = [...new Set([...required, ...querying])].filter((file) => !isStress(file)).sort()
 
 // Read-only inspection for CI maintenance, without starting tests or a build.
 if (process.argv.slice(2).includes('--list')) {

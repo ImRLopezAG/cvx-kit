@@ -30,7 +30,7 @@ const env = {
 	TMPDIR: '/tmp',
 	CI: '1',
 }
-// Push CI runs a reduced runtime matrix; nightly.yml sets CVX_QUERYING_STRESS=full.
+// Push CI runs a reduced runtime matrix; set CVX_QUERYING_STRESS=full by hand for every size.
 const fullStress = process.env.CVX_QUERYING_STRESS === 'full'
 const sourceHead =
 	process.env.CVX_PACKED_SOURCE_HEAD ??

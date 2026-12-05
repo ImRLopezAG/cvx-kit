@@ -255,7 +255,7 @@
 		"test:package:effect": "bun run build && node scripts/test-packed-effect.mjs",
 		"test:package:auth": "bun run build && node scripts/test-packed-auth.mjs",
 		"test:package:querying": "bun run build && node scripts/test-packed-querying.mjs",
-		"test:stress:full": "CVX_QUERYING_STRESS=full vp test run test/querying-relations-stress.test.ts",
+		"test:stress:full": "CVX_QUERYING_STRESS=full vp test run test/querying-relations-stress",
 		"test:package:smoke:effect": "bun run build && node scripts/smoke-packed-effect.mjs",
 		"test:package:smoke:bun": "bun scripts/smoke-packed-components.mjs bun",
 		"test:package:smoke:npm": "node scripts/smoke-packed-components.mjs npm",

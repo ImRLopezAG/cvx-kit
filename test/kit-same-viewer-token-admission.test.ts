@@ -71,6 +71,8 @@ const strangers = {
 	'different subject': jwt({ sub: 'user-B' }, 2000),
 	'opaque different token': 'opaque-token-B',
 	'different org_id (organisation switch)': jwt({ org_id: 'org_2' }, 2000),
+	// Restored in review: a mutant that treats org_role as a refresh claim survives without this row.
+	'different org_role': jwt({ org_role: 'member' }, 2000),
 	'different sid (new session)': jwt({ sid: 'sess_2' }, 2000),
 	'claim added': jwt({ fva: [0, -1] }, 2000),
 	'auth_time added (a new sign-in)': jwt({ auth_time: 1990 }, 2000),
@@ -88,6 +90,8 @@ const ambiguousPairs = {
 		rawViewer('"org_id":9007199254740993'),
 		rawViewer('"org_id":9007199254740992'),
 	],
+	// Restored in review: an unsafe-integer-only check passes 2^53+1 but lets Infinity alias null.
+	'org_id 1e400 (Infinity) and null': [rawViewer('"org_id":1e400'), rawViewer('"org_id":null')],
 	'sub as raw UTF-8 and as the escaped Latin-1 spelling of its bytes': [
 		raw('{"iss":"https://issuer.test","sub":"é","iat":1000,"exp":4600}'),
 		raw('{"iss":"https://issuer.test","sub":"\\u00c3\\u00a9","iat":2000,"exp":5600}'),

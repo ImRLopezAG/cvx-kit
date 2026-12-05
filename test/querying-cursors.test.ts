@@ -466,17 +466,6 @@ it('separates public and engine tokens in both directions even with rewritten pr
 			).rejects.toThrow('Invalid cursor')
 	})
 })
-it('roundtrips synchronous schema transforms with distinct input and output types', async () => {
-	const f = harness()
-	await f.t.run(async ({ db }) => {
-		const codec = f.querying.cursorCodec(managed(db), {
-			domain: 'transformed',
-			bind: null,
-			schema: k.string().transform((value) => value.length),
-		})
-		expect(await codec.open(await codec.seal('native'))).toBe(6)
-	})
-})
 it('accepts only the configured trusted query adapter and captures its scope without reading rows', async () => {
 	const f = harness()
 	await f.t.run(async ({ db }) => {

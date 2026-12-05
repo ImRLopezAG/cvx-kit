@@ -74,14 +74,34 @@ const forms = [
 	},
 ]
 
-describe.each(Object.entries(converters))('%s converter forms', (_name, convert) => {
+// Classic and Mini share one converter (toZodWithFactory) and one Zod core; the acceptance table
+// runs once, on Mini.
+describe('mini converter forms', () => {
 	it.each(forms)('matches k acceptance for $name', ({ schema, inputs }) => {
-		const converted = convert(schema)
+		const converted = toZod(schema)
 		for (const input of inputs)
 			expect(converted.safeParse(input).success, String(input)).toBe(
 				schema.safeParse(input).success,
 			)
 	})
+})
+
+// Classic passes its own hand-written constructor list (zod-classic-convert.ts); `never` appears
+// in no other classic check, so a wrong entry there would go unseen.
+describe('classic converter forms', () => {
+	it.each(forms.filter(({ name }) => name.endsWith('never')))(
+		'matches k acceptance for $name',
+		({ schema, inputs }) => {
+			const converted = classic(schema)
+			for (const input of inputs)
+				expect(converted.safeParse(input).success, String(input)).toBe(
+					schema.safeParse(input).success,
+				)
+		},
+	)
+})
+
+describe.each(Object.entries(converters))('%s converter forms', (_name, convert) => {
 	it('keeps native tuple JSON Schema and refuses nested catch', () => {
 		expect(toJSONSchema(convert(k.tuple([k.string()])))).toMatchObject({
 			type: 'array',

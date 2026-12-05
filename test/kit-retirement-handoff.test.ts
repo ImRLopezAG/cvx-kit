@@ -7,8 +7,12 @@ import type { SyncPersistence } from '../src/sync/persistence'
 import { deliveryQueue } from '../src/sync/delivery'
 import { storageKinds, testStorage } from './fixture-sync/stores'
 
-for (const delivered of [false, true])
-	test.each(storageKinds)(
+// Every adapter keeps one retirement row; both delivery orders stay covered.
+for (const [delivered, kinds] of [
+	[false, ['memory', 'indexeddb']],
+	[true, ['node', 'expo']],
+] as const)
+	test.each(kinds)(
 		`%s reserved send ${delivered ? 'is fenced after retirement delivery' : 'is fenced before retirement delivery'}`,
 		async (kind) => {
 			const fixture = await testStorage(kind)

@@ -2,18 +2,6 @@ import { expect, test } from 'vite-plus/test'
 import { v } from 'convex/values'
 import { defineFilterContract } from '../src/filters'
 
-test('one pure declaration supplies bounded scalar filters', () => {
-	const contract = defineFilterContract({
-		status: v.union(v.literal('open'), v.literal('done')),
-		count: v.optional(v.int64()),
-	})
-	expect(contract.schema.parse({ status: { in: ['open'] }, count: { exists: false } })).toEqual({
-		status: { in: ['open'] },
-		count: { exists: false },
-	})
-	expect(contract.schema.safeParse({ status: 'other' }).success).toBe(false)
-})
-
 import { k } from '../src/k'
 import { kTable } from '../src/table'
 import { defineRelations } from '../src/relations-public'

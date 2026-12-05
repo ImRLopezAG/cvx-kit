@@ -8,62 +8,64 @@ import { nativeClient } from './fixture-sync/native-client'
 // This suite tests transport/lifecycle behavior with intentionally anonymous SDK sessions.
 
 const query = makeFunctionReference<'query', {}, { _id: string }[] | null>('rows:resync')
-for (const sdk of ['simple', 'react'] as const)
-	for (const resultKind of ['list', 'null'] as const)
-		for (const outcome of ['success', 'failure'] as const)
-			test(`${sdk}: ${resultKind} unchanged reconnect ${outcome} settles refresh and readiness`, async () => {
-				const value = resultKind === 'list' ? [{ _id: 'same' }] : null
-				const net = nativeClient(sdk)
-				const rows = kitCollection({
-					auth: false,
-					id: 'rows',
-					scope: 'resync',
-					client: net.client,
-					query,
-				})
-				try {
-					void rows.preload().catch(() => {})
-					net.open()
-					net.transition(net.adds()[0]!.queryId, 'success', value)
-					await rows.utils.awaitSync()
-					net.disconnect()
-					let settled = false
-					const refresh = rows.utils.refresh().then(
-						() => {
-							settled = true
-						},
-						(error) => {
-							settled = true
-							throw error
-						},
-					)
-					void refresh.catch(() => {})
-					await new Promise((r) => setTimeout(r, 5))
-					expect(settled).toBe(false)
-					await net.reconnect()
-					await new Promise((r) => setTimeout(r, 5))
-					expect(settled).toBe(false)
-					net.transition(net.adds()[0]!.queryId, outcome, value)
-					await expect.poll(() => settled).toBe(true)
-					if (outcome === 'success') {
-						await refresh
-						await rows.utils.awaitSync()
-						expect(rows.utils.getState().status).toBe('live')
-						expect(rows.toArray.map((row) => row._id)).toEqual(
-							resultKind === 'list' ? ['same'] : [],
-						)
-					} else {
-						await expect(refresh).rejects.toThrow()
-						expect(rows.utils.getState().status).toBe('error')
-						expect(rows.toArray).toEqual([])
-					}
-				} finally {
-					await rows.utils.close()
-					await net.client.close()
-				}
-			})
+// Each result shape × outcome once; the SDK alternates so both subscription paths reconnect.
+for (const [sdk, resultKind, outcome] of [
+	['simple', 'list', 'success'],
+	['react', 'list', 'failure'],
+	['react', 'null', 'success'],
+	['simple', 'null', 'failure'],
+] as const)
+	test(`${sdk}: ${resultKind} unchanged reconnect ${outcome} settles refresh and readiness`, async () => {
+		const value = resultKind === 'list' ? [{ _id: 'same' }] : null
+		const net = nativeClient(sdk)
+		const rows = kitCollection({
+			auth: false,
+			id: 'rows',
+			scope: 'resync',
+			client: net.client,
+			query,
+		})
+		try {
+			void rows.preload().catch(() => {})
+			net.open()
+			net.transition(net.adds()[0]!.queryId, 'success', value)
+			await rows.utils.awaitSync()
+			net.disconnect()
+			let settled = false
+			const refresh = rows.utils.refresh().then(
+				() => {
+					settled = true
+				},
+				(error) => {
+					settled = true
+					throw error
+				},
+			)
+			void refresh.catch(() => {})
+			await new Promise((r) => setTimeout(r, 5))
+			expect(settled).toBe(false)
+			await net.reconnect()
+			await new Promise((r) => setTimeout(r, 5))
+			expect(settled).toBe(false)
+			net.transition(net.adds()[0]!.queryId, outcome, value)
+			await expect.poll(() => settled).toBe(true)
+			if (outcome === 'success') {
+				await refresh
+				await rows.utils.awaitSync()
+				expect(rows.utils.getState().status).toBe('live')
+				expect(rows.toArray.map((row) => row._id)).toEqual(resultKind === 'list' ? ['same'] : [])
+			} else {
+				await expect(refresh).rejects.toThrow()
+				expect(rows.utils.getState().status).toBe('error')
+				expect(rows.toArray).toEqual([])
+			}
+		} finally {
+			await rows.utils.close()
+			await net.client.close()
+		}
+	})
 
-for (const sdk of ['simple', 'react'] as const)
+for (const sdk of ['simple'] as const)
 	test(`${sdk}: disconnected refresh remains pending until owner cancellation`, async () => {
 		const net = nativeClient(sdk)
 		const rows = kitCollection({

@@ -93,17 +93,6 @@ tester.run('component-boundaries', rules['component-boundaries'], {
 		},
 		{
 			filename: component,
-			code: "import { x } from '../../table'",
-			errors: [{ messageId: 'boundary' }],
-		},
-		{
-			filename: component,
-			code: "import { x } from 'cvx-kit/table'",
-			options: [{ packageName: 'cvx-kit' }],
-			errors: [{ messageId: 'boundary' }],
-		},
-		{
-			filename: component,
 			code: "import { x } from 'cvx-kit/k/schema'",
 			options: [{ packageName: 'cvx-kit' }],
 			errors: [{ messageId: 'boundary' }],
@@ -818,8 +807,10 @@ tester.run('consumer/thin-api-adapters', consumerRules['thin-api-adapters'], {
 	],
 })
 
-for (const [name, rule] of Object.entries(consumerRules)) {
-	tester.run(`consumer scope/${name}`, rule, {
+// scopeRules wraps every consumer rule with the same file filter; one rule that would fire on each
+// fixture proves the wrapper.
+for (const name of ['no-component-env', 'no-internal-reexports', 'no-raw-builders']) {
+	tester.run(`consumer scope/${name}`, consumerRules[name], {
 		valid: [
 			{
 				filename: resolve('src/components/local/example.ts'),

@@ -3,71 +3,77 @@ import { expect, test, vi } from 'vite-plus/test'
 import { ConvexError } from 'convex/values'
 import { k } from '../src/k'
 import { deliveryQueue, type DeliveryDefinition, type DeliveryWrite } from '../src/sync/delivery'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 const definition: DeliveryDefinition = {
 	targets: new Set(['rows']),
 	activate: (_args, _id, answer) => answer(),
 	landed: async () => undefined,
 	confirmed() {},
 }
-for (const kind of storageKinds)
-	for (const serverLedger of [false, true])
-		for (const detached of [false, true])
-			test(`${kind} ledger=${serverLedger} detached=${detached}: peer hands real outcome to offline issuer`, async () => {
-				const fixture = await testStorage(kind)
-				const config = {
-					storage: fixture.store,
-					scope: 'A',
-					retainOutcomes: true,
-					serverLedger,
-					ledger: <T>(action: () => Promise<T>) => action(),
-					retryMs: 5,
-				}
-				let ownSends = 0,
-					peerSends = 0
-				const origin = deliveryQueue({
-					...config,
-					online: () => false,
-					execute: async () => {
-						ownSends++
-						return null
-					},
-				})
-				origin.register('rows\nwrite', definition)
-				let peer: ReturnType<typeof deliveryQueue> | undefined
-				try {
-					const reply = origin.enqueue('rows\nwrite', 'x:write', {})
-					void reply.catch(() => {})
-					await reply.stored
-					if (detached) await origin.close()
-					peer = deliveryQueue({
-						...config,
-						online: () => true,
-						execute: async () => {
-							peerSends++
-							return { n: 42n, bytes: new Uint8Array([1, 2]).buffer }
-						},
-					})
-					peer.register('rows\nwrite', definition)
-					const successor = peer.enqueue('rows\nwrite', 'x:write', {})
-					await successor.stored
-					await peer.flush()
-					await expect(successor).resolves.toEqual({ n: 42n, bytes: new Uint8Array([1, 2]).buffer })
-					expect(peerSends).toBe(2)
-					expect(ownSends).toBe(0)
-					await expect(reply).resolves.toEqual({ n: 42n, bytes: new Uint8Array([1, 2]).buffer })
-					expect(peer.state().pendingCount).toBe(0)
-					await expect.poll(async () => fixture.store.outbox!('A', (s) => s.entries.length)).toBe(0)
-				} finally {
-					origin.closeStoredCallers()
-					await origin.close()
-					peer?.closeStoredCallers()
-					await peer?.close()
-					await fixture.cleanup()
-				}
+// Handoff runs in the delivery queue over the shared outbox contract (adapters are proved in
+// test/sync-*). Each case keeps its distinct arms once, with the adapters rotated across rows.
+for (const [kind, serverLedger, detached] of [
+	['memory', false, false],
+	['node', false, true],
+	['indexeddb', true, false],
+	['expo', true, true],
+] as const)
+	test(`${kind} ledger=${serverLedger} detached=${detached}: peer hands real outcome to offline issuer`, async () => {
+		const fixture = await testStorage(kind)
+		const config = {
+			storage: fixture.store,
+			scope: 'A',
+			retainOutcomes: true,
+			serverLedger,
+			ledger: <T>(action: () => Promise<T>) => action(),
+			retryMs: 5,
+		}
+		let ownSends = 0,
+			peerSends = 0
+		const origin = deliveryQueue({
+			...config,
+			online: () => false,
+			execute: async () => {
+				ownSends++
+				return null
+			},
+		})
+		origin.register('rows\nwrite', definition)
+		let peer: ReturnType<typeof deliveryQueue> | undefined
+		try {
+			const reply = origin.enqueue('rows\nwrite', 'x:write', {})
+			void reply.catch(() => {})
+			await reply.stored
+			if (detached) await origin.close()
+			peer = deliveryQueue({
+				...config,
+				online: () => true,
+				execute: async () => {
+					peerSends++
+					return { n: 42n, bytes: new Uint8Array([1, 2]).buffer }
+				},
 			})
+			peer.register('rows\nwrite', definition)
+			const successor = peer.enqueue('rows\nwrite', 'x:write', {})
+			await successor.stored
+			await peer.flush()
+			await expect(successor).resolves.toEqual({ n: 42n, bytes: new Uint8Array([1, 2]).buffer })
+			expect(peerSends).toBe(2)
+			expect(ownSends).toBe(0)
+			await expect(reply).resolves.toEqual({ n: 42n, bytes: new Uint8Array([1, 2]).buffer })
+			expect(peer.state().pendingCount).toBe(0)
+			await expect.poll(async () => fixture.store.outbox!('A', (s) => s.entries.length)).toBe(0)
+		} finally {
+			origin.closeStoredCallers()
+			await origin.close()
+			peer?.closeStoredCallers()
+			await peer?.close()
+			await fixture.cleanup()
+		}
+	})
 
-for (const kind of storageKinds)
+// SQLite and IndexedDB serialize the coded rejection (with bigint data) differently.
+for (const kind of ['node', 'indexeddb'] as const)
 	test(`${kind}: detached issuer reads coded peer rejection from durable storage`, async () => {
 		const fixture = await testStorage(kind)
 		const config = {
@@ -161,84 +167,86 @@ test('retry cannot delete a peer result awaiting pickup', async () => {
 	}
 })
 
-for (const kind of storageKinds)
-	for (const detached of [false, true])
-		test(`${kind} detached sender=${detached}: landed evidence cannot lose a delayed peer result`, async () => {
-			const fixture = await testStorage(kind)
-			const common = {
-				scope: 'A',
-				retainOutcomes: true,
-				ledger: <T>(action: () => Promise<T>) => action(),
-				retryMs: 100000,
-			}
-			const origin = deliveryQueue({
+for (const [kind, detached] of [
+	['expo', false],
+	['indexeddb', true],
+] as const)
+	test(`${kind} detached sender=${detached}: landed evidence cannot lose a delayed peer result`, async () => {
+		const fixture = await testStorage(kind)
+		const common = {
+			scope: 'A',
+			retainOutcomes: true,
+			ledger: <T>(action: () => Promise<T>) => action(),
+			retryMs: 100000,
+		}
+		const origin = deliveryQueue({
+			...common,
+			storage: fixture.store,
+			online: () => false,
+			execute: async () => null,
+		})
+		origin.register('rows\nwrite', definition)
+		let release!: (value: string) => void,
+			sends = 0
+		const native = new Promise<string>((resolve) => {
+			release = resolve
+		})
+		let sender: ReturnType<typeof deliveryQueue> | undefined,
+			peer: ReturnType<typeof deliveryQueue> | undefined
+		try {
+			const reply = origin.enqueue('rows\nwrite', 'x:write', {})
+			void reply.catch(() => {})
+			await reply.stored
+			sender = deliveryQueue({
 				...common,
 				storage: fixture.store,
-				online: () => false,
-				execute: async () => null,
+				online: () => true,
+				execute: () => {
+					sends++
+					return native
+				},
 			})
-			origin.register('rows\nwrite', definition)
-			let release!: (value: string) => void,
-				sends = 0
-			const native = new Promise<string>((resolve) => {
-				release = resolve
+			sender.register('rows\nwrite', definition)
+			await expect.poll(() => sends).toBe(1)
+			if (detached) await sender.close()
+			peer = deliveryQueue({
+				...common,
+				storage: fixture.store,
+				online: () => true,
+				execute: async () => {
+					throw Error('must not resend')
+				},
 			})
-			let sender: ReturnType<typeof deliveryQueue> | undefined,
-				peer: ReturnType<typeof deliveryQueue> | undefined
-			try {
-				const reply = origin.enqueue('rows\nwrite', 'x:write', {})
-				void reply.catch(() => {})
-				await reply.stored
-				sender = deliveryQueue({
-					...common,
-					storage: fixture.store,
-					online: () => true,
-					execute: () => {
-						sends++
-						return native
-					},
-				})
-				sender.register('rows\nwrite', definition)
-				await expect.poll(() => sends).toBe(1)
-				if (detached) await sender.close()
-				peer = deliveryQueue({
-					...common,
-					storage: fixture.store,
-					online: () => true,
-					execute: async () => {
-						throw Error('must not resend')
-					},
-				})
-				peer.register('rows\nwrite', { ...definition, landed: async () => true })
-				await peer.flush()
-				expect(peer.state().pendingCount).toBe(0)
-				expect(origin.state().pendingCount).toBe(1)
-				expect(await fixture.store.outbox!('A', (s) => s.entries[0]?.settled?.unknown)).toBe(true)
-				release('real-delayed-peer-result')
-				let result: unknown
-				void reply.then(
-					(value) => {
-						result = value
-					},
-					(error) => {
-						result = error
-					},
-				)
-				await expect.poll(() => result, { timeout: 1000 }).toBe('real-delayed-peer-result')
-				await expect.poll(async () => fixture.store.outbox!('A', (s) => s.entries.length)).toBe(0)
-			} finally {
-				release('cleanup')
-				origin.closeStoredCallers()
-				await origin.close()
-				sender?.closeStoredCallers()
-				await sender?.close()
-				peer?.closeStoredCallers()
-				await peer?.close()
-				await fixture.cleanup()
-			}
-		})
+			peer.register('rows\nwrite', { ...definition, landed: async () => true })
+			await peer.flush()
+			expect(peer.state().pendingCount).toBe(0)
+			expect(origin.state().pendingCount).toBe(1)
+			expect(await fixture.store.outbox!('A', (s) => s.entries[0]?.settled?.unknown)).toBe(true)
+			release('real-delayed-peer-result')
+			let result: unknown
+			void reply.then(
+				(value) => {
+					result = value
+				},
+				(error) => {
+					result = error
+				},
+			)
+			await expect.poll(() => result, { timeout: 1000 }).toBe('real-delayed-peer-result')
+			await expect.poll(async () => fixture.store.outbox!('A', (s) => s.entries.length)).toBe(0)
+		} finally {
+			release('cleanup')
+			origin.closeStoredCallers()
+			await origin.close()
+			sender?.closeStoredCallers()
+			await sender?.close()
+			peer?.closeStoredCallers()
+			await peer?.close()
+			await fixture.cleanup()
+		}
+	})
 
-for (const kind of storageKinds)
+for (const kind of ['memory'] as const)
 	test(`${kind}: sole ledger ACK settles unknown during hold and refreshes only after resume`, async () => {
 		const fixture = await testStorage(kind)
 		let acknowledge!: () => void,
@@ -298,59 +306,64 @@ for (const kind of storageKinds)
 		}
 	})
 
-for (const kind of storageKinds)
-	for (const policy of ['default', 'zero', 'age', 'count', 'clear'] as const)
-		test(`${kind}: ${policy} diagnostic retention preserves an uncollected rejection`, async () => {
-			const fixture = await testStorage(kind)
-			const now = Date.now()
-			const error = { code: 'DENIED', message: 'server denial', data: '{"n":1}' }
-			await fixture.store.outbox!('A', (state) => {
+for (const [kind, policy] of [
+	['memory', 'default'],
+	['node', 'zero'],
+	['indexeddb', 'age'],
+	['expo', 'count'],
+	['node', 'clear'],
+] as const)
+	test(`${kind}: ${policy} diagnostic retention preserves an uncollected rejection`, async () => {
+		const fixture = await testStorage(kind)
+		const now = Date.now()
+		const error = { code: 'DENIED', message: 'server denial', data: '{"n":1}' }
+		await fixture.store.outbox!('A', (state) => {
+			state.failed.push({
+				id: 'sleeping',
+				issuedBy: 'sleeping-session',
+				name: 'x:write',
+				args: '{"secret":1}',
+				message: error.message,
+				createdAt: now,
+				failedAt: now - (policy === 'age' ? 2000 : 0),
+				settled: { at: now, error },
+			})
+			if (policy === 'count')
 				state.failed.push({
-					id: 'sleeping',
-					issuedBy: 'sleeping-session',
+					id: 'newer',
 					name: 'x:write',
-					args: '{"secret":1}',
-					message: error.message,
+					args: '{}',
+					message: 'newer',
 					createdAt: now,
-					failedAt: now - (policy === 'age' ? 2000 : 0),
-					settled: { at: now, error },
+					failedAt: now + 1,
 				})
-				if (policy === 'count')
-					state.failed.push({
-						id: 'newer',
-						name: 'x:write',
-						args: '{}',
-						message: 'newer',
-						createdAt: now,
-						failedAt: now + 1,
-					})
-			})
-			const q = deliveryQueue({
-				storage: fixture.store,
-				scope: 'A',
-				retainOutcomes: true,
-				online: () => false,
-				execute: async () => null,
-				ledger: (f) => f(),
-				failedMaxEntries: policy === 'zero' ? 0 : policy === 'count' ? 1 : 100,
-				failedMaxAgeMs: policy === 'age' ? 1000 : 7 * 86400000,
-			})
-			try {
-				await q.flush()
-				if (policy === 'clear') await q.clearFailed()
-				const saved = await fixture.store.outbox!('A', (s) =>
-					s.failed.find((r) => r.id === 'sleeping'),
-				)
-				expect(saved?.settled?.error).toEqual(error)
-				expect(saved?.issuedBy).toBe('sleeping-session')
-				const retained = policy === 'default'
-				expect(q.state().failed.some((r) => r.id === 'sleeping')).toBe(retained)
-				expect(saved?.args).toBe(retained ? '{"secret":1}' : '')
-			} finally {
-				await q.close()
-				await fixture.cleanup()
-			}
 		})
+		const q = deliveryQueue({
+			storage: fixture.store,
+			scope: 'A',
+			retainOutcomes: true,
+			online: () => false,
+			execute: async () => null,
+			ledger: (f) => f(),
+			failedMaxEntries: policy === 'zero' ? 0 : policy === 'count' ? 1 : 100,
+			failedMaxAgeMs: policy === 'age' ? 1000 : 7 * 86400000,
+		})
+		try {
+			await q.flush()
+			if (policy === 'clear') await q.clearFailed()
+			const saved = await fixture.store.outbox!('A', (s) =>
+				s.failed.find((r) => r.id === 'sleeping'),
+			)
+			expect(saved?.settled?.error).toEqual(error)
+			expect(saved?.issuedBy).toBe('sleeping-session')
+			const retained = policy === 'default'
+			expect(q.state().failed.some((r) => r.id === 'sleeping')).toBe(retained)
+			expect(saved?.args).toBe(retained ? '{"secret":1}' : '')
+		} finally {
+			await q.close()
+			await fixture.cleanup()
+		}
+	})
 
 test('delivery readiness exposes a missing definition and an uncertain predecessor', async () => {
 	const fixture = await testStorage('memory')

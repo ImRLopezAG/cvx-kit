@@ -249,23 +249,29 @@ async function acknowledgement(promise: Promise<unknown>) {
 		return (error as { data: Record<string, Value> }).data
 	}
 }
-for (const name of ['native', 'custom', 'effect', 'direct', 'bridge'])
-	for (const kit of [false, true])
-		test(`${name}, kit schema ${kit}: duplicate returns exact original result without applying again`, async () => {
-			calls = 0
-			const { db, alice } = backend(kit)
-			const value = {
-				text: 'original',
-				integer: 5n,
-				bytes: new Uint8Array([1, 2, 255]).buffer,
-				list: [null, false, 0],
-			}
-			expect(await alice.mutation(ref(name), { value, _sync: envelope })).toEqual(value)
-			const ack = await acknowledgement(alice.mutation(ref(name), { value, _sync: envelope }))
-			expect(ack).toEqual({ _sync: 'already-applied', ...envelope, result: value })
-			expect(calls).toBe(1)
-			expect(await db.run((ctx) => ctx.db.query('writes').collect())).toHaveLength(1)
-		})
+// Each wrapper once; the kit table schema alternates (it only changes the table definition).
+for (const [name, kit] of [
+	['native', false],
+	['custom', true],
+	['effect', false],
+	['direct', true],
+	['bridge', false],
+] as const)
+	test(`${name}, kit schema ${kit}: duplicate returns exact original result without applying again`, async () => {
+		calls = 0
+		const { db, alice } = backend(kit)
+		const value = {
+			text: 'original',
+			integer: 5n,
+			bytes: new Uint8Array([1, 2, 255]).buffer,
+			list: [null, false, 0],
+		}
+		expect(await alice.mutation(ref(name), { value, _sync: envelope })).toEqual(value)
+		const ack = await acknowledgement(alice.mutation(ref(name), { value, _sync: envelope }))
+		expect(ack).toEqual({ _sync: 'already-applied', ...envelope, result: value })
+		expect(calls).toBe(1)
+		expect(await db.run((ctx) => ctx.db.query('writes').collect())).toHaveLength(1)
+	})
 
 test('undefined handler result replays as Convex null', async () => {
 	const { alice } = backend()

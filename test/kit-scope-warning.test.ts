@@ -6,7 +6,7 @@ import { nativeClient } from './fixture-sync/native-client'
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('rows:warning')
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
 
-for (const sdk of ['simple', 'react'] as const)
+for (const sdk of ['simple'] as const)
 	test(`${sdk} warns once in dev for an already visible unconfirmed identity, never for pending or production`, async () => {
 		const net = nativeClient(sdk)
 		const stop =

@@ -10,7 +10,7 @@ import { KitScope } from '../src/react'
 import { createKit } from '../src/sync'
 import { refusalIdentity } from '../src/sync/refusal'
 import { nativeClient } from './fixture-sync/native-client'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('gate:rows')
 const key = (scope: string) =>
@@ -113,7 +113,8 @@ test.each(['remount', 'strict remount', 'separate commits', 'identity remount', 
 	},
 )
 
-test.each(storageKinds)(
+// The adapter is incidental here: memory and one asynchronous durable store.
+test.each(['memory', 'indexeddb'] as const)(
 	'%s KitScope real provider confirms sign-in and identity changes before saving',
 	async (kind) => {
 		const fixture = await testStorage(kind)
@@ -340,7 +341,7 @@ test('KitScope keeps rows during real SDK same-viewer scheduled token refresh', 
 	}
 })
 
-test.each(storageKinds)(
+test.each(['memory', 'indexeddb'] as const)(
 	'%s KitScope preserves a matching fresh initial scope while Convex is loading',
 	async (kind) => {
 		const fixture = await testStorage(kind)

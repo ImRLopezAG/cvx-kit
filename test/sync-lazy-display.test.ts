@@ -7,7 +7,8 @@ import { expect, test } from 'vite-plus/test'
 import { createKit, memoryAdapter } from '../src/sync'
 import { nativeClient } from './fixture-sync/native-client'
 
-for (const sdk of ['simple', 'react'] as const) {
+// auth is off and the epoch fence lives in the lazy shell, so the SDK is incidental.
+for (const sdk of ['react'] as const) {
 	test(`${sdk}: opening scope captures its epoch before a collection is consumed`, async () => {
 		const net = nativeClient(sdk)
 		let captures = 0

@@ -21,7 +21,13 @@ function latencySummary(samples: readonly number[]) {
 	}
 }
 
-test('U6 source engine full v3 stress sequences match independent ordered ID hashes and duplicate output', async () => {
+// One relation-filter sequence scans the whole seed: about 13 s on a GitHub runner at any page
+// size, and 337 of the full matrix's 354 s. Each push runs every size for the other four shapes
+// and size 7 (6 to 211 pages) for the relation shapes. CVX_QUERYING_STRESS=full (nightly.yml)
+// runs every size for every shape.
+const full = process.env.CVX_QUERYING_STRESS === 'full'
+
+test(`U6 source engine ${full ? 'full' : 'reduced'} v3 stress sequences match independent ordered ID hashes and duplicate output`, async () => {
 	const started = performance.now()
 	const oracle = k
 		.object({
@@ -65,7 +71,7 @@ test('U6 source engine full v3 stress sequences match independent ordered ID has
 		createHash('sha256').update(JSON.stringify(values)).digest('hex')
 	for (const [name, filters] of Object.entries(cases))
 		for (const order of ['asc', 'desc'] as const)
-			for (const size of [1, 7, 25, 100]) {
+			for (const size of full || !('labels' in filters) ? [1, 7, 25, 100] : [7]) {
 				const caseStarted = performance.now()
 				const actual: string[] = []
 				const pageLatencies: number[] = []
@@ -145,6 +151,5 @@ test('U6 source engine full v3 stress sequences match independent ordered ID has
 			pageLatency: latencySummary(childPageLatencies),
 		}),
 	)
-	// The full matrix takes over twelve minutes on GitHub's shared Linux runners.
-	// Keep every oracle and duplicate-output assertion with a bounded CI allowance.
+	// The full matrix takes about six minutes on GitHub's shared Linux runners.
 }, 1800000)

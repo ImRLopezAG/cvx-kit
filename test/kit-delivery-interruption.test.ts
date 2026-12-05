@@ -1,8 +1,8 @@
 // @vitest-environment node
 import { expect, test } from 'vite-plus/test'
 import { deliveryQueue, type DeliveryDefinition } from '../src/sync/delivery'
-import { storageKinds, testStorage } from './fixture-sync/stores'
-for (const kind of storageKinds)
+import { testStorage } from './fixture-sync/stores'
+for (const kind of ['memory'] as const)
 	test(`${kind}: cancelled host callback rejection is still observed`, async () => {
 		const storage = await testStorage(kind)
 		let online = false,

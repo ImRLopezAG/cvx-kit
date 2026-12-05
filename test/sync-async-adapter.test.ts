@@ -132,14 +132,18 @@ test('a one-shot early retirement subscription failure is reported even if engin
 			return () => {}
 		},
 	}
-	const kit = createKit({ client: client(), scope: 'viewer', adapter: Promise.resolve(raw), channel })
+	const kit = createKit({
+		client: client(),
+		scope: 'viewer',
+		adapter: Promise.resolve(raw),
+		channel,
+	})
 	const onError = vi.fn()
 	const off = kit.subscribeScopeErrors(onError)
 	const rows = kit.collection({ id: 'rows', query })
 	try {
 		void rows.preload().catch(() => {})
-		await new Promise((resolve) => setTimeout(resolve, 30))
-		expect(subscriptions).toBeGreaterThan(1)
+		await expect.poll(() => subscriptions > 1 && onError.mock.calls.length > 0).toBe(true)
 		expect(onError).toHaveBeenCalledWith(failure)
 		expect(failure).toMatchObject({ code: 'CHANNEL_SUBSCRIBE_FAILED' })
 	} finally {
@@ -209,7 +213,7 @@ test('a one-shot early marker read failure reaches scope error subscribers', asy
 	const rows = kit.collection({ id: 'rows', query })
 	try {
 		void rows.preload().catch(() => {})
-		await new Promise((resolve) => setTimeout(resolve, 30))
+		await expect.poll(() => onError.mock.calls.length).toBeGreaterThan(0)
 		expect(pending).toHaveBeenCalled()
 		expect(onError).toHaveBeenCalledWith(failure)
 		expect(failure).toMatchObject({ code: 'PERSISTENCE_FAILED' })
@@ -218,44 +222,53 @@ test('a one-shot early marker read failure reaches scope error subscribers', asy
 	}
 })
 
-test.each([false, true])('failed early retirement attachment releases its acquired primary subscription once (rollback throws: %s)', async (rollbackThrows) => {
-	const raw = memoryAdapter()
-	const failure = new Error('early retirement attachment failed')
-	const cleanup = new Error('early primary rollback failed')
-	const primaryOff = vi.fn(() => {
-		if (rollbackThrows) throw cleanup
-	})
-	let retirements = 0
-	const kit = createKit({
-		client: client(),
-		scope: 'viewer',
-		adapter: Promise.resolve({
-			...raw,
-			channel: {
-				publish() {},
-				subscribe() {
-					if (++retirements === 1) throw failure
-					return () => {}
+test.each([false, true])(
+	'failed early retirement attachment releases its acquired primary subscription once (rollback throws: %s)',
+	async (rollbackThrows) => {
+		const raw = memoryAdapter()
+		const failure = new Error('early retirement attachment failed')
+		const cleanup = new Error('early primary rollback failed')
+		const primaryOff = vi.fn(() => {
+			if (rollbackThrows) throw cleanup
+		})
+		let retirements = 0
+		const kit = createKit({
+			client: client(),
+			scope: 'viewer',
+			adapter: Promise.resolve({
+				...raw,
+				channel: {
+					publish() {},
+					subscribe() {
+						if (++retirements === 1) throw failure
+						return () => {}
+					},
 				},
-			},
-		}),
-		channel: { publish() {}, subscribe: () => primaryOff },
-	})
-	const onError = vi.fn()
-	kit.subscribeScopeErrors(onError)
-	const rows = kit.collection({ id: 'rows', query })
-	try {
-		void rows.preload().catch(() => {})
-		await new Promise((resolve) => setTimeout(resolve, 30))
-		expect(primaryOff).toHaveBeenCalledTimes(1)
-		if (rollbackThrows) {
-			const reported = onError.mock.calls.map(([error]) => error).find((error) => error instanceof AggregateError)
-			expect(reported).toMatchObject({ code: 'CHANNEL_SUBSCRIBE_FAILED', errors: [failure, cleanup], cause: failure })
-		} else {
-			expect(onError).toHaveBeenCalledWith(failure)
-			expect(failure).toMatchObject({ code: 'CHANNEL_SUBSCRIBE_FAILED' })
+			}),
+			channel: { publish() {}, subscribe: () => primaryOff },
+		})
+		const onError = vi.fn()
+		kit.subscribeScopeErrors(onError)
+		const rows = kit.collection({ id: 'rows', query })
+		try {
+			void rows.preload().catch(() => {})
+			await expect.poll(() => onError.mock.calls.length).toBeGreaterThan(0)
+			expect(primaryOff).toHaveBeenCalledTimes(1)
+			if (rollbackThrows) {
+				const reported = onError.mock.calls
+					.map(([error]) => error)
+					.find((error) => error instanceof AggregateError)
+				expect(reported).toMatchObject({
+					code: 'CHANNEL_SUBSCRIBE_FAILED',
+					errors: [failure, cleanup],
+					cause: failure,
+				})
+			} else {
+				expect(onError).toHaveBeenCalledWith(failure)
+				expect(failure).toMatchObject({ code: 'CHANNEL_SUBSCRIBE_FAILED' })
+			}
+		} finally {
+			await kit.close().catch(() => {})
 		}
-	} finally {
-		await kit.close().catch(() => {})
-	}
-})
+	},
+)

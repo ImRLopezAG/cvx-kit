@@ -4,10 +4,11 @@ import { expect, test, vi } from 'vite-plus/test'
 import { makeFunctionReference } from 'convex/server'
 import { createKit, type KitClient } from '../src/sync'
 import { PersistenceUnavailableError } from '../src/sync/unavailable'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('storage:rows')
 const mutation = makeFunctionReference<'mutation', {}, null>('storage:write')
-test.each(storageKinds)(
+// The adapter call is mocked to fail, so each case needs only one real adapter underneath.
+test.each(['memory'] as const)(
 	'%s exposes storage-unavailable writes and clears it after recovery',
 	async (kind) => {
 		const fixture = await testStorage(kind)
@@ -56,7 +57,7 @@ test.each(storageKinds)(
 	},
 )
 
-test.each(storageKinds)(
+test.each(['indexeddb'] as const)(
 	'%s setScope verifies same and changed scope storage before success',
 	async (kind) => {
 		const fixture = await testStorage(kind)

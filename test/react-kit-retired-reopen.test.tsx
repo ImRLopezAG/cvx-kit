@@ -198,7 +198,9 @@ function fixture(sdk: 'simple' | 'react', paginated: boolean) {
 	}
 }
 
-for (const sdk of ['simple', 'react'] as const)
+// Healing is engine and KitScope state; provider auth on both SDKs is covered in
+// react-kit-async-confirmation, so these run on the React SDK only.
+for (const sdk of ['react'] as const)
 	for (const paginated of [false, true])
 		for (const scenario of ['grant partition', 'sign-in'] as const) {
 			const other = scenario === 'grant partition' ? 'A-prime' : 'B'
@@ -217,7 +219,7 @@ for (const sdk of ['simple', 'react'] as const)
 			}, 15_000)
 		}
 
-for (const sdk of ['simple', 'react'] as const)
+for (const sdk of ['react'] as const)
 	for (const paginated of [false, true])
 		test(`${sdk} ${paginated ? 'pages' : 'arrays'} retired A without activation stays hidden and reports once after confirmed preparation`, async () => {
 			const f = fixture(sdk, paginated)

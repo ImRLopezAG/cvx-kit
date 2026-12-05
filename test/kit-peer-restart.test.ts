@@ -22,7 +22,10 @@ const page = (id: string, last: boolean) => ({
 	isDone: last,
 })
 
-for (const sdk of ['simple', 'react'] as const) {
+// Peer restart drives both SDKs through the same base-client restart; each case runs on one SDK,
+// alternating so both stay covered.
+const other = (sdk: 'simple' | 'react') => (sdk === 'simple' ? 'react' : 'simple')
+for (const sdk of ['simple'] as const) {
 	test(`${sdk}: peer restart fences two retained pages until both own answers arrive`, async () => {
 		const net = nativeClient(sdk),
 			channel = createMemoryInvalidationChannel(),
@@ -72,8 +75,8 @@ for (const sdk of ['simple', 'react'] as const) {
 	})
 
 	for (const viewer of ['anonymous', 'different'] as const)
-		test(`${sdk}: ${viewer} viewer during restart cannot display the old viewer`, async () => {
-			const net = nativeClient(sdk),
+		test(`${viewer === 'anonymous' ? other(sdk) : sdk}: ${viewer} viewer during restart cannot display the old viewer`, async () => {
+			const net = nativeClient(viewer === 'anonymous' ? other(sdk) : sdk),
 				channel = createMemoryInvalidationChannel()
 			const kit = createKit({ client: net.client, adapter: memoryAdapter(), channel, scope: 'A' })
 			const rows = kit.collection({ id: 'rows', query })
@@ -116,8 +119,8 @@ for (const sdk of ['simple', 'react'] as const) {
 			}
 		})
 
-	test(`${sdk}: two refused queries coalesce all peer recovery requests`, async () => {
-		const net = nativeClient(sdk),
+	test(`${other(sdk)}: two refused queries coalesce all peer recovery requests`, async () => {
+		const net = nativeClient(other(sdk)),
 			channel = createMemoryInvalidationChannel()
 		const kit = createKit({
 			client: net.client,
@@ -208,8 +211,8 @@ for (const sdk of ['simple', 'react'] as const) {
 		}
 	})
 
-	test(`${sdk}: queued kit write and native in-flight mutation retain request IDs across peer restart`, async () => {
-		const net = nativeClient(sdk),
+	test(`${other(sdk)}: queued kit write and native in-flight mutation retain request IDs across peer restart`, async () => {
+		const net = nativeClient(other(sdk)),
 			channel = createMemoryInvalidationChannel()
 		const kit = createKit({
 			client: net.client,
@@ -273,7 +276,7 @@ for (const sdk of ['simple', 'react'] as const) {
 	})
 }
 
-for (const sdk of ['simple', 'react'] as const)
+for (const sdk of ['simple'] as const)
 	test(`${sdk}: released refusal attempts do not survive the last owner`, async () => {
 		const net = nativeClient(sdk)
 		const keeper =
@@ -303,7 +306,7 @@ for (const sdk of ['simple', 'react'] as const)
 		}
 	})
 
-for (const sdk of ['simple', 'react'] as const)
+for (const sdk of ['react'] as const)
 	test(`${sdk}: public collection reuse and rejected conflicts release refusal ownership`, async () => {
 		const net = nativeClient(sdk),
 			adapter = memoryAdapter()

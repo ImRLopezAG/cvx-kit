@@ -159,9 +159,14 @@ async function until(check, label) {
 /** Actual same-origin documents share IndexedDB and BroadcastChannel, never JS objects. */
 export async function phase29PlainQueryChecks({ browser, ready, saveEvidence }) {
 	const observations = []
-	for (const sdk of ['simple', 'react'])
-		for (const documents of [2, 4])
-			for (const scenario of ['plain-once', 'plain-persistent-online', 'plain-persistent-visible', 'structured']) {
+	// One cell per scenario (each a distinct retry path); SDK and document count rotate so each
+	// SDK meets one and several peers. Three documents is the smallest "more than one peer".
+	for (const [sdk, documents, scenario] of [
+		['simple', 2, 'plain-once'],
+		['react', 2, 'plain-persistent-online'],
+		['simple', 3, 'plain-persistent-visible'],
+		['react', 3, 'structured'],
+	]) {
 				const context = await browser.newContext(), pages = [], pageErrors = []
 				const name = 'phase29-plain-' + crypto.randomUUID()
 				const observation = { sdk, documents, scenario, name, checkpoints: [], pageErrors }

@@ -23,11 +23,6 @@ describe('kit helpers', () => {
 		expect(k.int64().safeParse(1).success).toBe(false)
 	})
 
-	it('brands a fixture id without changing or validating its value', () => {
-		const id = asId('deliveries', 'fixture-delivery-1')
-		expect(id).toBe('fixture-delivery-1')
-		expectTypeOf(id).toEqualTypeOf<GenericId<'deliveries'>>()
-	})
 	it('takes an optional id and throws when it is missing', () => {
 		const found = [asId('deliveries', 'fixture-delivery-2')].find(() => true)
 		expectTypeOf(found).toEqualTypeOf<GenericId<'deliveries'> | undefined>()

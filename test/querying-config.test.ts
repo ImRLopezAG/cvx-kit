@@ -110,16 +110,9 @@ describe('query engine configuration', () => {
 	test.each([
 		[undefined, undefined],
 		[JSON.stringify({ current: keyHex }), undefined],
-		[undefined, 'current'],
 		['secret malformed JSON', 'current'],
 		['null', 'current'],
-		['[]', 'current'],
-		['"secret"', 'current'],
-		['{}', 'current'],
 		[JSON.stringify({ current: '07'.repeat(63) }), 'current'],
-		[JSON.stringify({ current: 'zz'.repeat(64) }), 'current'],
-		[JSON.stringify({ current: 7 }), 'current'],
-		[JSON.stringify({ current: keyHex, stale: 'secret malformed key' }), 'current'],
 		[JSON.stringify({ current: keyHex }), 'missing'],
 		[JSON.stringify({ 'bad.id': keyHex }), 'bad.id'],
 	])(

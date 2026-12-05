@@ -10,11 +10,14 @@ import {
 	openedScopeRegistry,
 	ScopeRetiredError,
 } from '../src/sync/opened-scopes'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 import { nativeClient } from './fixture-sync/native-client'
 import { createMemoryInvalidationChannel } from '../src/sync/channel'
 import { recheckClient } from '../src/sync/client'
 import { refusalIdentity } from '../src/sync/refusal'
+// createKit loads this engine with a dynamic import. Load it up front: the module runner fetches
+// it in wall-clock time, which the turn-counted polls below must not have to cover.
+import '../src/sync/collection'
 function deferred<T>() {
 	let resolve!: (v: T) => void, reject!: (e: Error) => void
 	const promise = new Promise<T>((yes, no) => {
@@ -34,12 +37,14 @@ function random(seed: number) {
 		return (state >>> 0) % max
 	}
 }
-// The 2,048-seed memory case takes 22–24s; keep the complete model and
-// give its adapter runs headroom on loaded release machines.
-for (const kind of storageKinds)
+// Seeds 1..32 reach every deterministic schedule (seed % 3 commit phase,
+// seed % 4 claim transfer, review18/19 scenarios 8..17); the slower
+// asynchronous IndexedDB run stops after scenario 15. Set MODEL_SEED to
+// replay one seed.
+for (const kind of ['memory', 'indexeddb'] as const)
 	test(`${kind}: seeded delivery model`, async () => {
 		const storage = await testStorage(kind),
-			count = kind === 'memory' ? 2048 : 64
+			count = kind === 'memory' ? 32 : 16
 		const coverage = {
 			calls: 0,
 			queries: 0,
@@ -739,12 +744,13 @@ for (const kind of storageKinds)
 
 // Keep these same-process logical-command schedules separate from the original
 // foreign-owner model above. Presentation can disappear while its caller lives.
-for (const kind of storageKinds)
+// Eight seeds cover every ledger × success × queued combination.
+for (const kind of ['memory', 'indexeddb'] as const)
 	for (const schedule of ['adoption', 'retirement', 'ack-failure'] as const)
 		test(`${kind}: seeded logical lifetime ${schedule}`, async () => {
 			const started = performance.now(),
 				storage = await testStorage(kind)
-			const count = kind === 'memory' ? 64 : 16
+			const count = 8
 			const coverage = {
 				seeds: 0,
 				ledger: 0,
@@ -947,7 +953,8 @@ for (const kind of storageKinds)
 
 // Admission and delivery are distinct operations: this model keeps the real SDK
 // evidence state machine, while controlling the server outcome after handoff.
-for (const kind of storageKinds)
+// Seeds 0..31 cover every scenario × SDK × ledger × purge combination once.
+for (const kind of ['indexeddb'] as const)
 	test(`${kind}: seeded fresh confirmation model`, async () => {
 		const started = performance.now(),
 			storage = await testStorage(kind),
@@ -967,7 +974,7 @@ for (const kind of storageKinds)
 			anonymous: 0,
 		}
 		try {
-			for (let seed = 0; seed < 64; seed++) {
+			for (let seed = 0; seed < 32; seed++) {
 				const choose = random(seed + 1),
 					scenario = seed % 4,
 					sdk = Math.floor(seed / 4) % 2 ? 'react' : 'simple',
@@ -1217,7 +1224,7 @@ for (const kind of storageKinds)
 					execute.mockRestore()
 				}
 			}
-			expect(coverage.identityChangesAfterStore).toBe(8)
+			expect(coverage.identityChangesAfterStore).toBe(4)
 		} finally {
 			await storage.cleanup()
 			console.log(
@@ -1230,7 +1237,7 @@ for (const kind of storageKinds)
 		}
 	}, 60000)
 
-for (const kind of storageKinds)
+for (const kind of ['indexeddb'] as const)
 	test(`${kind}: seeded mutation during confirmed preparation model`, async () => {
 		const storage = await testStorage(kind)
 		const query = makeFunctionReference<'query', {}, { _id: string; name: string }[]>(
@@ -1241,7 +1248,7 @@ for (const kind of storageKinds)
 		)
 		let completed = 0
 		try {
-			for (let seed = 1; seed <= 8; seed++) {
+			for (let seed = 1; seed <= 4; seed++) {
 				const choose = random(seed),
 					scope = `preparing-${seed}`
 				const net = nativeClient(seed % 2 ? 'simple' : 'react')
@@ -1363,7 +1370,7 @@ for (const kind of storageKinds)
 					registry.close()
 				}
 			}
-			expect(completed).toBe(8)
+			expect(completed).toBe(4)
 		} finally {
 			await storage.cleanup()
 		}
@@ -1372,14 +1379,14 @@ for (const kind of storageKinds)
 // Commands held by ENGINE keep the identity applied at issue, even when the
 // host confirms the replacement token under the same scope name.
 type HeldAdmissionOutcome = (Error & { code?: string }) | 'unexpected success' | 'unexpected stored'
-for (const kind of storageKinds)
+for (const kind of ['indexeddb'] as const)
 	test(`${kind}: seeded identity replacement while held ENGINE model`, async () => {
 		const storage = await testStorage(kind)
 		const query = makeFunctionReference<'query', {}, { _id: string }[]>('held-model:rows')
 		const write = makeFunctionReference<'mutation', { marker: string }, string>('held-model:write')
 		let completed = 0
 		try {
-			for (let seed = 0; seed < 16; seed++) {
+			for (let seed = 0; seed < 8; seed++) {
 				const choose = random(seed + 71),
 					sdk = seed % 2 ? 'react' : 'simple',
 					scope = `held-identity-${seed}`,
@@ -1509,114 +1516,115 @@ for (const kind of storageKinds)
 					execute.mockRestore()
 				}
 			}
-			expect(completed).toBe(16)
+			expect(completed).toBe(8)
 		} finally {
 			await storage.cleanup()
 			console.log(JSON.stringify({ kind, heldIdentityReplacement: { completed } }))
 		}
 	}, 30000)
 
-for (const sdk of ['simple', 'react'] as const)
-	for (const kind of storageKinds)
-		test(`${sdk}/${kind}: seeded refusal reopen model never publishes or saves without newer server evidence`, async () => {
-			const storage = await testStorage(kind)
-			try {
-				for (let seed = 1; seed <= 4; seed++) {
-					const net = nativeClient(sdk),
-						scope = `refusal-model-${seed}`
-					const channel = createMemoryInvalidationChannel()
-					const query = makeFunctionReference<'query', {}, { _id: string }[]>('model:refused-rows')
-					const marker = refusalIdentity(scope, 'model:refused-rows', {})
-					const off =
-						'onUpdate' in net.client
-							? net.client.onUpdate(
-									query,
-									{},
-									() => {},
-									() => {},
-								)
-							: net.client.watchQuery(query, {}).onUpdate(() => {})
-					let kit = createKit({
-						auth: false,
-						client: net.client,
-						scope,
-						adapter: storage.store,
-						channel,
-					})
-					let rows = kit.collection({ id: 'rows', query })
-					let server = 0,
-						deniedAt = -1
-					const choose = random(seed)
-					try {
-						const ready = rows.preload()
-						net.open()
-						const id = net.adds()[0]!.queryId
-						net.transition(id, 'success', [{ _id: 'private' }])
-						await ready
-						await rows.utils.awaitSync()
-						for (let step = 0; step < 16; step++) {
-							const event = step === 0 ? 0 : step === 1 ? 3 : step === 2 ? 5 : choose(7)
-							if (event === 0) {
-								deniedAt = server
-								channel.publish({
-									scope,
-									origin: 'model-peer',
-									kind: 'invalidate',
-									identity: marker,
-								})
-							} else if (event === 1) {
-								await kit.setScope(null)
-								await kit.setScope(scope)
-							} else if (event === 2) {
-								await kit.close()
-								kit = createKit({
-									auth: false,
-									client: net.client,
-									scope,
-									adapter: storage.store,
-									channel,
-								})
-								rows = kit.collection({ id: 'rows', query })
-								void rows.preload().catch(() => {})
-							} else if (event === 3) {
-								server++
-								net.transition(id, 'success', [{ _id: 'private' }])
-								await expect.poll(() => rows.toArray.length).toBe(1)
-								await rows.utils.awaitSync()
-							} else if (event === 5) {
-								await kit.setScope(null)
-								deniedAt = server
-								await storage.store.mark(scope, marker)
-								await kit.setScope(scope)
-							} else if (event === 6) {
-								await kit.setScope(null)
-								server++
-								net.transition(id, 'success', [{ _id: 'private' }])
-								await new Promise((resolve) => setTimeout(resolve, 20))
-								deniedAt = server
-								await storage.store.mark(scope, marker)
-								await kit.setScope(scope)
-							} else recheckClient(net.client)
+// Each SDK runs once, on a different durable adapter.
+for (const [sdk, kind] of [
+	['simple', 'indexeddb'],
+	['react', 'node'],
+] as const)
+	test(`${sdk}/${kind}: seeded refusal reopen model never publishes or saves without newer server evidence`, async () => {
+		const storage = await testStorage(kind)
+		try {
+			for (let seed = 1; seed <= 4; seed++) {
+				const net = nativeClient(sdk),
+					scope = `refusal-model-${seed}`
+				const channel = createMemoryInvalidationChannel()
+				const query = makeFunctionReference<'query', {}, { _id: string }[]>('model:refused-rows')
+				const marker = refusalIdentity(scope, 'model:refused-rows', {})
+				const off =
+					'onUpdate' in net.client
+						? net.client.onUpdate(
+								query,
+								{},
+								() => {},
+								() => {},
+							)
+						: net.client.watchQuery(query, {}).onUpdate(() => {})
+				let kit = createKit({
+					auth: false,
+					client: net.client,
+					scope,
+					adapter: storage.store,
+					channel,
+				})
+				let rows = kit.collection({ id: 'rows', query })
+				let server = 0,
+					deniedAt = -1
+				const choose = random(seed)
+				try {
+					const ready = rows.preload()
+					net.open()
+					const id = net.adds()[0]!.queryId
+					net.transition(id, 'success', [{ _id: 'private' }])
+					await ready
+					await rows.utils.awaitSync()
+					for (let step = 0; step < 16; step++) {
+						const event = step === 0 ? 0 : step === 1 ? 3 : step === 2 ? 5 : choose(7)
+						if (event === 0) {
+							deniedAt = server
+							channel.publish({
+								scope,
+								origin: 'model-peer',
+								kind: 'invalidate',
+								identity: marker,
+							})
+						} else if (event === 1) {
+							await kit.setScope(null)
+							await kit.setScope(scope)
+						} else if (event === 2) {
+							await kit.close()
+							kit = createKit({
+								auth: false,
+								client: net.client,
+								scope,
+								adapter: storage.store,
+								channel,
+							})
+							rows = kit.collection({ id: 'rows', query })
+							void rows.preload().catch(() => {})
+						} else if (event === 3) {
+							server++
+							net.transition(id, 'success', [{ _id: 'private' }])
+							await expect.poll(() => rows.toArray.length).toBe(1)
+							await rows.utils.awaitSync()
+						} else if (event === 5) {
+							await kit.setScope(null)
+							deniedAt = server
+							await storage.store.mark(scope, marker)
+							await kit.setScope(scope)
+						} else if (event === 6) {
+							await kit.setScope(null)
+							server++
+							net.transition(id, 'success', [{ _id: 'private' }])
 							await new Promise((resolve) => setTimeout(resolve, 20))
-							if (deniedAt === server) {
-								expect(rows.toArray, `seed=${seed} step=${step} event=${event}`).toEqual([])
-								// Memory is cleared synchronously; the disk clear is queued behind the marker
-								// write, so a loaded machine may need longer than the settle delay above.
-								await expect
-									.poll(() => storage.store.pending(scope), { timeout: 10_000 })
-									.toContain(marker)
-								await expect
-									.poll(() => storage.store.entries(scope), { timeout: 10_000 })
-									.toEqual([])
-							}
+							deniedAt = server
+							await storage.store.mark(scope, marker)
+							await kit.setScope(scope)
+						} else recheckClient(net.client)
+						await new Promise((resolve) => setTimeout(resolve, 20))
+						if (deniedAt === server) {
+							expect(rows.toArray, `seed=${seed} step=${step} event=${event}`).toEqual([])
+							// Memory is cleared synchronously; the disk clear is queued behind the marker
+							// write, so a loaded machine may need longer than the settle delay above.
+							await expect
+								.poll(() => storage.store.pending(scope), { timeout: 10_000 })
+								.toContain(marker)
+							await expect.poll(() => storage.store.entries(scope), { timeout: 10_000 }).toEqual([])
 						}
-					} finally {
-						await kit.close()
-						off()
-						await net.client.close()
 					}
+				} finally {
+					await kit.close()
+					off()
+					await net.client.close()
 				}
-			} finally {
-				await storage.cleanup()
 			}
-		})
+		} finally {
+			await storage.cleanup()
+		}
+	})

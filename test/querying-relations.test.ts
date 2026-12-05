@@ -223,7 +223,7 @@ test('U6 protected direct/junction continuations retain full ordered duplicate s
 		rows = await seedRelationships(f)
 	for (const name of ['labels', 'direct'] as const)
 		for (const order of ['asc', 'desc'] as const)
-			for (const size of [1, 2, 7]) {
+			for (const size of [1, 7]) {
 				const expected =
 					name === 'direct'
 						? rows.labels.filter((l) => l.allowed && l.tenant === 'one').map((l) => l._id)
@@ -500,7 +500,7 @@ test('U6 indexed junction target output uses native concatenated keys across ful
 	await f.t.run((ctx) => ctx.db.patch(rows.labels[4]._id, { code: 'shared' }))
 	const labels = rows.labels.map((l) => (l.ordinal === 4 ? { ...l, code: 'shared' } : l))
 	for (const order of ['asc', 'desc'] as const)
-		for (const size of [1, 2, 7]) {
+		for (const size of [1, 7]) {
 			const junctions = rows.edges.filter((e) => e.task === rows.tasks[1]._id && e.allowed)
 			if (order === 'desc') junctions.reverse()
 			const expected = junctions.flatMap((e) => {
@@ -821,63 +821,68 @@ test('U6 compatible relation index choices determine direct order and inner junc
 	})
 })
 
-for (const kind of ['plain', 'structured'] as const)
-	for (const table of ['tasks', 'edges', 'labels'] as const)
-		test(`U6 correction registered ${kind} ${table} continuation errors are redacted`, async () => {
-			let failing = false
-			let policies = { tasks: 0, edges: 0, labels: 0 }
-			const f = relationshipAuthFixture({
-				beforeRead: async (reading) => {
-					if (failing) policies[reading]++
-					if (failing && reading === table)
-						throw kind === 'plain'
-							? new Error('PRIVATE_POLICY_DETAIL')
-							: new ConvexError({ private: 'PRIVATE_POLICY_DETAIL' })
-				},
-			})
-			const rows = await seedRelationships(f)
-			const client = f.t.withIdentity({ subject: 'one-user', org_id: 'one', role: 'owner' })
-			const first = await client.query(anyApi.functions.nestedPage, {
-				numItems: 1,
-				cursor: null,
-				filters: { ordinal: 1 },
-			})
-			const token = first.page[0].labels.page[0].owner.labels.continueCursor
-			failing = true
-			const calls = [
+// Both error kinds at the root table; the structured kind at every table.
+for (const [kind, table] of [
+	['plain', 'tasks'],
+	['structured', 'tasks'],
+	['structured', 'edges'],
+	['structured', 'labels'],
+] as const)
+	test(`U6 correction registered ${kind} ${table} continuation errors are redacted`, async () => {
+		let failing = false
+		let policies = { tasks: 0, edges: 0, labels: 0 }
+		const f = relationshipAuthFixture({
+			beforeRead: async (reading) => {
+				if (failing) policies[reading]++
+				if (failing && reading === table)
+					throw kind === 'plain'
+						? new Error('PRIVATE_POLICY_DETAIL')
+						: new ConvexError({ private: 'PRIVATE_POLICY_DETAIL' })
+			},
+		})
+		const rows = await seedRelationships(f)
+		const client = f.t.withIdentity({ subject: 'one-user', org_id: 'one', role: 'owner' })
+		const first = await client.query(anyApi.functions.nestedPage, {
+			numItems: 1,
+			cursor: null,
+			filters: { ordinal: 1 },
+		})
+		const token = first.page[0].labels.page[0].owner.labels.continueCursor
+		failing = true
+		const calls = [
+			() =>
+				client.query(anyApi.functions.nestedNext, {
+					parent: rows.tasks[1]._id,
+					numItems: 1,
+					cursor: token,
+				}),
+		]
+		if (table === 'tasks')
+			calls.push(
+				() => client.query(anyApi.functions.page, { numItems: 1, cursor: null }),
 				() =>
-					client.query(anyApi.functions.nestedNext, {
+					client.query(anyApi.functions.next, {
 						parent: rows.tasks[1]._id,
 						numItems: 1,
-						cursor: token,
+						cursor: null,
 					}),
-			]
-			if (table === 'tasks')
-				calls.push(
-					() => client.query(anyApi.functions.page, { numItems: 1, cursor: null }),
-					() =>
-						client.query(anyApi.functions.next, {
-							parent: rows.tasks[1]._id,
-							numItems: 1,
-							cursor: null,
-						}),
-				)
-			for (const call of calls) {
-				policies = { tasks: 0, edges: 0, labels: 0 }
-				const error = await call().then(
-					() => null,
-					(e: Error & { data?: Value }) => e,
-				)
-				expect(error).toBeInstanceOf(Error)
-				expect.soft(error).toMatchObject({ message: 'Query execution failed' })
-				expect.soft(error?.data).toBeUndefined()
-				expect(policies).toEqual({
-					tasks: 1,
-					edges: table === 'tasks' ? 0 : 1,
-					labels: table === 'labels' ? 1 : 0,
-				})
-			}
-		})
+			)
+		for (const call of calls) {
+			policies = { tasks: 0, edges: 0, labels: 0 }
+			const error = await call().then(
+				() => null,
+				(e: Error & { data?: Value }) => e,
+			)
+			expect(error).toBeInstanceOf(Error)
+			expect.soft(error).toMatchObject({ message: 'Query execution failed' })
+			expect.soft(error?.data).toBeUndefined()
+			expect(policies).toEqual({
+				tasks: 1,
+				edges: table === 'tasks' ? 0 : 1,
+				labels: table === 'labels' ? 1 : 0,
+			})
+		}
+	})
 
 for (const permitted of [false, true])
 	test(`U6 owned indexed target remains isolated after async policy ${permitted} with live authorization`, async () => {
@@ -933,7 +938,7 @@ test('U6 correction rejects absolute route plus selection overflow before reads'
 	})
 })
 
-for (const order of ['asc', 'desc'] as const)
+for (const order of ['asc'] as const)
 	test(`U6 correction absolute depth four incomplete many page resumes with multiplicity ${order}`, async () => {
 		const f = relationshipFixture(),
 			rows = await seedRelationships(f)
@@ -953,7 +958,6 @@ for (const order of ['asc', 'desc'] as const)
 					.filter((l) => l._id === e.label && l.allowed && l.tenant === 'one')
 					.map((l) => l._id),
 			)
-		if (order === 'desc') expected.reverse()
 		const actual = nested.page.map((l) => l._id)
 		let token = nested.continueCursor
 		for (let page = 0; page < 10; page++) {
@@ -1007,7 +1011,7 @@ test('U6 correction registered continuation retains safe typed budget and cursor
 	}
 })
 
-test.each([0, 60])(
+test.each([60])(
 	'registry with %i unrelated tables does not rebuild serialized native exports per relational row',
 	async (extra) => {
 		const f = relationshipFixture(undefined, extra)

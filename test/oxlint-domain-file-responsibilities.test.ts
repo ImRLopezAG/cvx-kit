@@ -13,12 +13,17 @@ const tester = new RuleTester({
 })
 
 tester.run('domain-file-responsibilities accepts Zod Mini', rules['domain-file-responsibilities'], {
-	valid: ['rules', 'queries', 'schema', 'table', 'contracts', 'constants'].flatMap((role) =>
-		['zod', 'zod/v4', 'zod/mini', 'zod/v4-mini'].map((source) => ({
-			filename: resolve(`convex/domain/orders/${role}.ts`),
-			code: `import * as z from '${source}'; export const name = z.string()`,
-		})),
-	),
+	// Every role for one Zod entry, and every Zod entry for one role.
+	valid: [
+		...['rules', 'queries', 'schema', 'table', 'contracts', 'constants'].map((role) => [
+			role,
+			'zod/mini',
+		]),
+		...['zod', 'zod/v4', 'zod/v4-mini'].map((source) => ['rules', source]),
+	].map(([role, source]) => ({
+		filename: resolve(`convex/domain/orders/${role}.ts`),
+		code: `import * as z from '${source}'; export const name = z.string()`,
+	})),
 	invalid: [
 		{
 			filename: resolve('convex/domain/orders/contracts.ts'),

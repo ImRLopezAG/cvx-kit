@@ -95,13 +95,18 @@ test('rapid superseded scopes do not subscribe', async () => {
 import { vi } from 'vite-plus/test'
 import { createKit } from '../src/sync'
 import { nativeClient } from './fixture-sync/native-client'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
 const savedKey = (scope: string) =>
 	JSON.stringify([1, scope, 'collection', 'scope:rows', 'rows', null, '', '{}', true])
-for (const sdk of ['simple', 'react'] as const) {
-	test.each(storageKinds)(
+// The kit drives storage through the shared adapter contract (proved per adapter in test/sync-*);
+// each matrix keeps both SDKs or both arms once and spreads the adapters across them.
+for (const [sdk, kinds] of [
+	['simple', ['indexeddb']],
+	['react', ['node']],
+] as const) {
+	test.each(kinds)(
 		`${sdk} %s module scope rotation preserves queues without cross-viewer delivery`,
 		async (kind) => {
 			const fixture = await testStorage(kind)
@@ -212,7 +217,7 @@ for (const sdk of ['simple', 'react'] as const) {
 	)
 }
 
-test.each(storageKinds)(
+test.each(['indexeddb'] as const)(
 	'%s supersession during a slow restore never opens the superseded scope',
 	async (kind) => {
 		const fixture = await testStorage(kind)
@@ -289,8 +294,11 @@ test('release then reacquire remains switchable', async () => {
 	}
 })
 
-for (const failTeardown of [false, true])
-	test.each(storageKinds)(
+for (const [failTeardown, kinds] of [
+	[false, ['memory']],
+	[true, ['expo']],
+] as const)
+	test.each(kinds)(
 		`%s switching hides old write arguments through ${failTeardown ? 'failed' : 'slow'} teardown`,
 		async (kind) => {
 			const fixture = await testStorage(kind)
@@ -389,8 +397,11 @@ for (const failTeardown of [false, true])
 		},
 	)
 
-for (const retryScope of ['b', 'c'])
-	test.each(storageKinds)(
+for (const [retryScope, kinds] of [
+	['b', ['node']],
+	['c', ['memory']],
+] as const)
+	test.each(kinds)(
 		`%s failed scope switch recovers into ${retryScope} without moving old work`,
 		async (kind) => {
 			const fixture = await testStorage(kind)

@@ -74,62 +74,50 @@ test('a browser without cross-tab messaging rejects instead of silently dropping
 	}
 })
 
-test.each([
-	'read',
-	'write',
-	'remove',
-	'purge',
-	'entries',
-	'mark',
-	'pending',
-	'markerVersions',
-	'unmark',
-] as const)('IndexedDB %s rejects its deadline and cannot commit later', async (operation) => {
-	const indexedDB = new IDBFactory(),
-		name = crypto.randomUUID()
-	const driver = await indexedDbAdapter({ indexedDB, name, operationTimeoutMs: 20 })
-	const request = indexedDB.open(name)
-	const other = await new Promise<IDBDatabase>((resolve) => {
-		request.onsuccess = () => resolve(request.result)
-	})
-	const blocker = other.transaction('scopes', 'readwrite')
-	let hold = true
-	const keep = () => {
-		const read = blocker.objectStore('scopes').get('s')
-		read.onsuccess = () => {
-			if (hold) keep()
-		}
-	}
-	keep()
-	try {
-		const call = () =>
-			operation === 'write'
-				? driver.write('s', 'k', 'late')
-				: operation === 'purge' ||
-					  operation === 'entries' ||
-					  operation === 'pending' ||
-					  operation === 'markerVersions'
-					? driver[operation]('s')
-					: driver[operation]('s', 'k')
-		const result = await Promise.race([
-			call().then(
-				() => 'resolved',
-				(error) => error,
-			),
-			new Promise((resolve) => setTimeout(() => resolve('hung'), 100)),
-		])
-		expect(result).toMatchObject({ reason: 'timeout' })
-	} finally {
-		hold = false
-		await new Promise<void>((resolve) => {
-			blocker.oncomplete = () => resolve()
+// Every snapshot operation shares one deadline-bound transaction runner; one row writes rows and
+// one writes markers, which are what must not commit late.
+test.each(['write', 'mark'] as const)(
+	'IndexedDB %s rejects its deadline and cannot commit later',
+	async (operation) => {
+		const indexedDB = new IDBFactory(),
+			name = crypto.randomUUID()
+		const driver = await indexedDbAdapter({ indexedDB, name, operationTimeoutMs: 20 })
+		const request = indexedDB.open(name)
+		const other = await new Promise<IDBDatabase>((resolve) => {
+			request.onsuccess = () => resolve(request.result)
 		})
-		expect(await driver.entries('s')).toEqual([])
-		expect(await driver.pending('s')).toEqual([])
-		other.close()
-		await driver.close()
-	}
-})
+		const blocker = other.transaction('scopes', 'readwrite')
+		let hold = true
+		const keep = () => {
+			const read = blocker.objectStore('scopes').get('s')
+			read.onsuccess = () => {
+				if (hold) keep()
+			}
+		}
+		keep()
+		try {
+			const call = () =>
+				operation === 'write' ? driver.write('s', 'k', 'late') : driver.mark('s', 'k')
+			const result = await Promise.race([
+				call().then(
+					() => 'resolved',
+					(error) => error,
+				),
+				new Promise((resolve) => setTimeout(() => resolve('hung'), 100)),
+			])
+			expect(result).toMatchObject({ reason: 'timeout' })
+		} finally {
+			hold = false
+			await new Promise<void>((resolve) => {
+				blocker.oncomplete = () => resolve()
+			})
+			expect(await driver.entries('s')).toEqual([])
+			expect(await driver.pending('s')).toEqual([])
+			other.close()
+			await driver.close()
+		}
+	},
+)
 
 test('a timed-out refusal marker remains failed in the session ledger until recovery', async () => {
 	const { kitCollection } = await import('../src/sync')
@@ -194,7 +182,9 @@ test('a timed-out refusal marker remains failed in the session ledger until reco
 			await rows.utils.retryPersistence()
 			expect(rows.utils.getState().persistenceError).toBeUndefined()
 			expect(await driver.entries('s')).toEqual([])
-			expect(await driver.pending('s')).toContain('refusal:' + JSON.stringify(['s', 'tasks:list', {}]))
+			expect(await driver.pending('s')).toContain(
+				'refusal:' + JSON.stringify(['s', 'tasks:list', {}]),
+			)
 			// Persistence recovers independently; close retains its original outcome.
 			await expect(rows.utils.close()).rejects.toBe(firstCloseError)
 			await driver.close()

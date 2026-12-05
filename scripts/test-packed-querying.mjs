@@ -30,6 +30,8 @@ const env = {
 	TMPDIR: '/tmp',
 	CI: '1',
 }
+// Push CI runs a reduced runtime matrix; nightly.yml sets CVX_QUERYING_STRESS=full.
+const fullStress = process.env.CVX_QUERYING_STRESS === 'full'
 const sourceHead =
 	process.env.CVX_PACKED_SOURCE_HEAD ??
 	execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, env, encoding: 'utf8' }).trim()
@@ -55,12 +57,12 @@ function files(directory, boundary = directory) {
 		return entry.isDirectory() ? files(path, boundary) : [path]
 	})
 }
-function run(command, args, cwd, label) {
+function run(command, args, cwd, label, extraEnv = {}) {
 	const started = performance.now()
 	try {
 		const output = execFileSync(command, args, {
 			cwd,
-			env,
+			env: { ...env, ...extraEnv },
 			encoding: 'utf8',
 			stdio: 'pipe',
 			timeout: 1200000,
@@ -233,7 +235,11 @@ for (const [label, convex, helpers, convexTest] of [
 		`${label}-colocated-tests`,
 	)
 	check('node', ['--import', './register.mjs', 'search.ts'], fixture, `${label}-search`)
-	check('node', ['--import', './register.mjs', 'runtime.ts'], fixture, `${label}-runtime`)
+	// The minimum peers prove the same packed engine runs on older Convex; one relation sequence suffices.
+	const stress = fullStress ? 'full' : label === 'current' ? 'reduced' : 'minimal'
+	check('node', ['--import', './register.mjs', 'runtime.ts'], fixture, `${label}-runtime`, {
+		CVX_QUERYING_STRESS: stress,
+	})
 	check('node', ['--import', './register.mjs', 'focused.ts'], fixture, `${label}-focused`)
 }
 const after = sourceHashes()
@@ -241,5 +247,8 @@ writeFileSync(join(proof, 'source-after.json'), JSON.stringify(after, null, 2))
 assert.deepEqual(after, before, 'source must stay fixed during packed verification')
 writeFileSync(join(proof, 'failures.json'), JSON.stringify(failures, null, 2))
 assert.equal(failures.length, 0, `Packed proof failures retained at ${proof}`)
-writeFileSync(join(proof, 'SUCCESS'), 'Both strict packed peers and full runtime stress passed.\n')
+writeFileSync(
+	join(proof, 'SUCCESS'),
+	`Both strict packed peers and ${fullStress ? 'full' : 'reduced'} runtime stress passed.\n`,
+)
 console.log(`Packed querying complete. Evidence retained at ${proof}`)

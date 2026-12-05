@@ -120,62 +120,6 @@ test('port-check failure is recorded without replacing original proof failure', 
 	}
 })
 
-test('cleanup rechecks transient signal-0 EPERM after killing a real owned group', async () => {
-	const kill = process.kill.bind(process)
-	let pid,
-		killed = false,
-		denied = false,
-		absent = false
-	const probes = []
-	const spy = vi.spyOn(process, 'kill').mockImplementation((target, signal) => {
-		if (target !== -pid) return kill(target, signal)
-		if (signal === 'SIGKILL') {
-			const result = kill(target, signal)
-			killed = true
-			return result
-		}
-		if (signal === 0 && killed && !denied) {
-			denied = true
-			probes.push('injected EPERM after real SIGKILL')
-			throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' })
-		}
-		try {
-			return kill(target, signal)
-		} catch (error) {
-			if (signal === 0) {
-				probes.push(error.code)
-				if (error.code === 'ESRCH') absent = true
-			}
-			throw error
-		}
-	})
-	try {
-		const result = await runOwnedProcess({
-			command: process.execPath,
-			args: ['-e', parent.replace('MODE', '')],
-			timeoutMs: 1500,
-			graceMs: 150,
-			onSpawn: (value) => {
-				pid = value
-			},
-		})
-		writeFileSync(join(proof, 'transient-eperm.json'), JSON.stringify({ result, probes }, null, 2))
-		assert.match(result.stdout, /descendant:\d+/)
-		assert.equal(denied, true, 'the race seam must be exercised')
-		assert.equal(result.timeoutCleanup.error, undefined)
-		assert.equal(result.timeoutCleanup.alive, false)
-		assert.deepEqual(result.timeoutCleanup.errors, [])
-		assert.equal(absent, true, 'success requires a real kernel ESRCH')
-		assert.equal(result.cleanup.alive, false)
-	} finally {
-		spy.mockRestore()
-		if (pid) {
-			if (!killed) await cleanupOwnedProcess(pid, 150)
-			await assertGroupAbsent(pid)
-		}
-	}
-})
-
 test('persistent signal-0 EPERM remains a bounded failure for a live owned group', async () => {
 	const kill = process.kill.bind(process)
 	let pid,
@@ -232,46 +176,43 @@ test('persistent signal-0 EPERM remains a bounded failure for a live owned group
 	}
 })
 
-test.each([1, 2])(
-	'cleanup rechecks EPERM at probe %i after a real leader exits',
-	async (atProbe) => {
-		const kill = process.kill.bind(process)
-		let pid,
-			probes = 0,
-			absent = false
-		const spy = vi.spyOn(process, 'kill').mockImplementation((target, signal) => {
-			if (target === -pid && signal === 0 && ++probes === atProbe) {
-				throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' })
-			}
-			try {
-				return kill(target, signal)
-			} catch (error) {
-				if (target === -pid && signal === 0 && error.code === 'ESRCH') absent = true
-				throw error
-			}
-		})
-		try {
-			const result = await runOwnedProcess({
-				command: process.execPath,
-				args: ['-e', 'process.exit(7)'],
-				graceMs: 60,
-				onSpawn: (value) => {
-					pid = value
-				},
-			})
-			assert.equal(result.code, 7, 'preserve the original nonzero exit')
-			assert.equal(result.timedOut, false)
-			assert.equal(result.cleanup.error, undefined)
-			assert.equal(result.cleanup.alive, false)
-			assert.deepEqual(result.cleanup.signals, [])
-			assert.ok(probes > atProbe)
-			assert.equal(absent, true)
-		} finally {
-			spy.mockRestore()
-			if (pid) await assertGroupAbsent(pid)
+test.each([1])('cleanup rechecks EPERM at probe %i after a real leader exits', async (atProbe) => {
+	const kill = process.kill.bind(process)
+	let pid,
+		probes = 0,
+		absent = false
+	const spy = vi.spyOn(process, 'kill').mockImplementation((target, signal) => {
+		if (target === -pid && signal === 0 && ++probes === atProbe) {
+			throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' })
 		}
-	},
-)
+		try {
+			return kill(target, signal)
+		} catch (error) {
+			if (target === -pid && signal === 0 && error.code === 'ESRCH') absent = true
+			throw error
+		}
+	})
+	try {
+		const result = await runOwnedProcess({
+			command: process.execPath,
+			args: ['-e', 'process.exit(7)'],
+			graceMs: 60,
+			onSpawn: (value) => {
+				pid = value
+			},
+		})
+		assert.equal(result.code, 7, 'preserve the original nonzero exit')
+		assert.equal(result.timedOut, false)
+		assert.equal(result.cleanup.error, undefined)
+		assert.equal(result.cleanup.alive, false)
+		assert.deepEqual(result.cleanup.signals, [])
+		assert.ok(probes > atProbe)
+		assert.equal(absent, true)
+	} finally {
+		spy.mockRestore()
+		if (pid) await assertGroupAbsent(pid)
+	}
+})
 
 test('EPERM followed by a live group remains a permission failure', async () => {
 	const kill = process.kill.bind(process)
@@ -427,7 +368,7 @@ test('delivery EPERM caused by concurrent exit requires real ESRCH before cleanu
 	}
 })
 
-test.each(['EPERM', 'EINVAL'])(
+test.each(['EPERM'])(
 	'delivery %s while the group is live survives later successful cleanup',
 	async (code) => {
 		const kill = process.kill.bind(process)

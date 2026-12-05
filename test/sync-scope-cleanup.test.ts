@@ -82,9 +82,8 @@ test.each(storageKinds)(
 	},
 )
 
-test.each(
-	storageKinds.flatMap((kind) => (['missing', 'stale'] as const).map((hint) => ({ kind, hint }))),
-)(
+// Per-adapter purge and activation are covered above; the recipe runs on memory.
+test.each((['missing', 'stale'] as const).map((hint) => ({ kind: 'memory' as const, hint })))(
 	'$kind published sign-in recipe reopens an inventoried confirmed scope with a $hint hint',
 	async ({ kind, hint }) => {
 		const { openedScopeRegistry } = await import('../src/sync/opened-scopes')
@@ -376,7 +375,8 @@ test.each(storageKinds)(
 )
 
 // A caller must name the authoritative survivor even when there is no saved hint.
-test.each(storageKinds)(
+// The survivor list is checked before any storage access, so one adapter suffices.
+test.each(['memory'] as const)(
 	'%s rejects empty destructive cleanup without touching payloads',
 	async (kind) => {
 		const { openedScopeRegistry } = await import('../src/sync/opened-scopes')

@@ -6,34 +6,38 @@ import { createKit, memoryAdapter } from '../src/sync'
 import { nativeClient } from './fixture-sync/native-client'
 
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('lifecycle:rows')
-for (const sdk of ['simple', 'react'] as const)
-	for (const action of ['pending', 'switch', 'purge'] as const)
-		test(`${sdk} a subscriber can mount during ${action} before the first sync`, async () => {
-			const net = nativeClient(sdk)
-			const kit = createKit({ client: net.client, adapter: memoryAdapter(), scope: 'A' })
-			const rows = kit.collection({ id: 'rows', query })
-			let off: (() => void) | undefined
-			const dependent = createLiveQueryCollection((q) => q.from({ row: rows }))
-			try {
-				const leaving =
-					action === 'purge' ? kit.purge() : kit.setScope(action === 'pending' ? null : 'B')
-				void leaving.catch(() => {})
-				expect(() => {
-					const subscription = dependent.subscribeChanges(() => {})
-					off = () => subscription.unsubscribe()
-				}).not.toThrow()
-				expect(rows.status).not.toBe('crashed')
-				await leaving
-				expect(dependent.status).not.toBe('crashed')
-			} finally {
-				off?.()
-				await kit.close().catch(() => {})
-				net.open()
-				await net.client.close()
-			}
-		})
+// Lifecycle handoffs are the kit's; each case runs on one SDK, alternating.
+for (const [sdk, action] of [
+	['simple', 'pending'],
+	['react', 'switch'],
+	['simple', 'purge'],
+] as const)
+	test(`${sdk} a subscriber can mount during ${action} before the first sync`, async () => {
+		const net = nativeClient(sdk)
+		const kit = createKit({ client: net.client, adapter: memoryAdapter(), scope: 'A' })
+		const rows = kit.collection({ id: 'rows', query })
+		let off: (() => void) | undefined
+		const dependent = createLiveQueryCollection((q) => q.from({ row: rows }))
+		try {
+			const leaving =
+				action === 'purge' ? kit.purge() : kit.setScope(action === 'pending' ? null : 'B')
+			void leaving.catch(() => {})
+			expect(() => {
+				const subscription = dependent.subscribeChanges(() => {})
+				off = () => subscription.unsubscribe()
+			}).not.toThrow()
+			expect(rows.status).not.toBe('crashed')
+			await leaving
+			expect(dependent.status).not.toBe('crashed')
+		} finally {
+			off?.()
+			await kit.close().catch(() => {})
+			net.open()
+			await net.client.close()
+		}
+	})
 
-for (const sdk of ['simple', 'react'] as const)
+for (const sdk of ['react'] as const)
 	test(`${sdk} async confirmed preparation never marks a first empty visit ready`, async () => {
 		const net = nativeClient(sdk)
 		const stopHook =
@@ -88,32 +92,35 @@ for (const sdk of ['simple', 'react'] as const)
 		}
 	})
 
-for (const sdk of ['simple', 'react'] as const)
-	for (const close of ['kit', 'utils', 'release'] as const)
-		test(`${sdk} mounting after terminal ${close}.close rejects the closed handle`, async () => {
-			const net = nativeClient(sdk)
-			const kit = createKit({ client: net.client, scope: 'A' })
-			const rows = kit.collection({ id: 'rows', query })
-			try {
-				await (close === 'kit'
-					? kit.close()
-					: close === 'utils'
-						? rows.utils.close()
-						: rows.utils.release())
-				if (close !== 'kit') {
-					await kit.setScope('B')
-					expect(kit.collection({ id: 'rows', query })).not.toBe(rows)
-				}
-				const dependent = createLiveQueryCollection((q) => q.from({ row: rows }))
-				expect(() => dependent.subscribeChanges(() => {})).toThrow('Collection is closed')
-			} finally {
-				await kit.close().catch(() => {})
-				net.open()
-				await net.client.close()
+for (const [sdk, close] of [
+	['simple', 'kit'],
+	['react', 'utils'],
+	['simple', 'release'],
+] as const)
+	test(`${sdk} mounting after terminal ${close}.close rejects the closed handle`, async () => {
+		const net = nativeClient(sdk)
+		const kit = createKit({ client: net.client, scope: 'A' })
+		const rows = kit.collection({ id: 'rows', query })
+		try {
+			await (close === 'kit'
+				? kit.close()
+				: close === 'utils'
+					? rows.utils.close()
+					: rows.utils.release())
+			if (close !== 'kit') {
+				await kit.setScope('B')
+				expect(kit.collection({ id: 'rows', query })).not.toBe(rows)
 			}
-		})
+			const dependent = createLiveQueryCollection((q) => q.from({ row: rows }))
+			expect(() => dependent.subscribeChanges(() => {})).toThrow('Collection is closed')
+		} finally {
+			await kit.close().catch(() => {})
+			net.open()
+			await net.client.close()
+		}
+	})
 
-for (const sdk of ['simple', 'react'] as const)
+for (const sdk of ['react'] as const)
 	test(`${sdk} repeated loading handoffs replace the producer rather than coalesce reloads`, async () => {
 		const net = nativeClient(sdk)
 		const kit = createKit({ client: net.client, scope: 'A' })

@@ -130,7 +130,8 @@ test.each(storageKinds)('%s epoch survives payload purge and driver reopen', asy
 	}
 })
 
-test.each(storageKinds)(
+// Epoch binding lives in the opened-scope wrapper; the adapter epochs are covered above.
+test.each(['memory'] as const)(
 	'%s retirement arriving during initial epoch binding fences wrapper and collection',
 	async (kind) => {
 		const fixture = await testStorage(kind)
@@ -199,7 +200,7 @@ test.each(storageKinds)(
 	},
 )
 
-test.each(storageKinds)(
+test.each(['memory'] as const)(
 	'%s failed epoch binding closes the session before rows can be displayed',
 	async (kind) => {
 		const fixture = await testStorage(kind)

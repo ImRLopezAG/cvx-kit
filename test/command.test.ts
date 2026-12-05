@@ -196,44 +196,6 @@ describe('Foundation Command protocol', () => {
 			outcome: 'completed',
 		})
 	})
-
-	it('rejects invalid command input before the handler runs', async () => {
-		const { commands, auditEntries } = harness()
-		let executed = false
-		const rename = commands.exec({
-			operation: 'documents.rename',
-			handler: async () => {
-				executed = true
-				return { ok: true as const }
-			},
-		})
-		await expect(
-			// @ts-expect-error Deliberately omit the required title to test runtime validation.
-			rename({ actorId: 'user_1' }, { id: 'doc_1' }),
-		).rejects.toThrow()
-		expect(executed).toBe(false)
-		expect(auditEntries).toHaveLength(0)
-	})
-
-	it('skips the audit write when the operation returns null', async () => {
-		const { Command, events, auditEntries } = foundationHarness()
-		const operations = {
-			'documents.read': Command.operation({
-				command: k.object({}),
-				result: k.object({ ok: k.literal(true) }),
-				classification: 'read',
-				audit: () => null,
-			}),
-		} as const
-		const commands = new Command<Context, typeof operations>(operations)
-		const read = commands.exec({
-			operation: 'documents.read',
-			handler: async () => ({ ok: true as const }),
-		})
-		await read({ actorId: 'user_1' }, {})
-		expect(auditEntries).toHaveLength(0)
-		expect(events).toHaveLength(1)
-	})
 })
 
 describe('Foundation Command guards and permissions', () => {

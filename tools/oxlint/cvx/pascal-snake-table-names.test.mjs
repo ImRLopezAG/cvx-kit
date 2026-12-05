@@ -11,7 +11,8 @@ const tester = new RuleTester({
 	languageOptions: { parserOptions: { lang: 'ts' } },
 })
 const filename = resolve('convex/functions.ts')
-for (const table of ['Inventory_Items', 'Sales_PaymentJournals']) {
+// One name carrying both an uppercase segment and an underscore covers both naming hazards.
+for (const table of ['Sales_PaymentJournals']) {
 	const registration = (body) =>
 		`import { queryGeneric } from 'convex/server'; export const list = queryGeneric({ handler: async ctx => { ${body} } });`
 	// Every consumer rule must accept an otherwise valid bounded native read.

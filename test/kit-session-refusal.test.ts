@@ -8,139 +8,144 @@ import { storageKinds, testStorage } from './fixture-sync/stores'
 
 const query = makeFunctionReference<'query', {}, { _id: string; name: string }[]>('rows:list')
 const mutation = makeFunctionReference<'mutation', {}, null>('rows:write')
-for (const kind of storageKinds) {
-	for (const timing of ['before first rows', 'before prediction', 'after prediction'] as const)
-		test(`${kind}: refusal ${timing} skips only its prediction and write sends`, async () => {
-			const storage = await testStorage(kind)
-			const listeners: {
-				yes: (rows: { _id: string; name: string }[]) => void
-				no: (error: Error) => void
-			}[] = []
-			let calls = 0
-			let answer!: () => void
-			const client: KitClient = {
-				onUpdate(_r, _a, yes, no) {
-					listeners.push({ yes, no: no! })
-					return Object.assign(() => {}, { unsubscribe() {}, getCurrentValue: () => undefined })
-				},
-				query: async (ref) => {
-					// SAFETY: both registered fixture queries return this exact row shape.
-					return [{ _id: 'one', name: 'server' }] as FunctionReturnType<typeof ref>
-				},
-				mutation: async (ref) => {
-					calls++
-					await new Promise<void>((r) => {
-						answer = r
-					})
-					// SAFETY: the sole registered fixture mutation returns null.
-					return null as FunctionReturnType<typeof ref>
-				},
-			}
-			const other = kitCollection({
-				id: 'other',
-				scope: 'session',
-				client,
-				adapter: storage.store,
-				query: makeFunctionReference<'query', {}, { _id: string; name: string }[]>('rows:other'),
-			})
-			const source = kitCollection({
-				id: 'source',
-				scope: 'session',
-				client,
-				adapter: storage.store,
-				query,
-				mutations: {
-					write: {
-						mutation,
-						optimistic(_args, tx) {
-							tx.update('one', (row) => {
-								row.name = 'hidden'
-							})
-							tx.in(other).update('one', (row) => {
-								row.name = 'predicted'
-							})
-						},
+// The refusal and session-hold decisions are the kit's; each row runs on one adapter, rotated.
+// The hold persistence and legacy-hold migration tests below stay on every adapter.
+for (const [kind, timing] of [
+	['memory', 'before first rows'],
+	['node', 'before prediction'],
+	['indexeddb', 'after prediction'],
+] as const)
+	test(`${kind}: refusal ${timing} skips only its prediction and write sends`, async () => {
+		const storage = await testStorage(kind)
+		const listeners: {
+			yes: (rows: { _id: string; name: string }[]) => void
+			no: (error: Error) => void
+		}[] = []
+		let calls = 0
+		let answer!: () => void
+		const client: KitClient = {
+			onUpdate(_r, _a, yes, no) {
+				listeners.push({ yes, no: no! })
+				return Object.assign(() => {}, { unsubscribe() {}, getCurrentValue: () => undefined })
+			},
+			query: async (ref) => {
+				// SAFETY: both registered fixture queries return this exact row shape.
+				return [{ _id: 'one', name: 'server' }] as FunctionReturnType<typeof ref>
+			},
+			mutation: async (ref) => {
+				calls++
+				await new Promise<void>((r) => {
+					answer = r
+				})
+				// SAFETY: the sole registered fixture mutation returns null.
+				return null as FunctionReturnType<typeof ref>
+			},
+		}
+		const other = kitCollection({
+			id: 'other',
+			scope: 'session',
+			client,
+			adapter: storage.store,
+			query: makeFunctionReference<'query', {}, { _id: string; name: string }[]>('rows:other'),
+		})
+		const source = kitCollection({
+			id: 'source',
+			scope: 'session',
+			client,
+			adapter: storage.store,
+			query,
+			mutations: {
+				write: {
+					mutation,
+					optimistic(_args, tx) {
+						tx.update('one', (row) => {
+							row.name = 'hidden'
+						})
+						tx.in(other).update('one', (row) => {
+							row.name = 'predicted'
+						})
 					},
 				},
-			})
-			try {
-				void other.preload()
-				void source.preload()
-				listeners[0]!.yes([{ _id: 'one', name: 'original' }])
-				if (timing !== 'before first rows') {
-					listeners[1]!.yes([{ _id: 'one', name: 'original' }])
-					await source.utils.awaitSync()
-				}
-				await other.utils.awaitSync()
-				if (timing !== 'after prediction') listeners[1]!.no(new ConvexError({ code: 'FORBIDDEN' }))
-				const write = source.mutations.write()
-				void write.catch(() => {})
-				await expect.poll(() => calls).toBe(1)
-				if (timing === 'after prediction') listeners[1]!.no(new ConvexError({ code: 'FORBIDDEN' }))
-				expect(source.toArray).toEqual([])
-				expect(other.toArray[0]?.name).toBe('predicted')
-				expect(source.utils.getWriteState().held).toBe(false)
-				expect(source.utils.getWriteState().predictionErrors).toEqual([])
-				answer()
-				await write
-			} finally {
-				await source.utils.close()
-				await storage.cleanup()
-			}
+			},
 		})
-	for (const code of [
-		'FORBIDDEN',
-		'VALIDATION',
-		'BUSINESS',
-		'SESSION_EXPIRED',
-		'UNAUTHENTICATED',
-		'AUTH_OVERRIDE',
-	])
-		test(`${kind}: mutation ${code} only holds when host classifies session refusal`, async () => {
-			const storage = await testStorage(kind)
-			let calls = 0
-			const client: KitClient = {
-				onUpdate(_r, _a, yes) {
-					queueMicrotask(() => yes([]))
-					return Object.assign(() => {}, { unsubscribe() {}, getCurrentValue: () => undefined })
-				},
-				mutation: async () => {
-					calls++
-					throw new ConvexError({ code: code === 'AUTH_OVERRIDE' ? 'UNAUTHENTICATED' : code })
-				},
+		try {
+			void other.preload()
+			void source.preload()
+			listeners[0]!.yes([{ _id: 'one', name: 'original' }])
+			if (timing !== 'before first rows') {
+				listeners[1]!.yes([{ _id: 'one', name: 'original' }])
+				await source.utils.awaitSync()
 			}
-			const c = kitCollection({
-				id: 'source',
-				scope: code,
-				client,
-				adapter: storage.store,
-				query,
-				isSessionRefusal:
-					code === 'SESSION_EXPIRED'
-						? () => true
-						: code === 'AUTH_OVERRIDE'
-							? () => false
-							: undefined,
-				mutations: { write: mutation },
-			})
-			try {
+			await other.utils.awaitSync()
+			if (timing !== 'after prediction') listeners[1]!.no(new ConvexError({ code: 'FORBIDDEN' }))
+			const write = source.mutations.write()
+			void write.catch(() => {})
+			await expect.poll(() => calls).toBe(1)
+			if (timing === 'after prediction') listeners[1]!.no(new ConvexError({ code: 'FORBIDDEN' }))
+			expect(source.toArray).toEqual([])
+			expect(other.toArray[0]?.name).toBe('predicted')
+			expect(source.utils.getWriteState().held).toBe(false)
+			expect(source.utils.getWriteState().predictionErrors).toEqual([])
+			answer()
+			await write
+		} finally {
+			await source.utils.close()
+			await storage.cleanup()
+		}
+	})
+// FORBIDDEN stands for every application code (VALIDATION, BUSINESS, ...): one non-session path.
+for (const [kind, code] of [
+	['expo', 'FORBIDDEN'],
+	['memory', 'SESSION_EXPIRED'],
+	['node', 'UNAUTHENTICATED'],
+	['indexeddb', 'AUTH_OVERRIDE'],
+] as const)
+	test(`${kind}: mutation ${code} only holds when host classifies session refusal`, async () => {
+		const storage = await testStorage(kind)
+		let calls = 0
+		const client: KitClient = {
+			onUpdate(_r, _a, yes) {
+				queueMicrotask(() => yes([]))
+				return Object.assign(() => {}, { unsubscribe() {}, getCurrentValue: () => undefined })
+			},
+			mutation: async () => {
+				calls++
+				throw new ConvexError({ code: code === 'AUTH_OVERRIDE' ? 'UNAUTHENTICATED' : code })
+			},
+		}
+		const c = kitCollection({
+			id: 'source',
+			scope: code,
+			client,
+			adapter: storage.store,
+			query,
+			isSessionRefusal:
+				code === 'SESSION_EXPIRED'
+					? () => true
+					: code === 'AUTH_OVERRIDE'
+						? () => false
+						: undefined,
+			mutations: { write: mutation },
+		})
+		try {
+			await expect(c.mutations.write()).rejects.toThrow()
+			await expect.poll(() => c.utils.getWriteState().failed.length).toBe(1)
+			expect(c.utils.getWriteState().held).toBe(
+				code === 'SESSION_EXPIRED' || code === 'UNAUTHENTICATED',
+			)
+			const saved = await storage.store.outbox!(code, (state) => state)
+			if (code === 'SESSION_EXPIRED' || code === 'UNAUTHENTICATED')
+				expect(saved.holdCause).toBe('mutation')
+			else {
 				await expect(c.mutations.write()).rejects.toThrow()
-				await expect.poll(() => c.utils.getWriteState().failed.length).toBe(1)
-				expect(c.utils.getWriteState().held).toBe(
-					code === 'SESSION_EXPIRED' || code === 'UNAUTHENTICATED',
-				)
-				const saved = await storage.store.outbox!(code, (state) => state)
-				if (code === 'SESSION_EXPIRED' || code === 'UNAUTHENTICATED')
-					expect(saved.holdCause).toBe('mutation')
-				else {
-					await expect(c.mutations.write()).rejects.toThrow()
-					expect(calls).toBe(2)
-				}
-			} finally {
-				await c.utils.close()
-				await storage.cleanup()
+				expect(calls).toBe(2)
 			}
-		})
+		} finally {
+			await c.utils.close()
+			await storage.cleanup()
+		}
+	})
+for (const kind of storageKinds) {
 	test(`${kind}: a new manual hold survives restart until explicit resume`, async () => {
 		const storage = await testStorage(kind)
 		const open = () =>

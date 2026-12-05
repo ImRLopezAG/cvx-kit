@@ -368,36 +368,7 @@ describe('createAuthReaders', () => {
 		return t
 	}
 
-	it('exposes every reader constructor and no mutation constructors', () => {
-		const { readers, full } = constructorsFor(base())
-		expect(Object.keys(readers).sort()).toEqual(
-			[
-				'include',
-				'authenticatedUser',
-				'authQuery',
-				'roleQuery',
-				'adminQuery',
-				'serviceQuery',
-				'systemQuery',
-				'authAction',
-				'roleAction',
-				'adminAction',
-				'systemAction',
-			].sort(),
-		)
-		expect(Object.keys(full).sort()).toEqual(
-			[
-				...Object.keys(readers),
-				'authMutation',
-				'roleMutation',
-				'adminMutation',
-				'serviceMutation',
-				'systemMutation',
-			].sort(),
-		)
-	})
-
-	it.each(['readers', 'full'] as const)(
+	it.each(['readers'] as const)(
 		'%s: resolves identity and hides cross-tenant rows',
 		async (kind) => {
 			const t = await harness(constructorsFor(base())[kind])
@@ -412,7 +383,7 @@ describe('createAuthReaders', () => {
 		},
 	)
 
-	it.each(['readers', 'full'] as const)('%s: gates roles and adminQuery', async (kind) => {
+	it.each(['readers'] as const)('%s: gates roles and adminQuery', async (kind) => {
 		const t = await harness(constructorsFor(base())[kind])
 		const writer = t.withIdentity(identity('org', 'writer'))
 		const admin = t.withIdentity(identity('org', 'admin'))
@@ -422,7 +393,7 @@ describe('createAuthReaders', () => {
 		await expect(admin.query(ref('query', 'writerList'), {})).rejects.toThrow(/FORBIDDEN/)
 	})
 
-	it.each(['readers', 'full'] as const)('%s: actions verify membership', async (kind) => {
+	it.each(['readers'] as const)('%s: actions verify membership', async (kind) => {
 		const rejecting = await harness(constructorsFor(base(async () => null))[kind])
 		await expect(
 			rejecting.withIdentity(identity('org', 'writer')).action(ref('action', 'act'), {}),

@@ -22,10 +22,11 @@ const key = JSON.stringify([
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 const pause = (ms = 0) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 for (const sdk of ['simple', 'react'] as const)
-	for (const delay of [0, 1, 30, 200])
+	// 0 ms settles before the network answer and 30 ms after it; longer delays take the same path.
+	for (const delay of [0, 30])
 		for (const networkDelay of [0, 10])
-			test(`${sdk} real provider async beforeScope ${delay}ms network ${networkDelay}ms survives 20 warm loads`, async () => {
-				for (let iteration = 0; iteration < 20; iteration++) {
+			test(`${sdk} real provider async beforeScope ${delay}ms network ${networkDelay}ms survives 3 warm loads`, async () => {
+				for (let iteration = 0; iteration < 3; iteration++) {
 					const net = nativeClient(sdk),
 						adapter = memoryAdapter()
 					// SAFETY: sdk selects the actual React client in the cast branch; the simple client is adapted through public setAuth.

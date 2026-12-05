@@ -7,15 +7,19 @@ import { testKit } from '../src/sync/testing'
 import type { DeliveryWrite } from '../src/sync/delivery'
 import { refusalIdentity } from '../src/sync/refusal'
 import { nativeClient } from './fixture-sync/native-client'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('rows:private')
 const mutation = makeFunctionReference<'mutation', {}, null>('rows:write')
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
 const key = (scope: string) =>
 	JSON.stringify([1, scope, 'collection', 'rows:private', 'private', null, '', '{}', true])
-for (const sdk of ['simple', 'react'] as const)
-	test.each(storageKinds)(
+// Every adapter once, SDK alternating.
+for (const [sdk, kinds] of [
+	['simple', ['memory', 'indexeddb']],
+	['react', ['node', 'expo']],
+] as const)
+	test.each(kinds)(
 		`${sdk} %s host gate isolates pending auth and reopens confirmed viewers`,
 		async (kind) => {
 			const fixture = await testStorage(kind),

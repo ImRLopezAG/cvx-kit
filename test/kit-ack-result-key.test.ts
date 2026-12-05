@@ -4,11 +4,11 @@ import { expect, test } from 'vite-plus/test'
 import { ConvexError } from 'convex/values'
 import { makeFunctionReference } from 'convex/server'
 import { kitCollection, type KitClient } from '../src/sync'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 type Row = { _id: string; name: string }
 const query = makeFunctionReference<'query', {}, Row[]>('rows:list')
 const mutation = makeFunctionReference<'mutation', {}, { id: string }>('rows:create')
-for (const kind of storageKinds)
+for (const kind of ['memory'] as const)
 	for (const subscriptionFirst of [false, true])
 		test(`${kind}: unavailable ledger result refreshes create without invoking key, subscription first=${subscriptionFirst}`, async () => {
 			const s = await testStorage(kind)

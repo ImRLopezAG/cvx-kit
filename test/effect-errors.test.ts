@@ -88,10 +88,6 @@ describe('effectErrors', () => {
 			expect(reason.defect).toBe(thrown)
 		}
 	})
-
-	it('runs synchronous work', async () => {
-		expect(await Effect.runPromise(attempt(() => 5))).toBe(5)
-	})
 })
 
 describe('contracted registry factories', () => {

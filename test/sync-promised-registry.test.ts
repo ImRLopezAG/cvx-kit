@@ -12,7 +12,7 @@ import {
 } from '../src/sync'
 import { indexedDbAdapter } from '../src/sync/browser'
 import { bindScopePersistence } from '../src/sync/opened-scopes'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('registry:rows')
 const client: KitClient = {
@@ -59,7 +59,8 @@ test('unused pending registry kit closes without opening IndexedDB', async () =>
 	expect(open).not.toHaveBeenCalled()
 })
 
-test.each(storageKinds)(
+// The fence is the epoch-bound wrapper; per-adapter epochs are covered in sync-scope-epoch.
+test.each(['memory'] as const)(
 	'%s promised registries retain atomic retirement fences after purge and reactivation',
 	async (kind) => {
 		const fixture = await testStorage(kind)

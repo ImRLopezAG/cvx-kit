@@ -14,7 +14,7 @@ import {
 } from 'convex/server'
 import { v } from 'convex/values'
 import { kitCollection, type KitClient, type KitMutationOptions } from '../src/sync'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 import { transport } from './fixture-sync/transport'
 
 type Row = { _id: string; name: string }
@@ -49,7 +49,8 @@ const typedOptions: KitMutationOptions<typeof createRef, Row> = {
 }
 void typedOptions
 
-for (const kind of storageKinds)
+// Key swapping is engine logic; memory plus one asynchronous durable store check the cached bytes.
+for (const kind of ['memory', 'indexeddb'] as const)
 	for (const order of ['subscription-first', 'result-first'] as const)
 		for (const bare of [false, true])
 			test(`${kind}: ${order}, ${bare ? 'bare id' : 'object result'} swaps insert-then-update predictions across list and loaded pages`, async () => {
@@ -160,7 +161,7 @@ for (const kind of storageKinds)
 				}
 			})
 
-for (const kind of storageKinds)
+for (const kind of ['memory'] as const)
 	test(`${kind}: overlapping creates preserve the first confirmed row while the next result is pending`, async () => {
 		const storage = await testStorage(kind)
 		const db = convexTest(schema, {
@@ -220,7 +221,7 @@ for (const kind of storageKinds)
 		}
 	})
 
-for (const kind of storageKinds)
+for (const kind of ['memory'] as const)
 	for (const order of ['subscription-first', 'result-first'] as const)
 		test(`${kind}: ${order} rebases a surviving dependent onto the confirmed server identity`, async () => {
 			const storage = await testStorage(kind)

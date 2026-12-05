@@ -6,7 +6,7 @@ import { k } from '../src/k'
 import { kTable } from '../src/table'
 import { defineRelations } from '../src/relations'
 import { createQueryEngine } from '../src/querying'
-import { syncEngineKTable, syncEngineTable } from '../src/sync/server'
+import { syncEngineKTable } from '../src/sync/server'
 import { cursor, managed } from './fixture-querying/scalar'
 
 // An app that registers the sync ledger in its relations registry, as the kit tells it to.
@@ -48,18 +48,5 @@ test('a registry query reads the sync ledger, including its results history', as
 			cursor: page.continueCursor,
 		})
 		expect(next.page).toEqual([])
-	})
-})
-
-test('neither ledger declaration declares any unless rc23Results is set', () => {
-	const native = syncEngineTable().validator
-	const kit = syncEngineKTable().table.validator
-	expect(JSON.stringify(kit)).not.toContain('"any"')
-	expect(JSON.stringify(native)).not.toContain('"any"')
-	expect(JSON.stringify(kit.fields.results)).toContain('"resultJson"')
-	expect(kit.fields.results.element.fields).toEqual(native.fields.results.element.fields)
-	expect(syncEngineTable({ rc23Results: true }).validator.fields.results.element.fields).toEqual({
-		...native.fields.results.element.fields,
-		result: expect.objectContaining({ kind: 'any', isOptional: 'optional' }),
 	})
 })

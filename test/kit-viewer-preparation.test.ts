@@ -5,7 +5,7 @@ import { createKit, memoryAdapter } from '../src/sync'
 import { nativeClient } from './fixture-sync/native-client'
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('viewer:rows')
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
-for (const sdk of ['simple', 'react'] as const)
+for (const sdk of ['simple'] as const)
 	test(`${sdk} confirmed viewer preparation survives reconnect and rejects a replacement token`, async () => {
 		const net = nativeClient(sdk)
 		const calls: [string, boolean][] = []

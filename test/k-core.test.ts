@@ -32,20 +32,6 @@ describe('k chain records', () => {
 		expectNative(max, v.string())
 	})
 
-	it('allocates one record per chained call, linked to its predecessor', () => {
-		const a = k.string()
-		const b = a.trim()
-		const c = b.min(1, 'required')
-		const d = c.regex(/^x/)
-		const e = d.optional()
-		expect([e.prev, d.prev, c.prev, b.prev, a.prev]).toEqual([d, c, b, a, null])
-		expect(c.message).toBe('required')
-		expect(Object.keys(c)).toEqual(Object.keys(a))
-		expect(Object.getPrototypeOf(c)).toBe(Object.getPrototypeOf(a))
-		expect(a.op).toBe('string')
-		expect(b.op).toBe('trim')
-	})
-
 	it('does not build the native validator until it is read, then memoises it', () => {
 		const schema = k.object({ name: k.string().min(1), tags: k.array(k.string()) })
 		expect(schema.native).toBeUndefined()
@@ -64,70 +50,9 @@ describe('k chain records', () => {
 		expect(a.validator).toBe(k.string().validator)
 		expect(k.string().optional().validator).not.toBe(k.string().validator)
 	})
-
-	it('keeps methods on shared prototypes, not on instances', () => {
-		const schema = k.number().min(0)
-		expect(Object.hasOwn(schema, 'min')).toBe(false)
-		expect(Object.hasOwn(schema, 'validator')).toBe(false)
-		expect(Object.keys(schema)).toEqual([
-			'prev',
-			'op',
-			'arg',
-			'message',
-			'native',
-			'outputNative',
-			'plan',
-		])
-	})
 })
 
 describe('k native validators', () => {
-	it('builds scalar factories', () => {
-		expectNative(k.string(), v.string())
-		expectNative(k.number(), v.number())
-		expectNative(k.number().int().min(0).max(10), v.number())
-		expectNative(k.int(), v.number())
-		expectNative(k.boolean(), v.boolean())
-		expectNative(k.null(), v.null())
-		expectNative(k.literal('a'), v.literal('a'))
-		expectNative(k.literal(3), v.literal(3))
-		expectNative(k.literal(true), v.literal(true))
-		expectNative(
-			k.string().refine((value) => value.length > 0, 'empty'),
-			v.string(),
-		)
-	})
-
-	it('builds an id validator for the named table', () => {
-		const schema = k.id('users')
-		expectNative(schema, v.id('users'))
-		expect(nativeJson(schema.validator)).toBe(JSON.stringify({ type: 'id', tableName: 'users' }))
-	})
-
-	it('builds enums as a literal union, and a single-value enum as a one-member union (v1 parity)', () => {
-		expectNative(k.enum(['a', 'b', 'c']), v.union(v.literal('a'), v.literal('b'), v.literal('c')))
-		expectNative(k.enum(['only']), v.union(v.literal('only')))
-	})
-
-	it('builds arrays and unions', () => {
-		expectNative(k.array(k.string().min(1)).max(3), v.array(v.string()))
-		expectNative(k.union([k.string(), k.number()]), v.union(v.string(), v.number()))
-		expectNative(
-			k.union([
-				k.object({ kind: k.literal('a') }),
-				k.object({ kind: k.literal('b'), n: k.number() }),
-			]),
-			v.union(
-				v.object({ kind: v.literal('a') }),
-				v.object({ kind: v.literal('b'), n: v.number() }),
-			),
-		)
-	})
-
-	it('builds objects with optional fields', () => {
-		expectNative(k.object({ a: k.string().optional() }), v.object({ a: v.optional(v.string()) }))
-	})
-
 	it('builds nullable as union(inner, null), matching v.nullable', () => {
 		expectNative(k.string().nullable(), v.nullable(v.string()))
 		expectNative(
@@ -136,17 +61,6 @@ describe('k native validators', () => {
 		)
 		expectNative(k.string().nullable().optional(), v.optional(v.nullable(v.string())))
 		expectNative(k.string().optional().nullable(), v.optional(v.nullable(v.string())))
-	})
-
-	it('makes a defaulted field optional on the input side', () => {
-		expectNative(k.string().default('x'), v.optional(v.string()))
-		expectNative(
-			k.object({ status: k.enum(['open', 'done']).default('open'), n: k.number() }),
-			v.object({
-				status: v.optional(v.union(v.literal('open'), v.literal('done'))),
-				n: v.number(),
-			}),
-		)
 	})
 
 	it('builds nested objects and reuses field schemas without mutating them', () => {

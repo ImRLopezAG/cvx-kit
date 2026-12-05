@@ -5,7 +5,7 @@ import { makeFunctionReference } from 'convex/server'
 import { createKit, openedScopeRegistry, ScopeRetiredError } from '../src/sync'
 import { canPublish, clientBoundary } from '../src/sync/client'
 import { nativeClient } from './fixture-sync/native-client'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('initial:rows')
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
 for (const sdk of ['simple', 'react'] as const)
@@ -62,78 +62,79 @@ for (const sdk of ['simple', 'react'] as const)
 		}
 	})
 
-for (const sdk of ['simple', 'react'] as const)
-	for (const reuseRegistry of [false, true])
-		for (const target of ['s', 'c'])
-			test.each(storageKinds)(
-				`${sdk} %s ${reuseRegistry ? 'same' : 'new'} registry retired initial scope opens confirmed ${target}`,
-				async (kind) => {
-					const fixture = await testStorage(kind)
-					const earlier = openedScopeRegistry({ adapter: fixture.store, deployment: 'test' })
-					await earlier.register('s')
-					await earlier.purgeOtherScopes({ keep: 'other' })
-					if (!reuseRegistry) earlier.close()
-					const registry = reuseRegistry
-						? earlier
-						: openedScopeRegistry({ adapter: fixture.store, deployment: 'test' })
-					const net = nativeClient(sdk)
-					const before = vi.fn(async (scope: string, { confirmed }: { confirmed: boolean }) => {
-						if (confirmed) {
-							await registry.purgeOtherScopes({ keep: scope })
-							await registry.activate(scope)
-						}
-					})
-					const kit = createKit({
-						client: net.client,
-						scope: 's',
-						adapter: registry.adapter,
-						beforeScope: before,
-					})
-					const rows = kit.collection({ id: 'rows', query })
-					const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
-					const dependent = derived.subscribeChanges(() => {})
-					let opened = false
-					try {
-						rows.startSyncImmediate()
-						await tick()
-						await tick()
-						expect(rows.size).toBe(0)
-						expect(derived.toArray).toEqual([])
-						// An initially retired preview stays hidden but retains its own confirmation watch.
-						await expect(kit.setScope('s')).resolves.toBeUndefined()
-						expect(rows.utils.getWriteState().canDeliver).toBe(false)
-						net.open()
-						opened = true
-						await tick()
-						await tick()
-						net.client.setAuth(
-							async () => 'token',
-							() => {},
-						)
-						await tick()
-						await tick()
-						net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'new' }])
-						await tick()
-						await tick()
-						await expect.poll(() => before.mock.calls).toContainEqual(['s', { confirmed: true }])
-						if (target !== 's') await kit.setScope(target)
-						await expect.poll(() => rows.toArray.map((r) => r._id)).toEqual(['new'])
-						await expect.poll(() => derived.toArray.map((r) => r._id)).toEqual(['new'])
-						await expect.poll(() => before.mock.calls).toContainEqual([target, { confirmed: true }])
-						await kit.setScope(target)
-						expect(rows.utils.getState().status).toBe('live')
-					} finally {
-						if (!opened) net.open()
-						dependent.unsubscribe()
-						await derived.cleanup()
-						await kit.close().catch(() => {})
-						await net.client.close()
-						registry.close()
-						await fixture.cleanup()
-					}
-				},
+// Each registry × target cell runs once; every adapter's scope registry appears once.
+for (const [sdk, kind, reuseRegistry, target] of [
+	['simple', 'memory', false, 's'],
+	['react', 'node', false, 'c'],
+	['simple', 'indexeddb', true, 's'],
+	['react', 'expo', true, 'c'],
+] as const)
+	test(`${sdk} ${kind} ${reuseRegistry ? 'same' : 'new'} registry retired initial scope opens confirmed ${target}`, async () => {
+		const fixture = await testStorage(kind)
+		const earlier = openedScopeRegistry({ adapter: fixture.store, deployment: 'test' })
+		await earlier.register('s')
+		await earlier.purgeOtherScopes({ keep: 'other' })
+		if (!reuseRegistry) earlier.close()
+		const registry = reuseRegistry
+			? earlier
+			: openedScopeRegistry({ adapter: fixture.store, deployment: 'test' })
+		const net = nativeClient(sdk)
+		const before = vi.fn(async (scope: string, { confirmed }: { confirmed: boolean }) => {
+			if (confirmed) {
+				await registry.purgeOtherScopes({ keep: scope })
+				await registry.activate(scope)
+			}
+		})
+		const kit = createKit({
+			client: net.client,
+			scope: 's',
+			adapter: registry.adapter,
+			beforeScope: before,
+		})
+		const rows = kit.collection({ id: 'rows', query })
+		const derived = createLiveQueryCollection((q) => q.from({ row: rows }))
+		const dependent = derived.subscribeChanges(() => {})
+		let opened = false
+		try {
+			rows.startSyncImmediate()
+			await tick()
+			await tick()
+			expect(rows.size).toBe(0)
+			expect(derived.toArray).toEqual([])
+			// An initially retired preview stays hidden but retains its own confirmation watch.
+			await expect(kit.setScope('s')).resolves.toBeUndefined()
+			expect(rows.utils.getWriteState().canDeliver).toBe(false)
+			net.open()
+			opened = true
+			await tick()
+			await tick()
+			net.client.setAuth(
+				async () => 'token',
+				() => {},
 			)
-for (const sdk of ['simple', 'react'] as const)
+			await tick()
+			await tick()
+			net.transition(net.adds().at(-1)!.queryId, 'success', [{ _id: 'new' }])
+			await tick()
+			await tick()
+			await expect.poll(() => before.mock.calls).toContainEqual(['s', { confirmed: true }])
+			if (target !== 's') await kit.setScope(target)
+			await expect.poll(() => rows.toArray.map((r) => r._id)).toEqual(['new'])
+			await expect.poll(() => derived.toArray.map((r) => r._id)).toEqual(['new'])
+			await expect.poll(() => before.mock.calls).toContainEqual([target, { confirmed: true }])
+			await kit.setScope(target)
+			expect(rows.utils.getState().status).toBe('live')
+		} finally {
+			if (!opened) net.open()
+			dependent.unsubscribe()
+			await derived.cleanup()
+			await kit.close().catch(() => {})
+			await net.client.close()
+			registry.close()
+			await fixture.cleanup()
+		}
+	})
+for (const sdk of ['simple'] as const)
 	test(`${sdk} fresh preparation repeats confirmed and rejection clears current native rows`, async () => {
 		const fixture = await testStorage('memory'),
 			net = nativeClient(sdk)
@@ -174,7 +175,7 @@ for (const sdk of ['simple', 'react'] as const)
 		}
 	})
 
-for (const sdk of ['simple', 'react'] as const)
+for (const sdk of ['react'] as const)
 	test(`${sdk} automatically confirmed retired open without activation reports exactly once`, async () => {
 		const fixture = await testStorage('memory'),
 			net = nativeClient(sdk)

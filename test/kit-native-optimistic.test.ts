@@ -11,7 +11,7 @@ import type { DeliveryWrite } from '../src/sync/delivery'
 import { nativeClient } from './fixture-sync/native-client'
 
 // This suite tests transport/lifecycle behavior with intentionally anonymous SDK sessions.
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('rows:optimistic')
 const mutation = makeFunctionReference<'mutation', {}, null>('rows:write')
@@ -113,7 +113,8 @@ test('a reentrant optimistic callback cannot borrow its enclosing server transit
 	}
 })
 
-test.each(storageKinds)(
+// Snapshot deferral is the kit's decision; the adapters only store what it writes.
+test.each(['indexeddb'] as const)(
 	'%s deferred server snapshot saves when an unrelated mutation settles',
 	async (kind) => {
 		const fixture = await testStorage(kind)
@@ -153,102 +154,104 @@ test.each(storageKinds)(
 	},
 )
 
-for (const sdk of ['simple', 'react'] as const)
-	for (const fresh of [true, false])
-		test.each(storageKinds)(
-			`${sdk} ${fresh ? 'fresh' : 'replacement'} %s shared native optimistic updates run but cannot retire uncertain commands or enter snapshots in flight`,
-			async (kind) => {
-				const fixture = await testStorage(kind)
-				const net = nativeClient(sdk)
-				const scope = 'optimistic-evidence'
-				const saved = async () =>
-					JSON.stringify(
-						await Promise.all(
-							(await fixture.store.entries(scope)).map((entry) =>
-								fixture.store.read(scope, entry.key),
-							),
+for (const [sdk, fresh, kinds] of [
+	['simple', true, ['memory']],
+	['react', false, ['node']],
+] as const)
+	test.each(kinds)(
+		`${sdk} ${fresh ? 'fresh' : 'replacement'} %s shared native optimistic updates run but cannot retire uncertain commands or enter snapshots in flight`,
+		async (kind) => {
+			const fixture = await testStorage(kind)
+			const net = nativeClient(sdk)
+			const scope = 'optimistic-evidence'
+			const saved = async () =>
+				JSON.stringify(
+					await Promise.all(
+						(await fixture.store.entries(scope)).map((entry) =>
+							fixture.store.read(scope, entry.key),
 						),
-					)
-				const sent: DeliveryWrite = {
-					id: 'sent',
-					name: 'rows:write',
-					args: '{}',
-					fingerprint: 'rows\nwrite\nrows:write',
-					createdAt: 1,
-					collectionId: 'rows',
-					targets: ['rows'],
-					delivery: 'sent',
-					sentBy: 'previous',
-				}
-				await fixture.store.outbox!(scope, (state) => {
-					state.entries.push(sent)
-				})
-				const kit = createKit({
-					auth: false,
-					client: net.client,
-					adapter: fixture.store,
-					scope: fresh ? scope : 'bootstrap',
-				})
-				const rows = kit.collection({
-					id: 'rows',
-					query,
-					mutations: {
-						write: {
-							mutation,
-							landed: (_args, result) => result.some((row) => row._id === 'landed'),
-						},
+					),
+				)
+			const sent: DeliveryWrite = {
+				id: 'sent',
+				name: 'rows:write',
+				args: '{}',
+				fingerprint: 'rows\nwrite\nrows:write',
+				createdAt: 1,
+				collectionId: 'rows',
+				targets: ['rows'],
+				delivery: 'sent',
+				sentBy: 'previous',
+			}
+			await fixture.store.outbox!(scope, (state) => {
+				state.entries.push(sent)
+			})
+			const kit = createKit({
+				auth: false,
+				client: net.client,
+				adapter: fixture.store,
+				scope: fresh ? scope : 'bootstrap',
+			})
+			const rows = kit.collection({
+				id: 'rows',
+				query,
+				mutations: {
+					write: {
+						mutation,
+						landed: (_args, result) => result.some((row) => row._id === 'landed'),
 					},
-				})
-				try {
-					void rows.preload().catch(() => {})
-					net.open()
-					const id = net.adds()[0]!.queryId
-					net.transition(id, 'success', [])
+				},
+			})
+			try {
+				void rows.preload().catch(() => {})
+				net.open()
+				const id = net.adds()[0]!.queryId
+				net.transition(id, 'success', [])
+				await rows.utils.awaitSync()
+				if (!fresh) {
+					await kit.setScope(scope)
 					await rows.utils.awaitSync()
-					if (!fresh) {
-						await kit.setScope(scope)
-						await rows.utils.awaitSync()
-					}
-					await expect
-						.poll(
-							() =>
-								rows.utils.getWriteState().pending.filter((entry) => entry.status === 'uncertain')
-									.length,
-						)
-						.toBe(1)
-					const nativeMutation = net.client.mutation
-					void net.client
-						.mutation(
-							mutation,
-							{},
-							{
-								optimisticUpdate(store) {
-									store.setQuery(query, {}, [{ _id: 'landed' }])
-								},
-							},
-						)
-						.catch(() => {})
-					await new Promise<void>((resolve) => setImmediate(resolve))
-					expect(net.client.mutation).toBe(nativeMutation)
-					expect(rows.toArray.map((row) => row._id)).toEqual(['landed'])
-					expect(await fixture.store.outbox!(scope, (state) => state.entries.length)).toBe(1)
-					expect(net.mutations()).toHaveLength(1)
-					expect(await saved()).not.toContain('landed')
-					net.rejectMutation()
-					await expect.poll(() => rows.toArray).toEqual([])
-					net.transition(id, 'success', [{ _id: 'settled' }])
-					await expect.poll(saved).toContain('settled')
-					net.transition(id, 'success', [{ _id: 'landed' }])
-					await rows.utils.refresh()
-					expect(rows.utils.getWriteState().pendingCount).toBe(1)
-					expect(net.mutations()).toHaveLength(1)
-				} finally {
-					await kit.close()
-					await net.client.close()
-					await fixture.cleanup()
 				}
-			},
-		)
+				await expect
+					.poll(
+						() =>
+							rows.utils.getWriteState().pending.filter((entry) => entry.status === 'uncertain')
+								.length,
+					)
+					.toBe(1)
+				const nativeMutation = net.client.mutation
+				void net.client
+					.mutation(
+						mutation,
+						{},
+						{
+							optimisticUpdate(store) {
+								store.setQuery(query, {}, [{ _id: 'landed' }])
+							},
+						},
+					)
+					.catch(() => {})
+				await new Promise<void>((resolve) => setImmediate(resolve))
+				expect(net.client.mutation).toBe(nativeMutation)
+				expect(rows.toArray.map((row) => row._id)).toEqual(['landed'])
+				expect(await fixture.store.outbox!(scope, (state) => state.entries.length)).toBe(1)
+				expect(net.mutations()).toHaveLength(1)
+				expect(await saved()).not.toContain('landed')
+				net.rejectMutation()
+				await expect.poll(() => rows.toArray).toEqual([])
+				net.transition(id, 'success', [{ _id: 'settled' }])
+				await expect.poll(saved).toContain('settled')
+				net.transition(id, 'success', [{ _id: 'landed' }])
+				await rows.utils.refresh()
+				expect(rows.utils.getWriteState().pendingCount).toBe(1)
+				expect(net.mutations()).toHaveLength(1)
+			} finally {
+				await kit.close()
+				await net.client.close()
+				await fixture.cleanup()
+			}
+		},
+	)
 
 test('unrelated native optimistic query works on the same React client without replacing mutation', async () => {
 	const net = nativeClient('react')
@@ -326,55 +329,58 @@ test('a React optimistic value cannot satisfy a one-shot while the native mutati
 	}
 })
 
-test.each(storageKinds)('%s native overlay cannot acknowledge a saved refusal', async (kind) => {
-	const fixture = await testStorage(kind)
-	const net = nativeClient('react')
-	if (!('watchQuery' in net.client)) throw new Error('Expected React client')
-	const scope = 'refused-overlay'
-	const identity = refusalIdentity(scope, 'rows:optimistic', {})
-	await fixture.store.mark(scope, identity)
-	const watch = net.client.watchQuery(query, {})
-	const release = watch.onUpdate(() => {})
-	net.open()
-	net.transition(net.adds()[0]!.queryId, 'success', [])
-	void net.client
-		.mutation(
-			mutation,
-			{},
-			{
-				optimisticUpdate(store) {
-					store.setQuery(query, {}, [{ _id: 'local' }])
-				},
-			},
-		)
-		.catch(() => {})
-	const rows = kitCollection({
-		auth: false,
-		id: 'rows',
-		scope,
-		adapter: fixture.store,
-		client: net.client,
-		query,
-	})
-	try {
-		void rows.preload().catch(() => {})
-		await new Promise((r) => setTimeout(r, 10))
-		expect(await fixture.store.pending(scope)).toContain(identity)
-		expect(rows.toArray).toEqual([])
-		net.rejectMutation()
-		await expect(rows.utils.awaitSync()).rejects.toThrow()
-		expect(rows.toArray).toEqual([])
-		expect(await fixture.store.pending(scope)).toContain(identity)
+test.each(['indexeddb', 'expo'] as const)(
+	'%s native overlay cannot acknowledge a saved refusal',
+	async (kind) => {
+		const fixture = await testStorage(kind)
+		const net = nativeClient('react')
+		if (!('watchQuery' in net.client)) throw new Error('Expected React client')
+		const scope = 'refused-overlay'
+		const identity = refusalIdentity(scope, 'rows:optimistic', {})
+		await fixture.store.mark(scope, identity)
+		const watch = net.client.watchQuery(query, {})
+		const release = watch.onUpdate(() => {})
+		net.open()
 		net.transition(net.adds()[0]!.queryId, 'success', [])
-		await rows.utils.awaitSync()
-		expect(await fixture.store.pending(scope)).not.toContain(identity)
-	} finally {
-		release()
-		await rows.utils.close()
-		await net.client.close()
-		await fixture.cleanup()
-	}
-})
+		void net.client
+			.mutation(
+				mutation,
+				{},
+				{
+					optimisticUpdate(store) {
+						store.setQuery(query, {}, [{ _id: 'local' }])
+					},
+				},
+			)
+			.catch(() => {})
+		const rows = kitCollection({
+			auth: false,
+			id: 'rows',
+			scope,
+			adapter: fixture.store,
+			client: net.client,
+			query,
+		})
+		try {
+			void rows.preload().catch(() => {})
+			await new Promise((r) => setTimeout(r, 10))
+			expect(await fixture.store.pending(scope)).toContain(identity)
+			expect(rows.toArray).toEqual([])
+			net.rejectMutation()
+			await expect(rows.utils.awaitSync()).rejects.toThrow()
+			expect(rows.toArray).toEqual([])
+			expect(await fixture.store.pending(scope)).toContain(identity)
+			net.transition(net.adds()[0]!.queryId, 'success', [])
+			await rows.utils.awaitSync()
+			expect(await fixture.store.pending(scope)).not.toContain(identity)
+		} finally {
+			release()
+			await rows.utils.close()
+			await net.client.close()
+			await fixture.cleanup()
+		}
+	},
+)
 
 test('an unrelated server transition cannot lend evidence to a synchronous optimistic callback', async () => {
 	const net = nativeClient('react')

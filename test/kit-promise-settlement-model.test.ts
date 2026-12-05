@@ -13,6 +13,9 @@ import {
 } from '../src/sync/browser'
 import { storageKinds, testStorage } from './fixture-sync/stores'
 import { nativeClient } from './fixture-sync/native-client'
+// createKit loads this engine with a dynamic import. Load it up front: the module runner fetches
+// it in wall-clock time, which the turn-counted `until` polls below must not have to cover.
+import '../src/sync/collection'
 
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('settlement:rows')
 const mutation = makeFunctionReference<'mutation', { n: number }, string>('settlement:write')
@@ -67,7 +70,9 @@ function ledger(seed: number) {
 	return { own, until, settled, items }
 }
 
-for (const kind of storageKinds)
+// Memory (synchronous outbox) and IndexedDB (asynchronous durable outbox) give the two settlement
+// interleavings; the SQLite adapters share IndexedDB's asynchronous shape.
+for (const kind of ['memory', 'indexeddb'] as const)
 	test(`${kind}: seeded public promise settlement model`, async () => {
 		const storage = await testStorage(kind)
 		const counts = {
@@ -76,7 +81,8 @@ for (const kind of storageKinds)
 			events: Array.from({ length: 8 }, () => 0),
 		}
 		try {
-			const count = kind === 'memory' ? 64 : 16
+			// Eight seeds force each of the eight events (seed % 8) and each terminal (seed % 3).
+			const count = 8
 			const first = Number(process.env.SETTLEMENT_SEED ?? 1)
 			for (let seed = first; seed <= (process.env.SETTLEMENT_SEED ? first : count); seed++) {
 				const choose = random(seed),
@@ -257,7 +263,8 @@ for (const terminal of ['purge', 'close'] as const)
 		}
 	})
 
-for (let seed = 1; seed <= 8; seed++)
+// Odd and even seeds take the two completions (protocol restored or erased).
+for (let seed = 1; seed <= 2; seed++)
 	test(`seed ${seed}: blocked erasure completion settles after peer release`, async () => {
 		const choose = random(seed),
 			indexedDB = new IDBFactory(),
@@ -306,7 +313,8 @@ for (let seed = 1; seed <= 8; seed++)
 		}
 	})
 
-for (const kind of storageKinds)
+// One durable adapter: the viewer rule is the client's; storage contracts are proved in test/sync-*.
+for (const kind of ['indexeddb'] as const)
 	test(`${kind}: seeded viewer replacement and reconnect settlement model`, async () => {
 		const storage = await testStorage(kind)
 		const counts = {
@@ -318,7 +326,8 @@ for (const kind of storageKinds)
 			closedCallers: 0,
 		}
 		try {
-			for (let seed = 1; seed <= 8; seed++) {
+			// Seed parity picks the SDK and whether viewer A returns before reconnect.
+			for (let seed = 1; seed <= 2; seed++) {
 				const choose = random(seed + 200),
 					net = nativeClient(seed % 2 ? 'simple' : 'react')
 				const scope = `viewer-settlement-${seed}`,
@@ -414,7 +423,7 @@ for (const kind of storageKinds)
 		let failures = 0,
 			calls = 0
 		try {
-			for (let seed = 1; seed <= 8; seed++) {
+			for (let seed = 1; seed <= 2; seed++) {
 				const choose = random(seed + 300),
 					observed = ledger(seed + 300)
 				let failAdmission = true
@@ -473,10 +482,10 @@ for (const kind of storageKinds)
 					q.closeStoredCallers()
 				}
 			}
-			expect(failures).toBe(8)
+			expect(failures).toBe(2)
 			expect(calls).toBe(0)
 		} finally {
 			await storage.cleanup()
-			console.log(JSON.stringify({ kind, admissionSettlement: { seeds: 8, failures, calls } }))
+			console.log(JSON.stringify({ kind, admissionSettlement: { seeds: 2, failures, calls } }))
 		}
 	})

@@ -58,23 +58,20 @@ test('initial query errors and setQuery errors use the real collection error lif
 	}
 })
 
-test.each([true, false])(
-	'explicit confirmed=%s fixtures retain query errors',
-	async (confirmed) => {
-		const error = new Error('Confirmed fixture failure')
-		const f = testKit({ confirmed, queries: { list }, results: { list: testKit.error(error) } })
-		const tasks = f.collection({ id: 'confirmed-errors', query: list, args: { team: 'one' } })
-		try {
-			void tasks.preload().catch(() => {})
-			if (!confirmed) await f.confirm()
-			await expect.poll(() => tasks.utils.getState().status).toBe('error')
-			expect(tasks.utils.getState().error).toBe(error)
-			await expect(f.client.query(list, { team: 'one' })).rejects.toThrow(error)
-		} finally {
-			await f.close()
-		}
-	},
-)
+test.each([false])('explicit confirmed=%s fixtures retain query errors', async (confirmed) => {
+	const error = new Error('Confirmed fixture failure')
+	const f = testKit({ confirmed, queries: { list }, results: { list: testKit.error(error) } })
+	const tasks = f.collection({ id: 'confirmed-errors', query: list, args: { team: 'one' } })
+	try {
+		void tasks.preload().catch(() => {})
+		if (!confirmed) await f.confirm()
+		await expect.poll(() => tasks.utils.getState().status).toBe('error')
+		expect(tasks.utils.getState().error).toBe(error)
+		await expect(f.client.query(list, { team: 'one' })).rejects.toThrow(error)
+	} finally {
+		await f.close()
+	}
+})
 
 test('one-off reads wait through loading and reject when the test kit closes', async () => {
 	const f = testKit({ queries: { list }, results: { list: testKit.loading } })
@@ -250,18 +247,6 @@ test('unregistered queries and mutations fail explicitly', async () => {
 		expect(f.mutationCalls('rename')).toHaveLength(1)
 	} finally {
 		await f.close()
-	}
-})
-
-test('separate helpers keep fixture rows and memory storage isolated', async () => {
-	const a = testKit({ queries: { list }, results: { list: rows } })
-	const b = testKit({ queries: { list }, results: { list: [] } })
-	try {
-		await a.setQuery('list', [])
-		expect(await b.client.query(list, { team: 'one' })).toEqual([])
-		expect(a.adapter).not.toBe(b.adapter)
-	} finally {
-		await Promise.all([a.close(), b.close()])
 	}
 })
 

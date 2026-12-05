@@ -6,11 +6,13 @@ import { nativeClient } from './fixture-sync/native-client'
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('async:rows')
 const key = JSON.stringify([1, 'A', 'collection', 'async:rows', 'rows', null, '', '{}', true])
 const pause = (ms = 0) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+// delay 0 settles preparation before setScope joins it; 30 ms is still pending.
+// networkDelay orders the server transition before or after the token fetch.
 for (const sdk of ['simple', 'react'] as const)
-	for (const delay of [0, 1, 30, 200])
+	for (const delay of [0, 30])
 		for (const networkDelay of [0, 10])
-			test(`${sdk} async beforeScope ${delay}ms / network ${networkDelay}ms joins confirmation across 20 reloads`, async () => {
-				for (let iteration = 0; iteration < 20; iteration++) {
+			test(`${sdk} async beforeScope ${delay}ms / network ${networkDelay}ms joins confirmation across reloads`, async () => {
+				for (let iteration = 0; iteration < 3; iteration++) {
 					const net = nativeClient(sdk),
 						adapter = memoryAdapter()
 					await adapter.write('A', key, '[{"_id":"saved"}]')

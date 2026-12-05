@@ -4,7 +4,7 @@ import { makeFunctionReference } from 'convex/server'
 import { createKit, memoryAdapter } from '../src/sync'
 import { deliveryQueue, type DeliveryDefinition } from '../src/sync/delivery'
 import { nativeClient } from './fixture-sync/native-client'
-import { storageKinds, testStorage } from './fixture-sync/stores'
+import { testStorage } from './fixture-sync/stores'
 
 const query = makeFunctionReference<'query', {}, { _id: string; label: string }[]>(
 	'reconnectOutcomes:rows',
@@ -82,8 +82,14 @@ async function setup(sdk: 'simple' | 'react', optimistic = true) {
 	return { net, kit, rows, adapter, applied, received, apply, answer }
 }
 
-for (const sdk of ['simple', 'react'] as const) {
-	for (const cut of ['before-send', 'sent-noack', 'acked-before-query'] as const) {
+// Writes take the same kit path on both SDKs (client.mutation); each shape runs on one SDK,
+// alternating so both stay covered. Query evidence per SDK is covered in kit-native-client.
+{
+	for (const [sdk, cut] of [
+		['simple', 'before-send'],
+		['react', 'sent-noack'],
+		['simple', 'acked-before-query'],
+	] as const) {
 		test(`${sdk}: applied kit result survives reconnect at ${cut}`, async () => {
 			const f = await setup(sdk)
 			try {
@@ -118,7 +124,11 @@ for (const sdk of ['simple', 'react'] as const) {
 			}
 		})
 	}
-	for (const issued of ['offline', 'confirming', 'just-live'] as const) {
+	for (const [sdk, issued] of [
+		['react', 'offline'],
+		['simple', 'confirming'],
+		['react', 'just-live'],
+	] as const) {
 		test(`${sdk}: same-viewer ${issued} write is stored and resolves after reconnect`, async () => {
 			const f = await setup(sdk)
 			try {
@@ -154,7 +164,7 @@ for (const sdk of ['simple', 'react'] as const) {
 	}
 }
 
-for (const sdk of ['simple', 'react'] as const)
+for (const sdk of ['simple'] as const)
 	test(`${sdk}: interleaved kit and native requests retain outcomes across reconnect`, async () => {
 		const f = await setup(sdk, false)
 		try {
@@ -221,7 +231,7 @@ for (const sdk of ['simple', 'react'] as const)
 		}
 	})
 
-for (const sdk of ['simple', 'react'] as const)
+for (const sdk of ['react'] as const)
 	test(`${sdk}: durable terminal observation waits for its pending native outcome`, async () => {
 		const f = await setup(sdk)
 		const storage = memoryAdapter()
@@ -265,36 +275,38 @@ for (const sdk of ['simple', 'react'] as const)
 		}
 	})
 
-for (const sdk of ['simple', 'react'] as const)
-	for (const change of ['clear', 'different'] as const)
-		test(`${sdk}: ${change} identity cannot use same-viewer reconnect admission`, async () => {
-			const f = await setup(sdk)
-			try {
-				f.net.disconnect()
-				await f.net.reconnect()
-				if (change === 'clear')
-					f.net.client.setAuth(
-						async () => null,
-						() => {},
-					)
-				else
-					f.net.client.setAuth(
-						async () => 'different-viewer-B',
-						() => {},
-					)
-				await settle()
-				const reply = f.rows.mutations.write({ label: 'must-not-store' })
-				const stored = observe(reply.stored),
-					result = observe(reply)
-				await expect.poll(() => stored.status).toBe('rejected')
-				await expect.poll(() => result.status).toBe('rejected')
-				expect(await f.adapter.outbox!('A', (state) => state.entries.length)).toBe(0)
-				expect(f.net.mutations()).toHaveLength(0)
-			} finally {
-				await f.kit.close()
-				await f.net.client.close()
-			}
-		})
+for (const [sdk, change] of [
+	['react', 'clear'],
+	['simple', 'different'],
+] as const)
+	test(`${sdk}: ${change} identity cannot use same-viewer reconnect admission`, async () => {
+		const f = await setup(sdk)
+		try {
+			f.net.disconnect()
+			await f.net.reconnect()
+			if (change === 'clear')
+				f.net.client.setAuth(
+					async () => null,
+					() => {},
+				)
+			else
+				f.net.client.setAuth(
+					async () => 'different-viewer-B',
+					() => {},
+				)
+			await settle()
+			const reply = f.rows.mutations.write({ label: 'must-not-store' })
+			const stored = observe(reply.stored),
+				result = observe(reply)
+			await expect.poll(() => stored.status).toBe('rejected')
+			await expect.poll(() => result.status).toBe('rejected')
+			expect(await f.adapter.outbox!('A', (state) => state.entries.length)).toBe(0)
+			expect(f.net.mutations()).toHaveLength(0)
+		} finally {
+			await f.kit.close()
+			await f.net.client.close()
+		}
+	})
 
 test('durable removal without a local native result has a typed unknown outcome', async () => {
 	const storage = memoryAdapter()
@@ -374,8 +386,9 @@ for (const rejection of [
 		}
 	})
 
-for (const sdk of ['simple', 'react'] as const)
-	for (const kind of storageKinds)
+// One durable adapter: the peer reads the same outbox contract every adapter implements.
+for (const sdk of ['simple'] as const)
+	for (const kind of ['indexeddb'] as const)
 		for (const outcome of ['success', 'rejection'] as const)
 			test(`${sdk} ${kind}: closed queue preserves delayed native ${outcome} after peer retirement`, async () => {
 				const f = await setup(sdk)
@@ -457,39 +470,42 @@ for (const sdk of ['simple', 'react'] as const)
 				}
 			})
 
-for (const sdk of ['simple', 'react'] as const)
-	for (const terminal of ['native', 'kit'] as const)
-		for (const retirement of ['none', 'unobserved', 'observed'] as const)
-			test(`${sdk}: ${terminal} close settles a sent caller after ${retirement} retirement`, async () => {
-				const f = await setup(sdk)
-				try {
-					const reply = f.rows.mutations.write({ label: 'terminal' })
-					const outcome = observe(reply)
-					await reply.stored
-					await expect.poll(() => f.net.mutations().length).toBe(1)
-					f.apply()
-					if (retirement !== 'none') {
-						await f.adapter.outbox!('A', (state) => {
-							state.entries = []
-						})
-						if (retirement === 'observed') {
-							void f.rows.utils.flushWrites().catch(() => {})
-							await settle()
-						}
+// Native close is wrapped the same way on both SDKs; one SDK per terminal.
+for (const [sdk, terminal] of [
+	['simple', 'native'],
+	['react', 'kit'],
+] as const)
+	for (const retirement of ['none', 'unobserved', 'observed'] as const)
+		test(`${sdk}: ${terminal} close settles a sent caller after ${retirement} retirement`, async () => {
+			const f = await setup(sdk)
+			try {
+				const reply = f.rows.mutations.write({ label: 'terminal' })
+				const outcome = observe(reply)
+				await reply.stored
+				await expect.poll(() => f.net.mutations().length).toBe(1)
+				f.apply()
+				if (retirement !== 'none') {
+					await f.adapter.outbox!('A', (state) => {
+						state.entries = []
+					})
+					if (retirement === 'observed') {
+						void f.rows.utils.flushWrites().catch(() => {})
+						await settle()
 					}
-					expect(outcome.status).toBe('pending')
-					if (terminal === 'native') await f.net.client.close()
-					else await f.kit.close()
-					await expect.poll(() => outcome.status).toBe('rejected')
-					expect(outcome.error).toMatchObject({ code: 'WRITE_OUTCOME_UNKNOWN' })
-					expect([...f.applied.values()]).toEqual([1])
-				} finally {
-					await f.kit.close()
-					await f.net.client.close()
 				}
-			})
+				expect(outcome.status).toBe('pending')
+				if (terminal === 'native') await f.net.client.close()
+				else await f.kit.close()
+				await expect.poll(() => outcome.status).toBe('rejected')
+				expect(outcome.error).toMatchObject({ code: 'WRITE_OUTCOME_UNKNOWN' })
+				expect([...f.applied.values()]).toEqual([1])
+			} finally {
+				await f.kit.close()
+				await f.net.client.close()
+			}
+		})
 
-for (const sdk of ['simple', 'react'] as const)
+for (const sdk of ['simple'] as const)
 	test(`${sdk}: public kit close settles an unsent stored caller`, async () => {
 		const f = await setup(sdk)
 		try {
@@ -507,7 +523,7 @@ for (const sdk of ['simple', 'react'] as const)
 		}
 	})
 
-for (const sdk of ['simple', 'react'] as const)
+for (const sdk of ['react'] as const)
 	test(`${sdk}: native close settles an offline stored caller`, async () => {
 		const f = await setup(sdk)
 		try {
@@ -524,7 +540,7 @@ for (const sdk of ['simple', 'react'] as const)
 		}
 	})
 
-for (const sdk of ['simple', 'react'] as const)
+for (const sdk of ['simple'] as const)
 	for (const state of ['unsent', 'sent', 'scope-replaced'] as const)
 		test(`${sdk}: native close settles retained ${state} caller`, async () => {
 			const f = await setup(sdk)

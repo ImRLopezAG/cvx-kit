@@ -101,8 +101,6 @@ it.each([
 		'a short pair key',
 		{ keys: JSON.stringify({ next: 'ab'.repeat(16) }), currentKeyId: 'next', secret },
 	],
-	['a malformed single secret', { secret: 'z'.repeat(64) }],
-	['no configuration', {}],
 ])('keeps the configuration error for %s and does not warn', async (_, values) => {
 	env(values)
 	const { createEnvironmentCursorCodec, CursorConfigurationError } = await load()

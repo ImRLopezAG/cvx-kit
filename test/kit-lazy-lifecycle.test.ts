@@ -93,7 +93,7 @@ for (const sdk of ['simple', 'react'] as const) {
 		}
 	})
 
-	for (const owner of ['standalone', 'kit'] as const)
+	for (const owner of [sdk === 'simple' ? 'standalone' : 'kit'] as const)
 		test(`${sdk}: ${owner} unsubscribe uses configured GC and can reactivate`, async () => {
 			const net = nativeClient(sdk)
 			const kit = createKit({ client: net.client, scope: 'gc', auth: false })
@@ -138,116 +138,121 @@ type EditableRow = { _id: string; name: string }
 const editableQuery = makeFunctionReference<'query', { id: number }, EditableRow[]>('lazy:editable')
 const rename = makeFunctionReference<'mutation', { name: string }, null>('lazy:rename')
 
-for (const sdk of ['simple', 'react', 'controlled'] as const)
-	for (const crossTarget of [false, true])
-		test(`${sdk}: mutation reloads its GC base and known prediction targets (cross=${crossTarget})`, async () => {
-			const net = sdk === 'controlled' ? controlledClient() : nativeClient(sdk)
-			const adapter = memoryAdapter()
-			const read = adapter.read.bind(adapter)
-			let holdCache = false
-			let releaseCache!: () => void
-			const cacheGate = new Promise<void>((resolve) => {
-				releaseCache = resolve
-			})
-			adapter.read = async (...args) => {
-				if (holdCache) await cacheGate
-				return read(...args)
-			}
-			const kit = createKit({ client: net.client, scope: 'mutation-gc', auth: false, adapter })
-			const other = kit.collection({
-				id: 'other',
-				query: editableQuery,
-				args: { id: 1 },
-				gcTime: 200,
-			})
-			const rows = kit.collection({
-				id: 'rows',
-				query: editableQuery,
-				args: { id: 0 },
-				gcTime: 200,
-				mutations: {
-					rename: {
-						mutation: rename,
-						optimistic: (args, tx) => {
-							tx.update('a', (row) => {
+// The controlled transport holds replacement snapshots past the GC window, so its
+// cross-target case is the strict one; each native SDK runs one target shape.
+for (const [sdk, crossTarget] of [
+	['simple', false],
+	['react', true],
+	['controlled', true],
+] as const)
+	test(`${sdk}: mutation reloads its GC base and known prediction targets (cross=${crossTarget})`, async () => {
+		const net = sdk === 'controlled' ? controlledClient() : nativeClient(sdk)
+		const adapter = memoryAdapter()
+		const read = adapter.read.bind(adapter)
+		let holdCache = false
+		let releaseCache!: () => void
+		const cacheGate = new Promise<void>((resolve) => {
+			releaseCache = resolve
+		})
+		adapter.read = async (...args) => {
+			if (holdCache) await cacheGate
+			return read(...args)
+		}
+		const kit = createKit({ client: net.client, scope: 'mutation-gc', auth: false, adapter })
+		const other = kit.collection({
+			id: 'other',
+			query: editableQuery,
+			args: { id: 1 },
+			gcTime: 200,
+		})
+		const rows = kit.collection({
+			id: 'rows',
+			query: editableQuery,
+			args: { id: 0 },
+			gcTime: 200,
+			mutations: {
+				rename: {
+					mutation: rename,
+					optimistic: (args, tx) => {
+						tx.update('a', (row) => {
+							row.name = args.name
+						})
+						if (crossTarget)
+							tx.in(other).update('a', (row) => {
 								row.name = args.name
 							})
-							if (crossTarget)
-								tx.in(other).update('a', (row) => {
-									row.name = args.name
-								})
-						},
 					},
 				},
-			})
-			const subscriptions = [
-				rows.subscribeChanges(() => {}),
-				...(crossTarget ? [other.subscribeChanges(() => {})] : []),
-			]
-			try {
-				net.open()
-				for (const add of net.adds())
-					net.transition(add.queryId, 'success', [{ _id: 'a', name: 'A' }])
-				await rows.utils.awaitSync()
-				if (crossTarget) {
-					await other.utils.awaitSync()
-					// Discover the callback's cross-target while both bases are available.
-					const warm = rows.mutations.rename({ name: 'warm' })
-					const rejected = expect(warm).rejects.toThrow('rejected')
-					await warm.stored
-					await expect.poll(() => net.mutations().length).toBe(1)
-					net.rejectMutation()
-					await rejected
-					await expect.poll(() => rows.get('a')?.name).toBe('A')
-				}
-				for (const sub of subscriptions) sub.unsubscribe()
-				const count = crossTarget ? 2 : 1
-				await expect.poll(() => net.removes().length).toBe(count)
-				expect(rows.size).toBe(0)
-				if (crossTarget) expect(other.size).toBe(0)
-				holdCache = true
-				const write = rows.mutations.rename({ name: 'B' })
-				void write.catch(() => {})
-				await write.stored
-				await expect.poll(() => net.adds().length).toBe(count * 2)
-				await pause()
-				expect(rows.utils.getWriteState().predictionErrors).toEqual([])
-				if (sdk === 'controlled') {
-					// Slow cache and source answers must outlive the configured GC window.
-					await new Promise((resolve) => setTimeout(resolve, 350))
-					expect(net.removes()).toHaveLength(count)
-					subscriptions.push(rows.subscribeChanges(() => {}))
-					if (crossTarget) subscriptions.push(other.subscribeChanges(() => {}))
-					expect(net.adds()).toHaveLength(count * 2)
-					expect(rows.size).toBe(0)
-					// A new base for the owner alone must not unblock a missing cross-target.
-					const reactivated = net.adds().slice(count)
-					net.transition(reactivated[0]!.queryId, 'success', [{ _id: 'a', name: 'fresh' }])
-					if (crossTarget) {
-						await pause()
-						expect(rows.get('a')?.name).toBe('fresh')
-						net.transition(reactivated[1]!.queryId, 'success', [{ _id: 'a', name: 'fresh' }])
-					}
-				}
-				await expect.poll(() => rows.get('a')?.name).toBe('B')
-				if (crossTarget) expect(other.get('a')?.name).toBe('B')
-				expect(rows.utils.getWriteState().predictionErrors).toEqual([])
-				if (sdk === 'controlled') {
-					for (const sub of subscriptions) sub.unsubscribe()
-					// The journal takes over retention until the native attempt settles.
-					await new Promise((resolve) => setTimeout(resolve, 350))
-					expect(net.removes()).toHaveLength(count)
-					net.rejectMutation()
-					await expect(write).rejects.toThrow('rejected')
-					await expect.poll(() => net.removes().length).toBe(count * 2)
-				}
-			} finally {
-				releaseCache()
-				for (const sub of subscriptions) sub.unsubscribe()
-				await kit.close()
-				if ('close' in net.client) await net.client.close()
-			}
+			},
 		})
+		const subscriptions = [
+			rows.subscribeChanges(() => {}),
+			...(crossTarget ? [other.subscribeChanges(() => {})] : []),
+		]
+		try {
+			net.open()
+			for (const add of net.adds())
+				net.transition(add.queryId, 'success', [{ _id: 'a', name: 'A' }])
+			await rows.utils.awaitSync()
+			if (crossTarget) {
+				await other.utils.awaitSync()
+				// Discover the callback's cross-target while both bases are available.
+				const warm = rows.mutations.rename({ name: 'warm' })
+				const rejected = expect(warm).rejects.toThrow('rejected')
+				await warm.stored
+				await expect.poll(() => net.mutations().length).toBe(1)
+				net.rejectMutation()
+				await rejected
+				await expect.poll(() => rows.get('a')?.name).toBe('A')
+			}
+			for (const sub of subscriptions) sub.unsubscribe()
+			const count = crossTarget ? 2 : 1
+			await expect.poll(() => net.removes().length).toBe(count)
+			expect(rows.size).toBe(0)
+			if (crossTarget) expect(other.size).toBe(0)
+			holdCache = true
+			const write = rows.mutations.rename({ name: 'B' })
+			void write.catch(() => {})
+			await write.stored
+			await expect.poll(() => net.adds().length).toBe(count * 2)
+			await pause()
+			expect(rows.utils.getWriteState().predictionErrors).toEqual([])
+			if (sdk === 'controlled') {
+				// Slow cache and source answers must outlive the configured GC window.
+				await new Promise((resolve) => setTimeout(resolve, 350))
+				expect(net.removes()).toHaveLength(count)
+				subscriptions.push(rows.subscribeChanges(() => {}))
+				if (crossTarget) subscriptions.push(other.subscribeChanges(() => {}))
+				expect(net.adds()).toHaveLength(count * 2)
+				expect(rows.size).toBe(0)
+				// A new base for the owner alone must not unblock a missing cross-target.
+				const reactivated = net.adds().slice(count)
+				net.transition(reactivated[0]!.queryId, 'success', [{ _id: 'a', name: 'fresh' }])
+				if (crossTarget) {
+					await pause()
+					expect(rows.get('a')?.name).toBe('fresh')
+					net.transition(reactivated[1]!.queryId, 'success', [{ _id: 'a', name: 'fresh' }])
+				}
+			}
+			await expect.poll(() => rows.get('a')?.name).toBe('B')
+			if (crossTarget) expect(other.get('a')?.name).toBe('B')
+			expect(rows.utils.getWriteState().predictionErrors).toEqual([])
+			if (sdk === 'controlled') {
+				for (const sub of subscriptions) sub.unsubscribe()
+				// The journal takes over retention until the native attempt settles.
+				await new Promise((resolve) => setTimeout(resolve, 350))
+				expect(net.removes()).toHaveLength(count)
+				net.rejectMutation()
+				await expect(write).rejects.toThrow('rejected')
+				await expect.poll(() => net.removes().length).toBe(count * 2)
+			}
+		} finally {
+			releaseCache()
+			for (const sub of subscriptions) sub.unsubscribe()
+			await kit.close()
+			if ('close' in net.client) await net.client.close()
+		}
+	})
 
 for (const cancellation of ['reject', 'discard', 'cleanup', 'close'] as const)
 	test(`pending base preparation releases retention on ${cancellation}`, async () => {

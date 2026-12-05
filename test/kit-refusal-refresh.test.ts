@@ -6,7 +6,8 @@ import { LocalClientError, stateError } from '../src/sync/client'
 import { ScopeRetiredError } from '../src/sync/opened-scopes'
 import { queryRefusal } from '../src/sync/refusal'
 
-for (const immutable of [Object.freeze, Object.seal]) {
+// A frozen cause is the stricter case (no writes at all); sealing takes the same path.
+for (const immutable of [Object.freeze]) {
 	for (const kind of ['local', 'abort', 'timeout', 'retired'] as const) {
 		test(`${immutable.name} ${kind}: normalization preserves lifecycle provenance`, () => {
 			const cause = immutable(

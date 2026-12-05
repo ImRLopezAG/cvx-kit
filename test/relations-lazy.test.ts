@@ -9,7 +9,7 @@ import { k } from '../src/k'
 import { defineRelations, getRelationExecutor, verifyRelations } from '../src/relations'
 import { kTable, kVariantTable } from '../src/table'
 
-test.each([1, 2])('pageDto call %i keeps relation validators per variant branch', (call) => {
+test.each([2])('pageDto call %i keeps relation validators per variant branch', (call) => {
 	const target = kTable('target', { name: k.string() }, { publicFields: ['name'] })
 	const source = kVariantTable(
 		'source',

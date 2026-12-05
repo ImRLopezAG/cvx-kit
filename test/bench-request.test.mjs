@@ -51,6 +51,14 @@ describe('request fixtures', () => {
 		for (const name of ['v1 getter', 'v2 eager', 'v2 getter'])
 			assertParity(reference, runChild(loader, built[name].out, 'check'), name)
 	})
+
+	// Without this, a parity helper that always passes would make the v1 parity test vacuous.
+	it('parity check fails on a differing export', () => {
+		const reference = runChild(loader, built['v2 eager'].out, 'check')
+		const changed = structuredClone(reference)
+		changed.snapshot.get[1] = '"null"'
+		expect(() => assertParity(reference, changed, 'changed')).toThrow(/exportReturns\(\) of get/)
+	})
 })
 
 describe('bundle attribution', () => {

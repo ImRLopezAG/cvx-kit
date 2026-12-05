@@ -13,6 +13,9 @@ import {
 } from '../src/sync/browser'
 import { storageKinds, testStorage } from './fixture-sync/stores'
 import { nativeClient } from './fixture-sync/native-client'
+// createKit loads this engine with a dynamic import. Load it up front: the module runner fetches
+// it in wall-clock time, which the turn-counted `until` polls below must not have to cover.
+import '../src/sync/collection'
 
 const query = makeFunctionReference<'query', {}, { _id: string }[]>('settlement:rows')
 const mutation = makeFunctionReference<'mutation', { n: number }, string>('settlement:write')
